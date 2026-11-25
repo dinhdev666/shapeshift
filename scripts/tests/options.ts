@@ -1,0 +1,1562 @@
+// WS-C suite: the options page (the "control room").
+//
+// The options page is a DOM controller: it cannot be imported into node as a
+// module, so the assertions below fall into two kinds, and both are deliberate.
+//
+//   1. Behaviour assertions. The pure or self-contained parts of options.js -
+//      the storage helpers, the reset path, the import envelope, the config
+//      diff and the per-group restore - are sliced out of the real file and
+//      executed against a fake `chrome` and fake globals. Those assertions fail
+//      when the logic breaks, not when a comment moves.
+//   2. Source assertions. Everything that needs a live DOM (row building, event
+//      wiring, the CSS cascade) is pinned on the behaviour-bearing token - the
+//      selector, the storage area, the API call - never on a vague substring.
+//
+// Write scope: this file and options/* only.
+export const name = 'options page (WS-C)';
+
+/**
+ * Return the text between two markers, or '' when either is missing.
+ * @param {string} source - File contents.
+ * @param {string} start - Marker the slice begins after.
+ * @param {string} end - Marker the slice ends before.
+ * @returns {string} The slice, or '' when a marker is absent.
+ */
+function slice (source, start, end) {
+  const from = source.indexOf(start);
+  if (from === -1) return '';
+  const to = source.indexOf(end, from + start.length);
+  if (to === -1) return '';
+  return source.slice(from + start.length, to);
+}
+
+/**
+ * Run the WS-C assertions.
+ * @param {{assert: Function, section: Function, read: Function, loadCore: Function}} h
+ *   Host harness: assert(label, cond, detail), section(name), read(relPath),
+ *   loadCore(relPath, sandbox).
+ * @returns {Promise<void>} Resolves when every assertion has been recorded.
+ */
+export async function run (h) {
+  h.section(name);
+
+  const js = h.read('options/options.js');
+  const css = h.read('options/options.css');
+  const html = h.read('options/options.html');
+  const popup = h.read('popup/popup.js');
+  // A sandbox of its own: loadCore returns the object it evaluated into, and the
+  // inline suite loads the same file, so reusing its sandbox would let a mutation
+  // here leak into another section.
+  const schema: any = h.loadCore('core/config-schema.js');
+
+  // -------------------------------------------------------------------------
+  // BUG-02: the Overview score must count the keys the Surfaces pane renders.
+  // -------------------------------------------------------------------------
+  const moduleBlock = slice(js, 'const MODULE_KEYS = [', '];');
+  const optionKeys = (moduleBlock.match(/'([A-Za-z0-9_]+)'/g) || []).map((token) => token.slice(1, -1));
+  const popupBlock = slice(popup, 'const MODULES = [', '\n];');
+  const popupKeys = (popupBlock.match(/key: '([A-Za-z0-9_]+)'/g) || [])
+    .map((token) => token.replace(/^key: '/, '').replace(/'$/, ''));
+  h.assert('BUG-02 the Overview score is computed from a non-empty key list',
+    optionKeys.length >= 10, 'MODULE_KEYS has ' + optionKeys.length + ' entries');
+  h.assert('BUG-02 the Overview keys are exactly the popup module keys, in order',
+    JSON.stringify(optionKeys) === JSON.stringify(popupKeys),
+    'options: ' + optionKeys.join(',') + ' | popup: ' + popupKeys.join(','));
+  const legacyKeys = ['enableCanvasNoise', 'enableWebGLMasking', 'enableAudioNoise'];
+  h.assert('BUG-02 the legacy switches are no longer scored',
+    legacyKeys.every((key) => optionKeys.indexOf(key) === -1),
+    legacyKeys.filter((key) => optionKeys.indexOf(key) !== -1).join(', '));
+  const groupsAt = js.indexOf('const GROUPS = {');
+  const groupsBody = groupsAt === -1 ? '' : js.slice(groupsAt, js.indexOf('\n};', groupsAt));
+  const unrendered = optionKeys.filter((key) => groupsBody.indexOf("key: '" + key + "'") === -1);
+  h.assert('BUG-02 every scored key is a control the Surfaces pane renders',
+    unrendered.length === 0, 'not rendered: ' + unrendered.join(', '));
+
+  // -------------------------------------------------------------------------
+  // BUG-03: the filter could never hide a row because .row sets `display: flex`.
+  // -------------------------------------------------------------------------
+  h.assert('BUG-03 .row[hidden] hides the row instead of being overridden',
+    /\.row\[hidden\]\s*\{\s*display:\s*none;?\s*\}/.test(css),
+    'the filter still cannot hide a row');
+  h.assert('BUG-03 the [hidden] rule follows the .row rule that overrode it',
+    css.indexOf('.row[hidden]') > css.indexOf('.row {'),
+    'cascade order is reversed');
+  h.assert('BUG-03 the filter writes `row.hidden` on .row elements',
+    js.indexOf('row.hidden =') !== -1 && (js.match(/className = 'row';/g) || []).length >= 2,
+    'a row type is not a .row element');
+
+  // -------------------------------------------------------------------------
+  // IMP-08 + BUG-01: execute the real storage helpers and the reset path.
+  // -------------------------------------------------------------------------
+  const helpersBlock = slice(js, '// --- storage helpers (IMP-08) begin ---', '// --- storage helpers (IMP-08) end ---');
+  const perOriginBlock = slice(js, '// --- per-origin state (BUG-13, IMP-09) begin ---', '// --- per-origin state (BUG-13, IMP-09) end ---');
+  const writeBlock = slice(js, '// --- config write path (IMP-08, FEAT-03) begin ---', '// --- config write path (IMP-08, FEAT-03) end ---');
+  const resetBlock = slice(js, '// --- reset (BUG-01) begin ---', '// --- reset (BUG-01) end ---');
+  h.assert('IMP-08 the storage helpers are executable outside the browser',
+    helpersBlock.length > 0 && perOriginBlock.length > 0 && writeBlock.length > 0 && resetBlock.length > 0,
+    'the marked blocks are missing, so nothing below can run');
+
+  /**
+   * Build a fake chrome.storage with local and sync areas plus a call log.
+   * @param {{failSet?: string, failMessage?: boolean}} [options] - failSet makes
+   *   every set() report that chrome.runtime.lastError message, like a quota
+   *   rejection; failMessage makes sendMessage throw like a sleeping worker.
+   * @returns {{chrome: object, state: object}} The stub and its backing state.
+   */
+  function makeChrome (options?) {
+    const opts = options || {};
+    const state: any = { local: {}, sync: {}, calls: [], messages: [] };
+    const chromeStub: any = {
+      runtime: {
+        lastError: null,
+        sendMessage: function (msg, cb) {
+          state.messages.push(msg && msg.type);
+          if (opts.failMessage) throw new Error('Could not establish connection');
+          if (typeof cb === 'function') cb({ ok: true });
+          return Promise.resolve({ ok: true });
+        }
+      },
+      storage: { local: {}, sync: {} }
+    };
+    ['local', 'sync'].forEach((area) => {
+      chromeStub.storage[area] = {
+        get: function (keys, cb) { cb(state[area]); },
+        set: function (items, cb) {
+          state.calls.push(area + ':set:' + Object.keys(items).join(','));
+          Object.assign(state[area], items);
+          if (opts.failSet) chromeStub.runtime.lastError = { message: opts.failSet };
+          cb();
+          // Chrome clears lastError after the callback returns; mirror that so a
+          // later successful call is not reported as a failure.
+          chromeStub.runtime.lastError = null;
+        },
+        remove: function (keys, cb) {
+          const list = Array.isArray(keys) ? keys : [keys];
+          state.calls.push(area + ':remove:' + list.join(','));
+          list.forEach((key) => { delete state[area][key]; });
+          cb();
+        }
+      };
+    });
+    return { chrome: chromeStub, state: state };
+  }
+
+  // The reset path now rewrites the defaults through persistConfig, so the
+  // factory assembles the real helper + per-origin + write + reset blocks and
+  // runs them against the REAL core/config-schema.js and core/config.js. Every
+  // assertion below therefore exercises the shipping normalize/validate chain,
+  // not a stand-in for it.
+  const coreSandbox: any = h.loadCore('core/config-schema.js');
+  h.loadCore('core/config.js', coreSandbox);
+  const resetFactory = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
+    helpersBlock + '\n' + perOriginBlock + '\n' + writeBlock + '\n' + resetBlock
+    + '\nreturn { set: set, remove: remove, resetAllSettings: resetAllSettings,'
+    + ' writeSiteSettings: writeSiteSettings, pauseEntry: pauseEntry,'
+    + ' persistConfig: persistConfig };');
+
+  /**
+   * Build one executing copy of the real storage/reset blocks.
+   * @param {object} chromeStub - Fake chrome from makeChrome().
+   * @returns {object} The exported block functions.
+   */
+  function makeApi (chromeStub) {
+    return resetFactory(chromeStub, function () {}, coreSandbox, coreSandbox.ssFlatDefaults || {});
+  }
+
+  const happy = makeChrome();
+  happy.state.local.ssConfig = { canvasNoiseStrength: 9 };
+  happy.state.sync.ssConfig = { canvasNoiseStrength: 9 };
+  happy.state.local.ss_site_settings = { 'https://a.example': { enabled: false } };
+  const resetApi = makeApi(happy.chrome);
+  const resetResult = await resetApi.resetAllSettings();
+  h.assert('BUG-01 the reset removes the stored ssConfig from chrome.storage.local',
+    resetResult.local === true &&
+    happy.state.calls.indexOf('local:remove:ssConfig') !== -1 &&
+    happy.state.local.ssConfig.canvasNoiseStrength !== 9,
+    JSON.stringify(happy.state.calls));
+  h.assert('BUG-01 the reset clears ssConfig from the chrome.storage.sync mirror',
+    resetResult.sync === true && !Object.prototype.hasOwnProperty.call(happy.state.sync, 'ssConfig'),
+    'a signed-in profile re-adopts the old config and the reset reverts');
+  h.assert('BUG-01 the reset writes an ISO ssConfigResetAt marker',
+    typeof happy.state.local.ssConfigResetAt === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(happy.state.local.ssConfigResetAt),
+    String(happy.state.local.ssConfigResetAt));
+  h.assert('BUG-01 the reset also clears the per-origin site settings',
+    !Object.prototype.hasOwnProperty.call(happy.state.local, 'ss_site_settings'),
+    '"reset all" would leave the paused sites behind');
+  h.assert('BUG-01 the reset leaves stamped defaults behind, not an empty store',
+    resetResult.rewritten === true &&
+    !!happy.state.local.ssConfig &&
+    happy.state.local.ssConfig.ssConfigVersion === coreSandbox.ssConfigSchema.version &&
+    happy.state.local.ssConfig.canvasNoiseStrength === coreSandbox.ssFlatDefaults.canvasNoiseStrength,
+    JSON.stringify(happy.state.local.ssConfig && happy.state.local.ssConfig.ssConfigVersion));
+  h.assert('BUG-01 the reset reports a sync mirror it could not clear',
+    js.indexOf('the sync mirror could not be cleared') !== -1,
+    'a failed sync clear still toasts "All settings restored to defaults"');
+
+  h.assert('IMP-08 a rejected storage write resolves false',
+    (await makeApi(makeChrome({ failSet: 'QUOTA_BYTES quota exceeded' }).chrome).set({ ssConfig: {} })) === false,
+    'a quota failure is still reported as a success');
+  h.assert('IMP-08 a successful storage write still resolves true',
+    (await makeApi(makeChrome().chrome).set({ ssConfig: {} })) === true,
+    'the helper now fails every write');
+  h.assert('IMP-08 the save path reports a failed write instead of "Settings saved"',
+    js.indexOf("storageFailureToast('Saving settings')") !== -1 &&
+    js.indexOf('if (!result.ok)') !== -1,
+    'the save handler still toasts success unconditionally');
+
+  // -------------------------------------------------------------------------
+  // IMP-09: one helper, called from every ss_site_settings write.
+  // -------------------------------------------------------------------------
+  const siteWriteCalls = (js.match(/set\(\{ ss_site_settings/g) || []).length;
+  h.assert('IMP-09 exactly one ss_site_settings write exists, inside the shared helper',
+    siteWriteCalls === 1, 'raw writes: ' + siteWriteCalls);
+  const siteHelperBody = slice(js, 'async function writeSiteSettings', '\n}\n');
+  h.assert('IMP-09 the site-settings helper re-arms the rotation alarm',
+    siteHelperBody.indexOf('notifyRotationConfigChanged()') !== -1,
+    'a rotation schedule saved here never arms its alarm');
+  h.assert('IMP-09 the notification sends UPDATE_ROTATION_CONFIG to the worker',
+    js.indexOf("chrome.runtime.sendMessage({ type: 'UPDATE_ROTATION_CONFIG' })") !== -1,
+    'the message type the worker listens for is not sent');
+  const helperCallSites = (js.match(/writeSiteSettings\(/g) || []).length;
+  h.assert('IMP-09 every site-settings write path goes through that helper',
+    helperCallSites >= 6, 'call sites: ' + helperCallSites);
+  const notifyBody = slice(js, 'async function notifyRotationConfigChanged', '\n}\n');
+  h.assert('IMP-09 a missing worker listener is swallowed rather than thrown',
+    notifyBody.indexOf('catch (e)') !== -1 && notifyBody.indexOf('return false;') !== -1,
+    'a sleeping service worker would surface as an error');
+  const siteApi = makeApi(makeChrome().chrome);
+  const siteChrome = makeChrome();
+  const siteApi2 = makeApi(siteChrome.chrome);
+  h.assert('IMP-09 writing site settings really sends UPDATE_ROTATION_CONFIG',
+    (await siteApi2.writeSiteSettings({ 'https://b.example': { enabled: false } })) === true &&
+    siteChrome.state.messages.indexOf('UPDATE_ROTATION_CONFIG') !== -1 &&
+    !!siteChrome.state.local.ss_site_settings,
+    'the message the worker needs never leaves the page');
+  h.assert('IMP-09 a dead message channel does not lose the site-settings write',
+    (await makeApi(makeChrome({ failMessage: true }).chrome).writeSiteSettings({ 'https://c.example': {} })) === true,
+    'a sleeping worker makes the Sites pane report a failure it did not have');
+  h.assert('IMP-09 the storage helper is untouched by the injection (sanity)',
+    typeof siteApi.set === 'function', 'the executed copy is unusable');
+
+  // -------------------------------------------------------------------------
+  // BUG-13: a new indefinite pause must not inherit an old expiry.
+  // -------------------------------------------------------------------------
+  const pauseBody = slice(js, 'function pauseEntry', '\n}\n');
+  h.assert('BUG-13 an indefinite pause drops any inherited pausedUntil',
+    pauseBody.indexOf('delete next.pausedUntil') !== -1,
+    'a new pause would auto-resume when the old timestamp lapses');
+  h.assert('BUG-13 both pause paths build the entry through pauseEntry',
+    (js.match(/pauseEntry\(/g) || []).length >= 3,
+    'a pause path still merges the old entry directly');
+  h.assert('BUG-13 the add-site pause drops the expiry explicitly',
+    /delete store\[origin\]\.pausedUntil/.test(js),
+    'pausing from the Sites pane keeps a stale expiry');
+  h.assert('BUG-13 the timed pause still writes its own expiry',
+    /current\[origin\]\.pausedUntil = until;/.test(js) && js.indexOf("'Pause 1h'") !== -1,
+    'the one-hour pause would become indefinite');
+  h.assert('BUG-13 the old Object.assign pause that kept the expiry is gone',
+    !/Object\.assign\(\{\}, current\[origin\], \{ enabled: false/.test(js),
+    'a non-timed pause still copies the previous entry verbatim');
+  // P-11: this asserted the READINESS CHECK (`typeof globalThis.ssOriginEnabled
+  // === 'function'`) as well as the call, which pinned the unreachable fallback in
+  // place: deleting the local copy of the rule - the copy BUG-13 was about - would
+  // have turned this red. The assertion is now the thing that matters: the call
+  // site delegates, and the fallback `entry.enabled !== false` rule is gone from
+  // the file entirely.
+  h.assert('BUG-13 origin protection is read through the shared predicate',
+    /function originEnabled\(entry\) \{\s*return globalThis\.ssOriginEnabled\(entry\);/.test(js) &&
+    /!originEnabled\(entry\)/.test(js),
+    'the options page decides "paused" on its own again');
+  h.assert('P-11 the options page carries no local copy of the origin-enabled rule',
+    !/entry\.enabled !== false\s*\?/.test(js) &&
+    !/entry \? entry\.enabled !== false/.test(js),
+    'a second definition of "is this origin protected?" is back');
+
+  h.assert('BUG-13 resuming an origin leaves no pause residue behind',
+    /delete current\[origin\]\.pausedUntil;\s*\n\s*delete current\[origin\]\.reason;/.test(js) &&
+    /keys\.length === 1 && keys\[0\] === 'enabled'\) delete current\[origin\];/.test(js),
+    'a resumed origin keeps its pause prose or a redundant entry');
+
+  // -------------------------------------------------------------------------
+  // BUG-12 + FEAT-04: the envelope is required and nothing is written before a
+  // confirm. Both parsers are executed here.
+  // -------------------------------------------------------------------------
+  const importBlock = slice(js, '// --- import envelope (BUG-12) begin ---', '// --- import envelope (BUG-12) end ---');
+  h.assert('BUG-12 the import envelope parser is executable outside the browser',
+    importBlock.length > 0, 'the marked block is missing');
+  const importApi = new Function(importBlock
+    + '\nreturn { parseImportEnvelope: parseImportEnvelope, diffConfig: diffConfig };')();
+
+  /**
+   * Call a function and report whether it threw.
+   * @param {Function} fn - Thunk to call.
+   * @returns {Error|null} The thrown error, or null.
+   */
+  function thrownBy (fn) {
+    try { fn(); return null; } catch (e) { return e; }
+  }
+
+  const emptyExport = thrownBy(() => importApi.parseImportEnvelope({
+    app: 'ShapeShift', kind: 'ssConfig', schemaVersion: 1, exportedAt: '2026-01-01T00:00:00.000Z', config: {}, siteSettings: {}
+  }));
+  h.assert('BUG-12 an empty-config export is rejected instead of wiping every setting',
+    !!emptyExport && /no settings/i.test(emptyExport.message),
+    emptyExport ? 'threw: ' + emptyExport.message : 'the empty envelope was accepted');
+  h.assert('BUG-12 a bare config object is no longer mistaken for a config',
+    !!thrownBy(() => importApi.parseImportEnvelope({ enableCanvasProtection: false })),
+    'a non-envelope file still imports');
+  const validEnvelope = importApi.parseImportEnvelope({
+    app: 'ShapeShift', kind: 'ssConfig', schemaVersion: 1, config: { noiseLevel: 0.002 }, siteSettings: {}
+  });
+  h.assert('BUG-12 a real export envelope still imports',
+    validEnvelope.config.noiseLevel === 0.002 && validEnvelope.schemaVersion === 1,
+    JSON.stringify(validEnvelope));
+  h.assert('BUG-12 new exports are stamped with the schema version',
+    /const version = \(globalThis\.ssConfigSchema && globalThis\.ssConfigSchema\.version\) \|\| 1;/.test(js) &&
+    /schemaVersion: version/.test(js) &&
+    /ssConfigVersion: version/.test(js),
+    'an exported file carries no schema stamp');
+
+  const reviewDiff = importApi.diffConfig({ noiseLevel: 0.001, hideGamepads: true }, { noiseLevel: 0.5, hideGamepads: true });
+  h.assert('FEAT-04 the review diff lists only the keys that would change',
+    reviewDiff.length === 1 && reviewDiff[0].key === 'noiseLevel' && reviewDiff[0].to === 0.5,
+    JSON.stringify(reviewDiff));
+  const reviewBody = slice(js, 'function renderImportReview', '\n}\n');
+  h.assert('FEAT-04 an import waits for an explicit confirm',
+    reviewBody.indexOf("'Apply import'") !== -1 &&
+    reviewBody.indexOf("'Cancel'") !== -1 &&
+    reviewBody.indexOf('applyPendingImport(pending)') !== -1,
+    'the review card applies without asking');
+  const parseBody = slice(js, 'async function importConfigFromFile', '\n}\n');
+  h.assert('FEAT-04 parsing an import writes nothing',
+    parseBody.indexOf('set({ ssConfig') === -1 && parseBody.indexOf('writeSiteSettings(') === -1,
+    'the parse step still persists the file');
+  h.assert('FEAT-04 the review card is wired into the Advanced pane',
+    html.indexOf('id="importReview"') !== -1 &&
+    js.indexOf("$('importConfigFile')") !== -1,
+    'no review host in the markup');
+
+  // -------------------------------------------------------------------------
+  // IMP-07: accessible names and a visible focus ring.
+  // -------------------------------------------------------------------------
+  h.assert('IMP-07 makeRow binds the row text to the control through <label for>',
+    /text\.htmlFor = controlId\(item\.key\)/.test(js) &&
+    /function controlId\(key\)/.test(js),
+    'the words beside a control are still decorative');
+  // a11y pass: the <label for> is the one naming mechanism on a generated row.
+  // The count used to be >= 4 aria-label sites, which is exactly the duplicate
+  // labelling this replaces - it passed with both mechanisms present and would
+  // have failed the moment the redundancy was removed. What matters is that each
+  // control is reachable from the label, asserted just below.
+  const duplicateLabels = (js.match(/setAttribute\('aria-label', item\.name\)/g) || []).length;
+  h.assert('a11y pass a generated row names its control once, through <label for>',
+    duplicateLabels === 0,
+    'aria-label sites on generated rows: ' + duplicateLabels);
+  h.assert('IMP-07 every generated control carries the id its row label points at',
+    (js.match(/= controlId\(item\.key\)/g) || []).length >= 4,
+    'a control type is unreachable from its label');
+  h.assert('IMP-07 the Sites pane controls are labelled in the markup',
+    /id="newSiteInput"[^>]*aria-label=/.test(html) &&
+    /id="overrideRotationHours"[^>]*aria-label=/.test(html) &&
+    /id="overridePersona"[^>]*aria-label=/.test(html) &&
+    /id="overrideNoiseLevel"[^>]*aria-label=/.test(html),
+    'a static input or select has no accessible name');
+  h.assert('IMP-07 the range slider has a :focus-visible ring using the accent token',
+    /input\[type="range"\]:focus-visible\s*\{[^}]*outline:[^}]*var\(--accent\)/.test(css),
+    'six sliders have outline: none and no focus indicator');
+  h.assert('IMP-07 text, number and select controls share the focus ring',
+    /input\[type="number"\]:focus-visible[^{]*\{[^}]*var\(--accent\)/.test(css),
+    'the number input only changes border colour on focus');
+  h.assert('IMP-07 new controls reuse the .btn interaction states',
+    /\.btn\.ghost:hover/.test(css) && /\.btn:active/.test(css) && /\.btn:focus-visible/.test(css),
+    'a new button has no hover/active/focus state');
+  h.assert('IMP-07 the page still honours prefers-reduced-motion',
+    /@media \(prefers-reduced-motion: reduce\)/.test(css),
+    'the reduced-motion escape hatch was dropped');
+
+  // -------------------------------------------------------------------------
+  // FEAT-02: the declared keyboard commands are visible in the UI.
+  // -------------------------------------------------------------------------
+  h.assert('FEAT-02 the Advanced pane ships a keyboard shortcuts card',
+    html.indexOf('id="shortcutsBody"') !== -1 && html.indexOf('Keyboard shortcuts') !== -1,
+    'the bindings are not mentioned anywhere in the UI');
+  h.assert('FEAT-02 the bindings are read live from chrome.commands',
+    js.indexOf('chrome.commands.getAll') !== -1,
+    'the card would show a hard-coded binding after a rebind');
+  // GATE-10: the old assertion searched the source for six hard-coded strings,
+  // so it was really testing that the test file knew the binding - rebinding the
+  // command in manifest.json (the only place a default is declared) left it
+  // green, and the UI would show a shortcut Chrome had never bound. Both sides
+  // are read now: the fallback table is evaluated out of options.js and compared
+  // with manifest.commands[*].suggested_key.
+  const fallbackTable = new Function(
+    'const COMMAND_FALLBACKS = [' + slice(js, 'const COMMAND_FALLBACKS = [', '\n];') + '\n];' +
+    '\nreturn COMMAND_FALLBACKS;')();
+  const manifestCommands = JSON.parse(h.read('manifest.json')).commands || {};
+  /**
+   * Report every command whose UI fallback disagrees with the manifest.
+   * @param {Record<string, {suggested_key?: {default?: string, mac?: string}}>} commands
+   * @param {Array<{name: string, shortcut?: string, mac?: string}>} fallbacks
+   * @returns {string[]} One message per drifted or missing binding.
+   */
+  const commandDrift = (commands, fallbacks) => {
+    const rows = Array.isArray(fallbacks) ? fallbacks : [];
+    const drift = [];
+    Object.keys(commands).forEach((name) => {
+      const suggested = (commands[name] && commands[name].suggested_key) || {};
+      const row = rows.filter((candidate) => candidate && candidate.name === name)[0];
+      if (!row) { drift.push(name + ' is not offered in the UI'); return; }
+      if (row.shortcut !== suggested.default) {
+        drift.push(name + ': UI ' + String(row.shortcut) + ' vs manifest ' + String(suggested.default));
+      }
+      if (row.mac !== suggested.mac) {
+        drift.push(name + ': UI mac ' + String(row.mac) + ' vs manifest ' + String(suggested.mac));
+      }
+    });
+    return drift;
+  };
+  const manifestDrift = commandDrift(manifestCommands, fallbackTable);
+  h.assert('FEAT-02 the shortcut fallbacks match manifest.json commands',
+    Object.keys(manifestCommands).length >= 2 && manifestDrift.length === 0,
+    manifestDrift.join(', ') || 'manifest.commands declares no commands to compare');
+  // Positive control: a rebound manifest key must be reported, and a matching
+  // table must not be, or the comparison above is vacuous.
+  const seededCommands = { 'toggle-protection': { suggested_key: { default: 'Ctrl+Shift+U', mac: 'Command+Shift+U' } } };
+  h.assert('FEAT-02 the shortcut comparison catches a rebound command',
+    commandDrift(seededCommands, fallbackTable).length > 0 &&
+    commandDrift(seededCommands, [{ name: 'toggle-protection', shortcut: 'Ctrl+Shift+U', mac: 'Command+Shift+U' }]).length === 0,
+    'a manifest default that the UI does not match was not reported');
+  h.assert('FEAT-02 the shortcuts page is offered as a copyable URL, not a fake link',
+    js.indexOf("'chrome://extensions/shortcuts'") !== -1 &&
+    html.indexOf('id="copyShortcutsUrlBtn"') !== -1 &&
+    js.indexOf('navigator.clipboard.writeText') !== -1,
+    'a chrome:// page cannot be opened, so it must be copyable');
+
+  // -------------------------------------------------------------------------
+  // FEAT-03: per-group reset. Executed against the real GROUPS table and the
+  // real defaults.
+  // -------------------------------------------------------------------------
+  const groupsSrc = 'const GROUPS = {' + slice(js, 'const GROUPS = {', '\n};') + '\n};';
+  const GROUPS = new Function(groupsSrc + '\nreturn GROUPS;')();
+  const restoreBlock = slice(js, '// --- group reset (FEAT-03) begin ---', '// --- group reset (FEAT-03) end ---');
+  const defaults = schema.ssFlatDefaults || {};
+  const restoreGroupKeys = new Function('GROUPS', 'globalThis', restoreBlock
+    + '\nreturn restoreGroupKeys;')(GROUPS, { ssFlatDefaults: defaults });
+  h.assert('FEAT-03 the per-group reset reads globalThis.ssFlatDefaults',
+    restoreBlock.indexOf('globalThis.ssFlatDefaults') !== -1,
+    'the group reset keeps a private copy of the defaults');
+  const flatBefore = {
+    enableCanvasProtection: false,
+    canvasNoiseStrength: 9,
+    webrtcMode: 'off',
+    noiseLevel: 0.9,
+    hideGamepads: false
+  };
+  const afterSurfaces = restoreGroupKeys('groupSurfaces', flatBefore);
+  h.assert('FEAT-03 resetting Surfaces restores that group\'s keys',
+    afterSurfaces.enableCanvasProtection === defaults.enableCanvasProtection &&
+    afterSurfaces.canvasNoiseStrength === defaults.canvasNoiseStrength,
+    JSON.stringify(afterSurfaces));
+  h.assert('FEAT-03 resetting Surfaces leaves the Network group untouched',
+    afterSurfaces.webrtcMode === 'off' && afterSurfaces.noiseLevel === 0.9 && afterSurfaces.hideGamepads === false,
+    'the per-group reset wiped another pane');
+  const afterNetwork = restoreGroupKeys('groupNetwork', flatBefore);
+  // The WebRTC policy control renders `webrtcMode`, while the flat defaults expose
+  // the same value as `mode` (expanded from webrtc.mode), so the expected value
+  // mirrors that alias rather than reading a key the defaults never carry.
+  const expectedWebrtc = defaults.webrtcMode !== undefined ? defaults.webrtcMode : defaults.mode;
+  h.assert('FEAT-03 resetting Network restores only Network',
+    afterNetwork.webrtcMode === expectedWebrtc &&
+    afterNetwork.enableWebRTCProtection === defaults.enableWebRTCProtection &&
+    afterNetwork.enableCanvasProtection === false &&
+    afterNetwork.canvasNoiseStrength === 9,
+    JSON.stringify(afterNetwork));
+  h.assert('FEAT-03 a restore control is installed for every settings group',
+    js.indexOf('btn.dataset.groupReset = groupId') !== -1 &&
+    js.indexOf("btn.textContent = 'Restore defaults'") !== -1 &&
+    js.indexOf('installGroupResets();') !== -1,
+    'the control is not built or not wired');
+  h.assert('FEAT-03 clearing a per-site override is a named action',
+    js.indexOf("'Clear overrides'") !== -1 &&
+    /OVERRIDE_FIELDS = \['rotationHours', 'persona', 'noiseOverrides'\]/.test(js) &&
+    js.indexOf('const next = withoutOverrides(current, origin);') !== -1,
+    'the override editor still has no clear action');
+
+  // -------------------------------------------------------------------------
+  // FEAT-01: the self-test card shows real values beside the tab's digests.
+  // -------------------------------------------------------------------------
+  h.assert('FEAT-01 the self-test card samples the real values on this page',
+    /function sampleRealValues/.test(js) && html.indexOf('id="selfTestRealBody"') !== -1,
+    'the card still shows digests with nothing to compare them against');
+  h.assert('FEAT-01 the real-value sampler reads the unhooked surfaces',
+    js.indexOf('navigator.hardwareConcurrency') !== -1 &&
+    js.indexOf('Intl.DateTimeFormat().resolvedOptions().timeZone') !== -1 &&
+    js.indexOf("getExtension('WEBGL_debug_renderer_info')") !== -1,
+    'the sampler does not cover the surfaces a page fingerprints');
+  h.assert('FEAT-01 the card explains chrome:// cannot be sampled',
+    js.indexOf('Chrome blocks content scripts on chrome:// and chrome-extension:// pages') !== -1,
+    'an unreachable page still reads as a broken extension');
+  h.assert('FEAT-01 the real values can be re-sampled on demand',
+    html.indexOf('id="runLocalSelfTestBtn"') !== -1 && js.indexOf("$('runLocalSelfTestBtn')") !== -1,
+    'the real-value column is frozen at load time');
+  h.assert('FEAT-01 the self-test still drives the harness in a real tab',
+    js.indexOf("chrome.tabs.sendMessage(tab.id, { type: 'SS_RUN_SELF_TEST' })") !== -1 &&
+    js.indexOf('report.composite') !== -1,
+    'the digest half of the card was lost');
+  h.assert('FEAT-01 a paused origin is labelled, not reported as a failure',
+    js.indexOf('Protection is paused on this tab') !== -1 &&
+    /tabPaused = !originEnabled\(store\[origin\]\)/.test(js),
+    'a paused tab answers with real values and would read as a broken extension');
+  h.assert('FEAT-01 the new markup stays inside the Advanced pane',
+    html.indexOf('id="panel-advanced"') !== -1 &&
+    html.indexOf('id="selfTestRealBody"') > html.indexOf('id="panel-advanced"'),
+    'the self-test card moved out of Advanced');
+
+  // -------------------------------------------------------------------------
+  // SHAPE-17: every diagnostics field with a writer has a reader in the pane.
+  // -------------------------------------------------------------------------
+  const workerSrc = h.read('background/service-worker.js');
+  const configSrc = h.read('core/config.js');
+  const diagnosticsPane = slice(js, '// --- hook health wording (GAP-83) begin ---', 'const clearBtn = document.createElement');
+  const writtenKeys = new Set();
+  // The worker writes through the `current` parameter of an updateDiagnostics
+  // mutator; core/config.js writes through its own `d` diagnostics object. Both
+  // patterns are word-bounded so `config.ssConfigVersion` is not mistaken for a
+  // diagnostics field.
+  [[workerSrc, /\bcurrent\.([A-Za-z_]+)\s*=(?!=)/g], [configSrc, /\bd\.([A-Za-z_]+)\s*=(?!=)/g]]
+    .forEach(function (pair) {
+      let match = pair[1].exec(pair[0]);
+      while (match) {
+        writtenKeys.add(match[1]);
+        match = pair[1].exec(pair[0]);
+      }
+    });
+  const unreadKeys = Array.from(writtenKeys).filter((key) => diagnosticsPane.indexOf('diagnostics.' + key) === -1);
+  h.assert('SHAPE-17 every written diagnostics field is rendered by the pane',
+    writtenKeys.size >= 8 && diagnosticsPane.length > 0 && unreadKeys.length === 0,
+    'written but never shown: ' + unreadKeys.join(', '));
+  h.assert('SHAPE-17 the bootstrap failure reason is rendered, not just the counter',
+    /diagnosticRow\('Bootstrap failure', diagnostics\.bootstrapFailureReason\)/.test(diagnosticsPane),
+    'a dead bootstrap reads as one anonymous failed installer');
+  h.assert('SHAPE-17 a worker router error is visible in the pane',
+    diagnosticsPane.indexOf("diagnosticRow('Last worker error', diagnostics.lastWorkerError)") !== -1,
+    'the worker can fail on every message while Diagnostics stays green');
+  h.assert('SHAPE-17 a discarded unreadable pause is visible in the pane',
+    diagnosticsPane.indexOf('diagnostics.corruptPauseUntil') !== -1,
+    'a pause thrown away as unparseable leaves no trace');
+  h.assert('SHAPE-17 the rows are built through the shared textContent helper',
+    (diagnosticsPane.match(/diagnosticRow\(/g) || []).length >= 9 &&
+    diagnosticsPane.indexOf('innerHTML') === -1,
+    'a diagnostics row is injected as markup');
+
+  // -------------------------------------------------------------------------
+  // PROP-22: the two loudest corruption channels are visible in the pane.
+  // -------------------------------------------------------------------------
+  // The worker records corruptSiteSettings/corruptSiteSettingsAt and
+  // core/salts.js sends corruptSalt/corruptSaltAt, and AGENTS.md documents both -
+  // but the pane rendered neither. A corrupt install salt changes every site's
+  // fingerprint at once and a replaced site map reads as "protection active
+  // everywhere" everywhere else on this page, so both read as a healthy install.
+  h.assert('PROP-22 a corrupt install salt has a row, with the time it was seen',
+    /if \(diagnostics\.corruptSalt\) \{\s*\n\s*host\.appendChild\(diagnosticRow\('Corrupt install salt', String\(diagnostics\.corruptSalt\)\)\)/.test(diagnosticsPane) &&
+    diagnosticsPane.indexOf('diagnostics.corruptSaltAt') !== -1,
+    'a corrupt salt silently reseeds every origin');
+  h.assert('PROP-22 a replaced site map has a row, with the time it was seen',
+    /if \(diagnostics\.corruptSiteSettings\) \{\s*\n\s*host\.appendChild\(diagnosticRow\('Corrupt site settings', String\(diagnostics\.corruptSiteSettings\)\)\)/.test(diagnosticsPane) &&
+    diagnosticsPane.indexOf('diagnostics.corruptSiteSettingsAt') !== -1,
+    'a replaced map still reads as "no sites paused"');
+  h.assert('PROP-22 the new rows sit with the existing corruption rows',
+    diagnosticsPane.indexOf('diagnostics.corruptPauseUntil') <
+      diagnosticsPane.indexOf('diagnostics.corruptSalt') &&
+    diagnosticsPane.indexOf('diagnostics.corruptSalt') <
+      diagnosticsPane.indexOf('diagnostics.corruptSiteSettings'),
+    'the corruption rows are scattered through the card');
+  h.assert('PROP-22 both rows are rendered defensively, through the shared helper',
+    (diagnosticsPane.match(/if \(diagnostics\.corruptSalt\)/g) || []).length === 1 &&
+    (diagnosticsPane.match(/if \(diagnostics\.corruptSiteSettings\)/g) || []).length === 1 &&
+    /diagnosticRow\('Corrupt install salt at', new Date\(diagnostics\.corruptSaltAt\)\.toLocaleString\(\)\)/.test(diagnosticsPane) &&
+    diagnosticsPane.indexOf('innerHTML') === -1,
+    'a record from an older worker throws instead of rendering');
+
+  // -------------------------------------------------------------------------
+  // SHAPE-19: every ssConfig write re-arms the rotation alarms.
+  // -------------------------------------------------------------------------
+  // The worker has no chrome.storage.onChanged listener, so an import or a
+  // sync pull that changes a schedule was silently inert until a restart.
+  const functionsWithConfigWrite = [];
+  const functionStarts = [];
+  const functionRe = /^(?:async )?function ([A-Za-z0-9_$]+)\s*\(/gm;
+  let functionMatch = functionRe.exec(js);
+  while (functionMatch) {
+    functionStarts.push({ name: functionMatch[1], at: functionMatch.index });
+    functionMatch = functionRe.exec(js);
+  }
+  functionStarts.forEach(function (entry, index) {
+    const end = index + 1 < functionStarts.length ? functionStarts[index + 1].at : js.length;
+    const body = js.slice(entry.at, end);
+    if (body.indexOf('set({ ssConfig:') === -1) return;
+    functionsWithConfigWrite.push({
+      name: entry.name,
+      notified: body.indexOf('notifyRotationConfigChanged(') !== -1
+    });
+  });
+  const unarmedWrites = functionsWithConfigWrite.filter((entry) => !entry.notified).map((entry) => entry.name);
+  h.assert('SHAPE-19 every ssConfig write path re-arms the rotation alarm',
+    functionsWithConfigWrite.length >= 3 && unarmedWrites.length === 0,
+    'written without notify: ' + unarmedWrites.join(', ') +
+      ' | writers: ' + functionsWithConfigWrite.map((entry) => entry.name).join(', '));
+  h.assert('SHAPE-19 the import path is one of the re-arming writers',
+    functionsWithConfigWrite.some((entry) => entry.name === 'applyPendingImport' && entry.notified),
+    'an imported auto-rotation schedule stays inert until the browser restarts');
+  h.assert('SHAPE-19 the sync pull is one of the re-arming writers',
+    functionsWithConfigWrite.some((entry) => entry.name === 'pullConfigFromSync' && entry.notified),
+    'a pulled schedule looks applied and does nothing');
+
+  // -------------------------------------------------------------------------
+  // SHAPE-23: a site-settings write is never assumed to have succeeded.
+  // -------------------------------------------------------------------------
+  const siteSettingWrites = [];
+  let writeAt = js.indexOf('await writeSiteSettings(');
+  while (writeAt !== -1) {
+    siteSettingWrites.push(writeAt);
+    writeAt = js.indexOf('await writeSiteSettings(', writeAt + 1);
+  }
+  const uncheckedWrites = siteSettingWrites.filter(function (index) {
+    const lineStart = js.lastIndexOf('\n', index) + 1;
+    const line = js.slice(lineStart, js.indexOf('\n', index));
+    if (line.indexOf('if (!(await writeSiteSettings(') !== -1) return false;
+    if (line.indexOf('const written = await writeSiteSettings(') !== -1) {
+      return js.slice(index, index + 600).indexOf('if (!written)') === -1;
+    }
+    return true;
+  });
+  h.assert('SHAPE-23 every site-settings write is branched on',
+    siteSettingWrites.length >= 7 && uncheckedWrites.length === 0,
+    'unchecked call sites at offsets: ' + uncheckedWrites.join(', '));
+  h.assert('SHAPE-23 "Clear overrides" reports a refused write instead of toasting success',
+    /if \(!\(await writeSiteSettings\(next, before\)\)\) \{\s*storageFailureToast\('Clearing overrides'\);/.test(js) &&
+    js.indexOf("toast('Overrides cleared for '") !== -1,
+    'the user is told an override is gone while the page keeps applying it');
+
+  // -------------------------------------------------------------------------
+  // GAP-12: the Options rotation fallback advances the generation and logs it.
+  // -------------------------------------------------------------------------
+  const rotationBlock = slice(js,
+    '// --- rotation fallback (GAP-12) begin ---',
+    '// --- rotation fallback (GAP-12) end ---');
+  h.assert('GAP-12 the fallback rotation recorder is a marked, executable block',
+    rotationBlock.length > 0 &&
+    rotationBlock.indexOf('async function recordFallbackRotation') !== -1,
+    'the generation bump and the history log are inline in the click handler again');
+  const rotationFactory = new Function('chrome', helpersBlock + '\n' + rotationBlock
+    + '\nreturn { recordFallbackRotation: recordFallbackRotation,'
+    + ' ROTATION_HISTORY_LIMIT: ROTATION_HISTORY_LIMIT };');
+
+  const rotatedChrome = makeChrome();
+  rotatedChrome.state.local.ss_salt_generation = 4;
+  rotatedChrome.state.local.ss_rotation_info = {
+    lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: 7
+  };
+  // A full log, so the cap is exercised rather than assumed.
+  rotatedChrome.state.local.ss_rotation_history = Array.from({ length: 10 }, (unused, i) => ({
+    at: '2026-01-01T00:00:0' + (i % 9) + '.000Z', scope: 'global', reason: 'rotation-' + i
+  }));
+  const rotationApi = rotationFactory(rotatedChrome.chrome);
+  const recordedRotation = await rotationApi.recordFallbackRotation();
+  const rotatedHistory = rotatedChrome.state.local.ss_rotation_history;
+  h.assert('GAP-12 the fallback rotation advances ss_salt_generation',
+    recordedRotation === true && rotatedChrome.state.local.ss_salt_generation === 5,
+    'generation: ' + String(rotatedChrome.state.local.ss_salt_generation));
+  h.assert('GAP-12 the fallback rotation still stamps ss_rotation_info',
+    rotatedChrome.state.local.ss_rotation_info.rotationCount === 8,
+    JSON.stringify(rotatedChrome.state.local.ss_rotation_info));
+  h.assert('GAP-12 the fallback rotation appends one capped global history entry',
+    Array.isArray(rotatedHistory) && rotatedHistory.length === rotationApi.ROTATION_HISTORY_LIMIT &&
+    rotatedHistory[rotatedHistory.length - 1].scope === 'global' &&
+    !!rotatedHistory[rotatedHistory.length - 1].reason &&
+    /^\d{4}-\d{2}-\d{2}T/.test(rotatedHistory[rotatedHistory.length - 1].at) &&
+    rotatedHistory[0].reason === 'rotation-1',
+    JSON.stringify(rotatedHistory.slice(-1)) + ' | first: ' + JSON.stringify(rotatedHistory[0]));
+
+  const freshRotationChrome = makeChrome();
+  const freshRotationApi = rotationFactory(freshRotationChrome.chrome);
+  const freshRecorded = await freshRotationApi.recordFallbackRotation();
+  h.assert('GAP-12 a first fallback rotation starts the log instead of failing on it',
+    freshRecorded === true &&
+    freshRotationChrome.state.local.ss_salt_generation === 1 &&
+    freshRotationChrome.state.local.ss_rotation_history.length === 1,
+    JSON.stringify(freshRotationChrome.state.local.ss_rotation_history));
+  const rotateHandler = slice(js, "if ($('rotateNowBtn'))", "if ($('addOverrideBtn'))");
+  h.assert('GAP-12 the rotate button goes through the recorder, not its own stamp',
+    rotateHandler.indexOf('await recordFallbackRotation()') !== -1 &&
+    rotateHandler.indexOf('ss_salt_generation') === -1,
+    'the click handler is back to stamping rotation info alone');
+  h.assert('GAP-12 a failed stamp is still reported instead of toasted as success',
+    /if \(!recorded\) \{\s*storageFailureToast\('Recording the rotation'\);/.test(js),
+    'the salts are already gone, so a failed stamp reads as "New identity generated"');
+
+  // -------------------------------------------------------------------------
+  // GAP-17: the numeric clamp resolves the bounds key a value really has.
+  // -------------------------------------------------------------------------
+  const clampBlock = slice(js,
+    '// --- numeric clamp (GAP-17) begin ---', '// --- numeric clamp (GAP-17) end ---');
+  h.assert('GAP-17 the clamp is a marked, executable block',
+    clampBlock.length > 0 && clampBlock.indexOf('function boundsKeyFor') !== -1,
+    'the bounds lookup moved back inline and cannot be exercised');
+  const clampApi = new Function('DEFAULTS', 'globalThis',
+    clampBlock + '\nreturn { clampNumber: clampNumber, boundsKeyFor: boundsKeyFor };')(
+    coreSandbox.ssFlatDefaults || {}, coreSandbox);
+  h.assert('GAP-17 a flat control name resolves to the dotted bounds key',
+    clampApi.boundsKeyFor('noiseLevel') === 'geolocation.noiseLevel',
+    'boundsKeyFor(noiseLevel) = ' + String(clampApi.boundsKeyFor('noiseLevel')));
+  h.assert('GAP-17 the per-site noise override is clamped to the engine bounds',
+    clampApi.clampNumber('geolocation.noiseLevel', 5) === 1 &&
+    clampApi.clampNumber('geolocation.noiseLevel', -2) === 0 &&
+    clampApi.clampNumber('noiseLevel', 5) === 1,
+    JSON.stringify([
+      clampApi.clampNumber('geolocation.noiseLevel', 5),
+      clampApi.clampNumber('geolocation.noiseLevel', -2),
+      clampApi.clampNumber('noiseLevel', 5)
+    ]));
+  h.assert('GAP-17 a key with no bounds is refused instead of passing unclamped',
+    !Number.isFinite(clampApi.clampNumber('no.such.key', 0.5)),
+    'a missing bounds key means "no clamp" again: ' +
+      String(clampApi.clampNumber('no.such.key', 0.5)));
+  h.assert('GAP-17 the override handler clamps against the key that exists',
+    js.indexOf("clampNumber('geolocation.noiseLevel', noiseLevel)") !== -1 &&
+    js.indexOf("clampNumber('noiseLevel', noiseLevel)") === -1,
+    'the override path still looks up a key the bounds table does not carry');
+  // Every numeric control the panes render must resolve to a real range; a new
+  // numeric row without one would now be refused at collect() time.
+  const unboundedControls = [];
+  Object.keys(GROUPS).forEach(function (groupId) {
+    (GROUPS[groupId] || []).forEach(function (item) {
+      const numeric = !!item.range || item.number === true || (!!item.select && !item.enum);
+      if (numeric && !clampApi.boundsKeyFor(item.key)) unboundedControls.push(item.key);
+    });
+  });
+  h.assert('GAP-17 every numeric control resolves to a real bounds entry',
+    unboundedControls.length === 0, unboundedControls.join(', '));
+
+  // -------------------------------------------------------------------------
+  // PROP-29: the audio strength field states its range and shows what is stored.
+  // -------------------------------------------------------------------------
+  // The free-form number branch set no min/max/step, so the control said nothing
+  // about the range the engine enforces: typing 5 left "5" on screen while the save
+  // stored 1, and clearing the field (Number('') === 0) switched audio noise off
+  // with no message. The attributes come from the same table collect() clamps
+  // against, and the clamped value is written back on change.
+  // The two PROP-29 helpers are looked up rather than destructured, so this block
+  // fails assertion by assertion instead of throwing the whole suite away when they
+  // are missing.
+  const fieldApi = new Function('DEFAULTS', 'globalThis', clampBlock + '\nreturn {'
+    + ' numberBounds: typeof numberBounds === "function" ? numberBounds : null,'
+    + ' syncNumberField: typeof syncNumberField === "function" ? syncNumberField : null };')(
+    coreSandbox.ssFlatDefaults || {}, coreSandbox);
+  const MISSING = 'not implemented';
+  function numberBoundsOf (key) {
+    return typeof fieldApi.numberBounds === 'function' ? fieldApi.numberBounds(key) : MISSING;
+  }
+  function syncField (value, key) {
+    const input = { value: value };
+    const stored = typeof fieldApi.syncNumberField === 'function'
+      ? fieldApi.syncNumberField(input, key)
+      : MISSING;
+    return { stored: stored, shown: input.value };
+  }
+  const audioBounds = numberBoundsOf('audioNoiseStrength');
+  h.assert('PROP-29 the audio strength field carries the engine bounds',
+    !!audioBounds && audioBounds.min === 0 && audioBounds.max === 1,
+    JSON.stringify(audioBounds));
+  h.assert('PROP-29 a key with no bounds entry reports no range instead of inventing one',
+    numberBoundsOf('no.such.key') === null, JSON.stringify(numberBoundsOf('no.such.key')));
+  const overField = syncField('5', 'audioNoiseStrength');
+  h.assert('PROP-29 an out-of-range entry shows the value that will be stored',
+    overField.stored === 1 && overField.shown === '1', JSON.stringify(overField));
+  const clearedField = syncField('', 'audioNoiseStrength');
+  h.assert('PROP-29 a cleared field shows the zero it would save',
+    clearedField.stored === 0 && clearedField.shown === '0', JSON.stringify(clearedField));
+  const inRangeField = syncField('1e-7', 'audioNoiseStrength');
+  h.assert('PROP-29 an in-range entry is left exactly as typed',
+    inRangeField.stored === 1e-7 && inRangeField.shown === '1e-7', JSON.stringify(inRangeField));
+  const garbageField = syncField('abc', 'audioNoiseStrength');
+  h.assert('PROP-29 an unparseable entry shows the default that gets stored',
+    garbageField.stored === defaults.audioNoiseStrength &&
+    garbageField.shown === String(defaults.audioNoiseStrength),
+    JSON.stringify(garbageField));
+  const unknownField = syncField('3', 'no.such.key');
+  h.assert('PROP-29 a key the store would refuse leaves the field alone',
+    typeof unknownField.stored === 'number' && !Number.isFinite(unknownField.stored) &&
+    unknownField.shown === '3',
+    JSON.stringify(unknownField));
+  const controlRowSrc = slice(js, 'function controlRow(item, config) {', '// GAP-96:');
+  h.assert('PROP-29 the number branch sets min, max and step from the bounds table',
+    controlRowSrc.indexOf('const bounds = numberBounds(item.key);') !== -1 &&
+    controlRowSrc.indexOf('input.min = bounds.min;') !== -1 &&
+    controlRowSrc.indexOf('input.max = bounds.max;') !== -1 &&
+    controlRowSrc.indexOf("input.step = 'any';") !== -1,
+    'the free-form number input still states no range at all');
+  h.assert('PROP-29 leaving the field writes the clamped value back',
+    /input\.addEventListener\('change', function \(\) \{ syncNumberField\(input, item\.key\); \}\)/.test(controlRowSrc),
+    'the field and the store can disagree until the next reload');
+
+  // -------------------------------------------------------------------------
+  // GAP-24: cross-device config sync is an explicit, persisted choice.
+  // -------------------------------------------------------------------------
+  h.assert('GAP-24 the schema declares syncConfig and defaults it to off',
+    coreSandbox.ssFlatDefaults.syncConfig === false,
+    'ssFlatDefaults.syncConfig = ' + String(coreSandbox.ssFlatDefaults.syncConfig));
+  const syncValidated = coreSandbox.ssValidateConfig({ syncConfig: true });
+  h.assert('GAP-24 a saved sync toggle survives validation instead of being dropped',
+    syncValidated.valid.syncConfig === true && syncValidated.dropped.indexOf('syncConfig') === -1,
+    JSON.stringify(syncValidated));
+  const syncWriteChrome = makeChrome();
+  const syncWriteApi = resetFactory(syncWriteChrome.chrome, function () {}, coreSandbox,
+    coreSandbox.ssFlatDefaults || {});
+  const syncWrite = await syncWriteApi.persistConfig({
+    syncConfig: true, debug: false, canvasNoiseStrength: 3
+  });
+  h.assert('GAP-24 the toggle is persisted as a plain boolean under ssConfig',
+    syncWrite.ok === true && syncWrite.dropped.length === 0 &&
+    syncWriteChrome.state.local.ssConfig.syncConfig === true,
+    'written: ' + String(syncWriteChrome.state.local.ssConfig && syncWriteChrome.state.local.ssConfig.syncConfig) +
+      ' | dropped: ' + syncWrite.dropped.join(','));
+  const syncRow = (GROUPS.groupDebug || []).filter(function (item) {
+    return item && item.key === 'syncConfig';
+  })[0];
+  h.assert('GAP-24 the sync switch is a real toggle row with the agreed label',
+    !!syncRow && syncRow.name === 'Sync settings across devices' &&
+    typeof syncRow.desc === 'string' && syncRow.desc.length > 20 &&
+    !syncRow.range && !syncRow.select && !syncRow.number,
+    JSON.stringify(syncRow));
+  const debugGroupKeys = (GROUPS.groupDebug || []).map(function (item) { return item.key; });
+  h.assert('GAP-24 the sync switch sits with the other data-handling switches',
+    debugGroupKeys.indexOf('syncConfig') > debugGroupKeys.indexOf('clearSiteDataOnRotation') &&
+    debugGroupKeys.indexOf('syncConfig') > debugGroupKeys.indexOf('saltGuardIntervalMinutes'),
+    debugGroupKeys.join(', '));
+  // P1 again, for this key: a toggle whose default the page does not know
+  // renders ON, which for syncConfig means quietly claiming cross-device sync.
+  const switchValueBlock = slice(js,
+    '// --- switch state (P1, GAP-24) begin ---',
+    '// --- switch state (P1, GAP-24) end ---');
+  h.assert('GAP-24 the switch state helper is a marked, executable block',
+    switchValueBlock.length > 0 && switchValueBlock.indexOf('function switchValue') !== -1,
+    'switchRow computes the checked state inline again');
+  const switchValueApi = new Function('DEFAULTS', switchValueBlock + '\nreturn switchValue;')(
+    coreSandbox.ssFlatDefaults || {});
+  h.assert('GAP-24 the sync toggle reads OFF on a fresh install',
+    switchValueApi('syncConfig', {}) === false &&
+    switchValueApi('syncConfig', undefined) === false,
+    'an absent key renders as ON');
+  h.assert('GAP-24 the toggle reads its checked state from the stored config',
+    switchValueApi('syncConfig', { syncConfig: true }) === true &&
+    switchValueApi('syncConfig', { syncConfig: false }) === false,
+    'the stored value is ignored');
+  h.assert('GAP-24 the other default-false switches still render off',
+    switchValueApi('debug', {}) === false && switchValueApi('rotateOnStartup', {}) === false,
+    'the P1 regression is back for every default-false switch');
+  // -------------------------------------------------------------------------
+  // GAP-51: an export is the EFFECTIVE config, and a failed read is not a save.
+  // -------------------------------------------------------------------------
+  // `config: stored.ssConfig || {}` exported `{}` on a fresh install and only the
+  // keys the user happened to touch afterwards, so this page rejected its own
+  // export ("this file has no settings in it") - a backup restored nothing.
+  const exportBlock = slice(js, '// --- export payload (GAP-51) begin ---', '// --- export payload (GAP-51) end ---');
+  h.assert('GAP-51 the export payload builder is a marked, executable block',
+    exportBlock.indexOf('function buildExportPayload') !== -1 &&
+    exportBlock.indexOf('async function exportConfigToFile') !== -1,
+    'a marker moved, so the round trip below would test nothing');
+
+  const exportFactory = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
+    'document', 'Blob', 'URL', 'setTimeout',
+    helpersBlock + '\n' + exportBlock
+    + '\nreturn { buildExportPayload: buildExportPayload, exportConfigToFile: exportConfigToFile,'
+    + ' lastReadError: function () { return lastReadError; } };');
+
+  /**
+   * Build one executing copy of the export path.
+   * @param {object} chromeStub - Fake chrome from makeChrome().
+   * @param {boolean} readFails - Make every storage read report lastError.
+   * @returns {object} The exported block functions.
+   */
+  function makeExportApi (chromeStub, readFails) {
+    if (readFails) {
+      chromeStub.storage.local.get = function (keys, cb) {
+        chromeStub.runtime.lastError = { message: 'storage is locked' };
+        cb({});
+        chromeStub.runtime.lastError = null;
+      };
+    }
+    const created = [];
+    const documentStub = {
+      createElement: function () {
+        const node = { click: function () {}, remove: function () {} };
+        created.push(node);
+        return node;
+      },
+      body: { appendChild: function () {} }
+    };
+    const api = exportFactory(
+      chromeStub, function () {}, coreSandbox, coreSandbox.ssFlatDefaults || {},
+      documentStub,
+      function (parts) { this.parts = parts; },
+      { createObjectURL: function () { return 'blob:unit'; }, revokeObjectURL: function () {} },
+      function () { return 0; }
+    );
+    api.created = created;
+    return api;
+  }
+
+  const freshExportChrome = makeChrome();
+  const freshExportApi = makeExportApi(freshExportChrome.chrome, false);
+  const freshEnvelope = freshExportApi.buildExportPayload({}, 1, '2026-01-01T00:00:00.000Z');
+  const flatten = coreSandbox.ssFlattenConfig;
+  const effectiveKeys = Object.keys(flatten ? flatten(freshEnvelope.config) : freshEnvelope.config);
+  h.assert('GAP-51 a fresh install exports the effective config, not an empty object',
+    effectiveKeys.length > 0 && freshEnvelope.config.enableCanvasProtection !== undefined,
+    JSON.stringify(Object.keys(freshEnvelope.config)).slice(0, 200));
+  h.assert('GAP-51 the exported config carries the stored values on top of the defaults',
+    freshExportApi.buildExportPayload(
+      { ssConfig: { canvasNoiseStrength: 7 } }, 1, '2026-01-01T00:00:00.000Z'
+    ).config.canvasNoiseStrength === 7,
+    'a stored edit was dropped from the backup');
+  const roundTrip = thrownBy(() => importApi.parseImportEnvelope(freshEnvelope));
+  h.assert('GAP-51 the page can import the file it just wrote',
+    !roundTrip, roundTrip ? 'its own export was rejected: ' + roundTrip.message : 'no round trip');
+  h.assert('GAP-51 the round trip restores the settings the file carried',
+    !roundTrip && importApi.parseImportEnvelope(freshEnvelope).config.canvasNoiseStrength ===
+      freshEnvelope.config.canvasNoiseStrength,
+    JSON.stringify(roundTrip && roundTrip.message));
+
+  const lockedExportApi = makeExportApi(makeChrome().chrome, true);
+  const lockedResult = await lockedExportApi.exportConfigToFile();
+  h.assert('GAP-51 a failed read makes the export report a failure instead of writing a file',
+    lockedResult && lockedResult.ok === false &&
+    /locked/.test(lockedResult.error) && lockedExportApi.created.length === 0,
+    JSON.stringify({ result: lockedResult, created: lockedExportApi.created.length }));
+  h.assert('GAP-51 the export handler cannot toast success over a failed read',
+    /const result = await exportConfigToFile\(\);\s*\n\s*if \(!result \|\| !result\.ok\) \{/.test(js) &&
+    js.indexOf("reportReadFailure('Exporting your settings')") !== -1,
+    'an export built from a failed read still says "Configuration exported"');
+
+  // -------------------------------------------------------------------------
+  // PROP-25: the statistics and diagnostics exports report a failed read too.
+  // -------------------------------------------------------------------------
+  // Both exporters read storage without looking at lastReadError, so a locked
+  // profile produced a file for a default install (zero counters, schema
+  // defaults) and the handler toasted success over it. The diagnostics file is
+  // the one a bug report is written from, so that default-install description is
+  // actively misleading. The session read ignored chrome.runtime.lastError
+  // outright, while the clipboard path beside it always read it.
+  const reportExportBlock = slice(js,
+    '// --- statistics and diagnostics export (PROP-25) begin ---',
+    '// --- statistics and diagnostics export (PROP-25) end ---');
+  h.assert('PROP-25 the statistics and diagnostics exporters are a marked, executable block',
+    reportExportBlock.indexOf('async function exportStatsToFile') !== -1 &&
+    reportExportBlock.indexOf('async function exportDiagnosticsToFile') !== -1,
+    'a marker moved, so the failed-read assertions below would test nothing');
+
+  /**
+   * Build one executing copy of the two report exporters.
+   * @param {{failLocal?: boolean, failSession?: boolean}} [options] - failLocal
+   *   makes every local read report lastError (a locked profile); failSession
+   *   does the same for the session read the diagnostics export performs.
+   * @returns {object} The block's functions plus the elements they created.
+   */
+  function makeReportExportApi (options) {
+    const opts = options || {};
+    const created = [];
+    const chromeStub = {
+      runtime: { lastError: null },
+      storage: {
+        local: {
+          get: function (keys, cb) {
+            if (opts.failLocal) chromeStub.runtime.lastError = { message: 'storage is locked' };
+            cb(opts.failLocal ? {} : {});
+            chromeStub.runtime.lastError = null;
+          }
+        },
+        session: {
+          get: function (keys, cb) {
+            if (opts.failSession) chromeStub.runtime.lastError = { message: 'session storage is gone' };
+            cb(opts.failSession ? {} : { ss_diagnostics: { failedInstallers: 0, totalInstallers: 3 } });
+            chromeStub.runtime.lastError = null;
+          }
+        }
+      }
+    };
+    const documentStub = {
+      createElement: function () {
+        const node = { click: function () {}, remove: function () {} };
+        created.push(node);
+        return node;
+      },
+      body: { appendChild: function () {} }
+    };
+    let api = null;
+    try {
+      api = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
+        'document', 'Blob', 'URL', 'setTimeout',
+        helpersBlock + '\n' + reportExportBlock
+        + '\nreturn { exportStatsToFile: exportStatsToFile,'
+        + ' exportDiagnosticsToFile: exportDiagnosticsToFile,'
+        + ' lastReadError: function () { return lastReadError; } };')(
+        chromeStub, function () {}, coreSandbox, coreSandbox.ssFlatDefaults || {},
+        documentStub,
+        function (parts) { this.parts = parts; },
+        { createObjectURL: function () { return 'blob:unit'; }, revokeObjectURL: function () {} },
+        function () { return 0; }
+      );
+    } catch (e) {
+      // The block is missing or unparsable. Answer with something that is not the
+      // shape the assertions below accept, so each one reports itself instead of
+      // this factory taking the whole suite down with it.
+      api = {
+        exportStatsToFile: async function () { return { ok: false, error: 'not implemented' }; },
+        exportDiagnosticsToFile: async function () { return { ok: false, error: 'not implemented' }; },
+        lastReadError: function () { return 'not implemented'; }
+      };
+    }
+    api.created = created;
+    return api;
+  }
+
+  const lockedStatsApi = makeReportExportApi({ failLocal: true });
+  const lockedStats = await lockedStatsApi.exportStatsToFile();
+  h.assert('PROP-25 a failed statistics read reports a failure and writes no file',
+    lockedStats && lockedStats.ok === false && /locked/.test(lockedStats.error) &&
+    lockedStatsApi.created.length === 0,
+    JSON.stringify({ result: lockedStats, created: lockedStatsApi.created.length }));
+  const lockedSessionApi = makeReportExportApi({ failSession: true });
+  const lockedSession = await lockedSessionApi.exportDiagnosticsToFile();
+  h.assert('PROP-25 a failed session read is reported, not skipped',
+    lockedSession && lockedSession.ok === false && /session/.test(lockedSession.error) &&
+    lockedSessionApi.created.length === 0,
+    JSON.stringify({ result: lockedSession, created: lockedSessionApi.created.length }));
+  h.assert('PROP-25 the session failure is what reportReadFailure names',
+    lockedSessionApi.lastReadError() === lockedSession.error &&
+    /session storage/.test(lockedSessionApi.lastReadError()),
+    'the toast would blame the config read: ' + String(lockedSessionApi.lastReadError()));
+  const lockedDiagApi = makeReportExportApi({ failLocal: true });
+  const lockedDiag = await lockedDiagApi.exportDiagnosticsToFile();
+  h.assert('PROP-25 a failed config read inside the diagnostics export is reported too',
+    lockedDiag && lockedDiag.ok === false && /locked/.test(lockedDiag.error) &&
+    lockedDiagApi.created.length === 0,
+    JSON.stringify({ result: lockedDiag, created: lockedDiagApi.created.length }));
+  const healthyReportApi = makeReportExportApi({});
+  const healthyStats = await healthyReportApi.exportStatsToFile();
+  const healthyDiag = await healthyReportApi.exportDiagnosticsToFile();
+  h.assert('PROP-25 a healthy read still exports both reports',
+    healthyStats.ok === true && healthyStats.payload.kind === 'ssStats' &&
+    healthyDiag.ok === true && healthyDiag.payload.kind === 'ssDiagnostics' &&
+    healthyReportApi.created.length === 2,
+    JSON.stringify({
+      stats: healthyStats.ok, diagnostics: healthyDiag.ok,
+      created: healthyReportApi.created.length
+    }));
+  h.assert('PROP-25 both report handlers branch on the result',
+    /const result = await exportStatsToFile\(\);\s*\n\s*if \(!result \|\| !result\.ok\) \{/.test(js) &&
+    /const result = await exportDiagnosticsToFile\(\);\s*\n\s*if \(!result \|\| !result\.ok\) \{/.test(js) &&
+    js.indexOf("reportReadFailure('Exporting statistics')") !== -1 &&
+    js.indexOf("reportReadFailure('Exporting diagnostics')") !== -1,
+    'a report export built from a failed read still toasts a success');
+
+  // -------------------------------------------------------------------------
+  // PROP-26: the filter term survives every rebuild.
+  // -------------------------------------------------------------------------
+  // applySettingsFilter() was reachable only from its own `input` listener, and
+  // every rebuild (a save, a site action, an external config change) replaced the
+  // rows with unfiltered ones - so the box still read "webgl" while every row was
+  // visible, and re-typing the same term fired no event. The rows the renderers
+  // create while a term is active were never filtered either.
+  const filterBlock = slice(js,
+    '// --- settings filter (UI-12, PROP-26) begin ---',
+    '// --- settings filter (UI-12, PROP-26) end ---');
+  h.assert('PROP-26 the filter is a marked, executable block',
+    filterBlock.indexOf('function applySettingsFilter') !== -1 &&
+    filterBlock.indexOf('function reapplySettingsFilter') !== -1,
+    'the term moved back into the input element and cannot be exercised');
+
+  /**
+   * The smallest DOM applySettingsFilter() needs: nodes with text, a hidden flag,
+   * children and a class list, plus the two selector queries it makes.
+   * @returns {object} The filter API bound to that document, plus a row builder.
+   */
+  function makeFilterApi () {
+    const rows = [];
+    const groups = [];
+    function makeNode () {
+      const node: any = {
+        className: '',
+        textContent: '',
+        hidden: false,
+        children: [],
+        parentElement: null,
+        appendChild: function (child) {
+          child.parentElement = node;
+          node.children.push(child);
+          return child;
+        },
+        remove: function () {
+          const parent = node.parentElement;
+          if (!parent) return;
+          const at = parent.children.indexOf(node);
+          if (at !== -1) parent.children.splice(at, 1);
+          node.parentElement = null;
+        },
+        querySelector: function (selector) {
+          if (selector !== ':scope > .no-match') return null;
+          for (let i = 0; i < node.children.length; i++) {
+            if (node.children[i].classList.contains('no-match')) return node.children[i];
+          }
+          return null;
+        }
+      };
+      node.classList = {
+        contains: function (name) { return node.className.split(/\s+/).indexOf(name) !== -1; }
+      };
+      return node;
+    }
+    const documentStub = {
+      createElement: function () { return makeNode(); },
+      querySelectorAll: function (selector) {
+        if (selector === '.row, .site-item, .preset') return rows;
+        if (selector === '.rows, .preset-row') return groups;
+        return [];
+      }
+    };
+    let api = null;
+    try {
+      api = new Function('document', filterBlock
+        + '\nreturn { applySettingsFilter: applySettingsFilter,'
+        + ' reapplySettingsFilter: reapplySettingsFilter,'
+        + ' term: function () { return filterTerm; } };')(documentStub);
+    } catch (e) {
+      // Missing or unparsable block: a filter that hides nothing and remembers no
+      // term, so each assertion below fails on its own message.
+      api = {
+        applySettingsFilter: function () { return -1; },
+        reapplySettingsFilter: function () { return -1; },
+        term: function () { return ''; }
+      };
+    }
+    api.makeGroup = function () {
+      const group = makeNode();
+      group.className = 'rows';
+      groups.push(group);
+      return group;
+    };
+    // A rebuild: the host's children are replaced with fresh, unfiltered rows,
+    // exactly like every renderer does with host.textContent = ''.
+    api.rebuild = function (group, texts) {
+      group.children.slice().forEach(function (child) {
+        const at = rows.indexOf(child);
+        if (at !== -1) rows.splice(at, 1);
+      });
+      group.children = [];
+      return texts.map(function (text) {
+        const row = makeNode();
+        row.textContent = text;
+        group.appendChild(row);
+        rows.push(row);
+        return row;
+      });
+    };
+    return api;
+  }
+
+  const filterApi = makeFilterApi();
+  const filterGroup = filterApi.makeGroup();
+  const avoidGroup = filterApi.makeGroup();
+  const firstRows = filterApi.rebuild(filterGroup, ['Canvas noise', 'Audio strength', 'WebGL jitter']);
+  h.assert('PROP-26 a term hides the rows that do not contain it',
+    filterApi.applySettingsFilter('audio') === 1 &&
+    firstRows[0].hidden === true && firstRows[1].hidden === false && firstRows[2].hidden === true,
+    JSON.stringify(firstRows.map(function (row) { return row.hidden; })));
+  const rebuiltRows = filterApi.rebuild(filterGroup, ['Canvas noise', 'Audio strength', 'WebGL jitter']);
+  h.assert('PROP-26 the term is still the one on screen after a rebuild',
+    filterApi.term() === 'audio', JSON.stringify(filterApi.term()));
+  h.assert('PROP-26 a re-applied term filters the rows the renderer just created',
+    filterApi.reapplySettingsFilter() === 1 &&
+    rebuiltRows[0].hidden === true && rebuiltRows[1].hidden === false && rebuiltRows[2].hidden === true,
+    JSON.stringify(rebuiltRows.map(function (row) { return row.hidden; })));
+  filterApi.reapplySettingsFilter();
+  const noMatchNote = avoidGroup.querySelector(':scope > .no-match');
+  h.assert('PROP-26 a pane with no match says so, using the page-wide match count',
+    !!noMatchNote && noMatchNote.textContent === 'No settings match here',
+    noMatchNote ? noMatchNote.textContent : 'no note at all');
+  filterApi.applySettingsFilter('nothing-matches-this');
+  const zeroMatchNote = avoidGroup.querySelector(':scope > .no-match');
+  h.assert('PROP-26 a term that matches nothing points at the filter itself',
+    !!zeroMatchNote && /clear the filter/.test(zeroMatchNote.textContent),
+    zeroMatchNote ? zeroMatchNote.textContent : 'no note at all');
+  // Every row is hidden by the term that matched nothing, so clearing has to bring
+  // all of them back: a note left behind or a row still hidden is the old bug.
+  const hiddenByZeroMatchTerm = rebuiltRows.every(function (row) { return row.hidden; });
+  filterApi.applySettingsFilter('');
+  h.assert('PROP-26 clearing the term shows every row again',
+    hiddenByZeroMatchTerm &&
+    filterApi.term() === '' &&
+    avoidGroup.querySelector(':scope > .no-match') === null &&
+    rebuiltRows.every(function (row) { return row.hidden === false; }),
+    'a cleared filter still leaves rows hidden or a note behind');
+
+  const renderGroupsSrc = slice(js, 'function renderGroups(config) {', '// --- numeric clamp (GAP-17) begin ---');
+  const renderSitesSrc = slice(js, 'async function renderSites() {', '// --- clear overrides (GAP-52) begin ---');
+  const renderOverridesSrc = slice(js, 'async function renderOverrides() {', '// FEAT-2: the rotation log');
+  h.assert('PROP-26 every renderer re-applies the term it left on screen',
+    renderGroupsSrc.indexOf('reapplySettingsFilter()') !== -1 &&
+    renderSitesSrc.indexOf('reapplySettingsFilter()') !== -1 &&
+    renderOverridesSrc.indexOf('reapplySettingsFilter()') !== -1,
+    'a pane rebuilds unfiltered rows under a box that still shows the term: ' +
+      [renderGroupsSrc, renderSitesSrc, renderOverridesSrc]
+        .map(function (src) { return src.indexOf('reapplySettingsFilter()') !== -1; }).join(','));
+
+  // -------------------------------------------------------------------------
+  // PROP-27: a rebuild hands focus back to the control it was on.
+  // -------------------------------------------------------------------------
+  // renderSites() clears and re-creates every row, and four handlers call it from
+  // a control inside that list; renderOverrides() and renderDiagnostics() do the
+  // same from their own buttons, and the storage watch re-renders on every write.
+  // Nothing captured or restored document.activeElement, so the focused node was
+  // destroyed and the next Tab restarted at the sidebar. A key per control (not an
+  // index, and not tabindex ordering) is what has to survive the rebuild.
+  const focusBlock = slice(js,
+    '// --- pane focus restoration (PROP-27) begin ---',
+    '// --- pane focus restoration (PROP-27) end ---');
+  h.assert('PROP-27 the focus helpers are a marked, executable block',
+    focusBlock.indexOf('function paneFocusKey') !== -1 &&
+    focusBlock.indexOf('function restorePaneFocus') !== -1 &&
+    focusBlock.indexOf('function focusIsInsidePane') !== -1,
+    'the capture/restore moved back inline and cannot be exercised');
+
+  /**
+   * Build the helpers against a two-level fake list: a host with rows, each row
+   * holding one control, and a document whose activeElement is whichever control
+   * was focused last.
+   * @returns {object} The focus API plus the host and a row builder.
+   */
+  function makeFocusApi () {
+    const hosts = { siteList: null, overrideList: null, diagnosticsBody: null };
+    const documentStub = { activeElement: null, body: { id: 'body' } };
+    function makeHost () {
+      const host = {
+        children: [],
+        appendChild: function (child) {
+          child.parentElement = host;
+          host.children.push(child);
+          return child;
+        },
+        contains: function (target) {
+          let el = target;
+          while (el) {
+            if (el === host) return true;
+            el = el.parentElement;
+          }
+          return false;
+        },
+        querySelectorAll: function (selector) {
+          // Descendants carrying the attribute, like the real querySelectorAll: the
+          // key sits on the control inside the row, never on the host itself.
+          const found = [];
+          if (selector !== '[data-focus-key]') return found;
+          for (let i = 0; i < host.children.length; i++) {
+            const row = host.children[i];
+            if (row.dataset && row.dataset.focusKey) found.push(row);
+            for (let j = 0; j < row.children.length; j++) {
+              const control = row.children[j];
+              if (control.dataset && control.dataset.focusKey) found.push(control);
+            }
+          }
+          return found;
+        }
+      };
+      return host;
+    }
+    let api = null;
+    try {
+      api = new Function('$', 'document', focusBlock
+        + '\nreturn { focusKeyOf: focusKeyOf, paneFocusKey: paneFocusKey,'
+        + ' restorePaneFocus: restorePaneFocus, focusIsInsidePane: focusIsInsidePane };')(
+        function (id) { return hosts[id] || null; }, documentStub);
+    } catch (e) {
+      // Missing or unparsable block: no key is ever captured and nothing is ever
+      // restored, so the restore assertions below fail on their own.
+      api = {
+        focusKeyOf: function () { return ''; },
+        paneFocusKey: function () { return 'not implemented'; },
+        restorePaneFocus: function () { return false; },
+        focusIsInsidePane: function () { return false; }
+      };
+    }
+    api.document = documentStub;
+    api.host = function (id) {
+      hosts[id] = makeHost();
+      return hosts[id];
+    };
+    // One rebuilt row: a wrapper (which carries no key) around a keyed control, so
+    // the ancestor walk is what finds the key, exactly as in the real markup.
+    api.row = function (host, key) {
+      const row = {
+        dataset: {},
+        parentElement: null,
+        children: [],
+        appendChild: function (child) {
+          child.parentElement = row;
+          row.children.push(child);
+          return child;
+        }
+      };
+      host.appendChild(row);
+      if (!key) return row;
+      const control = {
+        dataset: { focusKey: key },
+        parentElement: row,
+        focus: function () { documentStub.activeElement = control; }
+      };
+      row.appendChild(control);
+      return control;
+    };
+    return api;
+  }
+
+  const focusApi = makeFocusApi();
+  const siteHost = focusApi.host('siteList');
+  const personaControl = focusApi.row(siteHost, 'sites:https://a.example:persona');
+  focusApi.row(siteHost, 'sites:https://a.example:toggle');
+  personaControl.focus();
+  h.assert('PROP-27 the key is read from the control focus is really on',
+    focusApi.paneFocusKey('siteList') === 'sites:https://a.example:persona',
+    JSON.stringify(focusApi.paneFocusKey('siteList')));
+  h.assert('PROP-27 focus outside the list is not captured as a list key',
+    focusApi.paneFocusKey('overrideList') === '' && focusApi.paneFocusKey('missingPane') === '',
+    'a pane the user is not in reports a key');
+  // The rebuild: every node is replaced, then focus is handed back by key.
+  siteHost.children = [];
+  const rebuiltToggle = focusApi.row(siteHost, 'sites:https://a.example:toggle');
+  const rebuiltPersona = focusApi.row(siteHost, 'sites:https://a.example:persona');
+  h.assert('PROP-27 focus is restored onto the rebuilt control with the same key',
+    focusApi.restorePaneFocus('siteList', 'sites:https://a.example:persona') === true &&
+    focusApi.document.activeElement === rebuiltPersona &&
+    focusApi.document.activeElement !== rebuiltToggle,
+    'focus landed on the wrong control or nowhere');
+  h.assert('PROP-27 a control that the rebuild removed is not focused',
+    (function () {
+      const before = focusApi.document.activeElement;
+      const restored = focusApi.restorePaneFocus('siteList', 'sites:https://gone.example:toggle');
+      return restored === false && focusApi.document.activeElement === before;
+    })(),
+    'a key with no target still moved focus');
+  h.assert('PROP-27 an empty key restores nothing',
+    focusApi.restorePaneFocus('siteList', '') === false,
+    'an empty capture still called focus()');
+  h.assert('PROP-27 the storage watch can tell that focus is inside a list',
+    focusApi.focusIsInsidePane('siteList') === true &&
+    focusApi.focusIsInsidePane('overrideList') === false,
+    JSON.stringify({
+      siteList: focusApi.focusIsInsidePane('siteList'),
+      overrideList: focusApi.focusIsInsidePane('overrideList')
+    }));
+
+  const renderDiagnosticsSrc = slice(js, 'async function renderDiagnostics() {', '// Feature 7.3 (self-test');
+  const refreshSrc = slice(js, 'function refreshSitePanes() {', 'function applyExternalConfig(');
+  h.assert('PROP-27 every pane that rebuilds from its own control captures and restores focus',
+    renderSitesSrc.indexOf("paneFocusKey('siteList')") !== -1 &&
+    renderSitesSrc.indexOf("restorePaneFocus('siteList', focusKey)") !== -1 &&
+    renderOverridesSrc.indexOf("paneFocusKey('overrideList')") !== -1 &&
+    renderOverridesSrc.indexOf("restorePaneFocus('overrideList', focusKey)") !== -1 &&
+    renderDiagnosticsSrc.indexOf("paneFocusKey('diagnosticsBody')") !== -1 &&
+    renderDiagnosticsSrc.indexOf("restorePaneFocus('diagnosticsBody', focusKey)") !== -1,
+    'a rebuild still throws the focused node away');
+  h.assert('PROP-27 the storage-driven rebuild is skipped while focus is in a list',
+    refreshSrc.indexOf("focusIsInsidePane('siteList')") !== -1 &&
+    refreshSrc.indexOf("focusIsInsidePane('overrideList')") !== -1 &&
+    refreshSrc.indexOf('return;') !== -1,
+    'the watch rebuilds the list under the button the user just pressed');
+  const generatedControls = (js.match(/dataset\.focusKey =/g) || []).length;
+  h.assert('PROP-27 every generated control carries a key derived from what it acts on',
+    generatedControls >= 5 &&
+    js.indexOf("btn.dataset.focusKey = 'sites:' + origin + ':toggle'") !== -1 &&
+    js.indexOf("persona.dataset.focusKey = 'sites:' + origin + ':persona'") !== -1 &&
+    js.indexOf("timedBtn.dataset.focusKey = 'sites:' + origin + ':pause-hour'") !== -1 &&
+    js.indexOf("rotBtn.dataset.focusKey = 'sites:' + origin + ':rotate'") !== -1 &&
+    js.indexOf("btn.dataset.focusKey = 'overrides:' + origin + ':clear'") !== -1 &&
+    js.indexOf("clearBtn.dataset.focusKey = 'diagnostics:clear'") !== -1,
+    'a generated control has no key, so a rebuild cannot find it again: ' + generatedControls);
+
+  // -------------------------------------------------------------------------
+  // GAP-52: clearing a site's overrides asks first.
+  // -------------------------------------------------------------------------
+  const clearBlock = slice(js, '// --- clear overrides (GAP-52) begin ---', '// --- clear overrides (GAP-52) end ---');
+  h.assert('GAP-52 the clear-overrides helpers are a marked, executable block',
+    clearBlock.indexOf('function withoutOverrides') !== -1 &&
+    clearBlock.indexOf('function confirmClearOverrides') !== -1,
+    'a marker moved, so the assertions below would test nothing');
+
+  let confirmAnswer = false;
+  const confirmCalls = [];
+  const clearApi = new Function('window', clearBlock
+    + '\nreturn { withoutOverrides: withoutOverrides, confirmClearOverrides: confirmClearOverrides,'
+    + ' OVERRIDE_FIELDS: OVERRIDE_FIELDS };')({
+    confirm: function (message) { confirmCalls.push(message); return confirmAnswer; }
+  });
+
+  h.assert('GAP-52 a declined confirmation performs no clear',
+    clearApi.confirmClearOverrides('https://a.example') === false && confirmCalls.length === 1,
+    JSON.stringify(confirmCalls));
+  h.assert('GAP-52 the confirmation names the origin and what it destroys',
+    confirmCalls.length === 1 &&
+    confirmCalls[0].indexOf('https://a.example') !== -1 &&
+    /rotation interval/i.test(confirmCalls[0]) &&
+    /persona/i.test(confirmCalls[0]) &&
+    /noise overrides/i.test(confirmCalls[0]),
+    confirmCalls[0] || 'no prompt at all');
+  const clearHandler = slice(js, '// GAP-52: one click used to delete', "toast('Overrides cleared for '");
+  h.assert('GAP-52 the click handler asks before it reads or writes storage',
+    clearHandler.indexOf('if (!confirmClearOverrides(origin)) return;') !== -1 &&
+    clearHandler.indexOf('if (!confirmClearOverrides(origin)) return;') <
+      clearHandler.indexOf("const current = (await get(['ss_site_settings'])).ss_site_settings || {};"),
+    'one click still destroys every override without asking');
+
+  const siteStore = {
+    'https://a.example': { enabled: false, reason: 'Disabled by user', rotationHours: 4, persona: 'mac', noiseOverrides: { geolocation: { noiseLevel: 2 } } },
+    'https://b.example': { rotationHours: 2 },
+    'https://c.example': { enabled: true }
+  };
+  const siteStoreBefore = JSON.stringify(siteStore);
+  const clearedSite = clearApi.withoutOverrides(siteStore, 'https://a.example');
+  h.assert('GAP-52 clearing drops every override field and keeps the pause',
+    clearedSite['https://a.example'] &&
+    clearedSite['https://a.example'].rotationHours === undefined &&
+    clearedSite['https://a.example'].persona === undefined &&
+    clearedSite['https://a.example'].noiseOverrides === undefined &&
+    clearedSite['https://a.example'].enabled === false,
+    JSON.stringify(clearedSite['https://a.example']));
+  h.assert('GAP-52 clearing an origin leaves every other origin untouched',
+    JSON.stringify(clearedSite['https://b.example']) === JSON.stringify(siteStore['https://b.example']) &&
+    JSON.stringify(clearedSite['https://c.example']) === JSON.stringify(siteStore['https://c.example']),
+    JSON.stringify(clearedSite));
+  const clearedEmpty = clearApi.withoutOverrides(siteStore, 'https://b.example');
+  h.assert('GAP-52 clearing an origin that had only overrides removes the entry',
+    clearedEmpty['https://b.example'] === undefined &&
+    clearedEmpty['https://a.example'].persona === 'mac',
+    JSON.stringify(clearedEmpty));
+  h.assert('GAP-52 clearing an origin that only said "enabled" removes the entry too',
+    clearApi.withoutOverrides(siteStore, 'https://c.example')['https://c.example'] === undefined,
+    JSON.stringify(clearApi.withoutOverrides(siteStore, 'https://c.example')['https://c.example']));
+  h.assert('GAP-52 the pure helper does not mutate the map it was handed',
+    JSON.stringify(siteStore) === siteStoreBefore, 'the store was edited in place');
+  h.assert('GAP-52 clearing an origin that is not stored adds no key',
+    JSON.stringify(clearApi.withoutOverrides(siteStore, 'https://missing.example')) === siteStoreBefore,
+    'a clear invented an entry for an origin the user never visited');
+
+  // -------------------------------------------------------------------------
+  // GAP-66: an untouched Settings page is not dirty, and no slider moves the
+  // value it renders. Two causes: the KDF slider's lattice did not contain the
+  // shipped default, and the page's flat defaults lacked the `webrtcMode` alias
+  // the WebRTC policy control renders.
+  // -------------------------------------------------------------------------
+  const ranged = [];
+  Object.keys(GROUPS).forEach(function (groupId) {
+    (GROUPS[groupId] || []).forEach(function (item) {
+      if (item.range) ranged.push(item);
+    });
+  });
+  const offLattice = ranged.filter(function (item) {
+    const spread = defaults[item.key];
+    if (spread === undefined) return false;
+    const min = Number(item.range[0]);
+    const step = Number(item.range[2]);
+    const count = (Number(spread) - min) / step;
+    return !isFinite(count) || Math.abs(count - Math.round(count)) > 1e-9;
+  });
+  h.assert('GAP-66 every slider default sits exactly on a step',
+    ranged.length > 0 && offLattice.length === 0,
+    'off the lattice: ' + offLattice.map(function (item) {
+      return item.key + '=' + String(defaults[item.key]) + ' ' + JSON.stringify(item.range);
+    }).join(', '));
+  h.assert('GAP-66 the KDF slider contains 1000',
+    (function () {
+      const kdf = ranged.filter(function (item) { return item.key === 'kdfIterations'; })[0];
+      if (!kdf) return false;
+      const min = Number(kdf.range[0]);
+      const max = Number(kdf.range[1]);
+      const step = Number(kdf.range[2]);
+      const count = (1000 - min) / step;
+      return min <= 1000 && max >= 1000 && Math.abs(count - Math.round(count)) < 1e-9;
+    })(),
+    JSON.stringify((ranged.filter(function (item) { return item.key === 'kdfIterations'; })[0] || {}).range));
+
+  // The page's own default view is sliced out of options.js and executed against
+  // the real schema, so a revert of the alias fails here instead of in a browser.
+  const defaultsBlock = slice(js, 'const DEFAULTS = (function () {', '})();');
+  h.assert('GAP-66 the page default view is a marked, executable block',
+    defaultsBlock.indexOf('globalThis.ssFlatDefaults') !== -1 && defaultsBlock.indexOf('webrtcMode') !== -1,
+    'the DEFAULTS builder was renamed, so the assertion below would test nothing');
+  const pageDefaults = new Function('globalThis',
+    'const DEFAULTS = (function () {' + defaultsBlock + '})();\nreturn DEFAULTS;')(schema);
+  const expectedWebrtcDefault = defaults.webrtcMode !== undefined ? defaults.webrtcMode : defaults.mode;
+  h.assert('GAP-66 the page default view carries the webrtcMode alias the policy control renders',
+    expectedWebrtcDefault !== undefined && pageDefaults.webrtcMode === expectedWebrtcDefault,
+    'rendered default: ' + String(pageDefaults.webrtcMode) +
+      ' | schema: ' + String(expectedWebrtcDefault));
+
+  // -------------------------------------------------------------------------
+  // GAP-83: an empty hook-health record is "no page has reported", not a success.
+  // -------------------------------------------------------------------------
+  const loadLabelBlock = slice(js, '// --- hook health wording (GAP-83) begin ---', '// --- hook health wording (GAP-83) end ---');
+  h.assert('GAP-83 the hook-health wording is a marked, executable block',
+    loadLabelBlock.indexOf('function diagnosticLoadLabel') !== -1,
+    'a marker moved, so the wording assertions below would test nothing');
+  const diagnosticLoadLabel = new Function(loadLabelBlock + '\nreturn diagnosticLoadLabel;')();
+  h.assert('GAP-83 an untouched install does not read as a success',
+    diagnosticLoadLabel({ failedInstallers: 0, totalInstallers: 0 }) === 'No page has reported yet',
+    diagnosticLoadLabel({ failedInstallers: 0, totalInstallers: 0 }));
+  h.assert('GAP-83 a missing record does not read as a success',
+    diagnosticLoadLabel(null) === 'No page has reported yet',
+    diagnosticLoadLabel(null));
+  h.assert('GAP-83 a clean load names how many installers ran',
+    diagnosticLoadLabel({ failedInstallers: 0, totalInstallers: 13 }) === 'All 13 installers succeeded',
+    diagnosticLoadLabel({ failedInstallers: 0, totalInstallers: 13 }));
+  h.assert('GAP-83 a failed load names both counts',
+    diagnosticLoadLabel({ failedInstallers: 2, totalInstallers: 5 }) === '2 of 5 installers failed',
+    diagnosticLoadLabel({ failedInstallers: 2, totalInstallers: 5 }));
+
+  // -------------------------------------------------------------------------
+  // GAP-67: the mask-font-list switch survives the real normalize/validate chain.
+  // The fold lives in core/config-schema.js; this exercises it through the page's
+  // own write path so a save with zero edits reports nothing dropped.
+  // -------------------------------------------------------------------------
+  const cleanChrome = makeChrome();
+  const cleanApi = makeApi(cleanChrome.chrome);
+  const cleanResult = await cleanApi.persistConfig(Object.assign({}, defaults));
+  h.assert('GAP-67 saving an untouched config drops no key',
+    cleanResult.ok && cleanResult.dropped.length === 0,
+    'dropped: ' + JSON.stringify(cleanResult.dropped) +
+      ' (the fold for these keys belongs in core/config-schema.js flatToNested)');
+  const maskChrome = makeChrome();
+  const maskApi2 = makeApi(maskChrome.chrome);
+  const maskResult = await maskApi2.persistConfig(Object.assign({}, defaults, { maskFontList: false }));
+  const storedFonts = (maskChrome.state.local.ssConfig && maskChrome.state.local.ssConfig.fonts) || {};
+  h.assert('GAP-67 a switched-off maskFontList reaches fonts.maskFontList',
+    maskResult.ok && storedFonts.maskFontList === false,
+    JSON.stringify({ dropped: maskResult.dropped, fonts: storedFonts }));
+
+  // -------------------------------------------------------------------------
+  // GAP-96: the service-worker block is an opt-in switch the page can write.
+  // -------------------------------------------------------------------------
+  const swItems = (GROUPS.groupDebug || []).filter(function (item) { return item.key === 'blockServiceWorkers'; });
+  h.assert('GAP-96 the service-worker block is a plain switch in the Advanced group',
+    swItems.length === 1 && !swItems[0].range && !swItems[0].select && !swItems[0].number,
+    'the toggle is missing or is not a plain switch');
+  h.assert('GAP-96 a toggle for a key the schema has not declared is not rendered',
+    js.indexOf('item.requiresKey && !schemaKnowsKey(item.key)') !== -1 &&
+    js.indexOf('function schemaKnowsKey') !== -1,
+    'the page renders an option the save path would validate away');
+  h.assert('GAP-96 the block ships off by default',
+    defaults.blockServiceWorkers === false,
+    'blockServiceWorkers default = ' + String(defaults.blockServiceWorkers) +
+      ' (the key belongs in core/config-schema.js defaults)');
+
+}

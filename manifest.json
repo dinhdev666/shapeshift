@@ -1,0 +1,141 @@
+{
+    "manifest_version": 3,
+    "default_locale": "en",
+    "name": "__MSG_appName__",
+    "short_name": "__MSG_appShortName__",
+    "author": "Phạm Văn Định",
+    "version": "3.0.0",
+    "description": "__MSG_appDescription__",
+    "homepage_url": "https://github.com/dinhdev666/shapeshift",
+    "minimum_chrome_version": "114",
+    "permissions": [
+        "storage",
+        "tabs",
+        "alarms",
+        "notifications",
+        "browsingData",
+        "scripting"
+    ],
+    "host_permissions": [
+        "<all_urls>"
+    ],
+    "background": {
+        "service_worker": "background/service-worker.js"
+    },
+    "action": {
+        "default_popup": "popup/popup.html",
+        "default_icon": {
+            "16": "images/icon16.png",
+            "32": "images/icon32.png",
+            "48": "images/icon48.png",
+            "128": "images/icon128.png"
+        },
+        "default_title": "__MSG_appName__"
+    },
+    "options_page": "options/options.html",
+    "icons": {
+        "16": "images/icon16.png",
+        "32": "images/icon32.png",
+        "48": "images/icon48.png",
+        "128": "images/icon128.png"
+    },
+    "content_scripts": [
+        {
+            "matches": [
+                "<all_urls>"
+            ],
+            "exclude_matches": [
+                "*://challenges.cloudflare.com/*",
+                "*://challenges.cloudflare-cn.com/*",
+                "*://*.hcaptcha.com/*",
+                "*://*.recaptcha.net/*",
+                "*://*.arkoselabs.com/*",
+                "*://*.perimeterx.net/*",
+                "*://*.px-cdn.net/*",
+                "*://*.datadome.co/*",
+                "*://*.kasada.io/*",
+                "*://*.geetest.com/*"
+            ],
+            "js": [
+                "core/config-schema.js",
+                "core/config.js",
+                "core/hash.js",
+                "core/chrome-versions.js",
+                "core/persona.js",
+                "core/prng.js",
+                "core/timing.js",
+                "core/stealth.js",
+                "core/salts.js",
+                "core/antibot.js",
+                "content/hook_support.js",
+                "content/hooks_canvas.js",
+                "content/hooks_webgl.js",
+                "content/hooks_audio.js",
+                "content/hooks_screen.js",
+                "content/hooks_navigator.js",
+                "content/hooks_webrtc.js",
+                "content/hooks_fonts.js",
+                "content/hooks_timezone.js",
+                "content/hooks_sensors.js",
+                "content/hooks_touch.js",
+                "content/hooks_useragent.js",
+                "content/hooks_media.js",
+                "content/hooks_geolocation.js",
+                "content/hooks_detection.js",
+                "content/bootstrap.js",
+                "content/stats_tracker.js",
+                "content/test_fingerprint.js",
+                "content/content_main.js"
+            ],
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_about_blank": true,
+            "match_origin_as_fallback": true,
+            "world": "ISOLATED"
+        },
+        {
+            "matches": [
+                "<all_urls>"
+            ],
+            "exclude_matches": [
+                "*://challenges.cloudflare.com/*",
+                "*://challenges.cloudflare-cn.com/*",
+                "*://*.hcaptcha.com/*",
+                "*://*.recaptcha.net/*",
+                "*://*.arkoselabs.com/*",
+                "*://*.perimeterx.net/*",
+                "*://*.px-cdn.net/*",
+                "*://*.datadome.co/*",
+                "*://*.kasada.io/*",
+                "*://*.geetest.com/*"
+            ],
+            "js": [
+                "content/worker_shim.js",
+                "content/page_world_injector.js"
+            ],
+            "run_at": "document_start",
+            "all_frames": true,
+            "world": "MAIN"
+        }
+    ],
+    "commands": {
+        "toggle-protection": {
+            "suggested_key": {
+                "default": "Ctrl+Shift+Y",
+                "mac": "Command+Shift+Y"
+            },
+            "description": "Toggle ShapeShift protection for this site"
+        },
+        "generate-identity": {
+            "suggested_key": {
+                "default": "Ctrl+Shift+P",
+                "mac": "Command+Shift+P"
+            },
+            "description": "Generate a new fingerprint identity"
+        }
+    },
+    "web_accessible_resources": [],
+    "content_security_policy": {
+        "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self' 'unsafe-inline'"
+    }
+}

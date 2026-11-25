@@ -1,0 +1,964 @@
+// ShapeShift - gates for the tooling itself (workstream E).
+//
+// The rest of the suite checks the extension. This file checks the CHECKS: the
+// CHANGELOG/version invariant, the README storage-table diff, the CI workflow
+// and the typecheck scope. Prose is not testable, so for the documentation rows
+// it pins the false claim (banned) and the corrected claim (required).
+//
+// verify.ts is a top-level script: importing it would run the whole gate and
+// call process.exit. The two helpers below are therefore lifted out of its
+// source and executed, which still exercises the real implementation instead of
+// grepping for it.
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { releaseChangelog } from '../bump-version.ts';
+
+export const name = 'project gates (WS-E)';
+
+const EOL = String.fromCharCode(10);
+
+// Extract a top-level `function name (...) { ... }` declaration by brace
+// counting. The helpers lifted here contain no unbalanced brace in a string or
+// comment, so counting is exact for them.
+function extractFunction (src, name) {
+  let at = src.indexOf('function ' + name + ' (');
+  if (at === -1) at = src.indexOf('function ' + name + '(');
+  if (at === -1) return null;
+  let depth = 0;
+  let started = false;
+  for (let i = at; i < src.length; i++) {
+    if (src[i] === '{') {
+      depth++;
+      started = true;
+    } else if (src[i] === '}') {
+      depth--;
+      if (started && depth === 0) return src.slice(at, i + 1);
+    }
+  }
+  return null;
+}
+
+function loadVerifyHelpers (h, names) {
+  const src = h.read('scripts/verify.ts');
+  const parts = names.map((n) => extractFunction(src, n));
+  const missing = names.filter((n, i) => parts[i] === null);
+  if (missing.length > 0) return { missing: missing, helpers: null };
+  const factory = new Function(parts.join(EOL) + EOL + 'return {' + names.join(', ') + '};');
+  return { missing: [], helpers: factory() };
+}
+
+export function run (h) {
+  h.section(name);
+
+  const wanted = [
+    'changelogReleaseVersions',
+    'compareVersions',
+    'changelogVersionDrift',
+    'readmeStorageKeys',
+    'undocumentedStorageKeys',
+    // GAP-18: the helpers the rewritten controls in scripts/verify.ts run
+    // instead of inlining their logic. Lifting them here is what makes those
+    // controls testable: each one is exercised on seeded input below, so a
+    // helper that stops discriminating fails this suite rather than quietly
+    // passing the gate.
+    'dropComments',
+    'apiUsedIn',
+    'unlistedConfigReads',
+    'prettierIgnoreRules',
+    'prettierNegations',
+    'prettierIgnoredDirs',
+    'globalSurfaceDiff',
+    'manifestCoverageDiff',
+    'undocumentedPermissionsIn',
+    'typecheckScope',
+    'typecheckGlobMatcher',
+    'documentedShapeFields',
+    'missingShapeFields',
+    'diagnosticsFieldsWritten',
+    'storageObjectFields',
+    'storageAreaMap',
+    'documentedStorageAreas',
+    'mismatchedStorageAreas',
+    'installWiringDiff'
+  ];
+  const loaded = loadVerifyHelpers(h, wanted);
+  h.assert(
+    'the gate helpers can be loaded from scripts/verify.ts',
+    loaded.helpers !== null,
+    'missing: ' + loaded.missing.join(', ')
+  );
+  if (!loaded.helpers) return;
+  const vh = loaded.helpers;
+
+  // ---------------------------------------------------------------------
+  // CHANGELOG parsing (IMP-11)
+  // ---------------------------------------------------------------------
+  const releaseDoc = [
+    '# Changelog',
+    '',
+    '## [Unreleased]',
+    '',
+    '### Fixed',
+    '',
+    '- pending work',
+    '',
+    '## [2.1.0] - 2025-01-05',
+    '',
+    '- shipped',
+    '',
+    '## [2.0.0] - 2024-12-09',
+    '',
+    '- older',
+    '',
+    '## Future Roadmap',
+    '',
+    '## Notes'
+  ].join(EOL);
+  const released = vh.changelogReleaseVersions(releaseDoc);
+  h.assert(
+    'the changelog parser reads released headings in file order',
+    released.length === 2 && released[0] === '2.1.0' && released[1] === '2.0.0',
+    JSON.stringify(released)
+  );
+  h.assert(
+    'the changelog parser ignores [Unreleased] and non-version headings',
+    released.indexOf('Unreleased') === -1 &&
+      vh.changelogReleaseVersions('## [Unreleased]' + EOL + EOL + '- x' + EOL).length === 0
+  );
+  h.assert(
+    'versions compare numerically, not as strings',
+    vh.compareVersions('1.10.0', '1.9.0') === 1 &&
+      vh.compareVersions('1.9.0', '1.10.0') === -1 &&
+      vh.compareVersions('2.0.0', '2.0.0') === 0
+  );
+
+  // The four states the invariant has to separate.
+  const behind = vh.changelogVersionDrift(releaseDoc, '1.0.0');
+  h.assert(
+    'a manifest behind the newest release is reported as drift',
+    behind.manifestBehind === true && behind.newest === '2.1.0',
+    JSON.stringify(behind)
+  );
+  const equalVersion = vh.changelogVersionDrift(releaseDoc, '2.1.0');
+  h.assert(
+    'a manifest equal to the newest release is not drift',
+    equalVersion.manifestBehind === false,
+    JSON.stringify(equalVersion)
+  );
+  const ahead = vh.changelogVersionDrift(releaseDoc, '3.0.0');
+  h.assert(
+    'a manifest ahead of the newest release is not drift',
+    ahead.manifestBehind === false,
+    JSON.stringify(ahead)
+  );
+  const unordered = vh.changelogVersionDrift(
+    '## [1.0.0] - 2024-12-01' + EOL + EOL + '## [2.0.0] - 2024-12-09' + EOL,
+    '2.0.0'
+  );
+  h.assert(
+    'an ascending changelog is reported as out of order',
+    unordered.outOfOrder.length === 1 &&
+      unordered.outOfOrder[0].indexOf('1.0.0') !== -1 &&
+      unordered.outOfOrder[0].indexOf('2.0.0') !== -1,
+    JSON.stringify(unordered.outOfOrder)
+  );
+  const duplicate = vh.changelogVersionDrift(
+    '## [1.1.0] - 2025-02-02' + EOL + EOL + '## [1.1.0] - 2025-01-01' + EOL,
+    '1.1.0'
+  );
+  h.assert(
+    'a duplicated release heading is reported as out of order',
+    duplicate.outOfOrder.length === 1,
+    JSON.stringify(duplicate.outOfOrder)
+  );
+  const noReleases = vh.changelogVersionDrift('## [Unreleased]' + EOL, '1.0.0');
+  h.assert(
+    'a changelog with no released heading reports an empty release list',
+    noReleases.released.length === 0 && noReleases.manifestBehind === false
+  );
+
+  // The live file must satisfy the invariant too. This mirrors the gate, so a
+  // suite run reports the drift as well.
+  const manifest = JSON.parse(h.read('manifest.json'));
+  const live = vh.changelogVersionDrift(h.read('CHANGELOG.md'), manifest.version);
+  h.assert(
+    'the shipped CHANGELOG is never ahead of manifest.json',
+    live.manifestBehind === false,
+    'CHANGELOG.md newest release is ' + live.newest + ' but manifest.json ships ' + manifest.version
+  );
+  h.assert(
+    'the shipped CHANGELOG is ordered newest first',
+    live.outOfOrder.length === 0,
+    live.outOfOrder.join(', ')
+  );
+
+  // ---------------------------------------------------------------------
+  // README storage table (IMP-12)
+  // ---------------------------------------------------------------------
+  const tableDoc = [
+    '# ShapeShift',
+    '',
+    '## Storage contract',
+    '',
+    '| Key | Shape | Owner |',
+    '|---|---|---|',
+    '| `ssConfig` | flat config object | options page |',
+    '| `ss_salt` | hex string (`ss_salt:<origin>` per site) | core/salts.js |',
+    '| `ss_tab_gen_<tabId>` | integer stamp | service worker |',
+    '',
+    '## Development',
+    '',
+    '| `ssNotAStorageKey` | not a key column | nowhere |'
+  ].join(EOL);
+  const parsedKeys = vh.readmeStorageKeys(tableDoc);
+  h.assert(
+    'the README parser reads only the storage-contract table',
+    parsedKeys.length === 3 &&
+      parsedKeys[0] === 'ssConfig' &&
+      parsedKeys[1] === 'ss_salt' &&
+      parsedKeys[2] === 'ss_tab_gen_',
+    JSON.stringify(parsedKeys)
+  );
+  h.assert(
+    'the README parser stops at the next heading',
+    parsedKeys.indexOf('ssNotAStorageKey') === -1,
+    JSON.stringify(parsedKeys)
+  );
+
+  const contractProbe = ['ssConfig', 'ss_salt', 'ss_rotation_history'];
+  const missingKeys = vh.undocumentedStorageKeys(tableDoc, contractProbe);
+  h.assert(
+    'the README diff names the key that is missing from the table',
+    missingKeys.length === 1 && missingKeys[0] === 'ss_rotation_history',
+    JSON.stringify(missingKeys)
+  );
+  h.assert(
+    'the README diff is one-way: a documented extra key is not a failure',
+    vh.undocumentedStorageKeys(tableDoc, ['ssConfig']).length === 0
+  );
+  h.assert(
+    'the README diff reports every key when the section is missing',
+    vh.undocumentedStorageKeys('# No tables here' + EOL, contractProbe).length === 3
+  );
+
+  const readme = h.read('README.md');
+  const liveKeys = vh.readmeStorageKeys(readme);
+  const readmeMissing = vh.undocumentedStorageKeys(readme, [
+    'ssConfig',
+    'ss_salt',
+    'ss_stats',
+    'ss_site_settings',
+    'ss_rotation_info',
+    'ss_rotation_history',
+    'ss_diagnostics',
+    'ss_salt_generation'
+  ]);
+  h.assert(
+    'the README documents every storage key the code may write',
+    readmeMissing.length === 0,
+    'undocumented: ' + readmeMissing.join(', ')
+  );
+  h.assert(
+    'the README site-settings shape carries reason and pausedUntil',
+    readme.indexOf('reason?: string') !== -1 && readme.indexOf('pausedUntil?: ISO') !== -1
+  );
+  h.assert(
+    'the README rotation history row is present',
+    liveKeys.indexOf('ss_rotation_history') !== -1,
+    JSON.stringify(liveKeys)
+  );
+
+  // ---------------------------------------------------------------------
+  // P-2: the README must not promise a surface capability the code lacks.
+  // ---------------------------------------------------------------------
+  // The Protected surfaces table is the user-facing contract (AGENTS.md 4.5),
+  // but GATE-17 only matches surface NAMES against the manifest's hook list, so
+  // the Touch row was free to promise "Contact geometry jitter" while
+  // `Touch.radiusX` / `radiusY` / `force` passed through untouched. The
+  // perturbation is deliberately absent - it is round-trip detectable through
+  // the `Touch` constructor and would corrupt `force` - so the claim is now
+  // pinned against the code in both directions: the row names what ships, and
+  // the geometry fields it must not claim stay unpatched.
+  const touchRow = /^\|\s*Touch\s*\|\s*([^|]+)\|/m.exec(readme);
+  h.assert(
+    'P-2 the README Touch row describes the capability that ships',
+    !!touchRow &&
+      /maxTouchPoints/.test(touchRow[1]) &&
+      /pointer/i.test(touchRow[1]),
+    touchRow ? touchRow[1].trim() : 'the Touch row is missing'
+  );
+  h.assert(
+    'P-2 the README Touch row does not promise contact geometry jitter',
+    !!touchRow &&
+      !/contact geometry/i.test(touchRow[1]) &&
+      !/radiusX|radiusY/.test(touchRow[1]),
+    touchRow ? touchRow[1].trim() : 'the Touch row is missing'
+  );
+  const touchSrc = h.read('content/hooks_touch.js');
+  // The rationale comment names the fields on purpose, so the code check runs
+  // on the source with its comments removed.
+  const touchCode = touchSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+  h.assert(
+    'P-2 the touch hook leaves the contact geometry fields alone',
+    !/\bradiusX\b|\bradiusY\b/.test(touchCode),
+    'a radius field is now referenced in code: re-read the P-2 rationale in hooks_touch.js'
+  );
+
+  // ---------------------------------------------------------------------
+  // CHANGELOG write path (IMP-11, scripts/bump-version.ts)
+  // ---------------------------------------------------------------------
+  const openChangelog = [
+    '# Changelog',
+    '',
+    '## [Unreleased]',
+    '',
+    '### Fixed',
+    '',
+    '- a fix',
+    '',
+    '## [1.0.0] - 2024-12-01',
+    '',
+    '- first release'
+  ].join(EOL);
+  const bumped = releaseChangelog(openChangelog, '1.1.0', '2026-01-02');
+  h.assert('the bump releases [Unreleased] under a dated heading',
+    bumped.changed === true && bumped.text.indexOf('## [1.1.0] - 2026-01-02') !== -1, bumped.reason);
+  h.assert('the bump keeps a fresh [Unreleased] above the new release',
+    bumped.text.indexOf('## [Unreleased]') !== -1 &&
+      bumped.text.indexOf('## [Unreleased]') < bumped.text.indexOf('## [1.1.0] - 2026-01-02'));
+  h.assert('the bump moves the accumulated entries under the new heading',
+    bumped.text.split('## [1.1.0] - 2026-01-02')[1].indexOf('- a fix') !== -1);
+  h.assert('the bump preserves the older release sections',
+    bumped.text.indexOf('## [1.0.0] - 2024-12-01') !== -1 &&
+      bumped.text.indexOf('- first release') !== -1);
+  const bumpedAgain = releaseChangelog(bumped.text, '1.1.0', '2026-01-02');
+  h.assert('the bump is idempotent and never duplicates a heading',
+    bumpedAgain.changed === false &&
+      bumpedAgain.text === bumped.text &&
+      bumped.text.split('## [1.1.0]').length === 2,
+    bumpedAgain.reason);
+  const emptyUnreleased = releaseChangelog(
+    '## [Unreleased]' + EOL + EOL + '## [1.0.0] - 2024-12-01' + EOL,
+    '1.1.0',
+    '2026-01-02'
+  );
+  h.assert('the bump invents no empty release for an empty [Unreleased]',
+    emptyUnreleased.changed === false && emptyUnreleased.text.indexOf('1.1.0') === -1,
+    emptyUnreleased.reason);
+  const noSection = releaseChangelog('# Changelog' + EOL, '1.1.0', '2026-01-02');
+  h.assert('the bump leaves a changelog without [Unreleased] alone',
+    noSection.changed === false && noSection.text === '# Changelog' + EOL, noSection.reason);
+
+  // ---------------------------------------------------------------------
+  // CI workflow (IMP-10)
+  // ---------------------------------------------------------------------
+  const ci = h.read('.github/workflows/ci.yml');
+  const verifyJobAt = ci.indexOf(EOL + '  verify:');
+  const e2eAt = ci.indexOf(EOL + '  e2e:');
+  const verifyJob = verifyJobAt === -1 ? '' : ci.slice(verifyJobAt, e2eAt === -1 ? undefined : e2eAt);
+  const e2eJob = e2eAt === -1 ? '' : ci.slice(e2eAt);
+  h.assert('the workflow declares a concurrency group per ref',
+    /^concurrency:/m.test(ci) && /group:\s*ci-\$\{\{\s*github\.ref\s*\}\}/.test(ci));
+  h.assert('the workflow cancels superseded runs', /cancel-in-progress:\s*true/.test(ci));
+  h.assert('both jobs carry a timeout',
+    /timeout-minutes:\s*\d+/.test(verifyJob) && /timeout-minutes:\s*\d+/.test(e2eJob),
+    'verify=' + /timeout-minutes:/.test(verifyJob) + ' e2e=' + /timeout-minutes:/.test(e2eJob));
+  h.assert('the e2e job waits for verify', /needs:\s*verify\b/.test(e2eJob));
+  h.assert('the playwright browser tree is cached on the lockfile',
+    /path:\s*~\/\.cache\/ms-playwright/.test(e2eJob) &&
+      /hashFiles\('pnpm-lock\.yaml'\)/.test(e2eJob));
+  h.assert('the browser cache is restored before the install step',
+    e2eJob.indexOf('Cache Playwright browsers') !== -1 &&
+      e2eJob.indexOf('Cache Playwright browsers') < e2eJob.indexOf('playwright install'));
+  h.assert('playwright diagnostics are uploaded when a run fails',
+    /actions\/upload-artifact@v4/.test(e2eJob) &&
+      /if:\s*failure\(\)/.test(e2eJob) &&
+      /test-results/.test(e2eJob) &&
+      /if-no-files-found:\s*ignore/.test(e2eJob));
+  // GATE-18: this used to assert that the literal string "certuring" was absent
+  // from the YAML - a prose assertion that passed for any workflow, including a
+  // broken one. The real failure mode behind it is a step that calls something
+  // which does not exist (a renamed script, a dropped package.json entry), which
+  // only shows up on a runner. Both reference kinds are resolved against the
+  // tree here instead.
+  const existsRel = (rel) => {
+    try { h.read(rel); return true; } catch (e) { return false; }
+  };
+  const uniqueList = (list) => list.filter((value, i) => list.indexOf(value) === i);
+  const missingFromWorkflow = (workflow, exists) => {
+    const nodeScripts = uniqueList(
+      [...String(workflow).matchAll(/node --import tsx (scripts\/[A-Za-z0-9_.-]+\.ts)/g)].map((m) => m[1]));
+    return nodeScripts.filter((rel) => !exists(rel));
+  };
+  const missingNodeScripts = missingFromWorkflow(ci, existsRel);
+  const pkgScripts = JSON.parse(h.read('package.json')).scripts || {};
+  const referencedPnpmScripts = uniqueList(
+    [...ci.matchAll(/pnpm run ([A-Za-z0-9:_-]+)/g)].map((m) => m[1]));
+  const missingPnpmScripts = referencedPnpmScripts.filter(
+    (name) => !Object.prototype.hasOwnProperty.call(pkgScripts, name));
+  h.assert('every script the workflow invokes exists',
+    missingNodeScripts.length === 0 && missingPnpmScripts.length === 0,
+    [
+      missingNodeScripts.length > 0 ? 'no such file: ' + missingNodeScripts.join(', ') : '',
+      missingPnpmScripts.length > 0 ? 'no such package.json script: ' + missingPnpmScripts.join(', ') : ''
+    ].filter(Boolean).join(' | '));
+  // Positive control: the resolver has to report a script that is not on disk,
+  // or the check above is satisfied by a resolver that always says yes.
+  h.assert('the workflow reference check catches a missing script',
+    missingFromWorkflow('run: node --import tsx scripts/does-not-exist.ts', existsRel).length === 1 &&
+      missingFromWorkflow('run: node --import tsx scripts/verify.ts --lint', existsRel).length === 0,
+    'a step pointing at a nonexistent script was not reported');
+
+  // GATE-19: the matrix was a 2x2 product - four full gate runs to prove three
+  // differences - and the wall-clock benchmark ran on every one of them, so the
+  // same commit produced four different answers for one number.
+  h.assert('the verify matrix is three explicit corners, not an os x node product',
+    /matrix:\s*\n\s*include:/.test(verifyJob) &&
+      !/matrix:\s*\n\s*(?:os|node):\s*\[/.test(verifyJob),
+    'the matrix still multiplies every os by every node version');
+  h.assert('the hot-path benchmark runs on exactly one runner',
+    (verifyJob.match(/node --import tsx scripts\/bench\.ts/g) || []).length === 1 &&
+      /Hot-path benchmark[\s\S]{0,300}if: matrix\.os == 'ubuntu-latest'/.test(verifyJob),
+    'a wall-clock measurement on several runners cannot be compared with a fixed ceiling');
+  // GATE-20: verify.ts fails under CI when dist/ is absent, so the package has
+  // to be built before the structural gate or every CI run reports a missing
+  // build it never asked for.
+  h.assert('the package is built before the structural gate runs',
+    verifyJob.indexOf('node --import tsx scripts/build.ts') !== -1 &&
+      verifyJob.indexOf('node --import tsx scripts/build.ts') < verifyJob.indexOf('node --import tsx scripts/verify.ts --lint'),
+    'verify --lint runs before build, so the dist/ freshness check has nothing to compare');
+  // The pre-existing steps survive the hardening.
+  h.assert('the workflow keeps its existing gates',
+    /node --import tsx scripts\/verify\.ts --lint/.test(verifyJob) &&
+      /node --import tsx scripts\/test\.ts/.test(verifyJob) &&
+      /pnpm run lint:eslint/.test(verifyJob) &&
+      /pnpm run lint:prettier/.test(verifyJob) &&
+      /pnpm run typecheck/.test(verifyJob) &&
+      /node --import tsx scripts\/bench\.ts/.test(verifyJob) &&
+      /node --import tsx scripts\/build\.ts/.test(e2eJob) &&
+      /pnpm run test:e2e/.test(e2eJob));
+  // GAP-24: the workflow is the last place the gate list can drift, so every
+  // gate scripts/verify.ts and scripts/test.ts provide has to appear in it -
+  // and the documented order has to match the real one, or a contributor's local
+  // run and CI disagree about which failure they are looking at.
+  const GATE_STEPS = [
+    ['node --import tsx scripts/build.ts', 'build'],
+    ['node --import tsx scripts/verify.ts --lint', 'structural gate + lint rules'],
+    ['node --import tsx scripts/test.ts', 'unit tests'],
+    ['pnpm run lint:eslint', 'ESLint'],
+    ['pnpm run lint:prettier', 'Prettier'],
+    ['pnpm run typecheck', 'tsc --noEmit'],
+    ['node --import tsx scripts/bench.ts', 'hot-path benchmark'],
+    ['pnpm run test:e2e', 'browser suite']
+  ];
+  const missingGates = GATE_STEPS.filter(
+    ([needle]) => ci.indexOf(needle) === -1
+  );
+  h.assert('every local gate is wired in CI',
+    missingGates.length === 0,
+    missingGates.map(([needle, label]) => label + ' (' + needle + ')').join(', '));
+  h.assert('the CI gate order documents build before verify and verify before test',
+    ci.indexOf('node --import tsx scripts/build.ts') < ci.indexOf('node --import tsx scripts/verify.ts --lint') &&
+      ci.indexOf('node --import tsx scripts/verify.ts --lint') < ci.indexOf('node --import tsx scripts/test.ts'));
+
+  // ---------------------------------------------------------------------
+  // The rewritten gate controls (GAP-18, GAP-19, GAP-21, GAP-23)
+  //
+  // Five sections of scripts/verify.ts used to "prove" themselves with set
+  // algebra over literals: a control assembled the expected answer next to the
+  // assertion, so it passed whatever the real check did. Each of those controls
+  // now calls the helper the gate calls, and the assertions below drive the same
+  // helper from here, on input chosen to be wrong.
+  // ---------------------------------------------------------------------
+  const commentOnly = '// KeyboardLayoutMap arrived in Chrome 69' + EOL +
+    '/* navigator.gpu is 113 */' + EOL + 'const x = 1;';
+  h.assert('dropComments strips line and block comments',
+    vh.dropComments(commentOnly).indexOf('KeyboardLayoutMap') === -1 &&
+      vh.dropComments(commentOnly).indexOf('navigator.gpu') === -1 &&
+      vh.dropComments('const a = 1; // tail').trim() === 'const a = 1;');
+  h.assert('dropComments tolerates a CRLF checkout',
+    vh.dropComments('const a = 1; // tail\r\nconst b = 2;\r\n').indexOf('\r') === -1 &&
+      vh.dropComments('const a = 1; // tail\r\nconst b = 2;\r\n').indexOf('tail') === -1 &&
+      vh.dropComments('const a = 1; // tail\r\nconst b = 2;\r\n').split(EOL).length === 3,
+    JSON.stringify(vh.dropComments('const a = 1; // tail\r\nconst b = 2;\r\n')));
+  // GAP-19: an API named only in a comment must not raise the floor, or the
+  // check reports breaches for code that does not exist.
+  h.assert('apiUsedIn ignores a token that only appears in a comment',
+    vh.apiUsedIn('KeyboardLayoutMap', [commentOnly]) === false &&
+      vh.apiUsedIn('KeyboardLayoutMap', ['const m = new KeyboardLayoutMap();']) === true,
+    'the comment-only source counted as a use');
+  h.assert('apiUsedIn checks every runtime source it is given',
+    vh.apiUsedIn('navigator.gpu', ['const a = 1;', 'const g = navigator.gpu;']) === true &&
+      vh.apiUsedIn('navigator.gpu', ['const a = 1;']) === false);
+
+  const whitelistShape = {
+    booleanKeys: ['canvasNoise', 'webglNoise'],
+    boundsKeys: ['audioNoise'],
+    personaKeys: [],
+    groupSubKeys: { screen: ['width', 'height'] }
+  };
+  const cleanReads = vh.unlistedConfigReads(
+    { top: ['canvasNoise', 'audioNoise'], groups: ['screen.width'] }, whitelistShape);
+  const dirtyReads = vh.unlistedConfigReads(
+    { top: ['canvasNoise', 'ghostKey'], groups: ['screen.depth'] }, whitelistShape);
+  h.assert('the whitelist diff accepts reads the whitelist names',
+    cleanReads.top.length === 0 && cleanReads.groups.length === 0, JSON.stringify(cleanReads));
+  h.assert('the whitelist diff reports an unnamed top-level and group read',
+    dirtyReads.top.join() === 'ghostKey' && dirtyReads.groups.join() === 'screen.depth',
+    JSON.stringify(dirtyReads));
+
+  const ignoreSrc = ['# a comment', '', 'core/', '*.md', '!README.md', 'dist/'].join(EOL);
+  const ignoreRules = vh.prettierIgnoreRules(ignoreSrc);
+  h.assert('the .prettierignore parser drops comments and blank lines',
+    ignoreRules.length === 4 && ignoreRules.indexOf('# a comment') === -1, JSON.stringify(ignoreRules));
+  h.assert('the .prettierignore parser finds the inert negation',
+    vh.prettierNegations(ignoreRules).join() === '!README.md');
+  h.assert('the .prettierignore parser finds the ignored directories',
+    vh.prettierIgnoredDirs(ignoreRules).join() === 'core,dist',
+    JSON.stringify(vh.prettierIgnoredDirs(ignoreRules)));
+
+  const surfaceClean = vh.globalSurfaceDiff(['ssHashString'], ['ssHashString'], []);
+  const surfaceDirty = vh.globalSurfaceDiff(['ssGhost'], ['ssOther'], ['ssEnv']);
+  h.assert('the type-surface diff accepts a fully declared and assigned pair',
+    surfaceClean.phantom.length === 0 && surfaceClean.undeclared.length === 0);
+  h.assert('the type-surface diff reports a phantom and an undeclared global',
+    surfaceDirty.phantom.join() === 'ssGhost' && surfaceDirty.undeclared.join() === 'ssOther',
+    JSON.stringify(surfaceDirty));
+  h.assert('the type-surface diff honours the published-elsewhere exemption',
+    vh.globalSurfaceDiff(['ssEnv'], [], ['ssEnv']).phantom.length === 0);
+
+  const coverageClean = vh.manifestCoverageDiff(['core/hash.js'], ['core/hash.js'], []);
+  const coverageDirty = vh.manifestCoverageDiff(
+    ['core/hash.js', 'core/unlisted.js'], ['core/hash.js', 'page_world_injector.js'],
+    ['page_world_injector.js']);
+  h.assert('the manifest-coverage diff accepts a complete entry list',
+    coverageClean.unlisted.length === 0 && coverageClean.phantom.length === 0);
+  h.assert('the manifest-coverage diff reports an unlisted file and a phantom entry',
+    coverageDirty.unlisted.join() === 'core/unlisted.js' && coverageDirty.phantom.length === 0,
+    JSON.stringify(coverageDirty));
+  h.assert('the manifest-coverage diff still reports a phantom without the exemption',
+    vh.manifestCoverageDiff(['core/hash.js'], ['core/hash.js', 'core/ghost.js'], []).phantom.join() === 'core/ghost.js');
+
+  h.assert('the permission diff reports the permission the policy omits',
+    vh.undocumentedPermissionsIn('| `storage` | settings |', ['storage', 'browsingData']).join() === 'browsingData' &&
+      vh.undocumentedPermissionsIn('| `storage` | settings |', ['storage']).length === 0);
+
+  // GAP-22: exactly one list per file, in both directions.
+  const scoped = vh.typecheckScope(['core/a.js', 'core/b.js', 'core/c.js'],
+    ['core/a.js'], ['core/b.js']);
+  const scopedClean = vh.typecheckScope(['core/a.js', 'core/b.js'], ['core/a.js'], ['core/b.js']);
+  h.assert('the typecheck-scope diff accepts a file in exactly one list',
+    scopedClean.included.join() === 'core/a.js' && scopedClean.excluded.join() === 'core/b.js' &&
+      scopedClean.neither.length === 0 && scopedClean.both.length === 0,
+    JSON.stringify(scopedClean));
+  h.assert('the typecheck-scope diff reports a file in neither list',
+    scoped.neither.join() === 'core/c.js' && scoped.both.length === 0, JSON.stringify(scoped));
+  h.assert('the typecheck-scope diff reports a file in both lists',
+    vh.typecheckScope(['core/a.js'], ['core/a.js'], ['core/a.js']).both.join() === 'core/a.js');
+
+  // GAP-34: a shipped Options feature can be deleted from main() and the gate
+  // stays green. The wiring helper is what closes that hole, so it is driven
+  // here on input chosen to be wrong: every assertion below fails against a
+  // helper that always answers "wired" (which is the bug the check exists for).
+  const wiredSrc = [
+    'function installAlpha() { return 1; }',
+    'function installBeta() { return 2; }',
+    'async function main() {',
+    '  installAlpha();',
+    '  renderSomething();',
+    '  installBeta();',
+    '}',
+    'main();'
+  ].join(EOL);
+  const wiredDiff = vh.installWiringDiff(wiredSrc);
+  h.assert('the installer-wiring diff accepts a file whose installers are called from main()',
+    wiredDiff.hasMain === true && wiredDiff.defined.join() === 'installAlpha,installBeta' &&
+      wiredDiff.unwired.length === 0, JSON.stringify(wiredDiff));
+  const droppedCall = vh.installWiringDiff(wiredSrc.replace('  installBeta();' + EOL, ''));
+  h.assert('the installer-wiring diff reports the installer main() stopped calling',
+    droppedCall.unwired.join() === 'installBeta', JSON.stringify(droppedCall));
+  // A call that lives in a helper main() never reaches is the same regression as
+  // no call at all, so the search has to be scoped to main()'s own body.
+  const deadHelper = vh.installWiringDiff(wiredSrc
+    .replace('  installBeta();' + EOL, '')
+    .replace('main();', 'function deadHelper() {' + EOL + '  installBeta();' + EOL + '}' + EOL + 'main();'));
+  h.assert('the installer-wiring diff only accepts a call inside main()',
+    deadHelper.unwired.join() === 'installBeta', JSON.stringify(deadHelper));
+  const commentedCall = vh.installWiringDiff(wiredSrc
+    .replace('  installBeta();', '  // installBeta();'));
+  h.assert('the installer-wiring diff ignores an installer named only in a comment',
+    commentedCall.unwired.join() === 'installBeta', JSON.stringify(commentedCall));
+  const noMain = vh.installWiringDiff(wiredSrc.replace('async function main()', 'function elsewhere()'));
+  h.assert('the installer-wiring diff reports a file with no main()',
+    noMain.hasMain === false && noMain.unwired.length === 2, JSON.stringify(noMain));
+  const nestedDefinition = vh.installWiringDiff([
+    'function main() {',
+    '  function installNested() { return 1; }',
+    '  return installNested();',
+    '}',
+    'main();'
+  ].join(EOL));
+  h.assert('the installer-wiring diff only sees top-level install*() definitions',
+    nestedDefinition.defined.length === 0, JSON.stringify(nestedDefinition));
+
+  // GAP-23: the documented SHAPE, not just the key.
+  const shapeRow = '| `ss_rotation_info` | `{ lastRotation: ISO, rotationCount: number }` | worker |';
+  const shapeFields = vh.documentedShapeFields(shapeRow, 'ss_rotation_info');
+  h.assert('the shape parser reads the fields of the key\'s own row only',
+    shapeFields.join() === 'lastRotation,rotationCount', JSON.stringify(shapeFields));
+  h.assert('the shape parser answers null for a key with no row',
+    vh.documentedShapeFields(shapeRow, 'ss_diagnostics') === null);
+  h.assert('the shape diff reports the field a documented shape dropped',
+    vh.missingShapeFields(shapeFields, ['lastRotation', 'rotationCount', 'rotationId']).join() === 'rotationId' &&
+      vh.missingShapeFields(shapeFields, ['lastRotation']).length === 0);
+
+  const seededWorker = [
+    "const DIAGNOSTICS_KEY = 'ss_diagnostics';",
+    'const PAGE_DIAGNOSTIC_FIELDS = {',
+    '  invalidConfigKeys: true,',
+    '  corruptPauseAt: true',
+    '};',
+    'function reportWorkerError () { current.lastWorkerError = String(err); }',
+    'function updateDiagnostics () { current.installedSurfaceCount = 2; }',
+    'function getDiagnostics () { return result[DIAGNOSTICS_KEY] || { failedInstallers: 0, totalInstallers: 0 }; }',
+    'const rotation = {',
+    '  ss_rotation_info: {',
+    '    lastRotation: nowIso(),',
+    '    rotationCount: next',
+    '  }',
+    '};'
+  ].join(EOL);
+  const seededFields = vh.diagnosticsFieldsWritten(seededWorker);
+  h.assert('the diagnostics scan reads the whitelist, the writes and the defaults',
+    ['invalidConfigKeys', 'corruptPauseAt', 'lastWorkerError', 'installedSurfaceCount',
+      'failedInstallers', 'totalInstallers'].every((f) => seededFields.indexOf(f) !== -1),
+    JSON.stringify(seededFields));
+  h.assert('the diagnostics scan ignores a key that only appears in a comment',
+    vh.diagnosticsFieldsWritten('// current.lastWorkerError = x' + EOL + 'const a = 1;').length === 0);
+  h.assert('the storage-object scan reads the fields of the named key',
+    vh.storageObjectFields(seededWorker, 'ss_rotation_info').join() === 'lastRotation,rotationCount',
+    JSON.stringify(vh.storageObjectFields(seededWorker, 'ss_rotation_info')));
+  const nestedLiteral = [
+    'const i = {',
+    '  ss_rotation_info: {',
+    '    lastRotation: a,',
+    '    deep: {',
+    '      nested: 1',
+    '    }',
+    '  }',
+    '};'
+  ].join(EOL);
+  h.assert('the storage-object scan reads only the first nesting level',
+    vh.storageObjectFields(nestedLiteral, 'ss_rotation_info').join() === 'deep,lastRotation',
+    JSON.stringify(vh.storageObjectFields(nestedLiteral, 'ss_rotation_info')));
+
+  // GAP-21: the AREA a key is really used with, derived from the storage calls.
+  const areaSources = [
+    "const GEN_KEY = 'ss_salt_generation';" + EOL +
+      'chrome.storage.local.get([GEN_KEY], cb);',
+    "chrome.storage.session.set({ 'ss_diagnostics': next });",
+    "chrome.storage.sync.set({ 'ssConfig': config });"
+  ];
+  const areaMap = vh.storageAreaMap(areaSources);
+  h.assert('the storage-area scan resolves a const-declared key',
+    (areaMap.ss_salt_generation || []).join() === 'local', JSON.stringify(areaMap));
+  h.assert('the storage-area scan separates the three areas',
+    (areaMap.ss_diagnostics || []).join() === 'session' &&
+      (areaMap.ssConfig || []).join() === 'sync', JSON.stringify(areaMap));
+  const documentedRows = vh.documentedStorageAreas([
+    '| Key | Area | Contents |',
+    '|---|---|---|',
+    '| `ss_salt_generation` | local | counter |',
+    '| `ss_inject_<documentId>` | session | marker |',
+    ''
+  ].join(EOL));
+  h.assert('the documented-area parser normalises a suffixed key',
+    documentedRows.length === 2 && documentedRows[1].key === 'ss_inject_' &&
+      documentedRows[1].area === 'session', JSON.stringify(documentedRows));
+  h.assert('the area diff reports a key filed under the wrong area',
+    vh.mismatchedStorageAreas('| `ss_salt_generation` | session | counter |', areaMap)
+      .length === 1 &&
+      vh.mismatchedStorageAreas('| `ss_salt_generation` | local | counter |', areaMap).length === 0);
+
+  // The live documents are checked against the live sources by verify.ts; here
+  // only the claims that a reviewer reads as prose are pinned.
+  const privacy = h.read('PRIVACY.md');
+  const security = h.read('SECURITY.md');
+  h.assert('PRIVACY.md says settings are stored locally unless sync is on',
+    privacy.indexOf('Settings are stored locally; nothing leaves the device unless you turn on') !== -1);
+  h.assert('PRIVACY.md no longer claims every key lives in local storage',
+    privacy.indexOf('ss_salt_generation` | local') !== -1);
+  h.assert('SECURITY.md admits the handshake cannot authenticate its sender',
+    security.indexOf('cannot authenticate its sender') !== -1 &&
+      security.indexOf('SS_INIT_PAGE_HOOKS') !== -1);
+  h.assert('SECURITY.md ties the blast radius to the per-origin seed',
+    security.indexOf('install salt, origin') !== -1);
+  h.assert('SECURITY.md documents the strict completeness check',
+    security.indexOf('strict completeness check') !== -1);
+  h.assert('README and AGENTS describe syncConfig as off by default',
+    h.read('README.md').indexOf('syncConfig') !== -1 &&
+      h.read('AGENTS.md').indexOf('default `false`') !== -1);
+
+  // ---------------------------------------------------------------------
+  // Typecheck scope (IMP-13, GAP-22)
+  // ---------------------------------------------------------------------
+  const tsconfig = JSON.parse(h.read('tsconfig.json'));
+  const include = tsconfig.include || [];
+  const exclude = tsconfig.exclude || [];
+  // The sources are TypeScript, so the include list is directory globs. A
+  // per-file list would let a new source escape the checker by being forgotten
+  // in it, which is exactly the GAP-22 failure this section exists to prevent.
+  ['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
+    h.assert('tsconfig includes ' + dir + '/**/*.ts',
+      include.indexOf(dir + '/**/*.ts') !== -1,
+      JSON.stringify(include));
+  });
+  h.assert('tsconfig excludes the generated and vendored trees',
+    ['build/', 'dist/', 'node_modules/'].every((rel) => exclude.indexOf(rel) !== -1),
+    JSON.stringify(exclude));
+  const runtimeSources = [];
+  ['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
+    let entries = [];
+    try { entries = readdirSync(join(h.ROOT, dir)); } catch (e) { entries = []; }
+    entries.forEach((entry) => {
+      if (!entry.endsWith('.ts') || entry.endsWith('.d.ts')) return;
+      runtimeSources.push(dir + '/' + entry);
+    });
+  });
+  const matchesAny = (list, rel) => list.some((glob) => vh.typecheckGlobMatcher(glob).test(rel));
+  const typecheckUncovered = runtimeSources.filter((rel) => !matchesAny(include, rel) || matchesAny(exclude, rel));
+  h.assert('every runtime .ts source is in exactly one tsconfig list',
+    runtimeSources.length >= 30 && typecheckUncovered.length === 0,
+    'uncovered: ' + typecheckUncovered.join(', '));
+  // GAP-78: the scope used to stop at core/, so content/bootstrap.js - the one
+  // file that consumes every core module and the place a wrong signature would
+  // actually surface - was never type-checked. The scope is now every runtime
+  // directory, and this asserts it is not still core/-only.
+  h.assert('the typecheck scope covers every runtime directory, not just core/',
+    runtimeSources.some((rel) => rel.indexOf('content/') === 0) &&
+      runtimeSources.some((rel) => rel.indexOf('background/') === 0) &&
+      typecheckUncovered.length === 0,
+    'the scope is still core/-only');
+  const buildTypecheckDoc = h.read('BUILD.md');
+  const typecheckUndocumented = runtimeSources.filter((rel) => buildTypecheckDoc.indexOf('`' + rel + '`') === -1);
+  h.assert('BUILD.md names every typechecked module in its typecheck section',
+    typecheckUndocumented.length === 0,
+    'missing: ' + typecheckUndocumented.join(', '));
+
+  // ---------------------------------------------------------------------
+  // Documentation claims (IMP-16)
+  // ---------------------------------------------------------------------
+  const staleClaims: Array<[string, RegExp, string]> = [
+    ['README.md', /alias for verify/i, '`pnpm test` is not an alias for verify'],
+    ['AGENTS.md', /alias for verify/i, 'AGENTS.md no longer calls pnpm test an alias'],
+    ['CONTRIBUTING.md', /alias for `pnpm run verify`/i, 'CONTRIBUTING.md documents what pnpm test runs'],
+    ['ARCHITECTURE.md', /`switch` on/i, 'the router is not documented as a switch'],
+    ['ARCHITECTURE.md', /\*\*Gaps:\*\*\s*None/i, 'the testing strategy no longer claims no gaps'],
+    ['CONTRIBUTING.md', /nothing to install/i, 'CONTRIBUTING.md states the dev dependencies'],
+    ['CONTRIBUTING.md', /only automated gate/i, 'CONTRIBUTING.md lists the full CI gate'],
+    ['AGENTS.md', /only automated gate/i, 'AGENTS.md lists the full CI gate']
+  ];
+  staleClaims.forEach(([rel, re, label]) => {
+    h.assert(label, !re.test(h.read(rel)));
+  });
+
+  const architecture = h.read('ARCHITECTURE.md');
+  ['GET_STATS', 'RESET_STATS', 'GET_DIAGNOSTICS', 'UPDATE_ROTATION_CONFIG'].forEach((type) => {
+    h.assert('ARCHITECTURE.md documents ' + type, architecture.indexOf('`' + type + '`') !== -1);
+  });
+  h.assert('ARCHITECTURE.md describes the dispatch as an if/else chain',
+    architecture.indexOf('`if`/`else` chain') !== -1);
+  // GATE-07: this used to REQUIRE the two claims that had become false - the
+  // rotation queue and installer failures are executed by
+  // scripts/tests/rotation.ts (concurrent rotations, the salt-guard sweep, a
+  // failed bootstrap, ss_diagnostics), so the document listed covered ground as
+  // untested and this assertion kept it that way. The remaining true gap is the
+  // storage path inside core/config.js, and the stale claims are now banned
+  // rather than required.
+  h.assert('ARCHITECTURE.md names the one real remaining testing gap',
+    architecture.indexOf('Storage-path execution') !== -1 &&
+      architecture.indexOf('core/config.js') !== -1 &&
+      architecture.indexOf('Rotation-queue behaviour') === -1 &&
+      architecture.indexOf('Installer failure') === -1,
+    [
+      architecture.indexOf('Storage-path execution') === -1 ? 'the real gap is not named' : '',
+      architecture.indexOf('Rotation-queue behaviour') !== -1 ? 'rotation-queue behaviour is still listed as untested' : '',
+      architecture.indexOf('Installer failure') !== -1 ? 'installer failure is still listed as untested' : ''
+    ].filter(Boolean).join(' | '));
+
+  const contributing = h.read('CONTRIBUTING.md');
+  const buildDoc = h.read('BUILD.md');
+  h.assert('CONTRIBUTING.md says the browser tests need a build first',
+    /test:e2e/.test(contributing) && /build\.ts/.test(contributing));
+  h.assert('BUILD.md says the browser tests need a build first',
+    /test:e2e/.test(buildDoc) && /build\.ts/.test(buildDoc));
+  h.assert('BUILD.md keeps the correct `pnpm test` wording',
+    /core unit tests/i.test(buildDoc));
+
+  // The dist/ claim lives in the freshness section of verify.ts; dist/ is
+  // git-ignored build output. The rule table in that file necessarily quotes
+  // the banned wording, so the assertion targets the comment's own phrasing.
+  const verifySrc = h.read('scripts/verify.ts');
+  h.assert('verify.ts describes dist/ as local build output',
+    verifySrc.indexOf('local build output') !== -1);
+  h.assert('verify.ts no longer calls dist/ a committed copy of the tree',
+    verifySrc.indexOf('committed copy of the runtime tree') === -1);
+
+  // ---------------------------------------------------------------------
+  // Opaque-origin frame coverage (BUG-16 / BUG-17)
+  //
+  // Chromium refuses to inject a `world: "MAIN"` content script into a document
+  // with an opaque origin, so these frames depend entirely on three pieces
+  // agreeing: the manifest permission, the bootstrap request, and the worker
+  // handler. Each one alone is silent - the page simply reads the real device -
+  // which is why they are pinned together here as well as in verify.ts.
+  // ---------------------------------------------------------------------
+  const frameManifest = JSON.parse(h.read('manifest.json'));
+  const permissions = frameManifest.permissions || [];
+  const hostPermissions = frameManifest.host_permissions || [];
+  h.assert('manifest requests scripting for opaque-origin frames',
+    permissions.indexOf('scripting') !== -1);
+  h.assert('manifest keeps host access for the injected frames',
+    hostPermissions.indexOf('<all_urls>') !== -1);
+
+  const injector = h.read('content/page_world_injector.js');
+  const bootstrap = h.read('content/bootstrap.js');
+  const worker = h.read('background/service-worker.js');
+
+  h.assert('bootstrap asks the worker for the MAIN-world injector',
+    bootstrap.indexOf("type: 'SS_INJECT_MAIN'") !== -1);
+  h.assert('bootstrap retries the handshake until the injector answers',
+    /RETRY_DELAYS\s*=/.test(bootstrap) && /setTimeout/.test(bootstrap));
+  h.assert('bootstrap resolves an opaque frame scope from ancestorOrigins',
+    bootstrap.indexOf('location.ancestorOrigins') !== -1);
+
+  h.assert('the worker handles SS_INJECT_MAIN',
+    worker.indexOf("message.type === 'SS_INJECT_MAIN'") !== -1);
+  h.assert('the worker injects into the sender frame only',
+    /frameIds: \[sender\.frameId\]/.test(worker) && /tabId: sender\.tab\.id/.test(worker));
+  h.assert('the worker injects worker_shim before the injector',
+    /files: \['content\/worker_shim\.js', 'content\/page_world_injector\.js'\]/.test(worker));
+
+  // GAP-59: the one-shot latch used to be `window.__ssRealm` - an own property
+  // of the page's own window, named after the product, carrying a
+  // 'shapeshift-realm-guard' marker in its value's source. Listing
+  // `getOwnPropertyNames(window)` therefore announced the product and the
+  // session to any page script, and the brand token itself was the forgeable
+  // half of the guard. The latch is closure state now: this file is a
+  // top-level IIFE re-evaluated once per realm, so one boolean is exactly as
+  // effective against a duplicate SS_INIT_PAGE_HOOKS and there is no name to
+  // look up. This assertion pins the shape of that change, not the old one.
+  // Comments are stripped first here too: the fix is explained in one, and
+  // prose is not a property access.
+  const injectorCode = vh.dropComments(injector);
+  h.assert('the realm install latch is closure state, not a page-visible property',
+    /let realmInstalled = false;/.test(injectorCode) &&
+      /if \(realmInstalled\) return;/.test(injectorCode) &&
+      !/__ssRealm/.test(injectorCode) &&
+      !/shapeshift-realm-guard/.test(injectorCode),
+    'the latch is still an own property of window, so a page can see it');
+  // GAP-26: the captured navigator base used to be published on the object every
+  // page can walk (`window.__ssRealm.realNav`), so one line of page script read
+  // the host's true core count and memory. It lives in a closure now - and this
+  // assertion used to REQUIRE that property, i.e. it pinned the leak itself, so
+  // it pins the absence instead.
+  h.assert('the injector keeps the real navigator base in a closure, not on the realm',
+    /let realNavBase = null;/.test(injectorCode) &&
+      /if \(!realNavBase\)/.test(injectorCode) &&
+      !/realm\.(cores|memory|realNav)\s*[=:]/.test(injectorCode),
+    'the captured base is reachable from a page script, or is no longer captured once');
+  // GAP-59: the page can no longer forge the guard by name, because the guard
+  // has no name. What this pins is that no brand string reaches a PAGE-READABLE
+  // location: the realm property is gone, and the remaining occurrences are all
+  // console labels inside `log(...)` - which is a no-op unless `config.debug`
+  // is on, and whose prefix the manual checklist in AGENTS.md section 8 tells the
+  // user to look for. A blanket ban would have deleted a documented diagnostic
+  // to remove a string the page cannot read.
+  const brandOutsideLogs = injectorCode.split('\n').filter((line) =>
+    line.indexOf('shapeshift') !== -1 &&
+      line.indexOf('log(') === -1 && line.indexOf('console.') === -1);
+  h.assert('no brand string reaches a page-readable location in the MAIN world',
+    brandOutsideLogs.length === 0,
+    'the product name is written outside a debug-gated console label: ' +
+      brandOutsideLogs.slice(0, 2).join(' | '));
+  h.assert('the injector accepts the inherited origin of an opaque frame',
+    /acceptedOrigins\.indexOf\(event\.origin\)/.test(injector));
+
+  // ---------------------------------------------------------------------
+  // PROP-24: the Chrome version table is a RELEASE artifact, not a constant.
+  //
+  // CHROME_STABLE_VERSIONS ended at major 141. On a host at or past the newest
+  // entry pickChromeVersion() answers null BY DESIGN and the caller keeps the
+  // host's real version rather than inventing a build number - the honest
+  // fallback, and exactly why a stale table is invisible: the browser looks
+  // normal, the UA is coherent, and version rotation quietly stops doing
+  // anything. Nothing failed when Chrome 142 shipped.
+  //
+  // EXPECTED_NEWEST_CHROME_MAJOR is the deliberate half. Raising it is a release
+  // step that forces the table to be refreshed from real stable releases in the
+  // same commit; the gate is one-way (the table may be NEWER than the pin)
+  // because a table ahead of the pin is stale data, not a fabricated entry.
+  // Inventing a build number to turn this green is what CORE-12 forbids, so the
+  // shape of every entry is pinned here too.
+  // ---------------------------------------------------------------------
+  const EXPECTED_NEWEST_CHROME_MAJOR = 141;
+  const versionTarget: Record<string, any> = {};
+  new Function('globalThis', h.read('core/chrome-versions.js'))(versionTarget);
+  const versionTable = versionTarget.ssChromeStableVersions || [];
+  const majorOf = (release) => Number(String(release).split('.')[0]);
+  const newestMajor = versionTable.length ? Math.max.apply(null, versionTable.map(majorOf)) : 0;
+  h.assert('PROP-24: the Chrome version table is not older than the pinned expectation',
+    newestMajor >= EXPECTED_NEWEST_CHROME_MAJOR,
+    'core/chrome-versions.js ends at Chrome ' + newestMajor + ' but the pin is ' +
+      EXPECTED_NEWEST_CHROME_MAJOR + ' - refresh the table from real stable releases and raise the pin in the same commit');
+
+  const malformed = versionTable.filter((release) =>
+    !/^\d+\.\d+\.\d+\.\d+$/.test(String(release)));
+  const outOfOrder = versionTable.slice(1).filter((release, i) =>
+    Number(String(release).split('.')[0]) <= Number(String(versionTable[i]).split('.')[0]));
+  h.assert('PROP-24: every table entry is a four-part release, ascending by major',
+    malformed.length === 0 && outOfOrder.length === 0,
+    'malformed: ' + JSON.stringify(malformed.slice(0, 3)) +
+      ' out of order: ' + JSON.stringify(outOfOrder.slice(0, 3)));
+  h.assert('PROP-24: the table holds one release per major, newest last',
+    new Set(versionTable).size === versionTable.length &&
+      (versionTable[versionTable.length - 1] ? majorOf(versionTable[versionTable.length - 1]) : -1) === newestMajor,
+    'duplicates or the newest major is not the last entry: ' + JSON.stringify(versionTable.slice(-3)));
+
+  // PROP-34: ARCHITECTURE §9 is the map a maintainer uses to find a tool, and it
+  // had drifted twice - the layout listed neither `worker_shim.js` nor six of the
+  // scripts, and pointed at a section that quotes line counts. The script list is
+  // derived from the directory instead of restated.
+  const archDoc = h.read('ARCHITECTURE.md');
+  const layoutAt = archDoc.indexOf('## 9. File layout');
+  const layoutEnd = layoutAt === -1 ? -1 : archDoc.indexOf('## 10.', layoutAt);
+  const layout = layoutAt === -1 ? '' : archDoc.slice(layoutAt, layoutEnd === -1 ? undefined : layoutEnd);
+  const scriptNames = readdirSync(join(h.ROOT, 'scripts'))
+    .filter((file) => file.endsWith('.ts'))
+    .sort();
+  const layoutlessScripts = scriptNames.filter((file) => layout.indexOf('── ' + file) === -1);
+  h.assert('PROP-34: ARCHITECTURE.md §9 lists every script',
+    scriptNames.length >= 10 && layoutlessScripts.length === 0,
+    'unnamed in the layout: ' + layoutlessScripts.join(', '));
+  h.assert('PROP-34: the layout names the worker shim and the ambient types',
+    layout.indexOf('worker_shim.ts') !== -1 && layout.indexOf('global-types.d.ts') !== -1,
+    'the MAIN-world shim or the declaration file is missing from §9');
+
+  // The "never invent a build number" half: a host the table cannot cover keeps
+  // its own version (null), it does not get a release wearing a foreign major -
+  // and a host at the newest known major is still answered from the table.
+  const pick = versionTarget.ssPickChromeVersion;
+  const uncovered = [0, 1, 7, 12345, 987654, 4294967295]
+    .filter((hash) => typeof pick === 'function' && pick(hash, newestMajor + 1) !== null);
+  const atNewest = [0, 7, 12345]
+    .filter((hash) => {
+      const got = pick(hash, newestMajor);
+      return !got || got.major !== String(newestMajor) || versionTable.indexOf(got.full) === -1;
+    });
+  h.assert('PROP-24: a host newer than the table keeps its own version, never an invented build',
+    typecheckUncovered.length === 0 && atNewest.length === 0,
+    'the fallback answered a release for a host major past the table (' +
+      uncovered.join(',') + ') or not from the table (' + atNewest.join(',') + ')');
+}

@@ -1,0 +1,6589 @@
+// Page-world injector - runs in MAIN world to hook actual page APIs
+// This script has NO access to chrome.* APIs but can modify page JavaScript
+(function () {
+  'use strict';
+
+  // P1 (determinism): every value the MAIN world hands the page is now derived
+  // from hashString(seed + ':surface:field'), not from a streaming PRNG. A
+  // stream advanced once per read, so two reads of the same property disagreed
+  // and the "noise" drifted without bound - a one-line oracle. The inlined
+  // Xoshiro128** copy that used to live here was the last consumer; with it
+  // gone the injector has no per-load mutable RNG state at all.
+
+  // FNV-1a hash, identical to core/hash.js. MAIN world does not load the core
+  // files, so the same derivation is inlined here to keep per-surface noise
+  // stable across reads and consistent with the ISOLATED hooks.
+  //
+  // P1 (hot loop): `fnvUpdate` is exported inside this IIFE for the same reason
+  // core/hash.js exports it - FNV-1a is a pure sequential fold, so a caller that
+  // repeats a constant prefix (canvas byte noise) can fold the prefix once and
+  // only fold the varying digits afterwards. That is byte-identical to hashing
+  // the full string from scratch, and it removes the per-byte string build that
+  // used to dominate a 1920x1080 getImageData() in the page's own thread.
+  const FNV_OFFSET = 0x811C9DC5;
+  const FNV_PRIME = 0x01000193;
+  function fnvUpdate(state, value) {
+    let h = state >>> 0;
+    const s = String(value);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, FNV_PRIME);
+      h >>>= 0;
+    }
+    return h >>> 0;
+  }
+  function hashString(str) {
+    return fnvUpdate(FNV_OFFSET, str);
+  }
+
+  // -------------------------------------------------------------------------
+  // Config sanitation (P0 1.6 / Security 3).
+  //
+  // The MAIN world cannot authenticate a window message: a genuine bootstrap
+  // post and a page script's post look identical (event.source is the window
+  // in both cases) and the page can read every field the injector receives.
+  // Two guards keep that from being exploitable:
+  //   1. a one-shot latch, so hooks install exactly once and a later forged
+  //      message can never re-install them or swap the seed; and
+  //   2. this whitelist, so even a forged *first* message can only choose from
+  //      known keys with clamped magnitudes instead of injecting arbitrary
+  //      properties into the hook installers.
+  // The seed is deliberately not treated as a secret: it is only an input to
+  // values the page can already read back through the hooked APIs.
+  // -------------------------------------------------------------------------
+  const CONFIG_BOUNDS = {
+    canvasNoiseStrength: [0, 10],
+    webglJitter: [0, 10],
+    audioNoiseStrength: [0, 1],
+    timingJitter: [0, 20],
+    kdfIterations: [1, 200000],
+    rotationIntervalHours: [0.5, 8760]
+  };
+  // P2 7.4 (persona profile): the only top-level STRING key in the config.
+  // `sanitizeConfig` used to copy booleans and bounded numbers only, so a
+  // `persona` value would never have reached the hooks even though the schema
+  // declared it. Whitelist the four known values here, exactly like
+  // WEBRTC_MODES does for the nested webrtc enum, so a forged message cannot
+  // inject an arbitrary string into the persona picker.
+  const PERSONA_MODES = ['auto', 'windows', 'mac', 'linux'];
+  const CONFIG_BOOLEAN_KEYS = [
+    'debug', 'enableCanvasNoise', 'enableWebGLMasking', 'maskWebGLVendorStrings',
+    'shuffleWebGLExtensions', 'enableAudioNoise', 'enableNavigatorFuzz',
+    'perOriginFingerprint', 'enableWebRTCProtection', 'enableMediaDeviceProtection',
+    'enableScreenProtection', 'enableFontProtection', 'enableTimezoneProtection',
+    'enableSensorProtection', 'enableTouchProtection', 'enableUserAgentProtection',
+    'enableMediaProtection', 'enableGeolocationProtection', 'enableDetectionResistance',
+    'enableWebGPUProtection', 'enableKeyboardProtection',
+    // FEAT-1: per-surface protection toggles for canvas, WebGL and audio.
+    'enableCanvasProtection', 'enableWebGlProtection', 'enableAudioProtection',
+    'useStrongKDF', 'useGaussianNoise', 'autoRotateFingerprint', 'rotateOnStartup',
+    'enableVisualViewportProtection'
+  ];
+  // P-6: this list has to stay authoritative here rather than travel with the
+  // handshake payload. The completeness loop below refuses a payload that is
+  // missing any listed key, which is what stops a page posting `{config:{}}`
+  // and winning the one-shot latch; a list the sender supplied would make that
+  // refusal vacuous. The price of keeping it is that a new schema boolean needs
+  // a line here, or a line in the exemption table in scripts/verify.ts with a
+  // reason - and that gate fails the build when it has neither. Before it, the
+  // failure was silent: an unlisted key was dropped by sanitizeConfig, the
+  // completeness loop then refused the payload, and the MAIN world installed
+  // NOTHING while HOOK_STATUS stayed clean.
+  // P1 2.14: the group loop used to copy every boolean/number key it found, so
+  // a forged `screen: { foo: 1e9 }` (or `geolocation: { noiseLevel: 1e9 }`)
+  // reached the hooks unclamped. Groups are now whitelisted per key exactly
+  // like the top-level scalars: booleans by name, numbers by name + bounds.
+  // P2 7.2: `webrtc.mode` is a string enum, not a boolean, so it needs its own
+  // whitelist. Only the three known values are copied, and the effective mode is
+  // then derived exactly like hooks_webrtc.js does - that shared derivation is
+  // what stops the two worlds from disagreeing about the SDP rewrite policy.
+  const WEBRTC_MODES = ['off', 'block-host-srflx', 'relay-only'];
+  function effectiveWebrtcMode(group) {
+    const g = group || {};
+    if (WEBRTC_MODES.indexOf(g.mode) !== -1) return g.mode;
+    if (g.forceRelay === true) return 'relay-only';
+    if (g.blockIPLeak === false) return 'off';
+    return 'block-host-srflx';
+  }
+  const CONFIG_GROUP_STRING_KEYS = {
+    webrtc: ['mode']
+  };
+  const CONFIG_GROUP_BOOLEAN_KEYS = {
+    navigator: ['fuzzHardwareConcurrency', 'fuzzDeviceMemory', 'shuffleLanguages'],
+    webrtc: ['blockIPLeak', 'forceRelay'],
+    mediaDevices: ['randomizeDeviceIds', 'spoofDeviceLabels'],
+    screen: ['useRealDistribution'],
+    sensors: ['hideGamepads'],
+    // FEAT-01: the font-family mask is opt-out (default on), so the key has to
+    // survive sanitizeConfig or the options toggle could never reach MAIN.
+    fonts: ['maskFontList'],
+    geolocation: []
+  };
+  const CONFIG_GROUP_BOUNDS = {
+    geolocation: { noiseLevel: [0, 1] }
+  };
+  const CONFIG_GROUP_KEYS = [
+    'navigator', 'webrtc', 'mediaDevices', 'screen', 'sensors', 'fonts', 'geolocation'
+  ];
+
+  function sanitizeConfig(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const out: Record<string, any> = {};
+    for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
+      const key = CONFIG_BOOLEAN_KEYS[i];
+      if (typeof raw[key] === 'boolean') out[key] = raw[key];
+    }
+    if (PERSONA_MODES.indexOf(raw.persona) !== -1) out.persona = raw.persona;
+    // GAP-96: `blockServiceWorkers` is an OPT-IN switch, so it is read
+    // defensively and only when the sender explicitly said `true`. It is
+    // deliberately NOT in CONFIG_BOOLEAN_KEYS: the handshake refuses a payload
+    // that is missing any key from that list, so adding a new one would kill
+    // every hook on a realm whose config predates it. Absent means "off", which
+    // is the behaviour every existing install has.
+    if (raw.blockServiceWorkers === true) out.blockServiceWorkers = true;
+    for (const key in CONFIG_BOUNDS) {
+      const value = raw[key];
+      if (typeof value !== 'number' || !isFinite(value)) continue;
+      const bounds = CONFIG_BOUNDS[key];
+      out[key] = Math.min(bounds[1], Math.max(bounds[0], value));
+    }
+    for (let i = 0; i < CONFIG_GROUP_KEYS.length; i++) {
+      const group = CONFIG_GROUP_KEYS[i];
+      const value = raw[group];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const copy = {};
+      const strKeys = CONFIG_GROUP_STRING_KEYS[group] || [];
+      for (let s = 0; s < strKeys.length; s++) {
+        const sk = strKeys[s];
+        const sv = value[sk];
+        if (sk === 'mode') {
+          if (WEBRTC_MODES.indexOf(sv) !== -1) copy[sk] = sv;
+        } else if (typeof sv === 'string') {
+          copy[sk] = sv;
+        }
+      }
+      const boolKeys = CONFIG_GROUP_BOOLEAN_KEYS[group] || [];
+      for (let j = 0; j < boolKeys.length; j++) {
+        const gk = boolKeys[j];
+        if (typeof value[gk] === 'boolean') copy[gk] = value[gk];
+      }
+      const groupBounds = CONFIG_GROUP_BOUNDS[group] || {};
+      for (const gk in groupBounds) {
+        const gv = value[gk];
+        if (typeof gv !== 'number' || !isFinite(gv)) continue;
+        const bounds = groupBounds[gk];
+        copy[gk] = Math.min(bounds[1], Math.max(bounds[0], gv));
+      }
+      out[group] = copy;
+    }
+    return out;
+  }
+
+  // BUG-16: a document with an opaque origin (`about:blank`, `srcdoc`, a
+  // sandboxed frame) reports `location.origin === 'null'`, while a message
+  // posted to itself arrives with the origin the document INHERITED. Comparing
+  // the two rejected every handshake in exactly the frames that need it, so the
+  // injector installed nothing there. The sender is still required to be this
+  // same window, so widening the accepted set to the inherited origin cannot
+  // admit a cross-window message - and a script already running in this frame
+  // can read every value the message carries anyway.
+  const acceptedOrigins = (function () {
+    const list = [location.origin];
+    try {
+      if (location.origin === 'null' || !location.origin) {
+        const inherited = location.ancestorOrigins;
+        for (let i = 0; inherited && i < inherited.length; i++) list.push(inherited[i]);
+      }
+    } catch (e) { /* no ancestorOrigins: keep the strict comparison */ }
+    return list;
+  })();
+
+  // GAP-59: the "already installed here" latch used to be an own property of
+  // `window` (`__ssRealm`), carrying the brand string 'shapeshift' and a
+  // 'shapeshift-realm-guard' marker in its value's source. That named the
+  // product to any page that listed `getOwnPropertyNames(window)` and told it
+  // the session was being spoofed - a far worse tell than the double install it
+  // prevented (BUG-17).
+  //
+  // The latch is closure state now. This file is a top-level IIFE that is
+  // re-evaluated once per realm, so one boolean is exactly as effective against
+  // a second SS_INIT_PAGE_HOOKS - the page-forged replay of GAP-01, the
+  // ISOLATED bootstrap's retry, and a duplicate delivery to this same copy -
+  // and it is unreachable from page script: there is no name to look up.
+  //
+  // What this cannot see is a SECOND copy of this file running in the same realm
+  // (BUG-17's declarative + `scripting` pair), because each copy owns its own
+  // closure and the only channel between them would be a page-visible global -
+  // which is what GAP-59 removes. BUG-16 already dedupes the injected path per
+  // document (`ss_inject_<documentId>`), so the duplicate-delivery case is
+  // prevented at the sender instead of announced to the page here.
+  let realmInstalled = false;
+
+  // GAP-26: the host's pre-patch navigator readings. Two capture points inside
+  // one install (the persona host hints and the navigator block) must agree even
+  // when the first attempt failed halfway and left a spoofed getter behind, so
+  // the base is captured once and reused - but it is captured HERE, in the
+  // closure, instead of on the realm object the page can name. Nothing else in
+  // the file may publish it.
+  let realNavBase = null;
+
+  // Listen for config from ISOLATED world
+  let ssInitialized = false;
+  window.addEventListener('message', function(event) {
+    if (event.source !== window) return;
+    if (acceptedOrigins.indexOf(event.origin) === -1) return;
+    if (!event.data) return;
+    if (event.data.type !== 'SS_INIT_PAGE_HOOKS') return;
+    if (event.data.protocol !== 1) return;
+    if (ssInitialized) return; // Guard against page-forged re-init
+    if (realmInstalled) return; // A completed install in this realm
+
+    // Validate BEFORE flipping the one-shot guard: a malformed first message
+    // used to latch ssInitialized, so the genuine bootstrap message that
+    // followed was ignored and no MAIN-world hook ever installed.
+    const config = sanitizeConfig(event.data.config);
+    const seed = event.data.seed;
+    if (!config || typeof seed !== 'number' || !isFinite(seed)) {
+      return;
+    }
+    // GAP-01: `sanitizeConfig({})` answers `{}` - every loop inside it skips an
+    // absent key - and `{}` is truthy, so a page could self-post
+    // `{type:'SS_INIT_PAGE_HOOKS', protocol:1, config:{}, seed:1}` and consume
+    // the one-shot latch. Nothing installed (every surface is gated on a
+    // boolean), `HOOK_STATUS` stayed at "0 failed", and the genuine bootstrap
+    // message - which arrives only after the PBKDF2 salt derivation - was then
+    // dropped at the latch above. A complete payload carries every top-level
+    // boolean the real config has, so require all of them: an empty or partial
+    // object is refused WITHOUT latching and the real handshake still lands.
+    // NOTE: this cannot authenticate the sender. A page shares this realm and
+    // can post a complete, self-chosen payload; no secret can survive in a
+    // realm the page can read (see SECURITY.md "Known limitations"). What this
+    // does close is the accidental/cheap variant - `{}` or a truncated object
+    // silently winning the race - and it keeps the failing direction loud:
+    // a refused payload installs nothing and leaves the latches clear.
+    for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
+      if (typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean') return;
+    }
+
+    ssInitialized = true;
+    realmInstalled = true;
+
+    // SHAPE-10: nothing wrapped the install preamble (the persona table, the
+    // zone loop, createPersona) - only the individual surfaces had a try. One
+    // RangeError from a zone name left the latch above `true`, installed NONE of
+    // the ~20 surfaces, and threw out of the listener: the page kept the real
+    // fingerprint while the popup reported the site as protected, and the
+    // opaque-frame retry could never recover because the latch had already
+    // fired. One outer try, and on failure BOTH latches are cleared so a
+    // re-posted handshake (the retry path) can install after all.
+    try {
+
+    // No streaming PRNG in MAIN world: every noise value is keyed on
+    // (seed, surface, field) via hashString, so two reads of the same
+    // surface agree and there is no per-load stream state to snapshot.
+
+    const debug = config.debug || false;
+    const log = debug ? console.log.bind(console) : () => {};
+
+    // B4: patch bookkeeping for THIS world. core/stealth.js only runs in the
+    // ISOLATED world, so `globalThis.ssStealth` is always undefined here - three
+    // hooks were guarded on it and were therefore dead code in MAIN. A local
+    // WeakSet keyed on the function being replaced is all the re-entry guard
+    // these patches need, and it can never be observed by the page.
+    const mainWorldPatches = new WeakSet();
+
+    // PROP-06: the Function.prototype.toString registry's state lives HERE, not
+    // in the guard at the bottom of the file, because the surfaces that have to
+    // register a hoisted member (the two matchMedia proxies, the keyboard layout
+    // map) install long before the guard exists. The policy is still the guard's:
+    // `nativeFns` is the closed set of functions that answer `[native code]`, and
+    // `nativeLabels` carries the name V8 would print for them.
+    const nativeFns = new WeakSet();
+    const nativeLabels = new WeakMap();
+    // P2 (native shape): the (object, key) pairs whose installed function is one
+    // of ours. `registerNative` / `registerAccessors` already know them because
+    // the toString mask needs the same set, so the shape pass at the end of the
+    // install and the mask cover exactly the same members by construction - a
+    // surface cannot be masked and left constructible, or vice versa.
+    const nativeShapedTargets = [];
+    // A wrapper that is MEANT to be constructed (`Worker`, `SharedWorker`,
+    // RTCPeerConnection, the Intl constructors) must keep its `prototype`: the
+    // shape pass that strips the own `prototype` off every other replacement
+    // would otherwise turn `new Worker(url)` into "is not a constructor". Those
+    // registrations go through this variant, so the exemption is stated where
+    // the intent is known instead of being inferred from the function.
+    const registerNativeConstructor = (obj, key) => registerNative(obj, key, undefined, true);
+    const registerNative = (obj, key, fnOverride?: any, isConstructor?: boolean) => {
+      try {
+        // `fnOverride` registers a function that is not reachable as `obj[key]`
+        // - the proxy surfaces hand out a hoisted closure, so there is no stable
+        // object to read it back from.
+        const fn = typeof fnOverride === 'function' ? fnOverride : (obj && obj[key]);
+        if (typeof fn !== 'function') return;
+        nativeFns.add(fn);
+        // Round 6 (C): the key was discarded, so the toString guard fell back
+        // to `this.name`, which is '' for a function installed through a
+        // member expression (`proto.method = function () {}`) - the page saw
+        // `function () { [native code] }` where native prints
+        // `function getGamepads() { [native code] }`. Keep the label and set
+        // `.name` so both agree. Symbol keys have no printable name.
+        if (typeof key !== 'string') return;
+        nativeLabels.set(fn, key);
+        Object.defineProperty(fn, 'name', { value: key, configurable: true });
+        // Only a member readable at `obj[key]` can be re-shaped in place. A
+        // hoisted closure handed out by a proxy has no property to replace, and
+        // the proxy's own descriptors keep the native shape anyway.
+        if (obj && typeof fnOverride !== 'function') {
+          nativeShapedTargets.push({ obj: obj, key: key, ctor: isConstructor === true });
+        }
+      } catch (e) { /* ignore */ }
+    };
+    // Register every patched accessor on a prototype, preserving the `get `/`set `
+    // prefix and the real property name so toString() matches native output.
+    //
+    // BUG-05: this used to set the toString LABEL only, leaving the getter's
+    // own `.name` as `''` while V8 names every native accessor `get userAgent`
+    // / `set onicecandidate`. That made one loop a universal detector:
+    //   for (const k of Object.getOwnPropertyNames(Navigator.prototype))
+    //     if (Object.getOwnPropertyDescriptor(Navigator.prototype, k).get?.name === '')
+    //       return 'hooked';
+    // which fired on ~20 accessors across navigator, Screen, GPUAdapter,
+    // VisualViewport, performance.memory, connection, document.hidden and
+    // ScreenOrientation. Set `.name` here exactly like registerNative does for
+    // methods, inside the same guard so a frozen native function cannot throw.
+    const registerAccessors = (obj, keys) => {
+      if (!obj) return;
+      for (const key of keys) {
+        try {
+          const desc = Object.getOwnPropertyDescriptor(obj, key);
+          if (!desc) continue;
+          if (typeof desc.get === 'function') {
+            nativeFns.add(desc.get);
+            nativeLabels.set(desc.get, 'get ' + key);
+            Object.defineProperty(desc.get, 'name', {
+              value: 'get ' + key, configurable: true
+            });
+            nativeShapedTargets.push({ obj: obj, key: key });
+          }
+          if (typeof desc.set === 'function') {
+            nativeFns.add(desc.set);
+            nativeLabels.set(desc.set, 'set ' + key);
+            Object.defineProperty(desc.set, 'name', {
+              value: 'set ' + key, configurable: true
+            });
+            nativeShapedTargets.push({ obj: obj, key: key });
+          }
+        } catch (e) { /* ignore */ }
+      }
+    };
+
+    // PROP-02: the prototype the WebRTC block patches, kept here so the guard can
+    // register the two listener shims it installed. Null on a realm
+    // where that block did not run, in which case the natives stay unregistered
+    // and unlabelled - which is correct, because they are the real ones.
+    let ssEventTargetShims = null;
+
+    // P2 (statistics §7.1): the ISOLATED hooks already increment
+    // ssStatsTracker, but every hook that lives in this file was invisible to
+    // the counters - the page could read a canvas, a WebGL parameter or an
+    // AudioBuffer a million times and the popup still reported zero. Report
+    // each MAIN-world read back over the same window.postMessage channel the
+    // handshake uses; stats_tracker.js picks these up and folds them into the
+    // existing counters, so both worlds contribute to one number.
+    // The category name is validated on the receiving side, and the message
+    // carries no page data - only a fixed label - so nothing about the page
+    // leaks through it.
+    //
+    // P2 BUG-5: every read used to postMessage immediately, so a fingerprinting
+    // library reading getImageData in a tight loop forced one post + one event
+    // dispatch per read. Accumulate counts in a Map and flush on a 500 ms timer
+    // (plus pagehide/beforeunload), cutting the message rate by orders of
+    // magnitude while keeping the counters real-time enough for the popup.
+    const statBuffer = new Map();
+    let statFlushTimer = null;
+    const STAT_FLUSH_MS = 500;
+
+    // GAP-47: postMessage's target origin has to be one the RECEIVING window can
+    // match. A `data:` document, a `srcdoc` frame and `about:blank` all report
+    // `location.origin === 'null'`, and `postMessage(data, 'null')` is not a
+    // legal target: Chromium throws `SyntaxError: Invalid target origin 'null'`,
+    // so every canvas/WebGL read inside such a frame was dropped and the
+    // counters never saw it. Posting to this frame's OWN window with `'*'` is
+    // the only legal form there. When a real origin exists it stays the target:
+    // the top-frame path is NOT weakened to `'*'`.
+    const statTargetOrigin = (function () {
+      try {
+        const origin = String(location.origin || '');
+        return origin === '' || origin === 'null' ? '*' : origin;
+      } catch (e) {
+        return '*';
+      }
+    })();
+
+    function flushStatBuffer() {
+      if (statFlushTimer) {
+        clearTimeout(statFlushTimer);
+        statFlushTimer = null;
+      }
+      if (statBuffer.size === 0) return;
+      const counts = {};
+      statBuffer.forEach(function (value, key) {
+        counts[key] = value;
+      });
+      statBuffer.clear();
+      try {
+        window.postMessage({
+          type: 'SS_STAT',
+          protocol: 1,
+          counts: counts
+        }, statTargetOrigin);
+      } catch (e) { /* never break a hook over a counter */ }
+    }
+
+    function bumpStat(category) {
+      statBuffer.set(category, (statBuffer.get(category) || 0) + 1);
+      if (!statFlushTimer) {
+        statFlushTimer = setTimeout(flushStatBuffer, STAT_FLUSH_MS);
+      }
+    }
+
+    // GAP-89: a surface whose installer threw used to be logged only, and the
+    // popup still reported the site as protected - the one failure direction
+    // the ISOLATED world already reports through HOOK_STATUS. Track which
+    // surfaces failed here and post the list over the same SS_STAT channel
+    // (stats_tracker.js folds the counts; the failure list is a separate
+    // message type so it cannot be confused with a read count). A frozen
+    // prototype (e.g. `Object.defineProperty(Navigator.prototype, …, {
+    // configurable: false })` from a prior extension) makes every `define*`
+    // call in that surface throw, so the surface installs nothing and the page
+    // keeps its real fingerprint while the toolbar says otherwise.
+    // GAP-89: `failSurface` posts a `total`, so the number of surfaces this realm
+    // can install has to exist as a value. It is DERIVED from the label list
+    // below rather than typed as a literal: a count kept in a comment is exactly
+    // the kind of number that silently stops being true, and `scripts/test.ts`
+    // asserts every `failSurface(...)` label in this file appears here.
+    const MAIN_SURFACES = [
+      'canvas', 'screen', 'navigator', 'timezone', 'intl', 'webgl', 'webgpu', 'audio',
+      'fonts', 'webrtc', 'mediaDevices', 'sensors', 'touch', 'ua', 'speech', 'kbd',
+      'viewport', 'css', 'media', 'geo', 'detection', 'stealth'
+    ];
+    const SURFACE_COUNT = MAIN_SURFACES.length;
+    const surfaceFailures = [];
+    function failSurface(label, error) {
+      if (surfaceFailures.indexOf(label) === -1) surfaceFailures.push(label);
+      log('[shapeshift][page][' + label + '] Failed:', error);
+      try {
+        window.postMessage({
+          type: 'HOOK_STATUS',
+          protocol: 1,
+          failed: surfaceFailures.length,
+          total: SURFACE_COUNT,
+          origin: location.origin,
+          top: window === window.top,
+          surfaces: surfaceFailures.slice(),
+          failedSurfaces: surfaceFailures.slice()
+        }, statTargetOrigin);
+      } catch (e) { /* never break a hook over a diagnostic */ }
+    }
+
+    // Round 6 (D): every patch below used to be an assignment on the *instance*
+    // (`navigator.getGamepads = function () {}`, `performance.getEntriesByType =
+    // ...`). A member-expression assignment creates an own **enumerable**
+    // property, and a real Chromium reports `[]` for
+    // `Object.getOwnPropertyNames(navigator)`, `.connection`,
+    // `.mediaDevices`, `.permissions`, `.storage` and `performance` - so a
+    // single `Object.getOwnPropertyNames(navigator).length === 0` check detected
+    // the extension. Define the patch on the object's prototype, non-enumerable,
+    // keeping the native own-property lists empty.
+    // GAP-58: a replaced property must keep the descriptor flags it was
+    // replaced FROM. Every helper below used to hard-code `enumerable: false`,
+    // and native prototype properties are ENUMERABLE (measured in Chromium:
+    // Object.keys(Navigator.prototype) 83 clean / 69 with the extension,
+    // Screen.prototype 11 / 3, VisualViewport.prototype 10 / 3,
+    // RTCPeerConnection.prototype 45 / 42). So the shadow was not only visible,
+    // it hid the names it shadowed from Object.keys and for-in - a one-loop
+    // "this realm is patched" detector that also broke real page code.
+    //
+    // The rule: inherit the flag from the descriptor being replaced, and stay
+    // non-enumerable ONLY when there is no descriptor - a genuinely new shim on
+    // a prototype must not start appearing in the page's key lists.
+    function nativeEnumerable(obj, key) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        return desc ? desc.enumerable : false;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    // GAP-60: assigning `Wrapped.prototype = Orig.prototype` is how a wrapper
+    // keeps `instanceof`, the member lookup and the prototype identity of the
+    // native it replaces - but it also re-points `constructor` at the ORIGINAL,
+    // so `Worker.prototype.constructor === Worker` and
+    // `new Worker(...).constructor === Worker` (both true on a clean realm)
+    // became false, and `pc.constructor.name` named the native while
+    // `pc instanceof RTCPeerConnection` stayed true. Re-point it on the shared
+    // prototype with the flags a native `constructor` carries: non-enumerable,
+    // writable and configurable. Several wrappers can share one prototype (the
+    // Intl constructors do not, but two paths can wrap the same interface);
+    // last writer wins, and every writer points at a wrapper, which is what the
+    // page is meant to observe.
+    function pointConstructorAt(proto, ctor) {
+      if (!proto || typeof ctor !== 'function') return false;
+      try {
+        Object.defineProperty(proto, 'constructor', {
+          value: ctor, writable: true, enumerable: false, configurable: true
+        });
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function defineProtoMethod(target, key, impl) {
+      if (!target) return false;
+      try {
+        const proto = Object.getPrototypeOf(target);
+        if (!proto || proto === Object.prototype) return false;
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        Object.defineProperty(proto, key, {
+          value: nativeShapedMember(key, impl, 'method'),
+          writable: desc ? desc.writable !== false : true,
+          enumerable: desc ? desc.enumerable : false,
+          configurable: true
+        });
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    // P2 (native shape): a native WebIDL operation or accessor is NOT a
+    // constructor. `Object.prototype.hasOwnProperty.call(fn, 'prototype')` is
+    // false, `Object.getOwnPropertyNames(fn)` is exactly ['length','name'], and
+    // `new fn()` throws "is not a constructor". Every replacement this file used
+    // to install was a `function` expression, so one loop over any patched
+    // prototype answered 'hooked' without reading a single spoofed value:
+    //   for (const k of Object.getOwnPropertyNames(Navigator.prototype)) {
+    //     const d = Object.getOwnPropertyDescriptor(Navigator.prototype, k);
+    //     const f = d.value || d.get;
+    //     if (f && Object.prototype.hasOwnProperty.call(f, 'prototype')) return k;
+    //   }
+    // `delete fn.prototype` cannot close it: the own `prototype` of a function
+    // expression is non-configurable. Only a function created from method
+    // shorthand (or accessor shorthand) has no `prototype` at all and is not
+    // constructible, so every replacement is created here instead of at the call
+    // site. The wrapper costs one extra call frame per invocation - measured
+    // against the shipped pixel-noise budget in scripts/bench.ts, which times
+    // the noise loop rather than this frame - and buys the removal of a
+    // product-independent extension detector.
+    //
+    // `.name` and `.length` are configurable on a function object, so the wrapper
+    // reports exactly what the member it replaces reports: V8 names a native
+    // accessor `get width` and declares the IDL arity on the operation.
+    function nativeShapedMember(key, impl, kind) {
+      const isAccessor = kind === 'get' || kind === 'set';
+      const holder = kind === 'set'
+        ? { set [key](value) { impl.call(this, value); } }
+        : (kind === 'get'
+          ? { get [key]() { return impl.call(this); } }
+          : { [key]() { return impl.apply(this, arguments); } });
+      const fn = isAccessor
+        ? Object.getOwnPropertyDescriptor(holder, key)[kind]
+        : holder[key];
+      try {
+        Object.defineProperty(fn, 'name', {
+          value: (isAccessor ? kind + ' ' : '') + key, configurable: true
+        });
+      } catch (e) { /* frozen function object: the shape is the fix that matters */ }
+      if (!isAccessor) {
+        try {
+          Object.defineProperty(fn, 'length', {
+            value: typeof impl.length === 'number' ? impl.length : 0, configurable: true
+          });
+        } catch (e) { /* ignore */ }
+      }
+      return fn;
+    }
+
+    function hasOwnPrototype(fn) {
+      try {
+        return typeof fn === 'function' && Object.prototype.hasOwnProperty.call(fn, 'prototype');
+      } catch (e) {
+        return false;
+      }
+    }
+
+    // The registration list names the object a page reads a member FROM, not
+    // always the object that OWNS the descriptor: `document.fonts.check` is
+    // registered against the instance while the patch lives on
+    // `FontFaceSet.prototype` (the instance owns nothing, which is the point).
+    // A property read resolves through the chain, so the shape pass has to as
+    // well, or the one member registered that way keeps its own `prototype`.
+    function descriptorInChain(obj, key) {
+      let target = obj;
+      for (let depth = 0; target && depth < 6; depth++, target = Object.getPrototypeOf(target)) {
+        const desc = Object.getOwnPropertyDescriptor(target, key);
+        if (desc) return { holder: target, desc: desc };
+      }
+      return null;
+    }
+
+    // A replacement that is MEANT to be constructed - the Worker, SharedWorker
+    // and RTCPeerConnection wrappers and the Intl constructor wrappers - must
+    // keep its `prototype`, or `new Worker(url)` throws "is not a constructor"
+    // and the page breaks outright. Every one of those wrappers inherits the
+    // original constructor's static side (`Object.setPrototypeOf(Wrapped, Orig)`),
+    // so a replacement whose own [[Prototype]] is not `Function.prototype` is a
+    // deliberate constructor and is left alone. The name list is the belt to that
+    // braces: it names the members the injector wraps that way, so a future
+    // wrapper that forgets the setPrototypeOf call still cannot be flattened.
+    const KEEP_CONSTRUCTIBLE = ['Worker', 'SharedWorker', 'RTCPeerConnection', 'DateTimeFormat', 'NumberFormat'];
+    function isDeliberateConstructor(fn, key) {
+      if (KEEP_CONSTRUCTIBLE.indexOf(key) !== -1) return true;
+      try {
+        return Object.getPrototypeOf(fn) !== Function.prototype;
+      } catch (e) {
+        return true;
+      }
+    }
+
+    // P2 (native shape): repair the shape of every member the registry knows
+    // about. A `function` expression carries a non-configurable own `prototype`,
+    // so the shape cannot be edited in place - the installed function has to be
+    // REPLACED by one created from method/accessor shorthand. Running it here,
+    // from the registry the two registration helpers already keep for the
+    // toString mask, is what makes the coverage complete: a surface added later
+    // is re-shaped whether or not its installer went through a helper, and the
+    // mask and the shape can never disagree about which members are ours.
+    //
+    // It runs BEFORE the guard is installed so the replacements it creates are
+    // labelled for the guard like any other patched native. A member the pass
+    // cannot reach (a proxy's hoisted closure has no property to replace) keeps
+    // the native descriptor the proxy reports, which is the shape a page reads.
+    function reshapeRegisteredMembers() {
+      // The engine's own answer for "is this function native". The guard below
+      // has NOT been installed yet when this pass runs, so a replacement still
+      // prints its source here while a real native prints `[native code]`. That
+      // makes this the one reliable way to tell a member whose wrapper failed to
+      // install (so the registration points at the untouched native) from one of
+      // ours - and re-shaping a native would break the platform outright:
+      // `Intl.Collator` stopped being a constructor when a registration whose
+      // wrapper had bailed out was flattened, and `new Intl.Collator()` is a
+      // normal page operation.
+      const rawToString = Function.prototype.toString;
+      const isEngineNative = (fn) => {
+        try {
+          return /\[native code\]/.test(rawToString.call(fn));
+        } catch (e) {
+          return true;
+        }
+      };
+      let reshaped = 0;
+      let remaining = 0;
+      for (let i = 0; i < nativeShapedTargets.length; i++) {
+        const target = nativeShapedTargets[i];
+        try {
+          const found = descriptorInChain(target.obj, target.key);
+          if (!found) continue;
+          const holder = found.holder;
+          const desc = found.desc;
+          const reshapeGet = typeof desc.get === 'function' && hasOwnPrototype(desc.get) && !isEngineNative(desc.get);
+          const reshapeSet = typeof desc.set === 'function' && hasOwnPrototype(desc.set) && !isEngineNative(desc.set);
+          const reshapeValue = typeof desc.value === 'function' && hasOwnPrototype(desc.value);
+          if (reshapeGet || reshapeSet) {
+            const next = {
+              get: reshapeGet ? nativeShapedMember(target.key, desc.get, 'get') : desc.get,
+              set: reshapeSet ? nativeShapedMember(target.key, desc.set, 'set') : desc.set,
+              enumerable: desc.enumerable,
+              configurable: desc.configurable !== false
+            };
+            if (!next.set) delete next.set;
+            Object.defineProperty(holder, target.key, next);
+            if (reshapeGet) { nativeFns.add(next.get); nativeLabels.set(next.get, 'get ' + target.key); }
+            if (reshapeSet) { nativeFns.add(next.set); nativeLabels.set(next.set, 'set ' + target.key); }
+            reshaped++;
+          } else if (reshapeValue) {
+            if (isEngineNative(desc.value)) continue;
+            if (target.ctor === true || isDeliberateConstructor(desc.value, String(target.key))) continue;
+            const shaped = nativeShapedMember(target.key, desc.value, 'method');
+            Object.defineProperty(holder, target.key, {
+              value: shaped,
+              writable: desc.writable !== false,
+              enumerable: desc.enumerable,
+              configurable: desc.configurable !== false
+            });
+            nativeFns.add(shaped);
+            nativeLabels.set(shaped, target.key);
+            reshaped++;
+          } else if (typeof desc.value === 'function' || typeof desc.get === 'function') {
+            // Already shaped, or a member this pass cannot repair.
+            if (hasOwnPrototype(desc.value) || hasOwnPrototype(desc.get)) remaining++;
+          }
+        } catch (e) {
+          remaining++;
+        }
+      }
+      if (config.debug && (reshaped > 0 || remaining > 0)) {
+        console.log('[shapeshift][page][shape] reshaped ' + reshaped + ', still constructible ' + remaining);
+      }
+    }
+
+    window.addEventListener('pagehide', function () {
+      flushStatBuffer();
+    });
+    window.addEventListener('beforeunload', function () {
+      flushStatBuffer();
+    });
+
+    log('[shapeshift][page] Initializing page-world hooks with config:', config);
+
+    // P2 7.2 (coherent persona): every surface used to pick its persona
+    // independently, so one origin could advertise a MacIntel platform, an
+    // "ANGLE (Apple, Apple M1 ...)" renderer and a Win32-shaped client hint at
+    // the same time - a combination no real machine produces, which is itself a
+    // stronger fingerprint than any single real value. One ':persona' pick now
+    // selects the OS family, and every surface filters its candidate list by it
+    // so the bundle is coherent while each surface keeps its own ':gpu'/':ua'
+    // stream. hooks_webgl.js computes the identical pick from the identical key.
+    const PERSONA_OS = ['windows', 'mac', 'linux'];
+
+    // ========================================================================
+    // PERSONA RECORD (FEAT-02) - WS-A section.
+    //
+    // This is the MAIN-world copy of core/persona.js. The manifest injects this
+    // file alone into the page's realm, so it cannot load that module - the same
+    // constraint that made CHROME_STABLE_VERSIONS an inlined copy above. The two
+    // copies MUST stay identical: scripts/tests/persona.ts derives a record
+    // from each over hundreds of seeds, hosts and pins and fails on any
+    // difference. Change one, change the other.
+    //
+    // Every value below is a function of (seed, host hints, pinned family):
+    // no `Math.random`, no `Date.now`, no `new Date()` without an argument. The
+    // host is read ONCE and used only as a FILTER, never as a hash key, so the
+    // same identity reports the same zone on both sides of a DST boundary
+    // (ORACLE-22).
+    // ========================================================================
+                const PERSONA_LOCALE_ZONES = {
+      'en-US': [
+        'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+        'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak',
+        'America/Godthab', 'America/Scoresbysund', 'Pacific/Midway', 'Pacific/Wake',
+        'Pacific/Pago_Pago', 'America/Juneau', 'America/Nome', 'America/Sitka'
+      ],
+      'en-GB': [
+        'Europe/London', 'Africa/Accra', 'Africa/Lagos', 'Africa/Nairobi', 'Asia/Dubai',
+        'Asia/Karachi', 'Asia/Dhaka', 'Asia/Bangkok', 'Asia/Singapore', 'Asia/Hong_Kong',
+        'Antarctica/Troll', 'Atlantic/South_Georgia', 'Pacific/Pitcairn', 'Atlantic/Bermuda'
+      ],
+      'en-CA': [
+        'America/Toronto', 'America/Vancouver', 'America/Edmonton', 'America/Winnipeg',
+        'America/Halifax', 'America/St_Johns', 'America/Glace_Bay', 'America/Moncton',
+        'America/Whitehorse'
+      ],
+      'en-AU': [
+        'Australia/Sydney', 'Australia/Melbourne', 'Australia/Brisbane', 'Australia/Perth',
+        'Australia/Adelaide', 'Australia/Darwin', 'Australia/Eucla', 'Australia/Lord_Howe',
+        'Indian/Cocos', 'Pacific/Norfolk', 'Australia/Broken_Hill'
+      ],
+      'en-IN': ['Asia/Kolkata'],
+      'en-NZ': ['Pacific/Auckland', 'Pacific/Chatham', 'Antarctica/McMurdo', 'Pacific/Rarotonga'],
+      'en-ZA': ['Africa/Johannesburg'],
+      'de-DE': ['Europe/Berlin'],
+      'de-AT': ['Europe/Vienna'],
+      'fr-FR': ['Europe/Paris', 'Africa/Abidjan', 'Africa/Algiers', 'Africa/Tunis', 'America/Miquelon'],
+      'fr-CA': ['America/Toronto'],
+      'es-ES': ['Europe/Madrid', 'Atlantic/Canary'],
+      'es-MX': [
+        'America/Mexico_City', 'America/Monterrey', 'America/Tijuana', 'America/Hermosillo',
+        'America/Mazatlan'
+      ],
+      'es-AR': ['America/Argentina/Buenos_Aires', 'America/Asuncion', 'America/Coyhaique', 'America/Santiago'],
+      'pt-BR': ['America/Sao_Paulo', 'America/Bahia', 'America/Fortaleza', 'America/Manaus', 'America/Noronha'],
+      'pt-PT': ['Europe/Lisbon', 'Africa/Maputo', 'Atlantic/Azores'],
+      'ja-JP': ['Asia/Tokyo'],
+      'vi-VN': ['Asia/Ho_Chi_Minh'],
+      'th-TH': ['Asia/Bangkok'],
+      'id-ID': ['Asia/Jakarta'],
+      'km-KH': ['Asia/Phnom_Penh'],
+      'lo-LA': ['Asia/Vientiane'],
+      'zh-CN': ['Asia/Shanghai'],
+      'zh-TW': ['Asia/Taipei'],
+      'zh-HK': ['Asia/Hong_Kong'],
+      'ko-KR': ['Asia/Seoul'],
+      'en-SG': ['Asia/Singapore'],
+      'en-PH': ['Asia/Manila'],
+      'en-NG': ['Africa/Lagos'],
+      'en-KE': ['Africa/Nairobi'],
+      'en-AE': ['Asia/Dubai'],
+      'en-PK': ['Asia/Karachi', 'Asia/Kabul'],
+      'en-BD': ['Asia/Dhaka'],
+      'en-LK': ['Asia/Colombo'],
+      'hi-IN': ['Asia/Kolkata'],
+      'uz-UZ': ['Asia/Tashkent', 'Asia/Almaty', 'Asia/Qostanay'],
+      'az-AZ': ['Asia/Baku'],
+      'ru-RU': [
+        'Europe/Moscow', 'Asia/Vladivostok', 'Asia/Anadyr', 'Asia/Magadan', 'Asia/Sakhalin',
+        'Asia/Srednekolymsk'
+      ],
+      'it-IT': ['Europe/Rome'],
+      'nl-NL': ['Europe/Amsterdam'],
+      'pl-PL': ['Europe/Warsaw'],
+      'fr-BE': ['Europe/Brussels'],
+      'tr-TR': ['Europe/Istanbul'],
+      'ar-EG': ['Africa/Cairo'],
+      'ar-SA': ['Asia/Riyadh'],
+      'es-CO': ['America/Bogota'],
+      'es-PE': ['America/Lima'],
+      'el-GR': ['Europe/Athens'],
+      'fi-FI': ['Europe/Helsinki'],
+      'ro-RO': ['Europe/Bucharest'],
+      'ky-KG': ['Asia/Bishkek'],
+      'es-BO': ['America/La_Paz'],
+      'es-VE': ['America/Caracas'],
+      'es-CL': ['America/Santiago', 'Pacific/Easter'],
+      'fr-PF': ['Pacific/Marquesas', 'Pacific/Gambier', 'Pacific/Tahiti'],
+      'pt-CV': ['Atlantic/Cape_Verde'],
+      'ne-NP': ['Asia/Katmandu'],
+      'mm-MM': ['Asia/Rangoon'],
+      'fa-IR': ['Asia/Tehran'],
+      'ki-KI': ['Pacific/Kiritimati', 'Pacific/Tarawa', 'Pacific/Enderbury'],
+      'fm-FM': ['Pacific/Kosrae', 'Pacific/Ponape'],
+      'mh-MH': ['Pacific/Kwajalein', 'Pacific/Majuro'],
+      'to-TO': ['Pacific/Tongatapu', 'Pacific/Fakaofo'],
+      'ws-WS': ['Pacific/Apia'],
+      'pg-PG': ['Pacific/Bougainville'],
+      'vu-VU': ['Pacific/Efate'],
+      'sb-SB': ['Pacific/Guadalcanal'],
+      'nr-NR': ['Pacific/Nauru'],
+      'nu-NU': ['Pacific/Niue'],
+      'nc-NC': ['Pacific/Noumea'],
+      'as-AS': ['Pacific/Pago_Pago'],
+      'fj-FJ': ['Pacific/Fiji'],
+      'tv-TV': ['Pacific/Funafuti'],
+      'wf-WF': ['Pacific/Wallis'],
+      'kl-GL': ['America/Godthab', 'America/Scoresbysund', 'America/Thule'],
+  
+    };
+    const PERSONA_OS_PROFILES = {
+      windows: { mobile: false, memory: [4, 8] },
+      mac: { mobile: false, memory: [8] },
+      linux: { mobile: false, memory: [2, 4, 8] },
+      android: { mobile: true, memory: [2, 4] }
+    };
+    const PERSONA_OS_FONTS = {
+      windows: ['Segoe UI', 'Arial', 'Calibri', 'Tahoma', 'Times New Roman', 'Verdana'],
+      mac: ['Helvetica Neue', 'Helvetica', 'Menlo', 'San Francisco', 'Times', 'Arial'],
+      linux: ['DejaVu Sans', 'Liberation Sans', 'Noto Sans', 'Ubuntu', 'Cantarell'],
+      android: ['Roboto', 'Noto Sans', 'Droid Sans']
+    };
+    const PERSONA_SCREENS = [
+      { w: 1920, h: 1080, weight: 0.30 },  // Most common
+      { w: 1366, h: 768, weight: 0.14 },
+      { w: 2560, h: 1440, weight: 0.11 },
+      { w: 1536, h: 864, weight: 0.09 },
+      { w: 1440, h: 900, weight: 0.07 },
+      { w: 1600, h: 900, weight: 0.06 },
+      { w: 3840, h: 2160, weight: 0.04 },  // 4K
+      { w: 2880, h: 1800, weight: 0.03 },  // Retina
+      { w: 1280, h: 720, weight: 0.03 },
+      { w: 1680, h: 1050, weight: 0.04 },  // Common laptop
+      { w: 1920, h: 1200, weight: 0.04 },  // Common laptop
+      { w: 3440, h: 1440, weight: 0.05 }   // Ultrawide monitor
+    ];
+    const PERSONA_ZONE_LOCALES = (function () {
+      const index = {};
+      for (const locale in PERSONA_LOCALE_ZONES) {
+        const zones = PERSONA_LOCALE_ZONES[locale];
+        for (let i = 0; i < zones.length; i++) {
+          if (!index[zones[i]]) index[zones[i]] = [];
+          if (index[zones[i]].indexOf(locale) === -1) index[zones[i]].push(locale);
+        }
+      }
+      return index;
+    })();
+    const PERSONA_ALL_ZONES = Object.keys(PERSONA_ZONE_LOCALES).sort();
+    // ORACLE-22 (IP plausibility): the ISO country a zone belongs to, read off the
+    // locales that reach it. The MAIN-world mirror of `zoneCountry` in
+    // core/persona.js - scripts/tests/persona.ts compares the two resolvers, so
+    // the rule has to stay identical in both.
+    const PERSONA_LOCALE_REGION_RE = /[-_]([A-Z]{2})$/;
+    // ORACLE-22 (zone aliases): a machine reports the name ITS tzdb uses, which is
+    // not always the name these tables are keyed by - this host answers
+    // `Asia/Saigon` where the table says `Asia/Ho_Chi_Minh`, and `US/Eastern`
+    // where it says `America/New_York`. A raw-string lookup found no country for
+    // those hosts and silently skipped the country filter, which is how a Saigon
+    // address kept answering Asia/Phnom_Penh. `personaZoneKey` maps either
+    // spelling onto the table entry; the alias index is built only on a miss.
+    let personaAliasIndex = null;
+    function personaCanonicalName(zone) {
+      try {
+        return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
+      } catch (e) {
+        return null;
+      }
+    }
+    function personaZoneKey(zone) {      if (!zone) return null;
+      if (PERSONA_ZONE_LOCALES[zone]) return zone;
+      const canonical = personaCanonicalName(zone);
+      if (canonical && PERSONA_ZONE_LOCALES[canonical]) return canonical;
+      if (!personaAliasIndex) {
+        personaAliasIndex = {};
+        for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
+          const written = PERSONA_ALL_ZONES[i];
+          if (!personaAliasIndex[written]) personaAliasIndex[written] = written;
+          const canon = personaCanonicalName(written);
+          if (canon && !personaAliasIndex[canon]) personaAliasIndex[canon] = written;
+        }
+      }
+      if (canonical && personaAliasIndex[canonical]) return personaAliasIndex[canonical];
+      return personaAliasIndex[zone] || canonical || zone;
+    }
+    function personaZoneCountry(zone) {
+      const locales = PERSONA_ZONE_LOCALES[personaZoneKey(zone)];
+      if (!locales) return null;
+      for (let i = 0; i < locales.length; i++) {
+        const match = PERSONA_LOCALE_REGION_RE.exec(locales[i]);
+        if (match) return match[1];
+      }
+      return null;
+    }
+    // The name to REPORT for a zone: the one the engine resolves it to, so the
+    // answer is always a name a browser itself could produce.
+    function personaZoneReportName(zone) {
+      return personaCanonicalName(zone) || zone;
+    }
+    // Fixed instants, not "now": a zone's offsets on these two dates describe
+    // its DST rules, which never change, instead of what its offset happens to
+    // be today. ORACLE-22 is exactly this distinction.
+    const PERSONA_SAMPLE_A = Date.UTC(2024, 0, 15, 12, 0, 0);
+    const PERSONA_SAMPLE_B = Date.UTC(2024, 6, 15, 12, 0, 0);
+
+    function personaZoneOffset (zone, ms) {
+      try {
+        const dtf = new Intl.DateTimeFormat('en-US', {
+          timeZone: zone,
+          hour12: false,
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+        const instant = new Date(ms);
+        const parts = dtf.formatToParts(instant);
+        const f: Record<string, string> = {};
+        for (let i = 0; i < parts.length; i++) {
+          if (parts[i].type !== 'literal') f[parts[i].type] = parts[i].value;
+        }
+        return Math.round((Date.UTC(+f.year, +f.month - 1, +f.day, +f.hour, +f.minute, +f.second) - ms) / 60000);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    // GAP-88: this block used to MEASURE every zone - two `Intl.DateTimeFormat`
+    // constructions per zone, 159 formatters and 4.8 ms of page main thread on
+    // every document, in every realm. A zone's offsets on the two fixed instants
+    // below are a property of the tz database, i.e. of this source file, so the
+    // table is committed here instead - byte-identical to the `ZONE_SIGNATURES`
+    // in core/persona.js (this file cannot import it, and persona.ts compares
+    // the two records through the real handshake, so a one-sided edit fails
+    // there). `personaZoneOffset` stays for the HOST's own two offsets, which
+    // genuinely have to be measured.
+                const PERSONA_ZONE_SIGNATURES = {
+      'Africa/Abidjan': [0, 0],
+      'Africa/Accra': [0, 0],
+      'Africa/Algiers': [60, 60],
+      'Africa/Cairo': [120, 180],
+      'Africa/Johannesburg': [120, 120],
+      'Africa/Lagos': [60, 60],
+      'Africa/Maputo': [120, 120],
+      'Africa/Nairobi': [180, 180],
+      'Africa/Tunis': [60, 60],
+      'America/Adak': [-600, -540],
+      'America/Anchorage': [-540, -480],
+      'America/Argentina/Buenos_Aires': [-180, -180],
+      'America/Asuncion': [-180, -240],
+      'America/Bahia': [-180, -180],
+      'America/Bogota': [-300, -300],
+      'America/Caracas': [-240, -240],
+      'America/Chicago': [-360, -300],
+      'America/Coyhaique': [-180, -240],
+      'America/Denver': [-420, -360],
+      'America/Edmonton': [-420, -360],
+      'America/Fortaleza': [-180, -180],
+      'America/Glace_Bay': [-240, -180],
+      'America/Godthab': [-120, -60],
+      'America/Halifax': [-240, -180],
+      'America/Hermosillo': [-420, -420],
+      'America/Juneau': [-540, -480],
+      'America/La_Paz': [-240, -240],
+      'America/Lima': [-300, -300],
+      'America/Los_Angeles': [-480, -420],
+      'America/Manaus': [-240, -240],
+      'America/Mazatlan': [-420, -420],
+      'America/Mexico_City': [-360, -360],
+      'America/Miquelon': [-180, -120],
+      'America/Moncton': [-240, -180],
+      'America/Monterrey': [-360, -360],
+      'America/New_York': [-300, -240],
+      'America/Nome': [-540, -480],
+      'America/Noronha': [-120, -120],
+      'America/Phoenix': [-420, -420],
+      'America/Santiago': [-180, -240],
+      'America/Sao_Paulo': [-180, -180],
+      'America/Scoresbysund': [-60, -60],
+      'America/Sitka': [-540, -480],
+      'America/St_Johns': [-210, -150],
+      'America/Thule': [-240, -180],
+      'America/Tijuana': [-480, -420],
+      'America/Toronto': [-300, -240],
+      'America/Vancouver': [-480, -420],
+      'America/Whitehorse': [-420, -420],
+      'America/Winnipeg': [-360, -300],
+      'Antarctica/McMurdo': [780, 720],
+      'Antarctica/Troll': [0, 120],
+      'Asia/Almaty': [360, 300],
+      'Asia/Anadyr': [720, 720],
+      'Asia/Baku': [240, 240],
+      'Asia/Bangkok': [420, 420],
+      'Asia/Bishkek': [360, 360],
+      'Asia/Colombo': [330, 330],
+      'Asia/Dhaka': [360, 360],
+      'Asia/Dubai': [240, 240],
+      'Asia/Ho_Chi_Minh': [420, 420],
+      'Asia/Hong_Kong': [480, 480],
+      'Asia/Jakarta': [420, 420],
+      'Asia/Kabul': [270, 270],
+      'Asia/Karachi': [300, 300],
+      'Asia/Katmandu': [345, 345],
+      'Asia/Kolkata': [330, 330],
+      'Asia/Magadan': [660, 660],
+      'Asia/Manila': [480, 480],
+      'Asia/Phnom_Penh': [420, 420],
+      'Asia/Qostanay': [360, 300],
+      'Asia/Rangoon': [390, 390],
+      'Asia/Riyadh': [180, 180],
+      'Asia/Sakhalin': [660, 660],
+      'Asia/Seoul': [540, 540],
+      'Asia/Shanghai': [480, 480],
+      'Asia/Singapore': [480, 480],
+      'Asia/Srednekolymsk': [660, 660],
+      'Asia/Taipei': [480, 480],
+      'Asia/Tashkent': [300, 300],
+      'Asia/Tehran': [210, 210],
+      'Asia/Tokyo': [540, 540],
+      'Asia/Vientiane': [420, 420],
+      'Asia/Vladivostok': [600, 600],
+      'Atlantic/Azores': [-60, 0],
+      'Atlantic/Bermuda': [-240, -180],
+      'Atlantic/Canary': [0, 60],
+      'Atlantic/Cape_Verde': [-60, -60],
+      'Atlantic/South_Georgia': [-120, -120],
+      'Australia/Adelaide': [630, 570],
+      'Australia/Brisbane': [600, 600],
+      'Australia/Broken_Hill': [630, 570],
+      'Australia/Darwin': [570, 570],
+      'Australia/Eucla': [525, 525],
+      'Australia/Lord_Howe': [660, 630],
+      'Australia/Melbourne': [660, 600],
+      'Australia/Perth': [480, 480],
+      'Australia/Sydney': [660, 600],
+      'Europe/Amsterdam': [60, 120],
+      'Europe/Athens': [120, 180],
+      'Europe/Berlin': [60, 120],
+      'Europe/Brussels': [60, 120],
+      'Europe/Bucharest': [120, 180],
+      'Europe/Helsinki': [120, 180],
+      'Europe/Istanbul': [180, 180],
+      'Europe/Lisbon': [0, 60],
+      'Europe/London': [0, 60],
+      'Europe/Madrid': [60, 120],
+      'Europe/Moscow': [180, 180],
+      'Europe/Paris': [60, 120],
+      'Europe/Rome': [60, 120],
+      'Europe/Vienna': [60, 120],
+      'Europe/Warsaw': [60, 120],
+      'Indian/Cocos': [390, 390],
+      'Pacific/Apia': [780, 780],
+      'Pacific/Auckland': [780, 720],
+      'Pacific/Bougainville': [660, 660],
+      'Pacific/Chatham': [825, 765],
+      'Pacific/Easter': [-300, -360],
+      'Pacific/Efate': [660, 660],
+      'Pacific/Enderbury': [780, 780],
+      'Pacific/Fakaofo': [780, 780],
+      'Pacific/Fiji': [720, 720],
+      'Pacific/Funafuti': [720, 720],
+      'Pacific/Gambier': [-540, -540],
+      'Pacific/Guadalcanal': [660, 660],
+      'Pacific/Honolulu': [-600, -600],
+      'Pacific/Kiritimati': [840, 840],
+      'Pacific/Kosrae': [660, 660],
+      'Pacific/Kwajalein': [720, 720],
+      'Pacific/Majuro': [720, 720],
+      'Pacific/Marquesas': [-570, -570],
+      'Pacific/Midway': [-660, -660],
+      'Pacific/Nauru': [720, 720],
+      'Pacific/Niue': [-660, -660],
+      'Pacific/Norfolk': [720, 660],
+      'Pacific/Noumea': [660, 660],
+      'Pacific/Pago_Pago': [-660, -660],
+      'Pacific/Pitcairn': [-480, -480],
+      'Pacific/Ponape': [660, 660],
+      'Pacific/Rarotonga': [-600, -600],
+      'Pacific/Tahiti': [-600, -600],
+      'Pacific/Tarawa': [720, 720],
+      'Pacific/Tongatapu': [780, 780],
+      'Pacific/Wake': [720, 720],
+      'Pacific/Wallis': [720, 720]
+    };
+
+    const personaZoneSignatures = (function () {
+      const table = {};
+      for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
+        const zone = PERSONA_ALL_ZONES[i];
+        const committed = PERSONA_ZONE_SIGNATURES[zone];
+        // A zone that reached the locale table without the signature table
+        // being regenerated is MEASURED rather than dropped: correctness first,
+        // and scripts/tests/determinism.ts fails on the missing entry so it
+        // cannot stay that way.
+        table[zone] = committed
+          ? { a: committed[0], b: committed[1] }
+          : { a: personaZoneOffset(zone, PERSONA_SAMPLE_A), b: personaZoneOffset(zone, PERSONA_SAMPLE_B) };
+      }
+      return table;
+    })();
+
+    // Host hints. `realNavBase` (closure-scoped, see GAP-26 above) carries the
+    // values captured before the first patch so a retried install inside this
+    // same copy cannot derive a persona from an already-spoofed navigator.
+    function readPersonaHost() {
+      // Defensive reads: this runs at the very top of the handshake, before any
+      // patch, and a page-shaped realm may still be missing a surface (an opaque
+      // iframe exposes no `screen`). A missing field falls back to the same
+      // defaults the persona module uses, so both worlds derive one record
+      // instead of one of them throwing.
+      const nav: any = typeof navigator !== 'undefined' && navigator ? navigator : {};
+      // Off `window` rather than as a bare identifier: a sandbox without a
+      // `screen` global must read as "no hints", not throw a ReferenceError.
+      const screenObj: any = (window && window.screen) ? window.screen : {};
+      const cores = (realNavBase && realNavBase.cores) || nav.hardwareConcurrency || 4;
+      if (!realNavBase) realNavBase = { cores: cores, memory: nav.deviceMemory || 8 };
+      let zone = null;
+      try { zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) { zone = null; }
+      return {
+        cores: Math.max(1, Math.round(Number(cores) || 4)),
+        dpr: Number(window.devicePixelRatio) || 1,
+        screenW: Math.max(1, Math.round(Number(screenObj.width) || 1920)),
+        screenH: Math.max(1, Math.round(Number(screenObj.height) || 1080)),
+        zone: zone,
+        offsetA: zone ? personaZoneOffset(zone, PERSONA_SAMPLE_A) : null,
+        offsetB: zone ? personaZoneOffset(zone, PERSONA_SAMPLE_B) : null
+      };
+    }
+
+    // P-3: this used to be a bare weighted pick while core/persona.js
+    // (sampleResolution, Round 6 IMP-13) walked forward from the pick to the
+    // first family that COVERS the host's real screen. The two copies then
+    // disagreed on 70-96% of (seed, host) pairs, and the disagreement is not
+    // hypothetical: the pick could be smaller than the real screen, which
+    // leaves a maximised window reading `innerWidth > screen.width` - a state
+    // no real machine is in. The two files are required to agree (see the
+    // header of core/persona.js), so the walk is now identical here.
+    //
+    // A caller with no host at all keeps the old behaviour of returning the
+    // weighted pick, which is what the module does too.
+    function personaResolution(seedU, host) {
+      const r = hashString(seedU + ':screen:resolution') / 4294967296;
+      let start = -1;
+      let cumulative = 0;
+      for (let i = 0; i < PERSONA_SCREENS.length; i++) {
+        cumulative += PERSONA_SCREENS[i].weight;
+        if (r < cumulative) { start = i; break; }
+      }
+      if (start === -1) start = 0;
+      const realW = Number(host && host.screenW) || 0;
+      const realH = Number(host && host.screenH) || 0;
+      if (realW <= 0 || realH <= 0) {
+        return { w: PERSONA_SCREENS[start].w, h: PERSONA_SCREENS[start].h };
+      }
+      for (let step = 0; step < PERSONA_SCREENS.length; step++) {
+        const family = PERSONA_SCREENS[(start + step) % PERSONA_SCREENS.length];
+        if (family.w >= realW && family.h >= realH) return { w: family.w, h: family.h };
+      }
+      return { w: realW, h: realH };
+    }
+
+    function createPersona(seedValue, pin) {
+      const host = readPersonaHost();
+      const seedU = (seedValue >>> 0) || 0;
+      const pick = (key, list) => list[hashString(seedU + ':' + key) % list.length];
+
+      const allOs = ['windows', 'mac', 'linux', 'android'];
+      const os = allOs.indexOf(pin) !== -1
+        ? pin
+        : PERSONA_OS[hashString(seedU + ':persona') % PERSONA_OS.length];
+      const profile = PERSONA_OS_PROFILES[os];
+
+      // ORACLE-01: `deviceMemory` is exactly one of 0.25/0.5/1/2/4/8 and Chrome
+      // caps at 8, so the `max(4, real + hash % 5 - 2)` fuzz that produced
+      // 14-18 was a one-line "this is modified" probe. The value is picked from
+      // the family's legal set instead - from the SAME key as the ISOLATED
+      // mirror, so both worlds report one number.
+      const CORE_STEPS = [-2, -1, 0, 1, 2];
+      const cores = Math.max(2, host.cores + CORE_STEPS[hashString(seedU + ':nav:cores') % CORE_STEPS.length]);
+      const memory = pick('persona:memory', profile.memory);
+
+      // The host is passed through so the pick covers the real screen exactly
+      // like core/persona.js does - see personaResolution().
+      const resolution = personaResolution(seedU, host);
+      // Snapped to a quarter step: no OS display-scale setting produces 1.81,
+      // and `(resolution: 1.81dppx)` would be a tell by itself.
+      const widthScale = host.screenW > 0 ? resolution.w / host.screenW : 1;
+      const dpr = Math.min(3, Math.max(1, Math.round(host.dpr * widthScale * 4) / 4));
+
+      // ORACLE-02/ORACLE-22: the candidate pool is every zone whose DST
+      // signature matches the host's on BOTH fixed instants - so the spoofed
+      // zone can never contradict the real getTimezoneOffset() the page reads -
+      // and the hash is keyed on the seed alone. The locale then comes from the
+      // zone's own region, so the pair is one a real machine has.
+      const eligible = [];
+      if (typeof host.offsetA === 'number' && typeof host.offsetB === 'number') {
+        for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
+          const sig = personaZoneSignatures[PERSONA_ALL_ZONES[i]];
+          if (sig && sig.a === host.offsetA && sig.b === host.offsetB) eligible.push(PERSONA_ALL_ZONES[i]);
+        }
+      }
+      // ORACLE-22 (IP plausibility): a matching DST signature keeps the OFFSET
+      // honest but says nothing about the country the request came from - whole
+      // continents share [+420,+420] - so prefer the host zone's own country and
+      // fall back to the signature-only pool when the tables cannot name it.
+      // This is the MAIN-world mirror of the same rule in core/persona.js; the
+      // two are compared by scripts/tests/persona.ts, so they must not drift.
+      let pool = eligible;
+      const hostCountry = host.zone ? personaZoneCountry(host.zone) : null;
+      if (hostCountry) {
+        const sameCountry = [];
+        for (let i = 0; i < eligible.length; i++) {
+          if (personaZoneCountry(eligible[i]) === hostCountry) sameCountry.push(eligible[i]);
+        }
+        if (sameCountry.length > 0) pool = sameCountry;
+      }
+      let zone = null;
+      let locale = null;
+      let zones = [];
+      if (pool.length > 0) {
+        zone = pool[hashString(seedU + ':tz') % pool.length];
+        const localeChoices = PERSONA_ZONE_LOCALES[zone];
+        locale = localeChoices[hashString(seedU + ':tz:locale') % localeChoices.length];
+        zones = PERSONA_LOCALE_ZONES[locale].slice().sort();
+        // ORACLE-22 (canonical spelling): the MAIN-world mirror of the rule in
+        // core/persona.js. The tables are keyed by tzdb names that the engine
+        // never reports for some zones (`Asia/Ho_Chi_Minh` -> `Asia/Saigon`,
+        // `Asia/Calcutta` -> `Asia/Kolkata`), and a name missing from
+        // `Intl.supportedValuesOf('timeZone')` is a one-line oracle. Emit the
+        // canonical spelling for the zone and its companion list.
+        zone = personaZoneReportName(zone);
+        zones = zones.map(personaZoneReportName);
+      } else {
+        // Coherence beats coverage: the real pair is the only one guaranteed to
+        // agree, so an uncovered host keeps it rather than advertising a
+        // combination no machine has.
+        zone = host.zone || null;
+        zones = host.zone ? [host.zone] : [];
+      }
+
+      return {
+        os: os,
+        mobile: profile.mobile === true,
+        locale: locale,
+        languages: locale ? [locale, String(locale).split('-')[0]] : null,
+        zone: zone,
+        zones: zones,
+        screen: { w: resolution.w, h: resolution.h, dpr: dpr },
+        cores: cores,
+        memory: memory,
+        fonts: PERSONA_OS_FONTS[os].slice()
+      };
+    }
+
+    const persona = createPersona(seed, config.persona);
+    // P2 7.4: an explicit profile pins the family; 'auto' (or an absent key)
+    // keeps the seed-derived pick. Both branches yield one of PERSONA_OS, so
+    // every downstream `.filter((p) => p.os === personaOs)` is non-empty. The
+    // pick itself now lives in the persona record, so the UA, client-hint and
+    // GPU surfaces read the family that the locale, the zone, the screen and the
+    // touch capability were built around.
+    const personaOs = PERSONA_OS.indexOf(persona.os) !== -1 ? persona.os : 'windows';
+
+    // BUG-04 (shared language persona): `navigator.language` and
+    // `navigator.languages` were never patched in the MAIN world at all - the
+    // only language override that existed lived in hooks_navigator.js, i.e. in
+    // the ISOLATED world, where no page can observe it. A page therefore read
+    // the host locale next to a spoofed platform, UA and client hint, and every
+    // worker repeated the host locale too.
+    //
+    // ORACLE-02: the list no longer comes from its own ':nav:lang' draw. The
+    // locale IS a field of the persona record, chosen from the region of the
+    // zone record.zone was chosen from, so `navigator.language` and
+    // `resolvedOptions().timeZone` can never describe two different countries -
+    // the pair a fingerprinter reads first. A locale of `null` means the host's
+    // DST rules matched no zone we could offer (see createPersona): the real
+    // locale and the real zone are then the only coherent pair, so both are left
+    // alone.
+    const spoofedLanguages = persona.languages ? persona.languages.slice() : null;
+    const spoofedLocale = spoofedLanguages ? spoofedLanguages[0] : null;
+    // IMP-04: `resolvedOptions()` reports locale, calendar and numberingSystem
+    // as one coherent triple. Every locale in the persona table is a Gregorian
+    // Latin-digit locale, so those two values are correct for all of them -
+    // hard-coding them stops a page from seeing `locale: 'ja-JP'` beside a
+    // Japanese-numbered calendar that no Japanese Chrome reports by default.
+    const spoofedNumberingSystem = 'latn';
+    const spoofedCalendar = 'gregory';
+    // The locale family must never contradict the navigator surface, so it
+    // follows the SAME gates as the accessors it has to agree with: with
+    // `enableUserAgentProtection` off, navigator.language is real and Intl must
+    // stay real too instead of answering a locale the page cannot see anywhere
+    // else.
+    //
+    // ORACLE-04: `navigator.shuffleLanguages` is the Options-page toggle for
+    // exactly this behaviour. It used to gate ONLY the navigator installs, so
+    // switching it off left `Intl.DateTimeFormat().resolvedOptions().locale`
+    // answering a table locale while `navigator.language` answered the real one
+    // - one read, two machines. One predicate now decides both surfaces, so the
+    // two can never disagree about whether the language is spoofed.
+    const languageSpoofEnabled = !!config.enableUserAgentProtection &&
+      config.navigator?.shuffleLanguages !== false &&
+      !!spoofedLocale;
+
+    // ORACLE-03: every Intl constructor that reports a locale through
+    // `resolvedOptions()`. Declared here because two passes read it - the patch
+    // itself and the toString registration at the bottom of the file - so a
+    // constructor added to this one table can never be patched without also
+    // being registered as native.
+    const INTL_LOCALE_CONSTRUCTORS = [
+      'DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules',
+      'RelativeTimeFormat', 'Segmenter', 'ListFormat', 'DisplayNames'
+    ];
+
+    // IMP-05 (matchMedia families): the CSS profile table far below needs the
+    // spoofed devicePixelRatio to decide color-gamut/dynamic-range, but that
+    // value is computed inside the screen block. Publish it here so the profile
+    // table reads the value the page actually sees instead of re-deriving (and
+    // possibly disagreeing with) it.
+    let ssSpoofedPixelRatio = null;
+    // ORACLE-05: the same rule for the panel ITSELF. `device-width`,
+    // `device-height`, `device-aspect-ratio` and `resolution` used to fall
+    // through to the style engine and answer the real panel, which is the
+    // loudest possible contradiction of a spoofed screen. They are computed from
+    // this pair instead, so every media feature in the table agrees with the
+    // screen and pixel ratio the page reads through JS.
+    let ssSpoofedScreen = null;
+
+    // P1 5.3 (own-property leak): real Chrome keeps every navigator field as an
+    // accessor on Navigator.prototype; the instance's own property list is
+    // EMPTY. Defining shadows on `navigator` itself put hardwareConcurrency,
+    // deviceMemory, plugins, mimeTypes, maxTouchPoints, userAgent, appVersion,
+    // platform, userAgentData and webdriver into
+    // Object.getOwnPropertyNames(navigator) - a one-line detector that also
+    // disagreed with the ISOLATED world. Every field below is now defined on
+    // this prototype, exactly like hooks_screen.js does for Screen.
+    const navProto = Object.getPrototypeOf(navigator) || navigator;
+
+    // P1 (determinism): the streaming `prng`/`gaussianNoise`/`noise` trio used
+    // to live here. Every call site has since moved to hashString(seed + …),
+    // which is stable across reads and identical in both worlds, so the trio
+    // was dead weight that only invited a future call site to reintroduce a
+    // drifting value. `config.useGaussianNoise` is still accepted and clamped
+    // by sanitizeConfig; it now only documents the intended distribution.
+
+    // ========================================================================
+    // CANVAS HOOKS
+    // ========================================================================
+    // FEAT-1: check new enableCanvasProtection first, fall back to legacy flag.
+    if (config.enableCanvasProtection ?? config.enableCanvasNoise) {
+      try {
+        // Must match core/config.js (canvasNoiseStrength: 2) and the ISOLATED
+        // hooks so both worlds apply the same magnitude.
+        const noiseStrength = config.canvasNoiseStrength ?? 2;
+        const canvasSeed = String(seed);
+        // Deterministic per-pixel noise keyed on (seed, absolute byte offset):
+        // two reads of the same canvas return identical pixels and a reload
+        // reproduces them, so the noise is not a drifting stream.
+        //
+        // GAP-87: this used to be `fnvUpdate(prefixState, index)` per byte, and
+        // that per-byte `String(index)` allocation plus its digit loop cost more
+        // than everything else in the hook put together - measured on a
+        // 1000x1000 canvas, getImageData 2.56 ms -> 98.7 ms and toDataURL
+        // 4.3 ms -> 117 ms, i.e. a 40x slowdown on a surface every canvas
+        // fingerprinter exercises. Three changes, none of which changes the
+        // distribution or the determinism:
+        //   1. one 256-entry table is derived from the same `<seed>:` FNV prefix
+        //      once per install (256 folds total, not one per pixel byte);
+        //   2. the absolute offset picks a slot through a fixed integer mix
+        //      (three imuls, no allocation, no string), so the selection is
+        //      still a pure function of (seed, offset);
+        //   3. the values are uniform on [-s/2, s/2) exactly like before, just
+        //      drawn from 256 pre-computed points instead of one per byte.
+        const canvasPrefixState = fnvUpdate(FNV_OFFSET, canvasSeed + ':');
+        const CANVAS_NOISE_TABLE = new Float64Array(256);
+        for (let i = 0; i < 256; i++) {
+          CANVAS_NOISE_TABLE[i] =
+            ((fnvUpdate(canvasPrefixState, i) / 4294967296) - 0.5) * noiseStrength;
+        }
+        function canvasPixelNoise(index) {
+          // 32-bit avalanche (the "lowbias32" constants): consecutive offsets
+          // land in unrelated slots, so neighbouring bytes do not share noise.
+          let x = index | 0;
+          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+          x = (x ^ (x >>> 16)) >>> 0;
+          return CANVAS_NOISE_TABLE[x & 0xff];
+        }
+        const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+        const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+        const origToBlob = HTMLCanvasElement.prototype.toBlob;
+
+        function noisedImageData(ctx, x, y, w, h) {
+          const imgData = origGetImageData.call(ctx, x, y, w, h);
+          const data = imgData.data;
+          // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not
+          // on the index inside the returned window. Index-keyed noise gave the
+          // same physical pixel different values depending on the crop it was
+          // read through, so `getImageData(0,0,W,H)` and `getImageData(10,10,W,H)`
+          // disagreed about the same pixel and an exported PNG disagreed with a
+          // cropped read of the very same canvas - a two-line oracle, because a
+          // real canvas returns identical pixels however they are read.
+          //
+          // A full-canvas read (x = y = 0, w = canvas.width) keeps its old values:
+          // the absolute offset equals the array index there, so existing
+          // identities do not shift.
+          const canvasWidth = (ctx && ctx.canvas && ctx.canvas.width) || w;
+          const rowBytes = w * 4;
+          const rowStride = canvasWidth * 4;
+          let rowStart = (y * canvasWidth + x) * 4;
+          let col = 0;
+          for (let index = 0; index < data.length; index += 4) {
+            const abs = rowStart + col;
+            data[index] += canvasPixelNoise(abs);
+            data[index + 1] += canvasPixelNoise(abs + 1);
+            data[index + 2] += canvasPixelNoise(abs + 2);
+            col += 4;
+            if (col >= rowBytes) { col = 0; rowStart += rowStride; }
+          }
+          return imgData;
+        }
+
+        CanvasRenderingContext2D.prototype.getImageData = function(x, y, w, h) {
+          bumpStat('canvasReads');
+          return noisedImageData(this, x, y, w, h);
+        };
+
+        // Export helper: one noised COPY of a context's pixels, never the pixels
+        // themselves. Writing noise into the backing store permanently mutated the
+        // canvas, so a second toDataURL()/toBlob() stacked noise on top of the
+        // already-noised pixels and the canvas the page saw drifted from the one
+        // it drew. `original` is what the caller compares against; the export path
+        // below only ever consumes `noised`.
+        //
+        // `read` is the raw-pixel getter for the surface being exported: the
+        // 2d-canvas one above, or the offscreen one when the exporter is
+        // OffscreenCanvas.convertToBlob (GAP-29). A context of one kind rejects
+        // the other kind's getImageData with "Illegal invocation", so the reader
+        // travels with the call instead of being assumed.
+        function noisedCopyOf(ctx, width, height, read) {
+          const readPixels = typeof read === 'function' ? read : origGetImageData;
+          const original = readPixels.call(ctx, 0, 0, width, height);
+          const copy = ctx.createImageData(original.width, original.height);
+          copy.data.set(original.data);
+          for (let index = 0; index < copy.data.length; index += 4) {
+            copy.data[index] += canvasPixelNoise(index);
+            copy.data[index + 1] += canvasPixelNoise(index + 1);
+            copy.data[index + 2] += canvasPixelNoise(index + 2);
+          }
+          return { original: original, noised: copy };
+        }
+
+        // GAP-72: a WebGL canvas has NO 2d context, so the export found
+        // `ctx === null` and encoded the real GPU pixels - the surface this whole
+        // hook exists for, reachable in three lines
+        // (`const gl = c.getContext('webgl'); …draw…; c.toDataURL()`), and the
+        // getImageData hook never sees it because WebGL has no getImageData.
+        //
+        // PROP-03/04: every export hands its bytes over from a SCRATCH surface,
+        // never from the page's canvas. That is what makes `toBlob()` - the one
+        // export the 2d path could not cover without mutating the page - work for
+        // a WebGL canvas too, and it is what lets all three exporters share one
+        // code path: copy the pixels in, noise the copy, encode the copy. Nothing
+        // is written back, so there is no restore window, no `pendingRestore`
+        // entry, and two overlapping exports cannot compound their noise.
+        //
+        // `makeScratch` builds a surface of the SAME kind as the source (an
+        // HTMLCanvasElement for toBlob/toDataURL, an OffscreenCanvas for
+        // convertToBlob), because the encoder called afterwards lives on that kind
+        // and the scratch has to be the object the bytes are read from. `read` is
+        // the RAW pixel getter of the context the scratch holds - the 2d one for
+        // the page canvas, the offscreen one for convertToBlob (GAP-29); a context
+        // of one kind rejects the other kind's getImageData with "Illegal
+        // invocation", so the reader travels with the call instead of being
+        // assumed. Reading through the raw getter also keeps the noise at one dose
+        // per export: the patched getImageData would add its own.
+        function htmlScratchFor(width, height) {
+          if (typeof document === 'undefined' || !document ||
+              typeof document.createElement !== 'function') return null;
+          const scratch = document.createElement('canvas');
+          scratch.width = width;
+          scratch.height = height;
+          return scratch;
+        }
+        function offscreenScratchFor(width, height) {
+          if (!window.OffscreenCanvas) return null;
+          return new window.OffscreenCanvas(width, height);
+        }
+        function noisedScratch(source, makeScratch, read) {
+          const width = source.width;
+          const height = source.height;
+          const scratch = makeScratch(width, height);
+          if (!scratch) return null;
+          // The scratch is created per call and never stored on the page's
+          // element, so nothing is left behind on an object the page can walk.
+          let ctx = null;
+          try { ctx = scratch.getContext('2d'); } catch (e) { ctx = null; }
+          if (!ctx || typeof ctx.putImageData !== 'function') return null;
+          let liveCtx = null;
+          try { liveCtx = source.getContext('2d'); } catch (e) { liveCtx = null; }
+          if (liveCtx) {
+            // A 2d source is copied pixel for pixel: read the raw pixels, noise
+            // the copy, and put the noised copy on the scratch.
+            const snapshot = noisedCopyOf(liveCtx, width, height, read);
+            ctx.putImageData(snapshot.noised, 0, 0);
+            return scratch;
+          }
+          // WebGL: the drawing buffer is only readable through drawImage, so the
+          // scratch composites first and is noised second. Skipping this is
+          // exactly the PROP-03 hole - a pristine GPU frame on its way to the
+          // encoder.
+          if (typeof ctx.drawImage !== 'function') return null;
+          ctx.drawImage(source, 0, 0);
+          const snapshot = noisedCopyOf(ctx, width, height, read);
+          ctx.putImageData(snapshot.noised, 0, 0);
+          return scratch;
+        }
+
+        HTMLCanvasElement.prototype.toDataURL = function() {
+          // GAP-84: an export IS a canvas read, and it used to be the one read
+          // that did not move the counter - a page could fingerprint by
+          // toDataURL() alone and the popup still reported zero canvas reads
+          // while getImageData() on the same canvas counted. Report it over the
+          // same SS_STAT bridge, before the export can throw.
+          bumpStat('canvasReads');
+          let target = this;
+          try {
+            // Plain getContext inside the helper: willReadFrequently silently
+            // switches an existing canvas to software rendering and warns when a
+            // 2d context already exists with other attributes.
+            const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
+            if (scratch) target = scratch;
+          } catch (e) { /* the native encode of the page's own canvas */ }
+          return origToDataURL.apply(target, arguments);
+        };
+
+        // GAP-48: the IDL declares `toBlob(callback, optional type, optional
+        // quality)`, so a real Chrome reports `length === 1`. The shim declared
+        // no parameter and reported 0, which is a one-expression arity tell next
+        // to the native args[1]/args[2] forwarding restored below.
+        HTMLCanvasElement.prototype.toBlob = function (_callback) {
+          let target = this;
+          try {
+            const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
+            if (scratch) target = scratch;
+          } catch (e) { /* the native encode of the page's own canvas */ }
+          // GAP-30: forward every argument, not the first two. The old call
+          // passed `args[1]` and dropped `args[2]` (quality), so every
+          // JPEG/WebP a page wrote was silently re-encoded at Chrome's default
+          // 0.92 - a legal call answered differently depending on whether this
+          // extension is loaded, and a size oracle beside it.
+          //
+          // PROP-04: the callback is the page's own, unwrapped. It used to be
+          // wrapped so the live canvas could be restored from it, which is what
+          // tied the page's pixels to the timing of an alias the page cannot see
+          // fire: a draw between the call and the callback was overwritten, and a
+          // callback that never ran left the canvas noised for good.
+          return origToBlob.apply(target, arguments);
+        };
+
+        // P2: OffscreenCanvas is a modern canvas-fingerprint path that the
+        // HTMLCanvasElement hooks above never see. getImageData is the read
+        // surface; the export methods consume the backing store, so only the
+        // returned pixels are noised here (no restore dance needed).
+        // FEAT-5: createImageBitmap is an async factory that copies canvas
+        // pixels into a new ImageBitmap without going through getImageData, so
+        // it bypasses the per-context pixel hook. Hoist the original method so
+        // both patches can read raw pixels and apply pixelNoise once.
+        let origOffscreenGetImageData = null;
+        const offscreenProto = window.OffscreenCanvasRenderingContext2D &&
+          window.OffscreenCanvasRenderingContext2D.prototype;
+        if (offscreenProto && offscreenProto.getImageData) {
+          origOffscreenGetImageData = offscreenProto.getImageData;
+          offscreenProto.getImageData = function (x, y, w, h) {
+            bumpStat('canvasReads');
+            const imgData = origOffscreenGetImageData.call(this, x, y, w, h);
+            const data = imgData.data;
+            // B2: same absolute-offset keying as the HTML canvas path above.
+            const canvasWidth = (this && this.canvas && this.canvas.width) || w;
+            const rowBytes = w * 4;
+            const rowStride = canvasWidth * 4;
+            let rowStart = (y * canvasWidth + x) * 4;
+            let col = 0;
+            for (let index = 0; index < data.length; index += 4) {
+              const abs = rowStart + col;
+              data[index] += canvasPixelNoise(abs);
+              data[index + 1] += canvasPixelNoise(abs + 1);
+              data[index + 2] += canvasPixelNoise(abs + 2);
+              col += 4;
+              if (col >= rowBytes) { col = 0; rowStart += rowStride; }
+            }
+            return imgData;
+          };
+        }
+
+        // GAP-29: convertToBlob() is an OffscreenCanvas's only encoder and it
+        // reads the backing store directly, so `fillText` + `convertToBlob()`
+        // returned pristine PNG bytes - a complete glyph-rasterisation
+        // fingerprint with no hooked API anywhere in the path, because the
+        // getImageData patch above only ever sees a read the page chooses to
+        // make.
+        //
+        // PROP-04: this used to reuse the snapshot -> noised copy -> restore dance
+        // the HTMLCanvasElement exporters had, and that dance was the bug. The
+        // encoder runs off the live store and resolves a promise later, so the
+        // page's canvas stayed noised for the whole await: a draw made in that
+        // window was thrown away by the restore, two overlapping exports read an
+        // already-noised store and applied a second dose, and an encoding that
+        // never settled (or a caller that never awaited) left the canvas poisoned
+        // for the life of the document. The noise now lands on a scratch
+        // OffscreenCanvas that is encoded in place, so the page's own store is
+        // never written, nothing has to be restored, and the promise the caller
+        // gets is the encoder's own.
+        const offscreenCanvasProto = window.OffscreenCanvas && window.OffscreenCanvas.prototype;
+        const origConvertToBlob = offscreenCanvasProto && offscreenCanvasProto.convertToBlob;
+        if (typeof origConvertToBlob === 'function' && typeof origOffscreenGetImageData === 'function') {
+          // GAP-48: `convertToBlob(optional options)` reports `length === 0` in
+          // Chromium, so the shim declares no parameter and reads `arguments`,
+          // and it forwards every argument, so the caller's own type/quality
+          // reach the real encoder unchanged.
+          offscreenCanvasProto.convertToBlob = function () {
+            let target = this;
+            try {
+              const scratch = noisedScratch(this, offscreenScratchFor, origOffscreenGetImageData);
+              if (scratch) target = scratch;
+            } catch (e) { /* the native encode of the page's own canvas */ }
+            return origConvertToBlob.apply(target, arguments);
+          };
+        }
+
+        // FEAT-5: wrap createImageBitmap so any bitmap originating from a
+        // canvas is perturbed at creation time, reading raw pixels via the
+        // original offscreen getImageData and applying the same noise.
+        //
+        // B4: this branch used to be guarded on `globalThis.ssStealth`, which is
+        // created by core/stealth.js and therefore only exists in the ISOLATED
+        // world. In MAIN the guard was always falsy, so the whole patch - and the
+        // FEAT-5 protection it advertises - was dead code: a page could read raw
+        // canvas pixels through createImageBitmap(canvas). The MAIN world now
+        // tracks its own patches instead of borrowing a global it cannot have.
+        if (typeof createImageBitmap === 'function' && !mainWorldPatches.has(window.createImageBitmap)) {
+          const origCreateImageBitmap = window.createImageBitmap;
+          // Round 6 (I): the branch had no check on the *source*, so every
+          // decode - createImageBitmap(someBlob), createImageBitmap(imgElement),
+          // the normal path for image editors, games and filter pipelines - was
+          // re-encoded through an OffscreenCanvas with every pixel shifted. Only
+          // a canvas-originated bitmap carries fingerprintable pixels; anything
+          // else is returned untouched (and its native promise is preserved).
+          const isCanvasSource = function (source) {
+            try {
+              return (typeof HTMLCanvasElement === 'function' && source instanceof HTMLCanvasElement) ||
+                (typeof OffscreenCanvas === 'function' && source instanceof OffscreenCanvas) ||
+                (typeof window.ImageData === 'function' && source instanceof window.ImageData) ||
+                (typeof window.ImageBitmap === 'function' && source instanceof window.ImageBitmap);
+            } catch (e) {
+              return false;
+            }
+          };
+          window.createImageBitmap = function (source) {
+            if (!isCanvasSource(source)) return origCreateImageBitmap.apply(this, arguments);
+            bumpStat('canvasReads');
+            return origCreateImageBitmap.apply(this, arguments).then(function (bitmap) {
+              if (bitmap && typeof bitmap.width === 'number' && typeof bitmap.height === 'number' && origOffscreenGetImageData) {
+                const bw = bitmap.width;
+                const bh = bitmap.height;
+                try {
+                  const oc = new OffscreenCanvas(bw, bh);
+                  const octx = oc.getContext('2d');
+                  if (octx) {
+                    octx.transferFromImageBitmap(bitmap);
+                    const id = origOffscreenGetImageData.call(octx, 0, 0, bw, bh);
+                    const data = id.data;
+                    for (let index = 0; index < data.length; index += 4) {
+                      data[index] += canvasPixelNoise(index);
+                      data[index + 1] += canvasPixelNoise(index + 1);
+                      data[index + 2] += canvasPixelNoise(index + 2);
+                    }
+                    octx.putImageData(id, 0, 0);
+                    return octx.transferToImageBitmap();
+                  }
+                } catch (e) {
+                  // Offscreen creation may fail in some contexts; return the
+                  // original bitmap rather than breaking the page.
+                }
+              }
+              return bitmap;
+            });
+          };
+          mainWorldPatches.add(window.createImageBitmap);
+        }
+
+        log('[shapeshift][page][canvas] Hooks installed');
+      } catch (e) {
+        failSurface('canvas', e);
+      }
+    }
+
+    // ========================================================================
+    // SCREEN HOOKS
+    // ========================================================================
+    if (config.enableScreenProtection) {
+      try {
+        // FEAT-02: the weighted resolution table and the panel-scale derivation
+        // moved into the persona record (core/persona.js), so this world and the
+        // ISOLATED mirror read ONE screen family for an identity instead of
+        // sampling and rounding their own copies. `useRealDistribution: false`
+        // still means "keep the host's panel and nudge it", which is
+        // host-relative by definition and stays here.
+        const realWidth = window.screen.width;
+        const realHeight = window.screen.height;
+        const useRealDistribution = !config.screen || config.screen.useRealDistribution !== false;
+        const spoofed = useRealDistribution
+          ? { width: persona.screen.w, height: persona.screen.h }
+          : {
+            width: Math.max(800, realWidth + Math.floor(((hashString(seed + ':screen:widthOffset') / 4294967296) - 0.5) * 100)),
+            height: Math.max(600, realHeight + Math.floor(((hashString(seed + ':screen:heightOffset') / 4294967296) - 0.5) * 100))
+          };
+
+        // P1 2.10: the MAIN world is the only copy the page can read, so it must
+        // not contradict itself. The persona derives devicePixelRatio by scaling
+        // the real panel ratio by how far the spoofed width moved and snapping it
+        // to a quarter step, so screen.width / dpr still implies a CSS screen
+        // size close to the real one instead of clashing with window.innerWidth.
+        // The nudge path below moves the width by a different amount, so it
+        // recomputes the same way from the live ratio.
+        const widthScale = realWidth > 0 ? spoofed.width / realWidth : 1;
+        const spoofedPixelRatio = useRealDistribution
+          ? persona.screen.dpr
+          : Math.min(3, Math.max(1, Math.round((window.devicePixelRatio || 1) * widthScale * 4) / 4));
+        // IMP-05: publish the values the page will read so the matchMedia profile
+        // table answers color-gamut/dynamic-range and the device-width /
+        // resolution families from the same numbers instead of probing the
+        // (already spoofed) getters a second time.
+        ssSpoofedPixelRatio = spoofedPixelRatio;
+        ssSpoofedScreen = { width: spoofed.width, height: spoofed.height };
+
+        const colorDepths = [24, 24, 24, 30, 32];
+        // Round 6 (F): `hash % 5` and `floor(hash / 2^32 * 5)` (what
+        // hooks_screen.js uses) are different functions over the same key, so
+        // colorDepth disagreed between worlds almost always. Same formula now.
+        const spoofedColorDepth = colorDepths[
+          Math.floor((hashString(seed + ':screen:colorDepth') / 4294967296) * colorDepths.length)
+            % colorDepths.length];
+
+        // P1 2.10: availHeight is not height - 40 everywhere (macOS has no
+        // taskbar; Windows taskbars are not 40 px). Measure the real gap between
+        // the screen and its work area and scale that gap to the spoofed height.
+        const realAvailHeight = Number(window.screen.availHeight);
+        const realGap = Number.isFinite(realAvailHeight) && realAvailHeight > 0 && realAvailHeight <= realHeight
+          ? realHeight - realAvailHeight
+          : 0;
+        const availOffset = realGap > 0
+          ? Math.max(1, Math.round(realGap * (spoofed.height / (realHeight || spoofed.height))))
+          : 0;
+
+        log(`[shapeshift][page][screen] Real: ${realWidth}x${realHeight}, Spoofed: ${spoofed.width}x${spoofed.height}`);
+
+        function defineGetter(obj, prop, getter, setter?: any) {
+          try {
+            // P1: a patched accessor keeps the flags of the native accessor it
+            // replaces. GAP-58: this used to force `enumerable: false` with the
+            // comment "exactly like the native Screen/Window getters" - which is
+            // backwards: Screen.prototype's getters ARE enumerable
+            // (Object.keys(screen).length is 11 on a clean Chromium). The
+            // enumerable shadow it was afraid of is the honest answer; a
+            // non-enumerable one is the tell, because it removes names from
+            // Object.keys that a real browser reports.
+            // P2 4.4: this world is the only copy the page can read, so it is
+            // also the only place a screen read can be observed - report it
+            // over the same SS_STAT bridge the canvas and WebGL hooks use.
+            //
+            // B8: a patched accessor with no setter makes `window.x = v` throw
+            // in strict mode, where the native [Replaceable] property accepted
+            // the assignment silently. Pass a no-op setter for those.
+            const desc: PropertyDescriptor = {
+              // The installed accessor is created through nativeShapedMember so it
+              // carries no own `prototype`: `'prototype' in Object
+              // .getOwnPropertyDescriptor(Screen.prototype,'width').get` is one
+              // expression that separated this extension from a real browser.
+              get: nativeShapedMember(prop, function () {
+                bumpStat('screenReads');
+                return getter.call(this);
+              }, 'get'),
+              enumerable: nativeEnumerable(obj, prop),
+              configurable: true
+            };
+            if (typeof setter === 'function') desc.set = setter;
+            Object.defineProperty(obj, prop, desc);
+          } catch (e) {
+            log(`[shapeshift][page][screen] Failed to define ${prop}:`, e.message);
+          }
+        }
+
+        // P2 5.3 (own-property leak): these getters used to be defined on the
+        // `window.screen` INSTANCE, so `Object.getOwnPropertyNames(screen)`
+        // returned ten names where a real Chrome returns none (every screen
+        // field is an accessor on Screen.prototype). One line revealed the
+        // extension even though the values themselves looked plausible. Define
+        // on the prototype, exactly like the MAIN-world navigator hooks and
+        // hooks_useragent.js do.
+        const screenProto = Object.getPrototypeOf(window.screen) || window.screen;
+        defineGetter(screenProto, 'width', () => spoofed.width);
+        defineGetter(screenProto, 'height', () => spoofed.height);
+        defineGetter(screenProto, 'availWidth', () => spoofed.width);
+        defineGetter(screenProto, 'availHeight', () => spoofed.height - availOffset);
+        defineGetter(screenProto, 'colorDepth', () => spoofedColorDepth);
+        defineGetter(screenProto, 'pixelDepth', () => spoofedColorDepth);
+        // devicePixelRatio IS an own accessor of the window object natively, so
+        // it stays on `window` itself. GAP-48: the native setter is
+        // `[Replaceable]`, so it declares one parameter and reports
+        // `length === 1`; a zero-parameter no-op reported 0, which is a
+        // one-expression arity tell beside the spoofed value it ignores.
+        defineGetter(window, 'devicePixelRatio', () => spoofedPixelRatio, function (_value) {
+          /* read-only, like the native hint */
+        });
+        // P2: availLeft/availTop are separate high-entropy values that the
+        // previous build left fully real (and disagreeing with a spoofed
+        // availWidth). Derive them from the same seed so they stay consistent.
+        // Real desktop screens report 0; a non-zero availLeft/availTop is a
+        // multi-monitor tell, so pin both to 0 rather than inventing an offset
+        // that would disagree with availWidth.
+        defineGetter(screenProto, 'availLeft', () => 0);
+        defineGetter(screenProto, 'availTop', () => 0);
+        // (screen.orientation is re-asserted on its prototype below.)
+
+        // P2 7.3: screen.orientation was hooked only in the ISOLATED world, so
+        // the page read the untouched native object (owner/patch-state oracle).
+        // It is re-asserted here on ScreenOrientation.prototype - not on the
+        // instance - so Object.getOwnPropertyNames(screen.orientation) stays as
+        // empty as it is natively, and the REAL values are preserved because
+        // rewriting the angle breaks every orientation-driven app.
+        const orientation = window.screen && window.screen.orientation;
+        const OrientationCtor = window.ScreenOrientation;
+        if (orientation && OrientationCtor && OrientationCtor.prototype) {
+          for (const prop of ['type', 'angle']) {
+            const desc = Object.getOwnPropertyDescriptor(OrientationCtor.prototype, prop);
+            if (!desc || typeof desc.get !== 'function') continue;
+            Object.defineProperty(OrientationCtor.prototype, prop, {
+              get: function () { return desc.get.call(this); },
+              enumerable: desc.enumerable,
+              configurable: true
+            });
+          }
+        }
+
+        log('[shapeshift][page][screen] Hooks installed');
+      } catch (e) {
+        failSurface('screen', e);
+      }
+    }
+
+    // ========================================================================
+    // NAVIGATOR HOOKS
+    // ========================================================================
+    // Shared with the worker shim further down: a worker realm that advertises
+    // a different core count or memory class than the page is a one-round-trip
+    // oracle, so both must repeat the SAME derived values instead of drawing
+    // from two independent hash streams (P1 world-split).
+    let ssNavCores = null;
+    let ssNavMemory = null;
+    // BUG-04: the spoofed language list, published by the user-agent block below
+    // for the same reason as the two values above - the worker shim has to
+    // repeat the page's locale instead of the host's.
+    let ssNavLanguages = null;
+    // PROP-01: the long zone label the Date hook substitutes, read by the worker
+    // block below so both realms name the same zone. It used to be published as
+    // `globalThis.ssDateZoneLabel` - a plain assignment in the MAIN world, so an
+    // own ENUMERABLE property of the page's window. One
+    // `Object.keys(window).filter(k => k.startsWith('ss'))` then answered
+    // `['ssDateZoneLabel']` on every site, naming the extension outright, and
+    // `window.ssDateZoneLabel` handed the page the persona's zone for free.
+    // `cleanupGlobals()` in core/stealth.js could never reach it: that runs from
+    // content_main.js in the ISOLATED world and sweeps the isolated global
+    // object. It is closure state now, on the same footing as the values above.
+    let ssDateZoneLabel = '';
+    // IMP-05: the same labels keyed by UTC offset, so the worker realm answers
+    // the label that matches the DATE it is asked about, not the one that matched
+    // the install instant.
+    let ssDateZoneLabels = {};
+    if (config.enableNavigatorFuzz) {
+      try {
+        const nav = navigator;
+        // GAP-26: the base captured by readPersonaHost (or by an earlier,
+        // half-finished attempt in this same copy) is reused instead of being
+        // re-read from a navigator this install may already have patched.
+        // (The persona read at the top of this handler is what actually derives
+        // the numbers; these two only re-read the closure-scoped base, and the
+        // memory class is not derived from them at all any more - see below.)
+        const realHardwareConcurrency =
+          (realNavBase && realNavBase.cores) || nav.hardwareConcurrency || 4;
+        const realDeviceMemory = (realNavBase && realNavBase.memory) || nav.deviceMemory || 8;
+        if (!realNavBase) realNavBase = { cores: realHardwareConcurrency, memory: realDeviceMemory };
+
+        // FEAT-02/ORACLE-01: both values are read off the persona record, so
+        // this world and hooks_navigator.js cannot derive two different
+        // machines for one identity. The core count keeps its host-relative
+        // step (a 16-core claim from a dual-core laptop is measurable through
+        // scheduling); `deviceMemory` is now picked from the legal
+        // 0.25/0.5/1/2/4/8 set instead of being fuzzed from the real value,
+        // which used to emit 14-18 - a number Chrome cannot report.
+        const fuzzedConcurrency = persona.cores;
+        const fuzzedMemory = persona.memory;
+        // Published for the worker shim, which must repeat these exact numbers
+        // rather than re-fuzz the already-spoofed navigator getters.
+        ssNavCores = fuzzedConcurrency;
+        ssNavMemory = fuzzedMemory;
+
+        // configurable: true so a later stage (or a user re-init) can redefine
+        // the property; a non-configurable descriptor here permanently blocked
+        // every other hook from touching deviceMemory.
+        if (config.navigator?.fuzzHardwareConcurrency !== false) {
+          Object.defineProperty(navProto, 'hardwareConcurrency', {
+            get: () => { bumpStat('navigatorReads'); return fuzzedConcurrency; },
+            enumerable: nativeEnumerable(navProto, 'hardwareConcurrency'),
+            configurable: true
+          });
+        }
+
+        if (config.navigator?.fuzzDeviceMemory !== false && 'deviceMemory' in navigator) {
+          Object.defineProperty(navProto, 'deviceMemory', {
+            get: () => { bumpStat('navigatorReads'); return fuzzedMemory; },
+            enumerable: nativeEnumerable(navProto, 'deviceMemory'),
+            configurable: true
+          });
+        }
+
+        log('[shapeshift][page][navigator] Hooks installed, HC:', fuzzedConcurrency, 'Memory:', fuzzedMemory);
+      } catch (e) {
+        failSurface('navigator', e);
+      }
+    }
+
+    // ========================================================================
+    // TIMEZONE HOOKS
+    // ========================================================================
+    if (config.enableTimezoneProtection) {
+      try {
+        const OrigIntlDateTimeFormat = Intl.DateTimeFormat;
+
+        // ORACLE-02 / ORACLE-22: the zone is a field of the persona record now.
+        // The old block built its candidate list from
+        // `new Date().getTimezoneOffset()` and hashed that OFFSET into the key
+        // (`':tz:' + offsetKey`), so an identity's zone was a function of
+        // today's DST state as much as of the seed - it could change with the
+        // season - and the locale beside it came from an unrelated draw, which
+        // is how `es-ES` at `Asia/Bangkok` was possible. The record picks a zone
+        // whose DST RULES match the host on both fixed instants (so no probe
+        // date can contradict `getTimezoneOffset()`) and pairs it with a locale
+        // from that zone's own region.
+        const spoofedZone = persona.zone;
+
+        if (spoofedZone && persona.locale) {
+          // P2 5.3 (own-property leak): this used to assign a fresh closure to
+          // EVERY instance's own `resolvedOptions`. Real Chrome returns [] from
+          // Object.getOwnPropertyNames(new Intl.DateTimeFormat()) while the
+          // shim returned ['resolvedOptions'] - a one-line oracle - and
+          // `.resolvedOptions.toString()` printed the hook source. Patch the
+          // shared PROTOTYPE with one named function instead; the toString
+          // guard below registers it so it answers the native form.
+          //
+          // Only the REPORTED zone changes: formatting still runs through the
+          // real zone, so `format()` keeps answering the correct local time for
+          // the machine instead of silently shifting every date the page prints.
+          const origResolvedOptions = OrigIntlDateTimeFormat.prototype.resolvedOptions;
+          OrigIntlDateTimeFormat.prototype.resolvedOptions = function () {
+            bumpStat('timezoneReads');
+            const options = origResolvedOptions.call(this);
+            options.timeZone = spoofedZone;
+            return options;
+          };
+
+          // GAP-74: `Intl.DateTimeFormat` was the ONLY timezone surface this
+          // block patched, so `new Date().toString()` still ended in the HOST's
+          // zone name - `(Indochina Time)` on a machine whose Intl insists it is
+          // America/New_York - and a page could read the real zone from a Date
+          // object without touching Intl at all. Three hooks close that:
+          //   * `toString` / `toTimeString` keep the host's correct local clock
+          //     and offset (the persona zone is chosen to have the same offset
+          //     on both sample instants, so the visible `GMT+hhmm` agrees) but
+          //     answer the persona zone's long label;
+          //   * the `toLocale*` family defaults `locales` to the persona locale
+          //     instead of the host's, so a page that formats a date sees the
+          //     same locale its navigator advertises.
+          // Every wrapper is declared with zero parameters because the natives
+          // are (`Date.prototype.toString.length === 0`, and all three
+          // `toLocale*` take `[optional]` arguments), and each is registered by
+          // the toString guard at the bottom of the file.
+          const dateLocale = persona.locale;
+          // One long zone label per distinct UTC offset: a zone contributes at
+          // most two (standard and daylight), so this is a cache of two in
+          // practice and the formatter cost is paid once per state, not once
+          // per call. `formatToParts` is used because a formatter with ONLY
+          // `timeZoneName` set also emits the date fields on some builds, and
+          // picking the part by type is the only portable way to read it.
+          const zoneLabelCache = {};
+          const dateZoneLabelFor = (date) => {
+            try {
+              const key = String(date.getTimezoneOffset());
+              if (Object.prototype.hasOwnProperty.call(zoneLabelCache, key)) {
+                return zoneLabelCache[key];
+              }
+              let label = '';
+              try {
+                const parts = new OrigIntlDateTimeFormat(dateLocale, {
+                  timeZone: spoofedZone,
+                  timeZoneName: 'long'
+                }).formatToParts(date);
+                for (let i = 0; i < parts.length; i++) {
+                  if (parts[i] && parts[i].type === 'timeZoneName') {
+                    label = parts[i].value;
+                    break;
+                  }
+                }
+              } catch (e) { label = ''; }
+              // P2 (label quality): a build whose ICU has no long name for the
+              // chosen zone answers with the bare offset - `vi-VN` +
+              // `Asia/Ho_Chi_Minh` is `GMT+08:00` on this machine's ICU while
+              // `vi-VN` + `Asia/Phnom_Penh` (the same offset) is
+              // `Giờ Đông Dương`. Substituting the offset form produced a page
+              // whose Date printed `(GMT+08:00)` where a real machine prints the
+              // zone's name, which is a louder tell than the zone name it was
+              // meant to hide - and it disagreed with the worker realm, whose
+              // native Date still printed the real name. An offset-only label is
+              // therefore treated as "no label": the native text stands, and the
+              // worker shim (which receives this same cache) does the same.
+              if (/^GMT[+-]/.test(label)) label = '';
+              zoneLabelCache[key] = label;
+              return label;
+            } catch (e) {
+              return '';
+            }
+          };
+          // GAP-70: the worker shim is built from a JSON literal, so it cannot
+          // call this function. Ship the cache itself - one long label per
+          // distinct UTC offset - so the shim can pick by the DATE's offset the
+          // way `zoneLabelled` does. Round 6 (IMP-05): it used to ship a single
+          // string, the label for the install instant, so `new Date(0).toString()`
+          // answered "(Eastern Daylight Time)" in the worker and
+          // "(Eastern Standard Time)" in the page for half of every year.
+          // The four samples cover both DST states of any zone; the cache only
+          // ever holds what the formatter produced.
+          // PROP-01: the values stay in this install's closure. Publishing them
+          // on `globalThis` made an enumerable own property of the page's window -
+          // the extension announcing itself, and the persona's zone handed over
+          // for free - and no cleanup pass in this file can un-publish it after
+          // the page has already read it.
+          try {
+            ssDateZoneLabel = dateZoneLabelFor(new Date());
+            const zoneOffsets = [Date.UTC(2024, 0, 15, 12), Date.UTC(2024, 3, 15, 12),
+              Date.UTC(2024, 6, 15, 12), Date.UTC(2024, 9, 15, 12)];
+            const labels = {};
+            for (let i = 0; i < zoneOffsets.length; i++) {
+              const sample = new Date(zoneOffsets[i]);
+              const label = dateZoneLabelFor(sample);
+              if (label) labels[String(sample.getTimezoneOffset())] = label;
+            }
+            ssDateZoneLabels = labels;
+          } catch (e) { ssDateZoneLabel = ''; ssDateZoneLabels = {}; }
+          const zoneLabelled = (orig, self) => {
+            const text = orig.call(self);
+            if (typeof text !== 'string') return text;
+            const label = dateZoneLabelFor(self);
+            // Only the trailing `(Zone Name)` group is replaced; the weekday,
+            // date and `GMT+hhmm` in front of it are the host's real values.
+            if (!label) return text;
+            return text.replace(/\([^()]*\)\s*$/, '(' + label + ')');
+          };
+          const origDateToString = Date.prototype.toString;
+          const origDateToTimeString = Date.prototype.toTimeString;
+          if (typeof origDateToString === 'function') {
+            Object.defineProperty(Date.prototype, 'toString', {
+              value: function toString () {
+                bumpStat('timezoneReads');
+                return zoneLabelled(origDateToString, this);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(Date.prototype, 'toString'),
+              configurable: true
+            });
+          }
+          if (typeof origDateToTimeString === 'function') {
+            Object.defineProperty(Date.prototype, 'toTimeString', {
+              value: function toTimeString () {
+                bumpStat('timezoneReads');
+                return zoneLabelled(origDateToTimeString, this);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(Date.prototype, 'toTimeString'),
+              configurable: true
+            });
+          }
+          // `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` all
+          // take `locales` as an OPTIONAL first argument (native `length` is 0),
+          // so the wrapper declares nothing and reads `arguments`.
+          const DATE_LOCALE_METHODS = ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'];
+          for (let i = 0; i < DATE_LOCALE_METHODS.length; i++) {
+            const name = DATE_LOCALE_METHODS[i];
+            const origToLocale = Date.prototype[name];
+            if (typeof origToLocale !== 'function') continue;
+            Object.defineProperty(Date.prototype, name, {
+              value: function () {
+                bumpStat('timezoneReads');
+                const args = Array.prototype.slice.call(arguments);
+                // An explicit locale from the page is honoured; only the
+                // "give me the default" case is redirected.
+                if (args[0] === undefined) args[0] = dateLocale;
+                return origToLocale.apply(this, args);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(Date.prototype, name),
+              configurable: true
+            });
+          }
+
+          log('[shapeshift][page][timezone] Spoofed zone:', spoofedZone, '(' + dateLocale + ')');
+        } else {
+          // No zone in the persona table shares this host's DST rules (an
+          // exotic offset, or an unreadable host zone). Coherence beats
+          // coverage: the real zone and the real locale are the only pair
+          // guaranteed to agree, so both surfaces stay real instead of
+          // advertising a combination no machine has.
+          log('[shapeshift][page][timezone] No coherent zone for this host; keeping the real zone');
+        }
+      } catch (e) {
+        failSurface('timezone', e);
+      }
+    }
+
+    // ========================================================================
+    // INTL LOCALE COHERENCE (IMP-04)
+    //
+    // Patching only `navigator.language`/`languages` left the locale readable
+    // through Intl instead: `new Intl.DateTimeFormat().resolvedOptions().locale`
+    // and the same call on NumberFormat both returned the REAL host locale, so a
+    // page could compare the two surfaces and see a machine whose navigator
+    // claims ja-JP while its formatters are en-US - a stronger fingerprint than
+    // either value alone, and a contradiction the ISOLATED world cannot fix
+    // because the page never loads that copy.
+    //
+    // The reported triple is `locale`, `calendar` and `numberingSystem`, and all
+    // three have to describe the same locale: answering `locale: 'ja-JP'` beside
+    // `calendar: 'japanese'` would be a locale no Chrome ships by default.
+    //
+    // This lives in its own block (instead of inside the timezone hook above,
+    // which also rewrites `resolvedOptions`) because the locale must stay in
+    // force when timezone protection is switched off - the gate that decides it
+    // is the one the navigator accessors use.
+    // ========================================================================
+    if (languageSpoofEnabled) {
+      try {
+        // ORACLE-03: ALL of them, not just the two that happened to be patched.
+        // Six of the eight were left native, and `new Intl.Collator()` is the
+        // cheapest object in the platform - so the spoofed navigator locale was
+        // one line away from being contradicted.
+        const LOCALE_PROTOS = [];
+        for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
+          const ctor = Intl[INTL_LOCALE_CONSTRUCTORS[i]];
+          if (ctor && ctor.prototype) LOCALE_PROTOS.push({ name: INTL_LOCALE_CONSTRUCTORS[i], proto: ctor.prototype });
+        }
+        // `Intl.getCanonicalLocales` is the one place the tag is validated, and
+        // it throws on a malformed one. The value comes from a fixed table, so
+        // this cannot fail in practice; the fallback keeps a throw out of page
+        // code if a future edit introduces a bad tag. Computed once because the
+        // resolvedOptions shim and the constructor wrappers must agree.
+        let canonicalLocale = spoofedLocale;
+        try {
+          canonicalLocale = Intl.getCanonicalLocales(spoofedLocale)[0] || spoofedLocale;
+        } catch (e) { /* keep the table value */ }
+        for (let i = 0; i < LOCALE_PROTOS.length; i++) {
+          const proto = LOCALE_PROTOS[i].proto;
+          if (!proto || typeof proto.resolvedOptions !== 'function') continue;
+          // Chain over whatever resolvedOptions is in force NOW: when the
+          // timezone block above already replaced it, the wrapper below must call
+          // THAT one so `timeZone` is still overridden - not the native method.
+          const origLocaleResolvedOptions = proto.resolvedOptions;
+          Object.defineProperty(proto, 'resolvedOptions', {
+            // `resolvedOptions` is a plain method, so it is named and then
+            // registered by the toString guard at the bottom of the file.
+            value: function resolvedOptions () {
+              const options = origLocaleResolvedOptions.call(this);
+              if (options && typeof options === 'object') {
+                options.locale = canonicalLocale;
+                // Only rewrite the fields this constructor actually reports.
+                // A Collator's resolvedOptions has no `calendar` key, and adding
+                // one would be an own property the native never returns - a
+                // cleaner tell than the locale it was meant to hide.
+                if ('calendar' in options) options.calendar = spoofedCalendar;
+                if ('numberingSystem' in options) options.numberingSystem = spoofedNumberingSystem;
+              }
+              return options;
+            },
+            writable: true,
+            enumerable: nativeEnumerable(proto, 'resolvedOptions'),
+            configurable: true
+          });
+        }
+        // SHAPE-09: only `resolvedOptions` was replaced. The constructors and
+        // `format()`/`formatToParts()` stayed native, so the FORMATTING used the
+        // host default locale while `resolvedOptions().locale` claimed the
+        // persona's: on a vi-VN host, `new Intl.NumberFormat().format(1234.5)`
+        // answered `1.234,5` beside a claimed `en-US`, and re-formatting with
+        // the locale the page had just been told reproduces `1,234.5`. On a real
+        // machine the two always agree, so the disagreement positively detects
+        // the spoof - the ORACLE-03 contradiction, reachable through the
+        // formatter itself. Wrap each constructor so an omitted (or
+        // null/empty-array) locales argument defaults to the canonical locale,
+        // exactly like the timezone hook wraps its own constructor.
+        for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
+          const ctorName = INTL_LOCALE_CONSTRUCTORS[i];
+          const OrigCtor = Intl[ctorName];
+          if (typeof OrigCtor !== 'function') continue;
+          const wrapped = function (locales, options) {
+            // `undefined`, `null` and `[]` all mean "the default locale" to the
+            // native constructor, which is precisely the answer being spoofed.
+            const usesDefault = arguments.length === 0 ||
+              locales === undefined || locales === null ||
+              (Array.isArray(locales) && locales.length === 0);
+            if (usesDefault) {
+              return arguments.length < 2
+                ? new OrigCtor(canonicalLocale)
+                : new OrigCtor(canonicalLocale, options);
+            }
+            return new OrigCtor(locales, options);
+          };
+          try {
+            // Keep statics (`supportedLocalesOf`) and the native prototype so
+            // `instanceof` and `.prototype` are unchanged.
+            Object.setPrototypeOf(wrapped, OrigCtor);
+            wrapped.prototype = OrigCtor.prototype;
+            // GAP-60: the shared prototype must name the wrapper as its owner.
+            pointConstructorAt(wrapped.prototype, wrapped);
+            Object.defineProperty(wrapped, 'name', { value: ctorName, configurable: true });
+            Object.defineProperty(wrapped, 'length', { value: OrigCtor.length, configurable: true });
+            Object.defineProperty(Intl, ctorName, {
+              value: wrapped, writable: true, enumerable: false, configurable: true
+            });
+          } catch (e) { /* leave the native constructor in place */ }
+        }
+        // IMP-12: wrapping the Intl constructors closed the formatting half of
+        // SHAPE-09, but the locale-sensitive BUILT-INS one prototype over were
+        // still native, so on a vi-VN host with an en-GB persona
+        // `(1234.5).toLocaleString()` answered "1.234,5" beside
+        // `new Intl.NumberFormat().format(1234.5)` answering "1,234.5" - one
+        // expression, no worker, no timing. Redirect the default-locale case
+        // exactly like the Date trio: an explicit locale from the page is
+        // honoured, only "give me the default" is answered with the persona's.
+        // GAP-48 taught the repo that an arity is a fingerprint, so each wrapper
+        // declares the same number of parameters the native member does
+        // (`localeCompare` 1, everything else 0) and reads the rest off
+        // `arguments`.
+        const LOCALE_BUILTIN_METHODS: Array<[any, string, number]> = [
+          [Number.prototype, 'toLocaleString', 0],
+          [typeof BigInt !== 'undefined' && BigInt.prototype, 'toLocaleString', 0],
+          [String.prototype, 'localeCompare', 1],
+          [String.prototype, 'toLocaleUpperCase', 0],
+          [String.prototype, 'toLocaleLowerCase', 0]
+        ];
+        for (let i = 0; i < LOCALE_BUILTIN_METHODS.length; i++) {
+          const targetProto = LOCALE_BUILTIN_METHODS[i][0];
+          const methodName = LOCALE_BUILTIN_METHODS[i][1];
+          const arity = LOCALE_BUILTIN_METHODS[i][2];
+          if (!targetProto) continue;
+          const origBuiltin = targetProto[methodName];
+          if (typeof origBuiltin !== 'function') continue;
+          const wrappedLocale = arity === 1
+            // The parameter exists only to keep `.length` native; the value is
+            // read off `arguments` like every other wrapper here.
+            ? function (_locales) {
+              const args = Array.prototype.slice.call(arguments);
+              if (args[0] === undefined) args[0] = canonicalLocale;
+              return origBuiltin.apply(this, args);
+            }
+            : function () {
+              const args = Array.prototype.slice.call(arguments);
+              if (args[0] === undefined) args[0] = canonicalLocale;
+              return origBuiltin.apply(this, args);
+            };
+          Object.defineProperty(wrappedLocale, 'name', { value: methodName, configurable: true });
+          Object.defineProperty(targetProto, methodName, {
+            value: wrappedLocale,
+            writable: true,
+            enumerable: nativeEnumerable(targetProto, methodName),
+            configurable: true
+          });
+        }
+        log('[shapeshift][page][intl] Locale persona:', spoofedLocale);
+      } catch (e) {
+        failSurface('intl', e);
+      }
+    }
+
+    // ========================================================================
+    // WEBGL HOOKS
+    // ========================================================================
+    // FEAT-1: check new enableWebGlProtection first, fall back to legacy flag.
+    if (config.enableWebGlProtection ?? config.enableWebGLMasking) {
+      try {
+        const jitter = config.webglJitter ?? 2;
+        // P0: parameters whose exact value IS the fingerprint (hardware limits,
+        // precision bits) must not be shifted by a constant, or MAX_TEXTURE_SIZE
+        // reports 16386 instead of 16384 and contradicts the same value read
+        // from the ISOLATED world.
+        const INTEGER_LIMIT_PARAMS = new Set([
+          0x0D33 /* MAX_TEXTURE_SIZE */, 0x851C /* MAX_3D_TEXTURE_SIZE */,
+          0x8073 /* MAX_ARRAY_TEXTURE_LAYERS */, 0x8869 /* MAX_VERTEX_ATTRIBS */,
+          0x8B4D /* MAX_COMBINED_UNIFORM_BLOCKS */, 0x8DFB /* MAX_ELEMENT_INDEX */,
+          0x8B4C /* MAX_UNIFORM_BLOCK_SIZE */, 0x0D3A /* MAX_VIEWPORT_DIMS */
+        ]);
+        // P0: every gl.getParameter integer query (MAX_TEXTURE_IMAGE_UNITS,
+        // MAX_RENDERBUFFER_SIZE, MAX_VARYING_VECTORS, ...) must stay an integer.
+        // The previous formula returned a fraction for every parameter outside
+        // the eight-entry set above, so a single integer probe exposed the shim
+        // immediately. Decide by the *returned value*, not by the enum: a whole
+        // number stays whole, and a float/array/string is never rounded.
+        const isIntegerValue = (v) => typeof v === 'number' && Number.isInteger(v);
+        const maskVendors = config.maskWebGLVendorStrings !== false;
+        const shuffleExt = config.shuffleWebGLExtensions !== false;
+        // P0: real GPU vendor/renderer strings never contain an extension
+        // namespace, and appending one both leaked the extension name into
+        // page-readable output and was itself a one-line fingerprint. Pick a
+        // plausible real pair deterministically from the seed instead.
+        // P2 7.2 (coherent persona): each entry is tagged with the OS family it
+        // can actually come from, and only the entries matching the shared
+        // ':persona' pick are eligible. A D3D11/ANGLE renderer behind MacIntel -
+        // or a Mesa renderer behind Win32 - is a combination no real machine
+        // produces, which is a stronger fingerprint than any single real value.
+        // hooks_webgl.js holds this identical list in this identical order with
+        // the identical filter, so both worlds still answer with the same pair.
+        const GPU_PERSONAS_ALL = [
+          // Windows — NVIDIA
+          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          // Windows — Intel
+          { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          // Windows — AMD
+          { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+          // macOS — Apple silicon
+          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1, OpenGL 4.1)' },
+          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M2, OpenGL 4.1)' },
+          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M3, OpenGL 4.1)' },
+          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)' },
+          // macOS — Intel
+          { os: 'mac', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel Iris Plus Graphics 655 OpenGL 4.1)' },
+          // Linux — Mesa / OpenGL
+          { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (CML GT2), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
+          { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (DG1 GT1), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
+          { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 (POLARIS10, DRM 3.40.0, LLVM 12.0.1), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
+          { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 (NAVI23, DRM 3.40.0, LLVM 15.0.0), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
+          { os: 'linux', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 OpenGL 4.6 (Core Profile) Mesa 21.2.6)' }
+        ];
+        const GPU_PERSONAS = GPU_PERSONAS_ALL.filter((p) => p.os === personaOs);
+        const gpuPersona = GPU_PERSONAS[hashString(seed + ':gpu') % GPU_PERSONAS.length];
+        const GPU_VENDOR_STRING = gpuPersona.vendor;
+        const GPU_RENDERER_STRING = gpuPersona.renderer;
+
+        // ORACLE-11 (limits + extension coherence): UNMASKED_RENDERER_WEBGL was
+        // a persona while MAX_VERTEX_UNIFORM_VECTORS, MAX_TEXTURE_SIZE,
+        // MAX_RENDERBUFFER_SIZE, MAX_VIEWPORT_DIMS and the whole extension list
+        // were passed through from the HOST. An "Apple M1" renderer reporting
+        // D3D11-only extensions, or a machine whose limit vector belongs to the
+        // real GPU, is a contradiction no real device produces - and it is a
+        // single getParameter call away. Each family now answers from one
+        // table, keyed off the renderer string itself so the limits can never
+        // describe a different GPU than the name next to them.
+        //
+        // hooks_webgl.js carries this identical table (same order, same values)
+        // so the ISOLATED mirror agrees with the page.
+        const GL_FAMILIES = {
+          // Apple silicon / Metal through ANGLE.
+          apple: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+              0x8869: 16, 0x8DFB: 1024, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 24, 0x8D6B: 2147483647
+            },
+            extensions: [
+              'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc',
+              'WEBGL_compressed_texture_etc1', 'WEBGL_compressed_texture_pvrtc',
+              'EXT_color_buffer_float'
+            ]
+          },
+          // D3D11 through ANGLE (Windows NVIDIA).
+          nvidia: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
+              0x8869: 16, 0x8DFB: 4096, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 84, 0x8D6B: 2147483647
+            },
+            extensions: ['ANGLE_instanced_arrays', 'WEBGL_compressed_texture_s3tc_srgb']
+          },
+          // D3D11 / GCN through ANGLE (Windows AMD).
+          amd: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+              0x8869: 16, 0x8DFB: 4096, 0x8DFC: 32, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 36, 0x8D6B: 2147483647
+            },
+            extensions: ['ANGLE_instanced_arrays']
+          },
+          // D3D11 through ANGLE (Windows Intel iGPU).
+          intel: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
+              0x8869: 16, 0x8DFB: 1024, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 24, 0x8D6B: 2147483647
+            },
+            extensions: ['ANGLE_instanced_arrays']
+          },
+          // Mesa / llvmpipe-style OpenGL (Linux).
+          mesa: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+              0x8869: 16, 0x8DFB: 2048, 0x8DFC: 32, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 36, 0x8D6B: 2147483647
+            },
+            extensions: [
+              'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc',
+              'WEBGL_compressed_texture_etc1', 'EXT_color_buffer_float'
+            ]
+          }
+        };
+        // Extensions every desktop family reports, so filtering the host list
+        // never empties it. The family-specific entries above are the ones that
+        // used to contradict the persona (PVRTC on Windows, S3TC on Metal, ...).
+        const GL_COMMON_EXTENSIONS = [
+          'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control',
+          'EXT_color_buffer_half_float', 'EXT_conservative_depth', 'EXT_depth_clamp',
+          'EXT_disjoint_timer_query', 'EXT_float_blend', 'EXT_frag_depth',
+          'EXT_polygon_offset_clamp', 'EXT_render_snorm', 'EXT_shader_texture_lod',
+          'EXT_sRGB', 'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
+          'EXT_texture_filter_anisotropic', 'EXT_texture_mirror_clamp_to_edge',
+          'EXT_texture_norm16', 'KHR_parallel_shader_compile', 'OES_element_index_uint',
+          'OES_fbo_render_sample', 'OES_sample_variables',
+          'OES_shader_multisample_interpolation', 'OES_standard_derivatives',
+          'OES_texture_float', 'OES_texture_float_linear', 'OES_texture_half_float',
+          'OES_texture_half_float_linear', 'OES_vertex_array_object',
+          'WEBGL_blend_func_extended', 'WEBGL_clip_cull_distance',
+          'WEBGL_color_buffer_float', 'WEBGL_compressed_texture_s3tc',
+          'WEBGL_debug_renderer_info', 'WEBGL_debug_shaders', 'WEBGL_depth_texture',
+          'WEBGL_draw_buffers', 'WEBGL_lose_context', 'WEBGL_multi_draw',
+          'WEBGL_polygon_mode', 'WEBGL_provoking_vertex',
+          'WEBGL_render_shared_exponent', 'WEBGL_shader_pixel_local_storage',
+          'WEBGL_stencil_texturing', 'WEBGL_subarray'
+        ];
+        // The family is a pure function of the renderer string, so the name a
+        // page reads and the limits/extensions it reads beside it always belong
+        // to the same GPU.
+        function glFamilyOf (renderer) {
+          const name = String(renderer || '');
+          if (name.indexOf('Apple,') !== -1) return 'apple';
+          if (name.indexOf('NVIDIA') !== -1) return 'nvidia';
+          if (name.indexOf('AMD') !== -1) return 'amd';
+          if (name.indexOf('Mesa') !== -1) return 'mesa';
+          return 'intel';
+        }
+        const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
+        const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
+        // Enums whose value is a hardware limit rather than a measured number.
+        function webglPersonaLimit (p) {
+          return Object.prototype.hasOwnProperty.call(GL_FAMILY.limits, p)
+            ? GL_FAMILY.limits[p] : undefined;
+        }
+        // Per-context cache so repeated getParameter calls on the same context
+        // agree (stability), while the PRNG stream still varies per identity.
+        const webglValueCache = new WeakMap();
+        // Prototypes whose readPixels is already patched. A WeakSet keeps
+        // the guard off the prototype itself: an own enumerable property
+        // like `__ss_readPixels` is page-visible state the extension should
+        // never leave behind.
+        const readPixelsPatchedProtos = new WeakSet();
+
+        function webglJitterNumber(p, value) {
+          // P0: integer-valued queries must stay integer, and the eight
+          // hardware-limit params above must stay exact.
+          if (INTEGER_LIMIT_PARAMS.has(p) || isIntegerValue(value)) return value;
+          // Perturb only within a small relative band so derived quantities
+          // (aspect ratios, unit scales) stay internally consistent. Key the
+          // jitter on (seed, param, value) so both worlds agree and the same
+          // (context, param) always returns the same shifted value.
+          let cache = webglValueCache.get(this);
+          if (!cache) {
+            cache = new Map();
+            webglValueCache.set(this, cache);
+          }
+          if (cache.has(p)) return cache.get(p);
+          const hashVal = hashString(seed + ':wgl:' + p + ':' + value);
+          const out = value + ((hashVal % 1000) / 1000 - 0.5) * jitter;
+          cache.set(p, out);
+          return out;
+        }
+
+        function webglJitterString(p) {
+          // Report the same persona pair as the ISOLATED world and WebGPU,
+          // derived from the shared ':gpu' key. The previous "real string +
+          // (X)" suffix leaked the actual GPU, so one identity reported two
+          // different renderers depending on which world was read.
+          //
+          // B1: gl.VENDOR (0x1F00) and gl.RENDERER (0x1F01) are the MASKED
+          // constants - every real Chrome returns the literals "WebKit" and
+          // "WebKit WebGL" for them. The "Google Inc. (NVIDIA)" / "ANGLE (...)"
+          // shape only ever appears for UNMASKED_VENDOR_WEBGL (0x9245) and
+          // UNMASKED_RENDERER_WEBGL (0x9246). Answering the masked enums with the
+          // unmasked shape produced a pair no browser emits, which is a stronger
+          // signal than the GPU name it was trying to hide.
+          if (p === 0x1F00) return 'WebKit';
+          if (p === 0x1F01) return 'WebKit WebGL';
+          const isRenderer = (this && p === this.RENDERER) || p === 0x9246;
+          return isRenderer ? GPU_RENDERER_STRING : GPU_VENDOR_STRING;
+        }
+
+        function patchWebGL(proto) {
+          if (!proto || !proto.getParameter) return;
+          const origGetParameter = proto.getParameter;
+
+          proto.getParameter = function(p) {
+            bumpStat('webglCalls');
+            const value = origGetParameter.call(this, p);
+
+            // ORACLE-11: a hardware limit must describe the persona GPU, not
+            // the host. MAX_VIEWPORT_DIMS is the one limit that comes back as
+            // an array, so it is answered before the numeric branch.
+            if (p === 0x0D3A) {
+              const dims = webglPersonaLimit(p);
+              if (dims) return new Int32Array(dims);
+            }
+            if (typeof value === 'number') {
+              const limit = webglPersonaLimit(p);
+              if (limit !== undefined) return limit;
+              return webglJitterNumber.call(this, p, value);
+            }
+
+            const gl = this;
+            // P1: read the UNMASKED_* params by their literal enum values.
+            // `gl.UNMASKED_VENDOR_WEBGL` is only defined once the
+            // WEBGL_debug_renderer_info extension has been enabled on that
+            // context, so the previous `filter(Boolean)` silently dropped both
+            // and left the real GPU string exposed through 0x9245 / 0x9246 -
+            // which is exactly what fingerprinters read.
+            const UNMASKED_VENDOR = 0x9245;
+            const UNMASKED_RENDERER = 0x9246;
+            const vendorParams = [
+              gl.VENDOR,
+              gl.RENDERER,
+              UNMASKED_VENDOR,
+              UNMASKED_RENDERER
+            ].filter((v) => typeof v === 'number' && v > 0);
+
+            if (maskVendors && vendorParams.includes(p) && typeof value === 'string') {
+              return webglJitterString.call(this, p, value);
+            }
+
+            return value;
+          };
+
+          // P2 7.2 (readPixels): a page can call readPixels(0,0,1,1,RGBA,UNSIGNED_INT,
+          // buf) to read back a single pixel and probe the GPU's actual blending,
+          // dithering, and format-conversion path — a stable, cross-context
+          // hardware fingerprint that getParameter never reveals. Add a seed-keyed
+          // ±1 byte perturbation (scaled down for float formats) so the value is
+          // stable across reads on the same origin but varies per identity.
+          if (proto.readPixels && !readPixelsPatchedProtos.has(proto)) {
+            readPixelsPatchedProtos.add(proto);
+            const origReadPixels = proto.readPixels;
+            // GAP-04: the noise key was the position inside the DESTINATION
+            // array (`i`), so the same physical pixel got different noise
+            // depending on where the read started: `readPixels(0,0,W,H)` and
+            // `readPixels(10,10,1,1)` disagreed about that pixel, where a real
+            // GPU returns identical bytes however the region is cropped (the
+            // canvas path already keys on the absolute offset - B2). It also
+            // looped over `buf.length`, so bytes the driver never wrote were
+            // noised too and a pre-filled buffer's untouched tail changed.
+            // Key on the absolute pixel/component and only touch what the call
+            // covers.
+            function byteNoise (index) {
+              const h = hashString(seed + ':webgl:readPixels:' + index + ':');
+              return ((h / 4294967296) - 0.5) * 2;
+            }
+            // Components per pixel come from the FORMAT, not from the buffer
+            // length: a destination larger than the read rectangle is legal (the
+            // driver only fills `w * h * components`), so dividing by the pixel
+            // count would stretch the coverage over the untouched tail.
+            function componentsForFormat (format) {
+              switch (format) {
+                case 0x1907: /* RGB */ return 3;
+                case 0x1908: /* RGBA */
+                case 0x8D99: /* RGBA_INTEGER */
+                case 0x84F9: /* DEPTH_STENCIL */
+                case 0x8C41: /* RGB10_A2 */ return 4;
+                case 0x190A: /* LUMINANCE_ALPHA */
+                case 0x8227: /* RG */
+                case 0x8228: /* RG_INTEGER */ return 2;
+                case 0x1909: /* LUMINANCE */
+                case 0x1906: /* ALPHA */
+                case 0x1902: /* DEPTH_COMPONENT */
+                case 0x1903: /* RED */
+                case 0x8D94: /* RED_INTEGER */
+                case 0x8CDF: /* RED_INTEGER (packed) */ return 1;
+                default: return 4;
+              }
+            }
+            proto.readPixels = function(x, y, w, h, format, type, pixels) {
+              bumpStat('webglCalls');
+              const result = origReadPixels.call(this, x, y, w, h, format, type, pixels);
+              if (result === undefined && pixels && pixels.length > 0) {
+                const buf = pixels;
+                const width = w | 0;
+                const height = h | 0;
+                const requested = componentsForFormat(format);
+                // Never cover more than the buffer holds, and shrink if the
+                // buffer is smaller than the requested rectangle.
+                let perPixel = requested;
+                if (width > 0 && height > 0) {
+                  const available = Math.floor(buf.length / (width * height));
+                  perPixel = Math.max(1, Math.min(requested, available || 1));
+                }
+                const covered = Math.max(0, Math.min(buf.length, width * height * perPixel));
+                const baseX = x | 0;
+                const baseY = y | 0;
+                // Absolute key for element i of the destination rectangle.
+                const keyFor = function (i) {
+                  if (width <= 0 || perPixel <= 0) return i;
+                  const pixel = Math.floor(i / perPixel);
+                  const component = i - pixel * perPixel;
+                  const px = baseX + (pixel % width);
+                  const py = baseY + Math.floor(pixel / width);
+                  return ((py * 8192 + px) * perPixel) + component;
+                };
+                if (buf instanceof Uint8Array || buf instanceof Uint8ClampedArray) {
+                  for (let i = 0; i < covered; i++) {
+                    let v = buf[i] + byteNoise(keyFor(i));
+                    if (v < 0) v = 0;
+                    else if (v > 255) v = 255;
+                    buf[i] = v;
+                  }
+                } else if (buf instanceof Float32Array) {
+                  for (let i = 0; i < covered; i++) {
+                    buf[i] += byteNoise(keyFor(i)) * 0.001;
+                  }
+                } else if (buf instanceof Int32Array || buf instanceof Int16Array || buf instanceof Int8Array) {
+                  for (let i = 0; i < covered; i++) {
+                    buf[i] += Math.floor(byteNoise(keyFor(i)));
+                  }
+                }
+              }
+              return result;
+            };
+            // Non-enumerable so the page's prototype walkers don't discover it.
+            try {
+              Object.defineProperty(proto, 'readPixels', {
+                value: proto.readPixels, configurable: true, writable: true,
+                enumerable: nativeEnumerable(proto, 'readPixels')
+              });
+            } catch (e) { /* ignore - already non-enumerable */ }
+          }
+
+          // Extension shuffling lives here (P1 2.23 / Security 3). It used to be
+          // applied by a second, separately injected page-world script that
+          // wrapped these same prototypes a second time, so numeric parameters
+          // were jittered twice and the suffix was applied on top of an already
+          // suffixed string. One patch site, one jitter.
+          //
+          // ORACLE-11: the SET was always the host's, so it named the real GPU
+          // through the extensions only one driver family reports (PVRTC is
+          // Apple, sRGB S3TC is D3D11, ...). Every returned name must now be in
+          // the persona family's allowlist; the filter runs whether or not
+          // shuffling is enabled, because the contradiction is the leak and the
+          // order is only a tell. The result stays a SUBSET of the native list,
+          // so `getExtension(name)` can never disagree with it.
+          if (proto.getSupportedExtensions) {
+            const origGetSupportedExtensions = proto.getSupportedExtensions;
+            proto.getSupportedExtensions = function () {
+              const list = origGetSupportedExtensions.call(this);
+              if (!Array.isArray(list)) return list;
+              const out = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
+              if (!shuffleExt) return out;
+              // P0: a plain .reverse() produced the same fixed order on every
+              // machine - a strong deterministic tell no real browser emits.
+              // Deterministically permute with a seed-keyed Fisher-Yates pass
+              // so the SET stays identical to the native one and only the
+              // order varies per install.
+              for (let i = out.length - 1; i > 0; i--) {
+                const j = hashString(seed + ':wglext:' + i + ':' + out[i]) % (i + 1);
+                const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+              }
+              return out;
+            };
+          }
+        }
+
+        if (window.WebGLRenderingContext) patchWebGL(WebGLRenderingContext.prototype);
+        if (window.WebGL2RenderingContext) patchWebGL(WebGL2RenderingContext.prototype);
+
+        // ORACLE-12: a real WebGLShaderPrecisionFormat has ZERO own properties -
+        // rangeMin / rangeMax / precision are accessors on
+        // WebGLShaderPrecisionFormat.prototype - so
+        // `Object.getOwnPropertyNames(r).length` was 0 natively and 3 here. The
+        // returned object is now an empty object on the native prototype and
+        // the values travel in a WeakMap read by wrapped prototype getters,
+        // which keeps the object indistinguishable from the native one:
+        // no own keys, the real prototype, `instanceof` true, and native values
+        // for any object that did not come from this hook.
+        const precProto = window.WebGLShaderPrecisionFormat &&
+          window.WebGLShaderPrecisionFormat.prototype;
+        const precisionShadows = new WeakMap();
+        if (precProto) {
+          for (const key of ['rangeMin', 'rangeMax', 'precision']) {
+            try {
+              const desc = Object.getOwnPropertyDescriptor(precProto, key);
+              if (!desc || typeof desc.get !== 'function') continue;
+              const nativeGetter = desc.get;
+              Object.defineProperty(precProto, key, {
+                get: function () {
+                  const held = precisionShadows.get(this);
+                  if (held && Object.prototype.hasOwnProperty.call(held, key)) return held[key];
+                  return nativeGetter.call(this);
+                },
+                // Keep the native descriptor flags: IDL attributes on a
+                // prototype are enumerable and configurable.
+                enumerable: desc.enumerable,
+                configurable: true
+              });
+            } catch (e) { /* a locked prototype leaves the value real */ }
+          }
+        }
+        for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+          if (!Ctor || !Ctor.prototype || !Ctor.prototype.getShaderPrecisionFormat) continue;
+          const origPrecisionFormat = Ctor.prototype.getShaderPrecisionFormat;
+          Ctor.prototype.getShaderPrecisionFormat = function (shaderType, precisionType) {
+            const real = origPrecisionFormat.call(this, shaderType, precisionType);
+            if (!real || typeof real.precision !== 'number') return real;
+            const shifted = real.precision > 0 &&
+              (hashString(seed + ':wglprec:' + shaderType + ':' + precisionType) % 2) === 1
+              ? real.precision - 1
+              : real.precision;
+            const out = Object.create(Object.getPrototypeOf(real));
+            // A WeakMap holds the triple, so the object itself carries no own
+            // property for a page to enumerate - which is the whole item.
+            precisionShadows.set(out, {
+              rangeMin: real.rangeMin,
+              rangeMax: real.rangeMax,
+              precision: shifted
+            });
+            return out;
+          };
+        }
+
+        log('[shapeshift][page][webgl] Hooks installed');
+      } catch (e) {
+        failSurface('webgl', e);
+      }
+    }
+
+    // ========================================================================
+    // WEBGPU HOOKS (P2 7.3)
+    //
+    // navigator.gpu was completely unprotected, so a page could read the real
+    // GPU out of GPUAdapter.info while the WebGL hook reported a persona - two
+    // answers for one machine, which is itself a fingerprint. WebGPU exposes no
+    // per-context vendor enum, only the async adapter, so the patch is on
+    // requestAdapter plus the GPUAdapter.prototype.info accessor and the persona
+    // is derived from the same ':gpu' key as the WebGL one.
+    // ========================================================================
+    if (config.enableWebGPUProtection) {
+      try {
+        const gpu = navigator.gpu;
+        const GPUAdapterCtor = window.GPUAdapter;
+        if (gpu && typeof gpu.requestAdapter === 'function' &&
+            GPUAdapterCtor && GPUAdapterCtor.prototype) {
+          // Same list ordering as the WebGL personas, so the vendor a page reads
+          // back through WebGPU agrees with the one WebGL reports.
+          // P2 7.2: same OS tags, same order and same filter as GPU_PERSONAS_ALL
+          // above, so index i of the filtered list always names the same GPU in
+          // both the WebGL and the WebGPU answer.
+          const WEBGPU_PERSONAS_ALL = [
+            // Windows — NVIDIA
+            { os: 'windows', vendor: 'nvidia', architecture: 'turing', device: '0x2184', description: 'NVIDIA GeForce GTX 1660' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ampere', device: '0x2484', description: 'NVIDIA GeForce RTX 3060' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ampere', device: '0x2486', description: 'NVIDIA GeForce RTX 3070' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ampere', device: '0x2487', description: 'NVIDIA GeForce RTX 3080' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ada-lovelace', device: '0x2684', description: 'NVIDIA GeForce RTX 4060' },
+            // Windows — Intel
+            { os: 'windows', vendor: 'intel', architecture: 'gen-9', device: '0x5917', description: 'Intel(R) UHD Graphics 620' },
+            { os: 'windows', vendor: 'intel', architecture: 'xe-lp', device: '0x9a40', description: 'Intel(R) Iris(R) Xe Graphics' },
+            // Windows — AMD
+            { os: 'windows', vendor: 'amd', architecture: 'gcn-4', device: '0x67df', description: 'AMD Radeon RX 580' },
+            { os: 'windows', vendor: 'amd', architecture: 'rdna-2', device: '0x73ff', description: 'AMD Radeon RX 6600' },
+            { os: 'windows', vendor: 'amd', architecture: 'rdna-2', device: '0x73df', description: 'AMD Radeon RX 6700 XT' },
+            // macOS — Apple silicon
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m1', device: '0x0000', description: 'Apple M1' },
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m2', device: '0x0000', description: 'Apple M2' },
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m3', device: '0x0000', description: 'Apple M3' },
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m1-pro', device: '0x0000', description: 'Apple M1 Pro' },
+            // macOS — Intel
+            { os: 'mac', vendor: 'intel', architecture: 'gen-9', device: '0x5917', description: 'Intel Iris Plus Graphics 655' },
+            // Linux — Mesa / OpenGL
+            { os: 'linux', vendor: 'intel', architecture: 'gen-9', device: '0x5917', description: 'Intel(R) UHD Graphics 620 (CML GT2)' },
+            { os: 'linux', vendor: 'intel', architecture: 'xe-lp', device: '0x9a40', description: 'Intel(R) Iris(R) Xe Graphics (DG1 GT1)' },
+            { os: 'linux', vendor: 'amd', architecture: 'gcn-4', device: '0x67df', description: 'AMD Radeon RX 580 (POLARIS10)' },
+            { os: 'linux', vendor: 'amd', architecture: 'rdna-2', device: '0x73ff', description: 'AMD Radeon RX 6600 (NAVI23)' },
+            { os: 'linux', vendor: 'nvidia', architecture: 'turing', device: '0x2184', description: 'NVIDIA GeForce GTX 1660' }
+          ];
+          const WEBGPU_PERSONAS = WEBGPU_PERSONAS_ALL.filter((p) => p.os === personaOs);
+          const webgpuPersona = WEBGPU_PERSONAS[
+            hashString(seed + ':gpu') % WEBGPU_PERSONAS.length];
+
+          // The adapter instance is keyed in a WeakMap and the spoof happens in
+          // the prototype getter, so no own property ever appears on the adapter
+          // (Object.getOwnPropertyNames(adapter) must stay as native as it was).
+          const adapterPersona = new WeakMap();
+          const origInfoDesc = Object.getOwnPropertyDescriptor(GPUAdapterCtor.prototype, 'info');
+          if (origInfoDesc && typeof origInfoDesc.get === 'function') {
+            Object.defineProperty(GPUAdapterCtor.prototype, 'info', {
+              get: function () {
+                const real = origInfoDesc.get.call(this);
+                const persona = adapterPersona.get(this);
+                if (!persona) return real;
+                return {
+                  vendor: persona.vendor,
+                  architecture: persona.architecture,
+                  device: persona.device,
+                  description: persona.description
+                };
+              },
+              enumerable: nativeEnumerable(GPUAdapterCtor.prototype, 'info'),
+              configurable: true
+            });
+          }
+
+          const origRequestAdapter = gpu.requestAdapter;
+          const tagAdapter = function (adapter) {
+            if (adapter && typeof adapter === 'object') {
+              try { adapterPersona.set(adapter, webgpuPersona); } catch (e) { /* ignore */ }
+            }
+            return adapter;
+          };
+          // SHAPE-03: this was a member-expression assignment on the instance
+          // (`gpu.requestAdapter = …`), which creates an own **enumerable**
+          // property, while Chromium keeps `requestAdapter` on `GPU.prototype`
+          // and a page reads `Object.getOwnPropertyNames(navigator.gpu) === []`.
+          // It also broke `navigator.gpu.requestAdapter ===
+          // GPU.prototype.requestAdapter`. The block above already states that no
+          // own property may ever appear on this surface, so use the shared
+          // helper and leave the method native if the define is refused.
+          const requestAdapterInstalled = defineProtoMethod(gpu, 'requestAdapter', function () {
+            const result = origRequestAdapter.apply(this, arguments);
+            // requestAdapter returns a promise; a non-promise result is only
+            // possible in a stub environment, so pass it through either way.
+            if (result && typeof result.then === 'function') {
+              return result.then(tagAdapter);
+            }
+            return tagAdapter(result);
+          });
+          if (!requestAdapterInstalled) {
+            log('[shapeshift][page][webgpu] Could not patch requestAdapter - left native');
+          }
+        }
+
+        log('[shapeshift][page][webgpu] Hooks installed');
+      } catch (e) {
+        failSurface('webgpu', e);
+      }
+    }
+
+    // ========================================================================
+    // AUDIO HOOKS
+    // ========================================================================
+    // FEAT-1: check new enableAudioProtection first, fall back to legacy flag.
+    if (config.enableAudioProtection ?? config.enableAudioNoise) {
+      try {
+        const audioNoiseStrength = config.audioNoiseStrength ?? 1e-7;
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+
+        if (AudioContext) {
+          const audioSeed = seed >>> 0;
+          const origGetChannelData = AudioBuffer.prototype.getChannelData;
+          // ORACLE-06: captured before either copy method is replaced, so the
+          // argument-validation path can still defer to the native method.
+          const origCopyFromChannel = AudioBuffer.prototype.copyFromChannel;
+          const origCopyToChannel = AudioBuffer.prototype.copyToChannel;
+          // B3: the native call returns the buffer's LIVE Float32Array, and
+          // writing into it is the documented way to fill an AudioBuffer. This
+          // shim used to hand back a fresh copy, so `buf.getChannelData(0).set(…)`
+          // and `arr[i] = v` silently did nothing - pages that *generate* audio
+          // (synths, impulse responses, worklet feeds) got silence - and
+          // `a === b.getChannelData(0)`, true natively, was false here: a
+          // one-line oracle. Keep the live array and perturb on READ instead, so
+          // writes reach the real buffer while reads stay spoofed.
+          //
+          // B3 (parity): the noise is folded from the per-index state
+          // `fold(prefix, i)` - the same formula hooks_audio.js already uses -
+          // instead of a chained fold, which disagreed with the ISOLATED world
+          // for every index after 0.
+          // BUG-08 (bypass): the noise only applied to integer-index reads and
+          // every other property was bound to the RAW array:
+          //   const value = target[prop];
+          //   return typeof value === 'function' ? value.bind(target) : value;
+          // so `[...view]`, `Float32Array.from(view)`, `new Float32Array(view)`,
+          // `view.subarray()`, `view.slice()` and `view.forEach()` all returned
+          // UN-noised samples - the whole audio surface was defeated by two
+          // lines. Symmetrically, `view[i] = v; view[i] === v` was false (true on
+          // a real Float32Array) because reads added noise unconditionally.
+          //
+          // Every path that reads element values now goes through the same
+          // per-index read: the iterator, values/entries, forEach, at, subarray,
+          // slice and a noised snapshot for the array-producing methods
+          // (map/filter/join/includes/...). Page writes are tracked per ABSOLUTE
+          // index in one bitmap shared with every subarray view, so a written
+          // index reads back exactly what was written - and is visible through
+          // the parent view, native aliasing included - while every untouched
+          // index stays noised.
+          //
+          // The noise is still `fnvUpdate(prefixState, idx)`, one pure fold per
+          // index, so nothing here drifts between two reads of the same sample.
+          const makeChannelHandler = function (prefixState, writtenFlags, base) {
+            // Cached noised copy for the methods that build a new array.
+            // Invalidated on every write so a read-back never sees stale noise.
+            let snapshot = null;
+            function noiseAt(idx) {
+              return ((fnvUpdate(prefixState, idx) / 4294967296) - 0.5) * audioNoiseStrength;
+            }
+            // Methods that MUTATE the buffer: they must reach the live array
+            // (generated audio is the documented use of getChannelData), so they
+            // run on it and then mark what they touched as written.
+            const WRITE_METHODS = ['set', 'fill', 'copyWithin', 'reverse', 'sort'];
+            // GAP-03: one definition of "what does sample i read as", shared by
+            // `get` and by `getOwnPropertyDescriptor`. Without the second reader
+            // the descriptor path fell through to the target and handed back the
+            // RAW sample: `Object.getOwnPropertyDescriptor(view, 7).value` (and
+            // `.getOwnPropertyDescriptors`, and `Reflect.getOwnPropertyDescriptor`)
+            // recovered the real buffer in one call while every `view[i]` read was
+            // noised. The same helper keeps the two paths from drifting.
+            function readSample (target, idx) {
+              const absolute = base + idx;
+              if (writtenFlags[absolute]) return target[idx];
+              return target[idx] + noiseAt(absolute);
+            }
+            const handler: any = {
+              getOwnPropertyDescriptor: function (target, prop) {
+                // Canonical indices are the samples; `length`/`byteOffset`/
+                // `buffer` and the Symbol keys keep the native descriptor, so
+                // `Object.keys(view)` and `view.length` stay untouched.
+                if (typeof prop === 'string') {
+                  const idx = prop as any >>> 0;
+                  if (String(idx) === prop && idx < target.length) {
+                    return {
+                      value: readSample(target, idx),
+                      writable: true,
+                      enumerable: true,
+                      configurable: true
+                    };
+                  }
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+              },
+              get: function (target, prop) {
+                function readIndex(idx) {
+                  return readSample(target, idx);
+                }
+                function readSnapshot() {
+                  if (snapshot) return snapshot;
+                  const out = new Float32Array(target.length);
+                  for (let i = 0; i < out.length; i++) out[i] = readIndex(i);
+                  snapshot = out;
+                  return out;
+                }
+                function markRange(start, end) {
+                  const from = Math.max(0, start | 0);
+                  const to = Math.min(target.length, end === undefined ? target.length : end | 0);
+                  for (let i = from; i < to; i++) writtenFlags[base + i] = 1;
+                  snapshot = null;
+                }
+                function markWritten(prop, args) {
+                  if (prop === 'set') {
+                    const src = args[0];
+                    const offset = args[1] | 0;
+                    const count = src && typeof src.length === 'number' ? src.length : 0;
+                    markRange(offset, offset + count);
+                  } else if (prop === 'fill') {
+                    markRange(args[1] === undefined ? 0 : args[1],
+                      args[2] === undefined ? target.length : args[2]);
+                  } else {
+                    // sort/reverse/copyWithin rearrange the whole range.
+                    markRange(0, target.length);
+                  }
+                }
+                function iteratorFor(entries) {
+                  let i = 0;
+                  const iterator = {
+                    next: function () {
+                      if (i >= target.length) return { value: undefined, done: true };
+                      const index = i++;
+                      return {
+                        value: entries ? [index, readIndex(index)] : readIndex(index),
+                        done: false
+                      };
+                    }
+                  };
+                  iterator[Symbol.iterator] = function () { return iterator; };
+                  return iterator;
+                }
+                if (typeof prop === 'string') {
+                  const idx = prop as any >>> 0;
+                  // Only canonical integer indices are samples; `length`,
+                  // `byteOffset`, `buffer` and the Symbol keys are not.
+                  if (String(idx) === prop && idx < target.length) return readIndex(idx);
+                }
+                if (prop === Symbol.iterator || prop === 'values') {
+                  return function () { return iteratorFor(false); };
+                }
+                // ORACLE-06: `new Float32Array(buf.getChannelData(0).buffer)`
+                // was the whole bypass - `.buffer` fell through to the RAW
+                // ArrayBuffer, so two lines recovered the exact real samples
+                // the per-index read had just noised. Hand back the noised
+                // snapshot's buffer instead: it is cached with the snapshot, so
+                // `view.buffer === view.buffer` (true natively) stays true, and
+                // every element of it is the same noised value `view[i]` reads.
+                if (prop === 'buffer') return readSnapshot().buffer;
+                // Keys are indices, never sample values: nothing to noise.
+                if (prop === 'keys') return function () { return target.keys(); };
+                if (prop === 'entries') return function () { return iteratorFor(true); };
+                if (prop === 'forEach') {
+                  return function (callback, thisArg) {
+                    for (let i = 0; i < target.length; i++) {
+                      callback.call(thisArg, readIndex(i), i, handler.view || target);
+                    }
+                  };
+                }
+                if (prop === 'at') {
+                  return function (index) {
+                    const i = index < 0 ? target.length + index : index;
+                    return i < 0 || i >= target.length ? undefined : readIndex(i);
+                  };
+                }
+                if (prop === 'subarray') {
+                  return function (begin, end) {
+                    const from = begin === undefined ? 0 : begin < 0
+                      ? Math.max(target.length + begin, 0) : Math.min(begin, target.length);
+                    const to = end === undefined ? target.length : end < 0
+                      ? Math.max(target.length + end, 0) : Math.min(end, target.length);
+                    const stop = Math.max(from, to);
+                    // A native subarray shares memory, so writes through it must
+                    // reach the buffer: wrap the live sub-view with the same
+                    // write bitmap and an absolute noise offset.
+                    const subHandler = makeChannelHandler(prefixState, writtenFlags, base + from);
+                    const subView = new Proxy(target.subarray(from, stop), subHandler);
+                    subHandler.view = subView;
+                    return subView;
+                  };
+                }
+                if (prop === 'slice') {
+                  return function (begin, end) { return readSnapshot().slice(begin, end); };
+                }
+                const value = target[prop];
+                if (typeof value !== 'function') return value;
+                if (WRITE_METHODS.indexOf(prop) !== -1) {
+                  return function () {
+                    const result = value.apply(target, arguments);
+                    markWritten(prop, arguments);
+                    // The mutating methods return the array itself natively;
+                    // hand back the proxy so chaining keeps the noised view.
+                    return result === target ? (handler.view || target) : result;
+                  };
+                }
+                // Everything else (map/filter/reduce/join/includes/indexOf/
+                // some/every/find/toLocaleString/...) reads element values, so it
+                // runs against the noised snapshot instead of the raw view.
+                return function () { return value.apply(readSnapshot(), arguments); };
+              },
+              set: function (target, prop, value) {
+                if (typeof prop === 'string') {
+                  const idx = prop as any >>> 0;
+                  if (String(idx) === prop && idx < target.length) {
+                    writtenFlags[base + idx] = 1;
+                    snapshot = null;
+                  }
+                }
+                target[prop] = value;
+                return true;
+              }
+            };
+            return handler;
+          };
+          const channelViews = new WeakMap();
+          // The noised view for (buffer, channel) is built once and cached, so
+          // every path that hands samples out - getChannelData,
+          // copyFromChannel, .buffer - reads the SAME per-index noise instead
+          // of each one growing its own.
+          function channelViewFor (buffer, ch) {
+            const live = origGetChannelData.call(buffer, ch);
+            let perBuffer = channelViews.get(buffer);
+            if (!perBuffer) {
+              perBuffer = new Map();
+              channelViews.set(buffer, perBuffer);
+            }
+            const cached = perBuffer.get(ch);
+            // Identity is stable across calls (the proxy is cached), so the
+            // `x === x` native contract holds, and re-wrapping is skipped.
+            if (cached && cached.source === live) return cached.view;
+            const prefixState = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:ch:' + ch + ':');
+            const channelHandler = makeChannelHandler(prefixState, new Uint8Array(live.length), 0);
+            const view = new Proxy(live, channelHandler);
+            channelHandler.view = view;
+            perBuffer.set(ch, { source: live, view: view });
+            return view;
+          }
+          // GAP-08: the IDL arity is measured, not guessed - `getChannelData` is
+          // 1, `copyFromChannel` / `copyToChannel` are 2 (`startInChannel` has a
+          // default, so it does not count). The old copies declared 3 and 2
+          // parameters respectively and swallowed calls the native rejects:
+          // `getChannelData()` returned channel 0 here and throws TypeError
+          // natively. Delegate the zero-argument call so the native error stands.
+          AudioBuffer.prototype.getChannelData = function(channel) {
+            bumpStat('audioCalls');
+            if (arguments.length === 0) return origGetChannelData.call(this);
+            return channelViewFor(this, channel || 0);
+          };
+
+          // ORACLE-06 (the other two bypasses): copyFromChannel() reads the
+          // RAW sample through the native method, and copyToChannel() writes
+          // through it, so a page could mix a noised read and an un-noised one
+          // on one buffer and recover the delta - which IS the noise. Both are
+          // routed through the same cached view now: copyFromChannel fills the
+          // caller's array from the noised read, and copyToChannel writes the
+          // live buffer through the view so the written range reads back
+          // exactly what was copied (native write-then-read behaviour, still
+          // visible through the parent view).
+          if (AudioBuffer.prototype.copyFromChannel) {
+            // GAP-08: arity 2, like the IDL. `startInChannel` is read from
+            // `arguments[2]` so the optional argument keeps working without
+            // widening the declared arity, and a destination that is not a
+            // Float32Array is handed to the native method - `copyFromChannel(
+            // {length: 1}, 0)` must throw TypeError, not quietly succeed.
+            AudioBuffer.prototype.copyFromChannel = function(destination, channelNumber) {
+              bumpStat('audioCalls');
+              if (arguments.length < 2 || !(destination instanceof Float32Array)) {
+                return origCopyFromChannel.apply(this, arguments);
+              }
+              const startInChannel = arguments[2];
+              const view = channelViewFor(this, channelNumber || 0);
+              const start = startInChannel > 0 ? startInChannel | 0 : 0;
+              const count = Math.max(0, Math.min(destination.length, view.length - start));
+              for (let i = 0; i < count; i++) destination[i] = view[start + i];
+              return undefined;
+            };
+          }
+          if (AudioBuffer.prototype.copyToChannel && origCopyToChannel) {
+            // GAP-08: arity 2, and the optional start offset comes from
+            // `arguments[2]`.
+            AudioBuffer.prototype.copyToChannel = function(source, channelNumber) {
+              bumpStat('audioCalls');
+              if (arguments.length < 2 || !(source instanceof Float32Array)) {
+                return origCopyToChannel.apply(this, arguments);
+              }
+              const view = channelViewFor(this, channelNumber || 0);
+              // `view.set` writes the live buffer and marks the range as
+              // written, so the samples just copied read back un-noised while
+              // every untouched index stays noised.
+              view.set(source, arguments[2] || 0);
+              return undefined;
+            };
+          }
+
+          // P2: getChannelData is not how real audio fingerprints are taken.
+          // AnalyserNode frequency data is, and it was unprotected. The API
+          // writes INTO the caller's array, so mutating in place here is the
+          // contract, not a leaked side effect.
+          const analyserProto = window.AnalyserNode && window.AnalyserNode.prototype;
+          if (analyserProto && analyserProto.getFloatFrequencyData) {
+            const origFloatFreq = analyserProto.getFloatFrequencyData;
+            const origByteFreq = analyserProto.getByteFrequencyData;
+            const floatNoise = (i) => {
+              const h = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:float:' + i + ':');
+              return ((h / 4294967296) - 0.5) * audioNoiseStrength;
+            };
+            analyserProto.getFloatFrequencyData = function (array) {
+              origFloatFreq.call(this, array);
+              if (array && typeof array.length === 'number') {
+                for (let i = 0; i < array.length; i++) array[i] += floatNoise(i);
+              }
+            };
+            if (typeof origByteFreq === 'function') {
+              analyserProto.getByteFrequencyData = function (array) {
+                origByteFreq.call(this, array);
+                if (array && typeof array.length === 'number') {
+                  for (let i = 0; i < array.length; i++) {
+                    const h = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:byte:' + i + ':');
+                    const step = Math.round(((h / 4294967296) - 0.5) * 1.5);
+                    const next = array[i] + step;
+                    array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
+                  }
+                }
+              };
+            }
+          }
+
+          log('[shapeshift][page][audio] Hooks installed');
+        }
+      } catch (e) {
+        failSurface('audio', e);
+      }
+    }
+
+    // ========================================================================
+    // FONT HOOKS (MAIN world)
+    // ========================================================================
+    if (config.enableFontProtection) {
+      try {
+        const fontSeed = seed >>> 0;
+        const CanvasProto = CanvasRenderingContext2D.prototype;
+
+        // FEAT-01 / ORACLE-14 (font-list masking): the installed-font list is
+        // one of the most identifying surfaces left, and the two hooks below
+        // disagreed with each other. `check()` flipped 10 % of the host's
+        // answers absent -> present, so a macOS persona claimed `Segoe UI`
+        // while `measureText` still measured the FALLBACK width for it - a
+        // combination no real machine produces, and the disagreement itself is
+        // the oracle. Instead of inventing fonts, the surfaces now report a
+        // family only when the persona's own OS ships it. A family outside the
+        // list is reported absent by `check()` and measures exactly like
+        // `monospace`, so the two answers agree by construction.
+        const FONT_FAMILIES = {
+          windows: [
+            'Arial', 'Arial Black', 'Bahnschrift', 'Calibri', 'Cambria', 'Cambria Math',
+            'Candara', 'Comic Sans MS', 'Consolas', 'Constantia', 'Corbel', 'Courier New',
+            'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Gadugi', 'Georgia',
+            'HoloLens MDL2 Assets', 'Impact', 'Ink Free', 'Javanese Text', 'Leelawadee UI',
+            'Lucida Console', 'Lucida Sans Unicode', 'Malgun Gothic', 'Marlett',
+            'Microsoft Himalaya', 'Microsoft JhengHei', 'Microsoft New Tai Lue',
+            'Microsoft PhagsPa', 'Microsoft Sans Serif', 'Microsoft Tai Le',
+            'Microsoft YaHei', 'Microsoft Yi Baiti', 'MingLiU-ExtB', 'Mongolian Baiti',
+            'MS Gothic', 'MV Boli', 'Myanmar Text', 'Nirmala UI', 'Palatino Linotype',
+            'Segoe MDL2 Assets', 'Segoe Print', 'Segoe Script', 'Segoe UI',
+            'Segoe UI Emoji', 'Segoe UI Historic', 'Segoe UI Symbol', 'SimSun',
+            'Sitka', 'Sylfaen', 'Symbol', 'Tahoma', 'Times New Roman', 'Trebuchet MS',
+            'Verdana', 'Webdings', 'Wingdings', 'Yu Gothic'
+          ],
+          mac: [
+            'American Typewriter', 'Andale Mono', 'Apple Chancery', 'Apple Color Emoji',
+            'Apple SD Gothic Neo', 'Apple Symbols', 'AppleGothic', 'AppleMyungjo',
+            'Arial', 'Arial Black', 'Arial Hebrew', 'Arial Narrow', 'Arial Rounded MT Bold',
+            'Avenir', 'Avenir Next', 'Avenir Next Condensed', 'Baskerville', 'Big Caslon',
+            'Bodoni 72', 'Bradley Hand', 'Brush Script MT', 'Chalkboard',
+            'Chalkboard SE', 'Chalkduster', 'Cochin', 'Comic Sans MS', 'Copperplate',
+            'Courier New', 'Didot', 'Futura', 'Geneva', 'Georgia', 'Gill Sans',
+            'Helvetica', 'Helvetica Neue', 'Herculanum', 'Hoefler Text', 'Impact',
+            'Lucida Grande', 'Luminari', 'Marker Felt', 'Menlo', 'Monaco',
+            'Noteworthy', 'Optima', 'Palatino', 'Papyrus', 'Phosphate', 'Rockwell',
+            'Savoye LET', 'SignPainter', 'Skia', 'Snell Roundhand', 'Tahoma',
+            'Times New Roman', 'Trattatello', 'Trebuchet MS', 'Verdana',
+            'Zapfino'
+          ],
+          linux: [
+            'Bitstream Vera Sans', 'Cantarell', 'DejaVu Sans', 'DejaVu Sans Mono',
+            'DejaVu Serif', 'Droid Sans', 'FreeMono', 'FreeSans', 'FreeSerif',
+            'Liberation Mono', 'Liberation Sans', 'Liberation Serif', 'Nimbus Mono PS',
+            'Nimbus Roman', 'Nimbus Sans', 'Noto Color Emoji', 'Noto Sans',
+            'Noto Sans Mono', 'Noto Serif', 'Ubuntu', 'Ubuntu Condensed',
+            'Ubuntu Mono'
+          ]
+        };
+        // Generic families are CSS keywords, not installed fonts: every engine
+        // resolves them, so they are never masked.
+        const GENERIC_FAMILIES = new Set([
+          'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy',
+          'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
+          'math', 'emoji', 'fangsong', 'inherit', 'initial', 'unset', 'revert'
+        ]);
+        const ALLOWED_FONTS = new Set();
+        const OS_FONTS = FONT_FAMILIES[personaOs] || FONT_FAMILIES.windows;
+        for (let i = 0; i < OS_FONTS.length; i++) {
+          ALLOWED_FONTS.add(OS_FONTS[i].toLowerCase());
+        }
+
+        // Split a CSS `font` shorthand around the family list. The size/weight
+        // prefix is kept verbatim so the substituted font is still valid CSS.
+        function fontFamilyList (font) {
+          const text = String(font || '');
+          const marker = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
+          const match = marker.exec(text);
+          if (!match) return null;
+          const prefix = text.slice(0, match.index + match[0].length);
+          const rest = text.slice(match.index + match[0].length);
+          // Everything after the size (optionally after `/line-height`) is the
+          // family list.
+          const slash = rest.indexOf('/');
+          let familyPart = rest;
+          if (slash !== -1) {
+            const afterLineHeight = /\s+/.exec(rest.slice(slash));
+            familyPart = afterLineHeight ? rest.slice(slash + afterLineHeight.index) : '';
+          }
+          const families = familyPart.split(',').map((part) => {
+            const trimmed = part.trim();
+            if (trimmed.charAt(0) === '"' || trimmed.charAt(0) === "'") {
+              return trimmed.slice(1, trimmed.charAt(trimmed.length - 1) === trimmed.charAt(0) ? -1 : undefined);
+            }
+            return trimmed;
+          }).filter(Boolean);
+          return { prefix: prefix, families: families };
+        }
+
+        // True when every family the string asks for is one the persona's OS
+        // ships (or a generic keyword). A stack with ONE masked family is
+        // treated as masked: the browser would silently fall back to the next
+        // entry, and accepting the stack would report a font the persona does
+        // not have.
+        function isMaskedFontRequest (font) {
+          const parsed = fontFamilyList(font);
+          if (!parsed || parsed.families.length === 0) return false;
+          for (let i = 0; i < parsed.families.length; i++) {
+            const name = parsed.families[i].trim().toLowerCase();
+            if (!name) continue;
+            if (GENERIC_FAMILIES.has(name)) continue;
+            if (!ALLOWED_FONTS.has(name)) return true;
+          }
+          return false;
+        }
+        if (CanvasProto.measureText) {
+          const origMeasureText = CanvasProto.measureText;
+          const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
+          // Round 6 (H): this used to return a fabricated TextMetrics with
+          // twelve OWN properties, so `Object.getOwnPropertyNames(
+          // ctx.measureText('x')).length === 0` - true natively - became an
+          // oracle. It also applied +-1 % width noise that hooks_fonts.js
+          // deliberately refuses ("noise made measureText() disagree with a real
+          // device"), so the same call answered two widths depending on the
+          // world. Return the native metrics and only count the read - except
+          // for a masked family, which is measured through the substitute
+          // (FEAT-01) so the width agrees with check() instead of leaking a font
+          // the persona's OS does not ship.
+          CanvasProto.measureText = function (text) {
+            // P2 4.4: the ISOLATED font hook counted fontReads, but measureText
+            // is only ever observed here, so the counter never moved. Report it.
+            bumpStat('fontReads');
+            if (maskFontList) {
+              const parsed = fontFamilyList(this.font);
+              if (parsed && isMaskedFontRequest(this.font)) {
+                // Re-measure through the fallback with the ORIGINAL font
+                // restored afterwards: the context is shared page state, so
+                // leaving the substitute in place would corrupt later draws.
+                const original = this.font;
+                try {
+                  this.font = parsed.prefix + ' monospace';
+                  return origMeasureText.call(this, text);
+                } catch (e) {
+                  /* fall through to the native measurement */
+                } finally {
+                  try { this.font = original; } catch (e) { /* ignore */ }
+                }
+              }
+            }
+            return origMeasureText.call(this, text);
+          };
+        }
+
+        if (document.fonts && document.fonts.check) {
+          const origCheck = document.fonts.check;
+          const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
+          // Round 6 (D): same own-enumerable-property problem as navigator -
+          // `Object.getOwnPropertyNames(document.fonts)` is [] natively.
+          //
+          // GAP-69: `check(font, text)` is defined on `FontFaceSet.prototype`
+          // with `text` OPTIONAL (`optional DOMString text = " "`), so a native
+          // reports `document.fonts.check.length === 1` and the instance owns
+          // nothing at all. The two-parameter function below answered 2, which
+          // is a one-expression arity tell beside the prototype's own
+          // `[Symbol.iterator]` that this block already installs correctly.
+          // Native arity, optional argument read from `arguments`, defined on
+          // the prototype with the native `enumerable` flag.
+          const fontsProtoForCheck = Object.getPrototypeOf(document.fonts);
+          if (fontsProtoForCheck) {
+            Object.defineProperty(fontsProtoForCheck, 'check', {
+              value: function check (font) {
+                bumpStat('fontReads');
+                // FEAT-01: a family the persona's OS does not ship is reported
+                // ABSENT - the same answer the substituted measurement gives. The
+                // old 10 % false -> true flip is gone: it claimed a font whose
+                // width was still the fallback width, which is exactly the
+                // ORACLE-14 disagreement.
+                if (maskFontList && isMaskedFontRequest(font)) return false;
+                return origCheck.call(this, font, arguments[1]);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(fontsProtoForCheck, 'check'),
+              configurable: true
+            });
+          }
+        }
+
+        // P1 4.1: the ISOLATED font hook also shuffled `document.fonts`
+        // iteration, but an ISOLATED patch is invisible to the page, so the
+        // real order stayed readable. Patch the PROTOTYPE here (not the
+        // instance) so no own symbol appears on document.fonts - the native
+        // iterator lives on FontFaceSet.prototype, and a page that calls
+        // Object.getOwnPropertySymbols(document.fonts) must still see [].
+        // The live set is read on every iteration and permuted with the same
+        // (seed, index, family) key as the ISOLATED copy, so the two worlds
+        // agree and repeat iterations of an unchanged set are identical.
+        if (document.fonts) {
+          const FontFaceSetProto = Object.getPrototypeOf(document.fonts);
+          const origFontsIterator = FontFaceSetProto && FontFaceSetProto[Symbol.iterator];
+          if (origFontsIterator) {
+            Object.defineProperty(FontFaceSetProto, Symbol.iterator, {
+              // P2 5.3: named `values` exactly like the native accessor this
+              // replaces, so the toString guard can answer the real
+              // `function values() { [native code] }` shape instead of the
+              // anonymous closure source.
+              value: function values () {
+                const live: any[] = Array.from(origFontsIterator.call(this));
+                for (let i = live.length - 1; i > 0; i--) {
+                  const j = hashString(fontSeed + ':fontorder:' + i + ':' + live[i].family) % (i + 1);
+                  const tmp = live[i]; live[i] = live[j]; live[j] = tmp;
+                }
+                const iterator = live[Symbol.iterator]();
+                // Present the native iterator's prototype so
+                // Object.prototype.toString.call(it) still looks native
+                // instead of reporting an Array Iterator.
+                try {
+                  Object.setPrototypeOf(iterator, Object.getPrototypeOf(origFontsIterator.call(this)));
+                } catch (e) { /* keep the array iterator */ }
+                return iterator;
+              },
+              writable: true,
+              enumerable: nativeEnumerable(FontFaceSetProto, Symbol.iterator),
+              configurable: true
+            });
+          }
+        }
+
+        log('[shapeshift][page][fonts] Hooks installed');
+      } catch (e) {
+        failSurface('fonts', e);
+      }
+    }
+
+    // ========================================================================
+    // WEBRTC HOOKS (MAIN world) - IP leak prevention, the highest-value surface
+    // ========================================================================
+    if (config.enableWebRTCProtection) {
+      try {
+        // P2 7.2: derive the policy with the same helper hooks_webrtc.js uses, so
+        // the two worlds cannot disagree about which SDP rewrite is in force.
+        const webrtcMode = effectiveWebrtcMode(config.webrtc);
+        const blockIPLeak = webrtcMode !== 'off';
+        const forceRelay = webrtcMode === 'relay-only';
+        // WebRTC uses seed-based hashes elsewhere; no dedicated seed var needed here.
+
+        if (window.RTCPeerConnection) {
+          const OrigRTCPeerConnection: any = window.RTCPeerConnection;
+
+          function scrubSdp(sdp) {
+            let out = sdp;
+            if (blockIPLeak) {
+              const kept = [];
+              // P0: WebRTC SDP lines are CRLF-terminated, so split('\n') left a
+              // trailing '\r' on every line and / typ host( |$)/ never matched -
+              // host/srflx candidates leaked even though the hook claimed to
+              // remove them. Split on CRLF and normalise the line first.
+              const lines = out.split(/\r?\n/);
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                if (/^a=candidate:/.test(line) &&
+                    (/ typ host( |$)/.test(line) || / typ srflx( |$)/.test(line))) continue;
+                kept.push(line);
+              }
+              // B7: SDP is a CRLF format. Joining with '\n' stripped every '\r'
+              // from the description the page then reads, which is both a
+              // one-line oracle (`sdp.includes('\r\n')`) and a break for strict
+              // line-based parsers. Re-emit CRLF so a scrubbed description is
+              // shaped exactly like a native one.
+              out = kept.join('\r\n');
+            }
+            // P0: the DTLS fingerprint and the ICE ufrag/pwd are part of the
+            // cryptographic handshake. Rewriting them locally broke every real
+            // peer connection while providing no privacy benefit (they are
+            // per-session anyway, not per-device). The fingerprint also has to
+            // stay consistent with the certificate the SDP is describing, so
+            // leave the whole `m=`/`a=fingerprint`/`a=ice-*` block untouched.
+            return out;
+          }
+
+          // A (round 6): scrubSdp only cleaned the SDP the page *reads*.
+          // Candidate delivery and getStats were fully native, so
+          //   pc.onicecandidate = (e) => e.candidate.candidate
+          //   pc.getStats().then((r) => [...r.values()])
+          // still handed the page `typ srflx … <public IP>` and
+          // `local-candidate.address` while the SDP looked clean - the exact leak
+          // this block exists to prevent, reachable in three lines.
+          const HIDDEN_CANDIDATE_TYP = / typ (host|srflx)( |$)/;
+          const OrigRTCIceCandidate = window.RTCIceCandidate;
+
+          function maskIceCandidate(candidate) {
+            if (!candidate || typeof candidate.candidate !== 'string') return candidate;
+            if (!blockIPLeak || !HIDDEN_CANDIDATE_TYP.test(candidate.candidate)) return candidate;
+            // Deliver an end-of-candidates marker instead of the real one: the
+            // address never reaches the page, and the receiver still sees a
+            // legal RTCIceCandidate rather than a missing event.
+            if (typeof OrigRTCIceCandidate !== 'function') return candidate;
+            try {
+              return new OrigRTCIceCandidate({
+                candidate: '',
+                sdpMid: candidate.sdpMid,
+                sdpMLineIndex: candidate.sdpMLineIndex,
+                usernameFragment: candidate.usernameFragment
+              });
+            } catch (e) {
+              return candidate;
+            }
+          }
+
+          // Shadow the read-only `candidate` getter on the dispatched event so
+          // every listener (ours and the page's) observes the masked value.
+          //
+          // BUG-07: this used to `Object.defineProperty(event, 'candidate', {
+          // enumerable: true })`, i.e. it converted a prototype accessor into an
+          // own enumerable DATA property. `Object.keys(event)` natively returns
+          // [] for an RTCPeerConnectionIceEvent, so one call listed
+          // `['candidate']` and named the extension. Store the masked value in a
+          // WeakMap keyed by the event and answer from
+          // RTCPeerConnectionIceEvent.prototype.candidate instead, so the event
+          // instance keeps its empty own-property list.
+          const maskedIceCandidates = new WeakMap();
+          const IceEventCtor = window.RTCPeerConnectionIceEvent;
+          const iceEventProto = IceEventCtor && IceEventCtor.prototype;
+          const origCandidateDesc = iceEventProto
+            ? Object.getOwnPropertyDescriptor(iceEventProto, 'candidate')
+            : null;
+          if (origCandidateDesc && typeof origCandidateDesc.get === 'function') {
+            Object.defineProperty(iceEventProto, 'candidate', {
+              get: function () {
+                if (maskedIceCandidates.has(this)) return maskedIceCandidates.get(this);
+                return origCandidateDesc.get.call(this);
+              },
+              enumerable: origCandidateDesc.enumerable,
+              configurable: true
+            });
+          }
+          function maskIceEvent(event) {
+            if (!event || typeof event !== 'object' || !event.candidate) return event;
+            const masked = maskIceCandidate(event.candidate);
+            if (masked === event.candidate) return event;
+            try {
+              maskedIceCandidates.set(event, masked);
+            } catch (e) { /* non-extensible event; the original stays */ }
+            return event;
+          }
+
+          const MASKED_STATS_KEYS = ['address', 'ip', 'relatedAddress'];
+          function maskStatsEntry(entry) {
+            if (!entry || typeof entry !== 'object') return entry;
+            let needs = false;
+            for (let i = 0; i < MASKED_STATS_KEYS.length; i++) {
+              const v = entry[MASKED_STATS_KEYS[i]];
+              if (typeof v === 'string' && v && v !== '0.0.0.0' && v !== '::') { needs = true; break; }
+            }
+            if (!needs) return entry;
+            const copy = {};
+            for (const k in entry) copy[k] = entry[k];
+            // Same shape, same types, no routable address.
+            for (let i = 0; i < MASKED_STATS_KEYS.length; i++) {
+              const k = MASKED_STATS_KEYS[i];
+              if (typeof copy[k] === 'string') copy[k] = copy[k].indexOf(':') !== -1 ? '::' : '0.0.0.0';
+            }
+            return copy;
+          }
+
+          function maskStatsReport(report) {
+            if (!report || typeof report !== 'object') return report;
+            const collect = function (pairs) {
+              const out = [];
+              report.forEach(function (value, key) {
+                out.push(pairs ? [key, maskStatsEntry(value)] : maskStatsEntry(value));
+              });
+              return out;
+            };
+            try {
+              return new Proxy(report, {
+                get: function (target, prop) {
+                  if (prop === 'get') return function (id) { return maskStatsEntry(target.get(id)); };
+                  if (prop === 'forEach') {
+                    return function (cb, thisArg) {
+                      return target.forEach(function (value, key) {
+                        return cb.call(thisArg, maskStatsEntry(value), key);
+                      });
+                    };
+                  }
+                  if (prop === 'values') return function () { return collect(false)[Symbol.iterator](); };
+                  if (prop === 'entries' || prop === Symbol.iterator) {
+                    return function () { return collect(true)[Symbol.iterator](); };
+                  }
+                  const value = target[prop];
+                  return typeof value === 'function' ? value.bind(target) : value;
+                }
+              });
+            } catch (e) {
+              return report;
+            }
+          }
+
+          // E (round 6): these were own enumerable properties on every instance
+          // (`pc.setLocalDescription = function …`), so
+          // `Object.getOwnPropertyNames(pc).length === 0` - true for a native
+          // connection - became an oracle, and `pc.addIceCandidate ===
+          // RTCPeerConnection.prototype.addIceCandidate` turned false. Patch the
+          // prototype once instead.
+          const rtcpProto = OrigRTCPeerConnection.prototype;
+          const origSetLocalDescription = rtcpProto.setLocalDescription;
+          if (typeof origSetLocalDescription === 'function') {
+            Object.defineProperty(rtcpProto, 'setLocalDescription', {
+              // BUG-15: the IDL declares `setLocalDescription(optional
+              // description)`, so the native `length` is 0 - a wrapper written
+              // `function (description)` reports 1, which is a one-line arity
+              // tell. Declare no parameters and read arguments[0].
+              value: function () {
+                const description = arguments[0];
+                if (description && description.sdp) {
+                  const modifiedSdp = scrubSdp(description.sdp);
+                  let desc;
+                  try {
+                    desc = new RTCSessionDescription({ type: description.type, sdp: modifiedSdp });
+                  } catch (e) {
+                    desc = { type: description.type, sdp: modifiedSdp };
+                  }
+                  return origSetLocalDescription.call(this, desc);
+                }
+                return origSetLocalDescription.apply(this, arguments);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(rtcpProto, 'setLocalDescription'),
+              configurable: true
+            });
+          }
+
+          const origAddIceCandidate = rtcpProto.addIceCandidate;
+          if (typeof origAddIceCandidate === 'function' && blockIPLeak) {
+            Object.defineProperty(rtcpProto, 'addIceCandidate', {
+              // BUG-15: `addIceCandidate(optional candidate)` also has native
+              // `length` 0, so the parameter list is dropped here for the same
+              // reason as setLocalDescription above.
+              value: function () {
+                const candidate = arguments[0];
+                const text = candidate && candidate.candidate;
+                if (typeof text === 'string' && HIDDEN_CANDIDATE_TYP.test(text)) {
+                  // P1 3.3 (MAIN parity): a bare Promise.resolve() is a different
+                  // thenable identity than the native method's promise and can
+                  // never reject - a one-line shape oracle. Calling the native
+                  // method with no candidate is a legal no-op that resolves, so
+                  // the caller still gets a real native promise. Fall back only
+                  // if even that throws.
+                  try {
+                    return origAddIceCandidate.call(this);
+                  } catch (e) {
+                    return Promise.resolve();
+                  }
+                }
+                return origAddIceCandidate.apply(this, arguments);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(rtcpProto, 'addIceCandidate'),
+              configurable: true
+            });
+          }
+
+          const origGetStats = rtcpProto.getStats;
+          if (typeof origGetStats === 'function') {
+            Object.defineProperty(rtcpProto, 'getStats', {
+              value: function () {
+                const result = origGetStats.apply(this, arguments);
+                if (result && typeof result.then === 'function') {
+                  return result.then(function (report) { return maskStatsReport(report); });
+                }
+                return maskStatsReport(result);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(rtcpProto, 'getStats'),
+              configurable: true
+            });
+          }
+
+          // GAP-68: these two are EventTarget members, not RTCPeerConnection
+          // ones. Redefining them on `RTCPeerConnection.prototype` added two own
+          // names a real browser does not have (measured
+          // `Object.getOwnPropertyNames(RTCPeerConnection.prototype)`: 45 clean,
+          // 47 with the extension), turned `length` from 2 into 3 for both, and
+          // printed the hook source. Patch `EventTarget.prototype` ONCE instead,
+          // gated on `this instanceof OrigRTCPeerConnection`: a connection gets
+          // the ICE masking, every other event target in the page goes straight
+          // through the native call, and `RTCPeerConnection.prototype` keeps
+          // exactly the own names it has natively.
+          //
+          // Arity: the IDL is `addEventListener(DOMString type, EventListener?
+          // callback, optional ... options)`, so a native reports `length === 2`.
+          // Declare `(type, listener)` and read `options` from `arguments`.
+          const eventTargetProto = (window.EventTarget && window.EventTarget.prototype) ||
+            (function () {
+              const up = Object.getPrototypeOf(rtcpProto);
+              return up && up !== Object.prototype ? up : null;
+            })();
+          const origAddEventListener = eventTargetProto && eventTargetProto.addEventListener;
+          const origRemoveEventListener = eventTargetProto && eventTargetProto.removeEventListener;
+          const iceListenerMap = new WeakMap();
+          const isConnection = (self) => {
+            try {
+              return self instanceof OrigRTCPeerConnection;
+            } catch (e) {
+              return false;
+            }
+          };
+          if (typeof origAddEventListener === 'function' && !mainWorldPatches.has(origAddEventListener)) {
+            mainWorldPatches.add(origAddEventListener);
+            Object.defineProperty(eventTargetProto, 'addEventListener', {
+              value: function addEventListener (type, listener) {
+                if (!blockIPLeak || type !== 'icecandidate' ||
+                    typeof listener !== 'function' || !isConnection(this)) {
+                  return origAddEventListener.apply(this, arguments);
+                }
+                let perConnection = iceListenerMap.get(this);
+                if (!perConnection) {
+                  perConnection = new Map();
+                  iceListenerMap.set(this, perConnection);
+                }
+                let wrapped = perConnection.get(listener);
+                if (!wrapped) {
+                  // Named: an event listener shows up in a stack trace and in
+                  // every DevTools listener list, so an anonymous wrapper is a
+                  // tell of its own.
+                  wrapped = function icecandidateListener (event) {
+                    return listener.call(this, maskIceEvent(event));
+                  };
+                  perConnection.set(listener, wrapped);
+                }
+                return origAddEventListener.call(this, type, wrapped, arguments[2]);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(eventTargetProto, 'addEventListener'),
+              configurable: true
+            });
+          }
+          if (typeof origRemoveEventListener === 'function' && !mainWorldPatches.has(origRemoveEventListener)) {
+            mainWorldPatches.add(origRemoveEventListener);
+            Object.defineProperty(eventTargetProto, 'removeEventListener', {
+              value: function removeEventListener (type, listener) {
+                if (type !== 'icecandidate' || !isConnection(this)) {
+                  return origRemoveEventListener.apply(this, arguments);
+                }
+                const perConnection = iceListenerMap.get(this);
+                const wrapped = perConnection && perConnection.get(listener);
+                return origRemoveEventListener.call(this, type, wrapped || listener, arguments[2]);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(eventTargetProto, 'removeEventListener'),
+              configurable: true
+            });
+          }
+          // PROP-02: publish the prototype the two listener shims were installed
+          // on so the toString guard at the bottom can register them. Without this
+          // the only copy of the shim reference lived in this block, and
+          // `String(EventTarget.prototype.addEventListener)` answered with the hook
+          // body - the patch, its `blockIPLeak` gate and its ICE policy, in one
+          // expression, on a surface every page object inherits.
+          if (eventTargetProto && typeof origAddEventListener === 'function') {
+            ssEventTargetShims = eventTargetProto;
+          }
+
+          // `onicecandidate` is an accessor on the prototype natively; mask on
+          // the way in and keep reporting the page's own handler on the way out.
+          const onIceDesc = Object.getOwnPropertyDescriptor(rtcpProto, 'onicecandidate');
+          if (onIceDesc && typeof onIceDesc.set === 'function') {
+            const onIceHandlers = new WeakMap();
+            Object.defineProperty(rtcpProto, 'onicecandidate', {
+              // BUG-06: this returned `onIceHandlers.get(this) || null`, so with
+              // `webrtc.mode: 'off'` (a mode the Options select offers) the
+              // setter stores the handler natively, the WeakMap stays empty and
+              // the getter reported null where native reads the assigned
+              // function. `const prev = pc.onicecandidate; …;
+              // pc.onicecandidate = prev` then dead-ended, and
+              // `if (pc.onicecandidate)` was false while candidates still
+              // fired. Fall back to the captured native getter.
+              get: function () {
+                const handler = onIceHandlers.get(this);
+                if (typeof handler === 'function') return handler;
+                return typeof onIceDesc.get === 'function' ? onIceDesc.get.call(this) : null;
+              },
+              set: function (handler) {
+                if (typeof handler !== 'function' || !blockIPLeak) {
+                  onIceHandlers.delete(this);
+                  return onIceDesc.set.call(this, handler);
+                }
+                onIceHandlers.set(this, handler);
+                return onIceDesc.set.call(this, function (event) {
+                  return handler.call(this, maskIceEvent(event));
+                });
+              },
+              enumerable: onIceDesc.enumerable,
+              configurable: true
+            });
+          }
+
+          // SHAPE-02: the IDL is
+          // `constructor(optional RTCConfiguration configuration = {})`, so a
+          // real Chromium reports `RTCPeerConnection.length === 0` (verified).
+          // Declaring two parameters here reported `2` - a one-line arity
+          // oracle, and a self-contradiction beside the BUG-15 fix that pins
+          // native arity for `setLocalDescription`/`addIceCandidate` on the same
+          // prototype. Declare no parameters and read both from `arguments`.
+          window.RTCPeerConnection = function () {
+            const configuration = arguments[0];
+            const constraints = arguments[1];
+            // P2 7.2: `relay-only` has to reach the constructor in this world too,
+            // otherwise the ISOLATED hook forces relay ICE while the MAIN world
+            // still gathers host candidates - two worlds disagreeing about the
+            // same connection is itself a fingerprint. Copy the caller's config
+            // instead of mutating it.
+            let effectiveConfiguration = configuration;
+            if (forceRelay) {
+              effectiveConfiguration = Object.assign({}, configuration || {}, {
+                iceTransportPolicy: 'relay'
+              });
+            }
+            // P2 4.4: the ISOLATED RTCPeerConnection hook incremented webrtcCalls,
+            // but a page that constructs a connection reaches this MAIN-world
+            // wrapper, so the counter never moved for a real connection.
+            bumpStat('webrtcCalls');
+            // The SDP / candidate / getStats work happens once on the prototype
+            // above; this wrapper only applies the relay policy and counts.
+            return new OrigRTCPeerConnection(effectiveConfiguration, constraints);
+          };
+          Object.setPrototypeOf(window.RTCPeerConnection, OrigRTCPeerConnection);
+          window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
+          // GAP-60: `new RTCPeerConnection().constructor` has to answer this
+          // wrapper, not the native it replaced.
+          pointConstructorAt(window.RTCPeerConnection.prototype, window.RTCPeerConnection);
+        }
+
+        log('[shapeshift][page][webrtc] Hooks installed');
+      } catch (e) {
+        failSurface('webrtc', e);
+      }
+    }
+
+    // ========================================================================
+    // MEDIA DEVICE HOOKS (MAIN world) - P0: enumerateDevices used to live only
+    // in the ISOLATED world, so the page kept seeing the real deviceId /
+    // groupId / label triple that is a stable cross-site identifier.
+    // ========================================================================
+    if (config.enableMediaDeviceProtection && navigator.mediaDevices &&
+        navigator.mediaDevices.enumerateDevices) {
+      try {
+        const randomizeIds = !config.mediaDevices || config.mediaDevices.randomizeDeviceIds !== false;
+        const spoofLabels = !config.mediaDevices || config.mediaDevices.spoofDeviceLabels !== false;
+        const origEnumerateDevices = navigator.mediaDevices.enumerateDevices;
+
+        // Deterministic 32-bit FNV-1a. The device list is copied into new
+        // plain records so the native MediaDeviceInfo objects the UA hands
+        // back are never mutated in place. The hex helper this block used is
+        // gone with the 'ss-' prefix (ORACLE-07): `base64UrlFromHash()` below
+        // folds the same FNV-1a constants directly into the native encoding.
+        // ORACLE-07: a native MediaDeviceInfo.deviceId is a base64url string of
+        // a SHA-256 (43 characters, no padding, no vendor prefix). This used to
+        // emit 'ss-' + 8 hex digits and 'ss-group-' + 8 hex digits, so one
+        // `.deviceId.startsWith('ss-')` - or a single length check - named the
+        // extension. The same hash tuple now expands to 256 bits and is encoded
+        // in the native alphabet, so the id has the native length and shape
+        // while staying a pure function of (seed, device).
+        const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+        function base64UrlFromHash (value) {
+          // Eight independent FNV folds over the SAME key give 32 bytes; the
+          // derivation stays deterministic (no PRNG stream, no clock).
+          const bytes = new Uint8Array(32);
+          for (let word = 0; word < 8; word++) {
+            const h = hashString(value + '#' + word);
+            bytes[word * 4] = h & 0xff;
+            bytes[word * 4 + 1] = (h >>> 8) & 0xff;
+            bytes[word * 4 + 2] = (h >>> 16) & 0xff;
+            bytes[word * 4 + 3] = (h >>> 24) & 0xff;
+          }
+          let out = '';
+          for (let i = 0; i < bytes.length; i += 3) {
+            const b0 = bytes[i];
+            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+            out += B64URL[b0 >>> 2];
+            out += B64URL[((b0 & 0x03) << 4) | (b1 >>> 4)];
+            if (i + 1 < bytes.length) out += B64URL[((b1 & 0x0f) << 2) | (b2 >>> 6)];
+            if (i + 2 < bytes.length) out += B64URL[b2 & 0x3f];
+          }
+          return out;
+        }
+
+        // One derivation per surface, shared by enumerateDevices() and
+        // MediaStreamTrack.getSettings() (ORACLE-21), so a page cannot learn
+        // the real id from a live track after the list was masked.
+        const spoofDeviceIdFor = (kind, deviceId) =>
+          base64UrlFromHash(seed + ':dev:' + kind + ':' + deviceId);
+        const spoofGroupIdFor = (groupId) =>
+          base64UrlFromHash(seed + ':grp:' + groupId);
+
+        const genericLabels = {
+          audioinput: ['Microphone', 'Default Microphone', 'Internal Microphone'],
+          audiooutput: ['Speaker', 'Default Speaker', 'Internal Speaker'],
+          videoinput: ['Camera', 'Default Camera', 'Built-in Camera']
+        };
+
+        // SHAPE-04: the masked fields of every copied MediaDeviceInfo are kept
+        // here and answered by the prototype accessors installed below, so the
+        // copies carry no own property at all - the native shape.
+        const deviceShadows = new WeakMap();
+        const MEDIA_DEVICE_FIELDS = ['deviceId', 'groupId', 'kind', 'label'];
+        // Keys whose prototype accessor answers from the shadow map. A key the
+        // engine refused falls back to an own accessor on the copy: an
+        // unobservable field would be worse than the leak SHAPE-04 fixed.
+        const deviceFieldsInstalled = {};
+        (function installDeviceShadowAccessors () {
+          const proto = window.MediaDeviceInfo && window.MediaDeviceInfo.prototype;
+          if (!proto) return;
+          for (let i = 0; i < MEDIA_DEVICE_FIELDS.length; i++) {
+            const key = MEDIA_DEVICE_FIELDS[i];
+            const nativeDesc = Object.getOwnPropertyDescriptor(proto, key);
+            if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
+            try {
+              Object.defineProperty(proto, key, {
+                get: function () {
+                  const shadows = deviceShadows.get(this);
+                  if (shadows && Object.prototype.hasOwnProperty.call(shadows, key)) {
+                    return shadows[key];
+                  }
+                  // Anything we did not produce (a live track's own info object,
+                  // a future native path) keeps its real value.
+                  return nativeDesc.get.call(this);
+                },
+                enumerable: nativeDesc.enumerable,
+                configurable: true
+              });
+              deviceFieldsInstalled[key] = true;
+            } catch (e) { /* leave the native getter in place */ }
+          }
+        })();
+        function applyDeviceOwnFallback (target, shadows) {
+          for (let i = 0; i < MEDIA_DEVICE_FIELDS.length; i++) {
+            const key = MEDIA_DEVICE_FIELDS[i];
+            if (deviceFieldsInstalled[key]) continue;
+            try {
+              Object.defineProperty(target, key, {
+                get: () => shadows[key],
+                enumerable: nativeEnumerable(target, key), configurable: true
+              });
+            } catch (e) { /* ignore */ }
+          }
+        }
+
+        defineProtoMethod(navigator.mediaDevices, 'enumerateDevices', function () {
+          return origEnumerateDevices.call(this).then(function (devices) {
+            return devices.map(function (device) {
+              const kind = device.kind;
+              let deviceId = device.deviceId;
+              let groupId = device.groupId;
+              let label = device.label;
+
+              if (randomizeIds && deviceId) {
+                deviceId = spoofDeviceIdFor(kind, deviceId);
+                if (groupId) groupId = spoofGroupIdFor(groupId);
+              }
+              if (spoofLabels && label) {
+                const labels = genericLabels[kind] || ['Device'];
+                label = labels[hashString(seed + ':label:' + (device.deviceId || kind)) % labels.length];
+              }
+
+              // P1: a plain object literal loses MediaDeviceInfo, so
+              // `devices[0] instanceof MediaDeviceInfo` was false for every
+              // entry and `.toJSON()` disappeared - a one-line oracle. Build
+              // the copy on the real prototype instead.
+              //
+              // SHAPE-04: the fields then went on as NON-ENUMERABLE own
+              // accessors, which is still an own property - a page read
+              // `Object.getOwnPropertyNames(devices[0]) ===
+              // ['deviceId','groupId','kind','label']` where Chrome reports
+              // `[]`, because a native MediaDeviceInfo keeps all four on the
+              // prototype. Record the masked values in a WeakMap and answer them
+              // from `MediaDeviceInfo.prototype` (patched once above), falling
+              // back to the native getter for any object we did not produce - so
+              // `getSettings()`/`label` internals keep working untouched.
+              const out = Object.create(Object.getPrototypeOf(device));
+              const shadowed = {
+                deviceId: deviceId,
+                groupId: groupId,
+                kind: kind,
+                label: label
+              };
+              try {
+                deviceShadows.set(out, shadowed);
+              } catch (e) { /* ignore */ }
+              applyDeviceOwnFallback(out, shadowed);
+              return out;
+            });
+          });
+        });
+
+        // ORACLE-21: enumerateDevices() above reports a masked id, but a LIVE
+        // MediaStreamTrack kept answering its getSettings() with the REAL
+        // deviceId - so `getUserMedia()` then `track.getSettings().deviceId`
+        // recovered the identifier the list had just hidden (and disagreed
+        // with the list, which is itself the oracle). getSettings() is
+        // synchronous, so the kind the list keys on is taken from the track
+        // itself ('audio' -> 'audioinput', 'video' -> 'videoinput'), which
+        // makes the two answers byte-identical by construction.
+        const TrackProto = window.MediaStreamTrack && window.MediaStreamTrack.prototype;
+        if (randomizeIds && TrackProto && typeof TrackProto.getSettings === 'function') {
+          const origGetSettings = TrackProto.getSettings;
+          const TRACK_KINDS = { audio: 'audioinput', video: 'videoinput' };
+          TrackProto.getSettings = function () {
+            bumpStat('sensorReads');
+            const settings = origGetSettings.call(this);
+            if (!settings) return settings;
+            const out: Record<string, any> = {};
+            // A MediaTrackSettings dictionary is a plain object in every real
+            // browser, and the native method hands back a fresh one per call,
+            // so copying it keeps the per-call identity contract.
+            for (const key in settings) out[key] = settings[key];
+            const kind = TRACK_KINDS[this.kind] || this.kind;
+            if (typeof settings.deviceId === 'string' && settings.deviceId) {
+              out.deviceId = spoofDeviceIdFor(kind, settings.deviceId);
+            }
+            if (typeof settings.groupId === 'string' && settings.groupId) {
+              out.groupId = spoofGroupIdFor(settings.groupId);
+            }
+            return out;
+          };
+        }
+
+        log('[shapeshift][page][mediaDevices] Hooks installed');
+      } catch (e) {
+        failSurface('mediaDevices', e);
+      }
+    }
+
+    // ========================================================================
+    // SENSOR HOOKS (MAIN world) - P0 1.1: these used to run only in the
+    // ISOLATED world, so the page never saw them.
+    // ========================================================================
+    if (config.enableSensorProtection) {
+      try {
+        if (navigator.getBattery) {
+          const origGetBattery = navigator.getBattery;
+          defineProtoMethod(navigator, 'getBattery', function () {
+            // P2 4.4: only the ISOLATED copy counted sensorReads, so a page that
+            // read the battery through this world's hook never moved the counter.
+            bumpStat('sensorReads');
+            return origGetBattery.call(this).then(function (battery) {
+              const realCharging = battery.charging === true;
+              const realDischargingTime = battery.dischargingTime;
+              const spoofedLevel = Math.max(0.5, Math.min(1.0,
+                0.75 + ((hashString(seed + ':battery') / 4294967296) - 0.5) * 0.1));
+              return new Proxy(battery, {
+                get (target, prop, receiver) {
+                  if (prop === 'level') return spoofedLevel;
+                  if (prop === 'chargingTime') return realCharging ? 0 : Infinity;
+                  if (prop === 'dischargingTime') {
+                    return realCharging
+                      ? Infinity
+                      : (typeof realDischargingTime === 'number' &&
+                         isFinite(realDischargingTime) && realDischargingTime > 0
+                        ? realDischargingTime : Infinity);
+                  }
+                  const value = Reflect.get(target, prop, receiver);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                }
+              });
+            });
+          });
+        }
+
+        if (performance.memory) {
+          const realMemory = performance.memory;
+          const baseUsed = realMemory.usedJSHeapSize || 10000000;
+          const baseLimit = realMemory.jsHeapSizeLimit || 2172649472;
+          const jitter = (k, scale) =>
+            ((hashString(seed + ':' + k) / 4294967296) - 0.5) * scale;
+          // SHAPE-04: the noised values used to live on an object LITERAL with
+          // three getters, and the `memory` getter handed that literal back. An
+          // object literal owns its accessors, so a page read
+          // `Object.getOwnPropertyNames(performance.memory).length === 3` where
+          // real Chrome reports `[]` (verified) - on the surface that exists to
+          // hide the machine. Patch `MemoryInfo.prototype` instead and keep
+          // returning the real MemoryInfo instance: the own-property list stays
+          // empty, the object identity is the native one, and the four getters
+          // answer the same deterministic values as before.
+          const memoryProto = Object.getPrototypeOf(realMemory);
+          const memoryValues = {
+            jsHeapSizeLimit: () => Math.floor(baseLimit + jitter('ml', baseLimit * 0.05)),
+            totalJSHeapSize: () => Math.floor(baseUsed * 1.5 + jitter('mt', baseUsed * 0.1)),
+            usedJSHeapSize: () => Math.floor(baseUsed + jitter('mu', baseUsed * 0.1))
+          };
+          let memoryPatched = 0;
+          if (memoryProto && memoryProto !== Object.prototype) {
+            const memoryKeys = Object.keys(memoryValues);
+            for (let i = 0; i < memoryKeys.length; i++) {
+              const key = memoryKeys[i];
+              const nativeDesc = Object.getOwnPropertyDescriptor(memoryProto, key);
+              if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
+              try {
+                Object.defineProperty(memoryProto, key, {
+                  get: memoryValues[key],
+                  enumerable: nativeDesc.enumerable,
+                  configurable: true
+                });
+                memoryPatched++;
+              } catch (e) { /* leave the native getter in place */ }
+            }
+          }
+          // If the engine refused every getter there is nothing on the prototype
+          // to answer with, so fall back to the object-literal form: an
+          // unspoofed heap reading is worse than the own-property leak.
+          let returnedMemory = realMemory;
+          if (!memoryPatched) {
+            returnedMemory = {
+              get jsHeapSizeLimit () { return memoryValues.jsHeapSizeLimit(); },
+              get totalJSHeapSize () { return memoryValues.totalJSHeapSize(); },
+              get usedJSHeapSize () { return memoryValues.usedJSHeapSize(); }
+            };
+          }
+          // Round 6 (D): `performance.memory` is a prototype getter natively, so
+          // defining it on the instance left `Object.getOwnPropertyNames(
+          // performance)` holding one name where a real Chrome reports none.
+          const perfProto = Object.getPrototypeOf(performance);
+          Object.defineProperty(
+            perfProto && perfProto !== Object.prototype ? perfProto : performance,
+            'memory',
+            {
+              get: () => { bumpStat('sensorReads'); return returnedMemory; },
+              enumerable: nativeEnumerable(
+                perfProto && perfProto !== Object.prototype ? perfProto : performance, 'memory'),
+              configurable: true
+            }
+          );
+        }
+
+        // FEAT-7: performance.measureUserAgentSpecificMemory() is the modern
+        // replacement for the deprecated performance.memory getter (Chrome 91+).
+        // It returns a Promise, so wrap it and perturb `bytes` on the resolved
+        // result, keyed on (seed, base-bytes) to stay deterministic.
+        if (typeof performance.measureUserAgentSpecificMemory === 'function') {
+          const origMeasureMem = performance.measureUserAgentSpecificMemory;
+          const memBaseBytes = performance.memory ? (performance.memory.usedJSHeapSize || 10000000) : 10000000;
+          const memBytesNoise = Math.floor(memBaseBytes * 0.1);
+          // BUG-07 (consistency): this shadow was already non-enumerable but it
+          // lived on the INSTANCE, while the native method is on
+          // Performance.prototype. Move it to the prototype like every other
+          // patch in this file, so `Object.getOwnPropertyNames(performance)`
+          // stays empty.
+          if (!defineProtoMethod(performance, 'measureUserAgentSpecificMemory', function () {
+            bumpStat('sensorReads');
+            return origMeasureMem.call(this).then(function (result) {
+              if (!result || typeof result !== 'object') return result;
+              const noiseHash = hashString(seed + ':membytes:' + memBaseBytes);
+              const perturbedBytes = Math.max(0, result.bytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
+              return {
+                bytes: Math.floor(perturbedBytes),
+                breakdown: result.breakdown || [],
+                callable: result.callable
+              };
+            });
+          })) {
+            log('[shapeshift][page][sensors] Performance.prototype is absent for measureUserAgentSpecificMemory');
+          }
+        }
+
+        const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        if (connection) {
+          // ORACLE-15: effectiveType is a closed enum in Chrome
+          // (`slow-2g|2g|3g|4g`) and the table used to contain `wifi` twice,
+          // which no browser has ever reported - one `['slow-2g','2g','3g','4g']
+          // .includes(t)` check named the extension. Each entry now carries the
+          // downlink/rtt pair Chrome derives that type FROM, so the three
+          // reported values cannot contradict each other: slow-2g is < 50 kbps
+          // and >= 2000 ms, 2g < 70 kbps and >= 1400 ms, 3g < 700 kbps and
+          // >= 270 ms, 4g everything better. downlink is capped at 10 (Mbps),
+          // exactly like Chrome's own cap.
+          const CONNECTION_PROFILES = [
+            { type: '4g', downlink: 10, rtt: 50 },
+            { type: '4g', downlink: 10, rtt: 50 },
+            { type: '4g', downlink: 10, rtt: 50 },
+            { type: '4g', downlink: 5.2, rtt: 100 },
+            { type: '3g', downlink: 0.55, rtt: 300 },
+            { type: '3g', downlink: 0.4, rtt: 400 },
+            { type: '2g', downlink: 0.06, rtt: 1500 },
+            { type: 'slow-2g', downlink: 0.04, rtt: 2100 }
+          ];
+          const connectionProfile = CONNECTION_PROFILES[
+            hashString(seed + ':conn') % CONNECTION_PROFILES.length];
+          const spoofedType = connectionProfile.type;
+          const spoofedDownlink = connectionProfile.downlink;
+          const spoofedRtt = connectionProfile.rtt;
+          // Round 6 (D): these were own properties of the instance. A real
+          // NetworkInformation has no own properties (they are prototype
+          // getters), so the shadow moved to the prototype - still
+          // non-enumerable, still the same values.
+          const connProto = Object.getPrototypeOf(connection);
+          if (connProto && connProto !== Object.prototype) {
+            Object.defineProperty(connProto, 'effectiveType', {
+              get: () => { bumpStat('sensorReads'); return spoofedType; },
+              enumerable: nativeEnumerable(connProto, 'effectiveType'), configurable: true
+            });
+            Object.defineProperty(connProto, 'downlink', {
+              get: () => { bumpStat('sensorReads'); return spoofedDownlink; },
+              enumerable: nativeEnumerable(connProto, 'downlink'), configurable: true
+            });
+            // rtt was left real, so `effectiveType: '4g'` shipped next to the
+            // HOST's round-trip time - half a coherent profile is a tell of its
+            // own. It now comes from the same record as the other two.
+            Object.defineProperty(connProto, 'rtt', {
+              get: () => { bumpStat('sensorReads'); return spoofedRtt; },
+              enumerable: nativeEnumerable(connProto, 'rtt'), configurable: true
+            });
+          }
+        }
+
+        // P2: this returned [] unconditionally, so a page that actually wants
+        // gamepad input silently lost it and the config toggle the ISOLATED
+        // world honours (sensors.hideGamepads) was ignored here. Only hide the
+        // list when the user asked for it, and answer in the native shape.
+        if (navigator.getGamepads && (!config.sensors || config.sensors.hideGamepads !== false)) {
+          // B8: a native call returns an array of nulls ("N slots, none
+          // connected"), not an empty array - `.length`, `for...of` and
+          // `Array.isArray(x)` all distinguish the two. GAP-07: the slot count
+          // is the platform's (measured 8 on Chromium 156, 4 on older builds),
+          // and the ISOLATED copy answered `[]` for the same machine, so both
+          // halves now derive the answer from the real call instead of a
+          // literal.
+          const origGamepads = navigator.getGamepads;
+          defineProtoMethod(navigator, 'getGamepads', function () {
+            bumpStat('sensorReads');
+            const real = origGamepads.call(navigator);
+            const hidden = real && typeof real.length === 'number' ? real.slice() : [];
+            for (let i = 0; i < hidden.length; i++) hidden[i] = null;
+            return hidden;
+          });
+        }
+
+        // ORACLE-16: Chrome ships exactly five PDF entries in navigator.plugins
+        // on every desktop build, so an EMPTY PluginArray next to a Chrome UA is
+        // a one-line oracle - the previous shadow hid the host's plugin list by
+        // reporting nothing at all. Answer the real five from a table instead.
+        const realPlugins = navigator.plugins;
+        const realMimeTypes = navigator.mimeTypes;
+        const PDF_PLUGIN_NAMES = [
+          'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+          'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+        ];
+        const PDF_MIME_TYPES = [
+          { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+          { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+        ];
+        // Native prototype for the entries, so `instanceof Plugin` and
+        // `Object.getPrototypeOf(p) === Plugin.prototype` still hold. Falls back
+        // to a plain object when the host has no plugins at all.
+        // Fall back to the CONSTRUCTOR's prototype: a host whose plugin list is
+        // empty (or was already masked by something else) would otherwise make
+        // every entry a plain object, so `p instanceof Plugin` - true for the
+        // real five - became false, which is a stronger oracle than the empty
+        // list this table replaces.
+        const pluginProto = (realPlugins && realPlugins.length && realPlugins[0])
+          ? Object.getPrototypeOf(realPlugins[0])
+          : (window.Plugin && window.Plugin.prototype) || null;
+        const mimeProto = (realMimeTypes && realMimeTypes.length && realMimeTypes[0])
+          ? Object.getPrototypeOf(realMimeTypes[0])
+          : (window.MimeType && window.MimeType.prototype) || null;
+
+        // A dictionary-shaped native object: no own keys, values behind a proxy
+        // trap, prototype preserved. A real MimeType/Plugin instance reports
+        // ZERO own properties, which is what a `getOwnPropertyNames` probe sees.
+        const dictView = (values, proto) => new Proxy(proto ? Object.create(proto) : {}, {
+          get (t, prop) { return Object.prototype.hasOwnProperty.call(values, prop) ? values[prop] : Reflect.get(t, prop, t); },
+          has (t, prop) { return Object.prototype.hasOwnProperty.call(values, prop) || prop in t; },
+          ownKeys () { return []; },
+          getOwnPropertyDescriptor () { return undefined; }
+        });
+
+        // One MimeTypeArray / PluginArray-shaped collection. Every accessor
+        // function is built ONCE (ORACLE-13): returning a fresh closure per read
+        // made `plugins.item === plugins.item` false, which is true natively.
+        const makeIndexedView = (entries, names, tag, proto) => {
+          const item = function item (index) {
+            const i = Number(index);
+            return Number.isInteger(i) && i >= 0 && i < entries.length ? entries[i] : null;
+          };
+          const namedItem = function namedItem (name) {
+            const i = names.indexOf(String(name));
+            return i === -1 ? null : entries[i];
+          };
+          const values = function values () { return entries[Symbol.iterator](); };
+          const keys = function keys () { return entries.keys(); };
+          const forEach = function forEach (callback, thisArg) {
+            for (let i = 0; i < entries.length; i++) callback.call(thisArg, entries[i], i);
+          };
+          // GAP-62: `refresh()` is the one member a real PluginArray answers
+          // from its prototype, and the get trap below handed it out `.bind()`ed
+          // - so `navigator.plugins.refresh.name` was 'bound refresh' and its
+          // source printed a native+native wrapper: two one-expression tells.
+          // It is a documented no-op, so answer it with this named, arity-0
+          // shim (registered as native with the rest of the block).
+          const refresh = function refresh () { return undefined; };
+          // GAP-73: a real PluginArray/MimeTypeArray reports its indices AND its
+          // names from getOwnPropertyNames - measured on Chromium 156:
+          // ['0','1','2','3','4','PDF Viewer','Chrome PDF Viewer', …] for
+          // navigator.plugins and ['0','1','application/pdf','text/pdf'] for
+          // navigator.mimeTypes. The trap answered the indices only, so
+          // `getOwnPropertyNames(navigator.plugins)` listed five names where a
+          // clean browser lists ten, and `Object.keys` disagreed by the same
+          // five - a shim that is louder than the list it was hiding.
+          const ownNames = entries.map((_, i) => String(i)).concat(names);
+          // The proxy target carries the native prototype (so `instanceof` and
+          // `Object.getPrototypeOf` still answer a PluginArray) but owns no keys,
+          // so every own property the page sees is one this trap answered.
+          const target = Object.create(proto || Object.prototype);
+          return new Proxy(target, {
+            get (t, prop) {
+              if (prop === 'length') return entries.length;
+              if (prop === 'item') return item;
+              if (prop === 'namedItem') return namedItem;
+              // `refresh()` exists on PluginArray only - MimeTypeArray has no
+              // such member, and answering one would add a name a clean realm
+              // does not have.
+              if (prop === 'refresh') return tag === 'PluginArray' ? refresh : undefined;
+              if (prop === Symbol.iterator || prop === 'values') return values;
+              if (prop === 'keys') return keys;
+              if (prop === 'forEach') return forEach;
+              if (prop === Symbol.toStringTag) return tag;
+              if (typeof prop === 'string') {
+                if (/^\d+$/.test(prop)) {
+                  const i = Number(prop);
+                  return i < entries.length ? entries[i] : undefined;
+                }
+                const byName = names.indexOf(prop);
+                if (byName !== -1) return entries[byName];
+              }
+              // GAP-62: no `.bind()` here. Every other prototype member read
+              // through this view (`Symbol.iterator`, `constructor`, …) used to
+              // come back as a bound wrapper whose `.name` is 'bound …' and that
+              // owns no `prototype` - and a native property read hands back the
+              // native function itself, which is what the page gets anyway.
+              return Reflect.get(t, prop, t);
+            },
+            has (t, prop) {
+              if (prop === 'length' || prop === 'item' || prop === 'namedItem') return true;
+              if (typeof prop === 'string') {
+                if (/^\d+$/.test(prop)) return Number(prop) < entries.length;
+                if (names.indexOf(prop) !== -1) return true;
+              }
+              return prop in t;
+            },
+            ownKeys () { return ownNames.slice(); },
+            getOwnPropertyDescriptor (t, prop) {
+              // GAP-73 corrected: both webidl interfaces are declared
+              // `[LegacyUnenumerableNamedProperties]`, so the INDEX keys are own
+              // and enumerable while the NAME keys are own but NOT enumerable.
+              // Measured on Chromium 156: `Object.keys(navigator.plugins)` is the
+              // index list only, while `getOwnPropertyNames` lists both. Making
+              // the names enumerable too (the first cut of this fix) put five
+              // extra strings into `Object.keys` - louder than the five names it
+              // was hiding.
+              if (typeof prop === 'string') {
+                if (/^\d+$/.test(prop) && Number(prop) < entries.length) {
+                  return { value: entries[Number(prop)], writable: false, enumerable: true, configurable: true };
+                }
+                const i = names.indexOf(prop);
+                if (i !== -1) {
+                  return { value: entries[i], writable: false, enumerable: false, configurable: true };
+                }
+              }
+              return undefined;
+            }
+          });
+        };
+
+        // The mime dictionary is mutable behind the view, so `enabledPlugin` can
+        // be wired to the plugin entry once that entry exists (natively
+        // `navigator.plugins[0][0].enabledPlugin === navigator.plugins[0]`).
+        const pdfMimeValues = PDF_MIME_TYPES.map((spec) => ({
+          type: spec.type,
+          suffixes: spec.suffixes,
+          description: spec.description,
+          enabledPlugin: null
+        }));
+        const pdfMimeEntries = pdfMimeValues.map((values) => dictView(values, mimeProto));
+        // The plugin entries answer name/filename/description/length/item/
+        // namedItem/indices from one table, and every one of those functions is
+        // hoisted (see the identity assertion in hooks-detection).
+        const makePluginEntries = (names) => names.map((name) => {
+          const values = {
+            name: name,
+            filename: 'internal-pdf-viewer',
+            description: 'Portable Document Format',
+            length: pdfMimeEntries.length
+          };
+          const item = function item (index) {
+            const n = Number(index);
+            return Number.isInteger(n) && n >= 0 && n < pdfMimeEntries.length ? pdfMimeEntries[n] : null;
+          };
+          const namedItem = function namedItem (type) {
+            const n = PDF_MIME_TYPES.map((m) => m.type).indexOf(String(type));
+            return n === -1 ? null : pdfMimeEntries[n];
+          };
+          const values_ = function values_ () { return pdfMimeEntries[Symbol.iterator](); };
+          return new Proxy(pluginProto ? Object.create(pluginProto) : {}, {
+            get (t, prop) {
+              if (Object.prototype.hasOwnProperty.call(values, prop)) return values[prop];
+              if (prop === 'item') return item;
+              if (prop === 'namedItem') return namedItem;
+              if (prop === Symbol.iterator) return values_;
+              if (prop === Symbol.toStringTag) return 'Plugin';
+              if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                const n = Number(prop);
+                if (n < pdfMimeEntries.length) return pdfMimeEntries[n];
+              }
+              if (typeof prop === 'string' && PDF_MIME_TYPES.some((m) => m.type === prop)) {
+                return pdfMimeEntries[PDF_MIME_TYPES.findIndex((m) => m.type === prop)];
+              }
+              // GAP-62: no bound fallback - see the collection view above.
+              return Reflect.get(t, prop, t);
+            },
+            has (t, prop) { return Object.prototype.hasOwnProperty.call(values, prop) || prop in t; },
+            // GAP-73: a real Plugin reports its mime indices AND their types from
+            // getOwnPropertyNames: ['0','1','application/pdf','text/pdf'].
+            ownKeys () {
+              const keyed = pdfMimeEntries.map((_, i) => String(i));
+              return keyed.concat(PDF_MIME_TYPES.map((m) => m.type));
+            },
+            getOwnPropertyDescriptor (t, prop) {
+              if (typeof prop === 'string') {
+                if (/^\d+$/.test(prop) && Number(prop) < pdfMimeEntries.length) {
+                  return { value: pdfMimeEntries[Number(prop)], writable: false, enumerable: true, configurable: true };
+                }
+                const viaName = PDF_MIME_TYPES.findIndex((m) => m.type === prop);
+                if (viaName !== -1) {
+                  return { value: pdfMimeEntries[viaName], writable: false, enumerable: true, configurable: true };
+                }
+              }
+              return undefined;
+            }
+          });
+        });
+        const pluginEntries = makePluginEntries(PDF_PLUGIN_NAMES);
+        // Wire `enabledPlugin` now that the plugin entry exists, so the mime
+        // entries point at a real plugin view instead of null.
+        pdfMimeValues.forEach((values) => { values.enabledPlugin = pluginEntries[0]; });
+        // P1 identity stability: the Proxy must be built ONCE. Wrapping inside
+        // the getter returned a fresh object on every read, so
+        // `navigator.plugins === navigator.plugins` was false - a one-line
+        // oracle, and it disagreed with the ISOLATED world, which caches its
+        // proxies correctly (hooks_sensors.js).
+        // GAP-73: the view's proxy target now carries the collection's OWN
+        // native prototype. Both views used to inherit from `realPlugins`, so
+        // `navigator.mimeTypes instanceof MimeTypeArray` was false while the
+        // native answers true.
+        const pluginsProto = (realPlugins && Object.getPrototypeOf(realPlugins)) ||
+          (window.PluginArray && window.PluginArray.prototype) || null;
+        const mimeTypesProto = (realMimeTypes && Object.getPrototypeOf(realMimeTypes)) ||
+          (window.MimeTypeArray && window.MimeTypeArray.prototype) || null;
+        const maskedPlugins = makeIndexedView(
+          pluginEntries, PDF_PLUGIN_NAMES, 'PluginArray', pluginsProto);
+        const maskedMimeTypes = makeIndexedView(
+          pdfMimeEntries, PDF_MIME_TYPES.map((m) => m.type), 'MimeTypeArray', mimeTypesProto);
+        Object.defineProperty(navProto, 'plugins', {
+          get: () => { bumpStat('sensorReads'); return maskedPlugins; },
+          enumerable: nativeEnumerable(navProto, 'plugins'), configurable: true
+        });
+        Object.defineProperty(navProto, 'mimeTypes', {
+          get: () => { bumpStat('sensorReads'); return maskedMimeTypes; },
+          enumerable: nativeEnumerable(navProto, 'mimeTypes'), configurable: true
+        });
+
+        log('[shapeshift][page][sensors] Hooks installed');
+      } catch (e) {
+        failSurface('sensors', e);
+      }
+    }
+
+    // ========================================================================
+    // TOUCH HOOKS (MAIN world)
+    // ========================================================================
+    if (config.enableTouchProtection) {
+      try {
+        // ORACLE-08/ORACLE-09: touch capability follows the persona OS, not a
+        // second ':touch' draw. The old table could give a Windows/Linux persona
+        // `maxTouchPoints: 5` while its UA platform, its (pointer: fine) answer
+        // and every other surface described a mouse-only desktop - and a Mac
+        // persona 10. A desktop persona now has no touch surface at all, which
+        // is also what `hints.get('mobile')` and `maxTouchPoints` agree on.
+        const spoofedTouch = persona.mobile ? (persona.os === 'windows' ? 10 : 5) : 0;
+
+        Object.defineProperty(navProto, 'maxTouchPoints', {
+          get: () => { bumpStat('touchReads'); return spoofedTouch; },
+          enumerable: nativeEnumerable(navProto, 'maxTouchPoints'), configurable: true
+        });
+
+        const shouldHaveTouch = spoofedTouch > 0;
+        if (shouldHaveTouch) {
+          if (!('ontouchstart' in window)) {
+            try { window.ontouchstart = null; } catch (e) { /* ignore */ }
+          }
+        } else {
+          // BUG-09: `ontouchstart` is an accessor on the WindowEventHandlers
+          // mixin, not an own property of `window`, so `delete window.ontouchstart`
+          // returns TRUE (there is nothing own to delete) and changes nothing:
+          // `'ontouchstart' in window` stayed true and the page still detected a
+          // touch device on a persona that has none.
+          //
+          // SHAPE-07: shadowing an own getter on `window` only changed the
+          // VALUE - `'ontouchstart' in window` still answered true, which is the
+          // check detectors actually use. A real non-touch Chromium answers
+          // FALSE for `in` (verified), so the accessor has to be deleted from
+          // the object that owns it, with the own shadow kept as the fallback
+          // for an engine that refuses.
+          hideTouchHandler(window);
+          hideTouchHandler(document);
+        }
+
+        // Find the object that owns the `ontouchstart` accessor and delete it
+        // there; an inherited property cannot be removed from the receiver.
+        function hideTouchHandler (target) {
+          if (!target || !('ontouchstart' in target)) return;
+          let holder = target;
+          let desc = Object.getOwnPropertyDescriptor(holder, 'ontouchstart');
+          while (!desc) {
+            holder = Object.getPrototypeOf(holder);
+            if (!holder) break;
+            desc = Object.getOwnPropertyDescriptor(holder, 'ontouchstart');
+          }
+          try {
+            if (holder) delete holder.ontouchstart;
+          } catch (e) { /* non-configurable: shadow below */ }
+          if ('ontouchstart' in target) {
+            try {
+              Object.defineProperty(target, 'ontouchstart', {
+                get: () => undefined, configurable: true, enumerable: false
+              });
+            } catch (e2) { /* best effort */ }
+          }
+        }
+
+        const origMatchMedia = window.matchMedia;
+        window.matchMedia = function (query) {
+          const result = origMatchMedia.call(this, query);
+          const lower = String(query).toLowerCase();
+          if (lower.includes('pointer') || lower.includes('hover')) {
+            function spoofedMatches () {
+              if (lower.includes('pointer:') && lower.includes('coarse')) return shouldHaveTouch;
+              if (lower.includes('pointer:') && lower.includes('fine')) return !shouldHaveTouch;
+              if (lower.includes('hover:') && lower.includes('none')) return shouldHaveTouch;
+              if (lower.includes('hover:') && lower.includes('hover')) return !shouldHaveTouch;
+              return result.matches;
+            }
+            // P2 4.4 (listener oracle): addEventListener used to be forwarded to
+            // the REAL MediaQueryList, so a handler fired with `event.target` and
+            // `this` equal to the real list - reading `e.target.matches` there
+            // returned the un-spoofed value and defeated the whole shim. Each
+            // callback is wrapped so the event it observes carries this proxy as
+            // target/currentTarget and the spoofed `matches`; removal is mapped
+            // back to the original reference so removeEventListener still works.
+            // This mirrors hooks_touch.js so both worlds answer identically.
+            const listenerMap = new WeakMap();
+            let proxy = null;
+
+            const wrapListener = (listener) => {
+              if (typeof listener !== 'function') return listener;
+              let wrapped = listenerMap.get(listener);
+              if (wrapped) return wrapped;
+              wrapped = function (event) {
+                let seen = event;
+                try {
+                  seen = new Proxy(event, {
+                    get (t, prop) {
+                      if (prop === 'target' || prop === 'currentTarget') return proxy;
+                      if (prop === 'matches') return spoofedMatches();
+                      const v = t[prop];
+                      return typeof v === 'function' ? v.bind(t) : v;
+                    }
+                  });
+                } catch (err) { seen = event; }
+                return listener.call(proxy, seen);
+              };
+              listenerMap.set(listener, wrapped);
+              return wrapped;
+            };
+
+            // PROP-06: the get trap below used to answer a FRESH anonymous closure
+            // (or a fresh `.bind`) for every read, so
+            // `m.addEventListener === m.addEventListener` was false where a native
+            // MediaQueryList inherits one stable member, `.name` was '' and
+            // `String(m.addEventListener)` printed the shim - three probes, one
+            // read. The members are now built ONCE per proxied list, next to the
+            // object they belong to, named like the natives, and registered with
+            // the toString guard so `.name` and the source text agree as well.
+            // A member read therefore allocates nothing.
+            // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
+            // members, and the deprecated aliases take `(callback)` and report 1.
+            const listenerForward = (target, prop, listener, rest?: any) =>
+              target[prop](wrapListener(listener), rest);
+            const unlistenerForward = (target, prop, listener, rest?: any) =>
+              target[prop](listenerMap.get(listener) || listener, rest);
+            const addEventListener = function addEventListener (listener, rest) {
+              return listenerForward(result, 'addEventListener', listener, rest);
+            };
+            const removeEventListener = function removeEventListener (listener, rest) {
+              return unlistenerForward(result, 'removeEventListener', listener, rest);
+            };
+            const addListener = function addListener (listener) {
+              return listenerForward(result, 'addListener', listener);
+            };
+            const removeListener = function removeListener (listener) {
+              return unlistenerForward(result, 'removeListener', listener);
+            };
+            registerNative(null, 'addEventListener', addEventListener);
+            registerNative(null, 'removeEventListener', removeEventListener);
+            registerNative(null, 'addListener', addListener);
+            registerNative(null, 'removeListener', removeListener);
+
+            const handler = {
+              get (target, prop) {
+                if (prop === 'matches') return spoofedMatches();
+                if (prop === 'addEventListener') return addEventListener;
+                if (prop === 'removeEventListener') return removeEventListener;
+                if (prop === 'addListener') return addListener;
+                if (prop === 'removeListener') return removeListener;
+                const v = target[prop];
+                return typeof v === 'function' ? v.bind(target) : v;
+              }
+            };
+
+            proxy = new Proxy(result, handler);
+            // B8: this used to `Object.defineProperty(proxy, 'matches', …)` to
+            // give an immediately-firing listener a spoofed value. The handler
+            // has no `defineProperty` trap, so that definition escaped the proxy
+            // and shadowed `matches` on the REAL MediaQueryList - any code still
+            // holding the unwrapped object then read a frozen value forever. The
+            // `get` trap already answers `matches`, so nothing is needed here.
+            return proxy;
+          }
+          return result;
+        };
+        log('[shapeshift][page][touch] Hooks installed');
+      } catch (e) {
+        failSurface('touch', e);
+      }
+    }
+
+    // ========================================================================
+    // USER AGENT HOOKS (MAIN world) - one persona shared by every surface so
+    // navigator.userAgent and userAgentData never disagree (P1 2.9).
+    // ========================================================================
+    if (config.enableUserAgentProtection) {
+      try {
+        const platformsAll = [
+          { os: 'windows', platform: 'Win32', ua: 'Windows NT 10.0; Win64; x64', brands: ['Chromium', 'Google Chrome', 'Not-A.Brand'] },
+          { os: 'mac', platform: 'MacIntel', ua: 'Macintosh; Intel Mac OS X 10_15_7', brands: ['Chromium', 'Google Chrome', 'Not-A.Brand'] },
+          { os: 'linux', platform: 'Linux x86_64', ua: 'X11; Linux x86_64', brands: ['Chromium', 'Google Chrome', 'Not-A.Brand'] }
+        ];
+        // P2 7.2: the OS family is owned by the shared ':persona' pick, so the
+        // UA platform, the client hints and the GPU renderer can never describe
+        // three different machines. hooks_useragent.js derives the same family
+        // from the same key.
+        const platforms = platformsAll.filter((p) => p.os === personaOs);
+        const persona = platforms[hashString(seed + ':ua') % platforms.length];
+
+        // P0 (real Chrome versions, Cloudflare UA check). This used to be
+        //     build = 6000 + (hash % 500);  patch = (hash >>> 8) % 200;
+        // which produced strings like `Chrome/126.0.6234.187` - build numbers
+        // that have never shipped. Cloudflare keeps a database of real Chrome
+        // releases and binds `cf_clearance` to the exact User-Agent that earned
+        // it, so a fabricated build both fails the plausibility check and
+        // invalidates the clearance cookie on the next navigation: the "verify
+        // you are human" loop after a rotation.
+        //
+        // MAIN cannot load core/chrome-versions.js (manifest.json injects this
+        // file alone into the MAIN world), so the table is inlined here. It MUST
+        // stay identical to core/chrome-versions.js - that file carries the
+        // matching comment. Both worlds fold the SAME (seed + ':uabuild') key
+        // with the SAME FNV-1a, so they always land on the same real release.
+        const CHROME_STABLE_VERSIONS = [
+          '126.0.6478.127', '127.0.6533.100', '128.0.6613.120', '129.0.6668.90',
+          '130.0.6723.119', '131.0.6778.86', '132.0.6834.84', '133.0.6943.99',
+          '134.0.6998.89', '135.0.7049.85', '136.0.7103.93', '137.0.7151.68',
+          '138.0.7204.97', '139.0.7258.66', '140.0.7339.80', '141.0.7390.55'
+        ];
+        const buildHash = hashString(seed + ':uabuild');
+        const realMajorMatch = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(navigator.userAgent);
+        const realMajor = realMajorMatch ? Number(realMajorMatch[1]) : null;
+        // SHAPE-11: byte-for-byte the policy in core/chrome-versions.js, because
+        // this file cannot load it and the two worlds must answer one seed with
+        // one version. The rule: prefer an ACTUAL table release whose major is
+        // not older than the host; when the host is newer than the whole table,
+        // keep the host's own release instead of inventing a build number; never
+        // splice one release's major onto another release's build (which is how
+        // this copy used to produce `156.0.7390.55`).
+        const hostRelease = realMajorMatch
+          ? { major: realMajorMatch[1], minor: realMajorMatch[2], build: realMajorMatch[3], patch: realMajorMatch[4] }
+          : { major: '126', minor: '0', build: '6478', patch: '127' };
+        const pickChromeVersion = function (hash, hostMajor) {
+          let candidates;
+          if (hostMajor === null) {
+            const start = Math.max(0, CHROME_STABLE_VERSIONS.length - 8);
+            candidates = CHROME_STABLE_VERSIONS.slice(start);
+          } else {
+            candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
+              return Number(v.split('.')[0]) >= hostMajor;
+            });
+            if (candidates.length === 0) return null;
+          }
+          const idx = Math.abs(Number(hash) || 0) % candidates.length;
+          const full = candidates[idx];
+          const parts = full.split('.');
+          return { major: parts[0], minor: parts[1], build: parts[2], patch: parts[3], full: full };
+        };
+        const pickedRelease = pickChromeVersion(buildHash, realMajor) || hostRelease;
+        const uaVersionString = pickedRelease.major + '.' + pickedRelease.minor + '.' +
+          pickedRelease.build + '.' + pickedRelease.patch;
+        // UA-CH reports the same major the UA string carries.
+        const major = pickedRelease.major;
+        const uaGet = () =>
+          'Mozilla/5.0 (' + persona.ua + ') AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' +
+          uaVersionString + ' Safari/537.36';
+
+        Object.defineProperty(navProto, 'userAgent', {
+          get: uaGet, enumerable: nativeEnumerable(navProto, 'userAgent'), configurable: true
+        });
+        Object.defineProperty(navProto, 'appVersion', {
+          get: () => uaGet().replace('Mozilla/', ''),
+          enumerable: nativeEnumerable(navProto, 'appVersion'), configurable: true
+        });
+        Object.defineProperty(navProto, 'platform', {
+          get: () => persona.platform,
+          enumerable: nativeEnumerable(navProto, 'platform'), configurable: true
+        });
+
+        if (navigator.userAgentData) {
+          const realUAD = navigator.userAgentData;
+          // ORACLE-17: the GREASE brand is not a constant. Chrome picks it per
+          // build from a rotating label list, at a pseudo-random position, with
+          // a small fixed version - so `brands[0].brand === 'Not-A.Brand'` (or
+          // the array always being in the same order, or the grease version
+          // always being '99') identified the shim, and 'Not-A.Brand' itself is
+          // the label only Chrome 100-102 used. The label, the slot and the
+          // version are all derived from (seed, ':uagrease') here, so the list
+          // looks like a real build's and still never changes per identity.
+          const UA_GREASE_LABELS = ['Not A(Brand', 'Not_A Brand', 'Not)A;Brand', 'Not;A=Brand'];
+          const greaseHash = hashString(seed + ':uagrease');
+          const greaseLabel = UA_GREASE_LABELS[greaseHash % UA_GREASE_LABELS.length];
+          // Real Chrome steps the grease version alongside its major release;
+          // the three values below are the ones the shipping releases use.
+          const greaseVersion = ['8', '24', '99'][Number(major) % 3];
+          const greaseSlot = (greaseHash >>> 8) % 3;
+          // Everything the persona lists that is not a grease brand, in order.
+          const realBrands = persona.brands.filter((b) => b.indexOf('Not') !== 0);
+          const brands = [];
+          for (let i = 0; i < 3; i++) {
+            if (i === greaseSlot) {
+              brands.push({ brand: greaseLabel, version: greaseVersion });
+            } else {
+              brands.push({ brand: realBrands[brands.length] || realBrands[0], version: major });
+            }
+          }
+          // P0: platformVersion was hard-coded to '10.0.0' for every OS (a
+          // Windows-only string on macOS/Linux builds), the version list held
+          // only majors, and `mobile` passed the real value through even when
+          // the persona claims a desktop platform. All four are high-entropy
+          // oracles, so derive them from the persona.
+          const platformVersion = persona.platform === 'Win32' ? '10.0.0'
+            : (persona.platform === 'MacIntel' ? '10.15.7' : '6.6.0');
+          // P0: every brand now carries the SAME real 4-part release, and the
+          // grease brand keeps the conventional '<grease>.0.0.0' shape real
+          // Chrome uses, so fullVersionList can never look like a mixed machine.
+          const fullVersionList = brands.map((b) => ({
+            brand: b.brand,
+            version: b.version === greaseVersion ? greaseVersion + '.0.0.0' : uaVersionString
+          }));
+          const uadPlatform = persona.platform === 'MacIntel' ? 'macOS'
+            : (persona.platform === 'Win32' ? 'Windows' : 'Linux');
+
+          // P1 identity stability: the Proxy used to be constructed inside the
+          // getter, so every read returned a NEW object and
+          // `navigator.userAgentData === navigator.userAgentData` was false -
+          // a one-line oracle. Build it once, exactly like navigator.plugins.
+          //
+          // ORACLE-13: the identity has to hold one level down as well. The
+          // `getHighEntropyValues` trap returned a fresh arrow on every read, so
+          // `navigator.userAgentData.getHighEntropyValues ===
+          //  navigator.userAgentData.getHighEntropyValues` was false while it is
+          // true natively (methods are stable IDL operations). Hoisted below,
+          // with the native arity of 1 so `fn.length` still matches.
+          const highEntropyValues = function getHighEntropyValues (hints) {
+            return realUAD.getHighEntropyValues(hints).then((values) => {
+              const out = Object.assign({}, values);
+              out.brands = brands;
+              out.platformVersion = platformVersion;
+              out.fullVersionList = fullVersionList;
+              out.platform = uadPlatform;
+              out.mobile = false;
+              return out;
+            });
+          };
+          const uadProxy = new Proxy(realUAD, {
+            get (target, prop) {
+              if (prop === 'brands') return brands;
+              if (prop === 'mobile') return false;
+              if (prop === 'platform') return uadPlatform;
+              if (prop === 'getHighEntropyValues') return highEntropyValues;
+              const v = Reflect.get(target, prop, target);
+              return typeof v === 'function' ? v.bind(target) : v;
+            }
+          });
+          Object.defineProperty(navProto, 'userAgentData', {
+            get: () => uadProxy,
+            enumerable: nativeEnumerable(navProto, 'userAgentData'), configurable: true
+          });
+        }
+
+        // BUG-04: the locale is part of the same persona as the UA, the platform
+        // and the client hints, so it is defined here - on Navigator.prototype,
+        // non-enumerable, gated on this same block - rather than on the instance
+        // (Object.getOwnPropertyNames(navigator) must stay empty). `languages`
+        // hands out a fresh copy per read, exactly like the native accessor, so
+        // one page script cannot mutate the list another one reads.
+        //
+        // ORACLE-04: this used to re-read `shuffleLanguages` on its own while
+        // the Intl block above read only `enableUserAgentProtection`, so turning
+        // the toggle off left `navigator.language` real and
+        // `Intl.DateTimeFormat().resolvedOptions().locale` spoofed - one read,
+        // two machines. Both now consult the single `languageSpoofEnabled`
+        // predicate, which also carries the "no coherent locale for this host"
+        // case, so the two surfaces cannot disagree about whether the language
+        // is spoofed at all.
+        if (languageSpoofEnabled) {
+          Object.defineProperty(navProto, 'language', {
+            get: () => { bumpStat('navigatorReads'); return spoofedLocale; },
+            enumerable: nativeEnumerable(navProto, 'language'), configurable: true
+          });
+          Object.defineProperty(navProto, 'languages', {
+            get: () => { bumpStat('navigatorReads'); return spoofedLanguages.slice(); },
+            enumerable: nativeEnumerable(navProto, 'languages'), configurable: true
+          });
+          // Published for the worker shim, which must repeat the SAME list: a
+          // worker realm that answers the host locale next to the page's spoofed
+          // one is a one-round-trip oracle (the ssNavCores pattern).
+          ssNavLanguages = spoofedLanguages.slice();
+        }
+
+        log('[shapeshift][page][ua] Hooks installed, platform:', persona.platform);
+      } catch (e) {
+        failSurface('ua', e);
+      }
+    }
+
+    // ========================================================================
+    // SPEECH SYNTHESIS HOOKS (MAIN world) - IMP-03.
+    //
+    // `speechSynthesis.getVoices()` was completely unpatched, and it is one of
+    // the cheapest OS oracles there is: the installed voice names name the
+    // platform outright (Windows ships `Microsoft David`, macOS ships
+    // `Samantha`/`Alex`, Linux ships `Google …`/`eSpeak`), and the list length
+    // plus locale mix is itself a fingerprint. A spoofed Win32 platform beside a
+    // list of `Samantha` voices is a contradiction no real machine produces.
+    //
+    // The shim filters the REAL list down to the names the spoofed persona's
+    // platform ships. It never fabricates a voice: a page that speaks through
+    // getVoices()[i] still gets a voice this machine can actually render, and
+    // when nothing matches (a minimal Linux box, a stripped container) the
+    // unfiltered list is returned rather than an empty one - an empty list would
+    // break every speech-driven page instead of protecting it.
+    //
+    // The result is deterministic: the list is rotated by
+    // hashString(seed + ':voices') so the same identity always sees the same
+    // order, and the read is counted against fontReads - voice enumeration is the
+    // same "which fonts/voices are installed" surface.
+    // ========================================================================
+    if (config.enableUserAgentProtection && window.SpeechSynthesis &&
+        window.SpeechSynthesis.prototype && window.speechSynthesis &&
+        typeof window.speechSynthesis.getVoices === 'function') {
+      try {
+        // Voice-name prefixes by persona OS. Prefixes, not fixed lists: the exact
+        // installed set differs per machine and a fixed list would be a new
+        // fingerprint of its own.
+        const VOICE_PREFIXES = {
+          windows: ['Microsoft'],
+          mac: ['Samantha', 'Alex', 'Fred', 'Daniel', 'Karen'],
+          linux: ['Google', 'eSpeak']
+        };
+        const wantedPrefixes = VOICE_PREFIXES[personaOs] || [];
+        const speechSynthesis = window.speechSynthesis;
+        const origGetVoices = window.SpeechSynthesis.prototype.getVoices;
+        // One stable pick per (seed, real list) pair: the native list can arrive
+        // asynchronously (voiceschanged), so it is rotated on each call but always
+        // around the same deterministic offset.
+        defineProtoMethod(speechSynthesis, 'getVoices', function () {
+          bumpStat('fontReads');
+          const voices = origGetVoices.call(this);
+          if (!voices || !voices.length) return voices;
+          let filtered = null;
+          if (wantedPrefixes.length) {
+            filtered = [];
+            for (let i = 0; i < voices.length; i++) {
+              const name = String(voices[i] && voices[i].name || '');
+              for (let p = 0; p < wantedPrefixes.length; p++) {
+                if (name.indexOf(wantedPrefixes[p]) !== -1) { filtered.push(voices[i]); break; }
+              }
+            }
+            // Fall back to the real list instead of an empty one: a page that
+            // requests speech must still get a voice it can use.
+            if (!filtered.length) filtered = null;
+          }
+          const list = filtered || Array.prototype.slice.call(voices);
+          const offset = hashString(seed + ':voices') % list.length;
+          if (offset === 0) return list;
+          return list.slice(offset).concat(list.slice(0, offset));
+        });
+        log('[shapeshift][page][speech] Voices filtered for:', personaOs);
+      } catch (e) {
+        failSurface('speech', e);
+      }
+    }
+
+    // ========================================================================
+    // KEYBOARD + VIEWPORT HOOKS (P2 7.3)
+    //
+    // navigator.keyboard.getLayoutMap() resolved to the HOST keyboard layout, a
+    // locale tell nothing else covered: a German layout behind an en-US user
+    // agent is a one-line contradiction. The layout is chosen from the same seed
+    // as every other persona, and the resolved object stays a real
+    // KeyboardLayoutMap (a Proxy over the native result) so `instanceof` and the
+    // whole Map surface keep working.
+    //
+    // visualViewport was left fully native, so a page could read the untouched
+    // accessors (owner/patch-state oracle). It is re-asserted on
+    // VisualViewport.prototype with the REAL values - rewriting the viewport
+    // breaks every scroll-driven layout, exactly like screen.orientation.
+    // ========================================================================
+    if (config.enableKeyboardProtection) {
+      try {
+        // Weighted, OS-coherent layout: QWERTY dominates (~70%), QWERTZ and
+        // AZERTY are regional minorities, Dvorak is niche (~5%). macOS skews
+        // even harder toward QWERTY. A page reading both the persona OS and the
+        // keyboard layout must never see a contradiction (e.g. QWERTZ behind a
+        // Mac). Derived from the same seed so it is stable per origin.
+        const kbdRoll = hashString(seed + ':kbd') % 100;
+        let layout;
+        if (personaOs === 'mac') {
+          layout = kbdRoll < 80 ? 'QWERTY'
+            : (kbdRoll < 90 ? 'QWERTZ'
+              : (kbdRoll < 97 ? 'AZERTY' : 'Dvorak'));
+        } else {
+          layout = kbdRoll < 70 ? 'QWERTY'
+            : (kbdRoll < 85 ? 'QWERTZ'
+              : (kbdRoll < 95 ? 'AZERTY' : 'Dvorak'));
+        }
+        const KEYBOARD_LAYOUTS = {
+          QWERTY: ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'],
+          QWERTZ: ['qwertzuiop', 'asdfghjkl', 'yxcvbnm'],
+          AZERTY: ['azertyuiop', 'qsdfghjklm', 'wxcvbn'],
+          Dvorak: ['pyfgcrl', 'aoeuidhtns', 'qjkxbmwvz']
+        };
+        const kb = navigator.keyboard;
+        if (kb && typeof kb.getLayoutMap === 'function') {
+          // PROP-06: the map's `get` trap answered a FRESH arrow function per read,
+          // so `map.get === map.get` was false where a native KeyboardLayoutMap
+          // inherits ONE `get` from ReadOnlyMap/Map, `.name` was '' and
+          // `String(map.get)` printed the shim. The map members are hoisted here,
+          // named and registered with the toString guard; the pairs they read
+          // travel in a WeakMap keyed on the proxy, so a member read allocates
+          // nothing. `Symbol.iterator` answers the SAME function as `entries`,
+          // exactly as Map.prototype does.
+          const layoutPairs = new WeakMap();
+          const noPairs = new Map();
+          function layoutSource (receiver) {
+            return layoutPairs.get(receiver) || noPairs;
+          }
+          function get (code) {
+            return layoutSource(this).get(code);
+          }
+          function has (code) {
+            return layoutSource(this).has(code);
+          }
+          function keys () {
+            return layoutSource(this).keys();
+          }
+          function values () {
+            return layoutSource(this).values();
+          }
+          function entries () {
+            return layoutSource(this).entries();
+          }
+          registerNative(null, 'get', get);
+          registerNative(null, 'has', has);
+          registerNative(null, 'keys', keys);
+          registerNative(null, 'values', values);
+          registerNative(null, 'entries', entries);
+          // A symbol key has no printable name, so this only adds the function to
+          // the native set: `String(map[Symbol.iterator])` then answers from
+          // `.name`, which is `entries` - the name V8 prints for
+          // `Map.prototype[Symbol.iterator]` too.
+          registerNative(null, Symbol.iterator, entries);
+
+          const origGetLayoutMap = kb.getLayoutMap;
+          // BUG-07: this was `kb.getLayoutMap = function () {…}`, an own
+          // ENUMERABLE property on the Keyboard instance, while the native method
+          // lives on Keyboard.prototype and the instance owns nothing. Define it
+          // on the prototype (non-enumerable) instead; Keyboard.prototype is
+          // guarded because `window.Keyboard` is absent in some embedders.
+          if (!defineProtoMethod(kb, 'getLayoutMap', function () {
+            return origGetLayoutMap.call(this).then(function (realMap) {
+              // Rebuild the map from the chosen layout while keeping the native
+              // prototype: a plain Object would lose `instanceof` and the Map
+              // methods, which is itself a fingerprint.
+              const rows = KEYBOARD_LAYOUTS[layout] || KEYBOARD_LAYOUTS.QWERTY;
+              const codes = ['KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP',
+                'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL',
+                'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM'];
+              const flat = rows.join('');
+              let realSet = null;
+              try { realSet = new Set(realMap.values()); } catch (e) { /* ignore */ }
+              const shadow = Object.create(Object.getPrototypeOf(realMap));
+              const pairs = new Map();
+              for (let i = 0; i < codes.length && i < flat.length; i++) {
+                // The native map's own value wins when it already reports this
+                // code, so real keyboards are only ever relabelled on top.
+                pairs.set(codes[i], flat[i]);
+              }
+              if (realSet) {
+                realMap.forEach(function (value, code) {
+                  if (!pairs.has(code)) pairs.set(code, value);
+                });
+              }
+              const proxy = new Proxy(shadow, {
+                get (target, prop) {
+                  if (prop === 'get') return get;
+                  if (prop === 'has') return has;
+                  if (prop === 'size') return pairs.size;
+                  if (prop === 'keys') return keys;
+                  if (prop === 'values') return values;
+                  if (prop === 'entries') return entries;
+                  if (prop === Symbol.iterator) return entries;
+                  const v = Reflect.get(target, prop, target);
+                  return typeof v === 'function' ? v.bind(target) : v;
+                }
+              });
+              // The hoisted members resolve the pairs from here, keyed on the
+              // proxy the page holds.
+              layoutPairs.set(proxy, pairs);
+              // Preserve the native prototype chain for instanceof checks.
+              try { Object.setPrototypeOf(proxy, Object.getPrototypeOf(realMap)); } catch (e) { /* ignore */ }
+              return proxy;
+            });
+          })) {
+            log('[shapeshift][page][kbd] Keyboard.prototype is absent, layout left native');
+          }
+        }
+
+        log('[shapeshift][page][kbd] Hooks installed, layout:', layout);
+      } catch (e) {
+        failSurface('kbd', e);
+      }
+    }
+
+    // IMP-1 (round 2): VisualViewport protection is its own surface and must
+    // be gated on `enableVisualViewportProtection`, not on keyboard protection.
+    // Re-asserting the accessors on VisualViewport.prototype keeps the real
+    // values (scroll-driven layout is unchanged) while printing a native
+    // accessor shape so pages cannot detect the wrapper.
+    if (config.enableVisualViewportProtection) {
+      try {
+        const viewport = window.visualViewport;
+        const VisualViewportCtor = window.VisualViewport;
+        if (viewport && VisualViewportCtor && VisualViewportCtor.prototype) {
+          for (const prop of ['width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale']) {
+            const desc = Object.getOwnPropertyDescriptor(VisualViewportCtor.prototype, prop);
+            if (!desc || typeof desc.get !== 'function') continue;
+            Object.defineProperty(VisualViewportCtor.prototype, prop, {
+              get: function () { return desc.get.call(this); },
+              enumerable: desc.enumerable,
+              configurable: true
+            });
+          }
+        }
+        log('[shapeshift][page][viewport] Hooks installed');
+      } catch (e) {
+        failSurface('viewport', e);
+      }
+    }
+
+    // ========================================================================
+    // WORKER + JS VISIBILITY-MEDIA FINGERPRINTING (P2 7.3)
+    //
+    // Two surfaces were still fully native:
+    //  1. worker realms (Worker, SharedWorker and the AudioWorklet global
+    //     scope) each start from the untouched host values, so a page could
+    //     compare its spoofed persona against the original a worker reports;
+    //  2. JS-visible media queries - matchMedia() and that same object read
+    //     through CSS.supports() were answered by the style engine, so a single
+    //     probe bypassed every JS hook.
+    //
+    // COVERAGE, PLAINLY: this closes only the JS path. `@media` rules inside a
+    // <style> sheet, `@supports`, and any query a stylesheet applies are still
+    // answered by the browser's real device state and CANNOT be patched from
+    // JS - no content script can rewrite the style engine. So a page that
+    // fingerprints by measuring computed styles (the `@media (prefers-…)` /
+    // `@container` technique) still reads the host values. This block narrows
+    // the window, it does not close it, and the earlier wording here claimed
+    // otherwise.
+    //
+    // Both paths answer from the same seed as every other surface: one profile
+    // per load, derived with hashString, never a streaming PRNG.
+    // ========================================================================
+    if (config.enableDetectionResistance) {
+      try {
+        // --- worker realms -------------------------------------------------
+        const WORKER_GLOBALS = ['Worker', 'SharedWorker'];
+        // P1 (world split): this used its own ':worker:cpu' / ':worker:mem'
+        // streams, so a page that spawned a worker and compared the two realms
+        // saw a different core count and memory class - the exact
+        // contradiction the shim exists to remove. Repeat the values the page
+        // hook already derived; reading navigator.hardwareConcurrency here
+        // would re-fuzz an already-spoofed getter and diverge the other way.
+        const navCfgForWorker = config.navigator || {};
+        // BUG-04 (worker half): this used to copy the REAL navigator.languages
+        // into the shim, so a worker realm answered the host locale while the
+        // page answered the spoofed one - the exact one-round-trip oracle the
+        // shim exists to remove, and it undid the navigator language hook for
+        // every site that spawns a worker. Repeat the list the page hook
+        // published (`ssNavLanguages`) and only fall back to the live accessors
+        // when that hook is switched off.
+        const workerLanguages = ssNavLanguages && ssNavLanguages.length
+          ? ssNavLanguages.slice()
+          : (Array.isArray(navigator.languages) && navigator.languages.length
+            ? navigator.languages.slice()
+            : [navigator.language || 'en-US']);
+        // P2 (effective persona): the shim mirrors what THIS PAGE actually
+        // spoofs, so a surface the page left native must reach the worker as
+        // `undefined` and be skipped, not as the host value it already reports.
+        // Two consequences the earlier unconditional copy got wrong:
+        //  - with `enableUserAgentProtection` off (the default), the page's
+        //    `navigator.userAgent` IS the real one, so copying it re-declared a
+        //    native accessor in the worker realm with an identical value for no
+        //    benefit - and put a JS closure where the engine had a native, which
+        //    is the shape this round exists to remove;
+        //  - with `navigator.shuffleLanguages` off (the default) the language
+        //    list is the host's, so the same applies to `language`/`languages`.
+        const uaSurfaceOn = config.enableUserAgentProtection !== false;
+        const languageSurfaceOn = navCfgForWorker.shuffleLanguages !== false;
+        // The zone surface is what the page's timezone block actually installs:
+        // it needs the toggle AND a persona locale to pair the zone with.
+        const zoneSurfaceOn = config.enableTimezoneProtection !== false &&
+          !!persona.zone && !!persona.locale;
+        const workerPersona = {
+          hardwareConcurrency: navCfgForWorker.fuzzHardwareConcurrency !== false && ssNavCores !== null
+            ? ssNavCores
+            : (navigator.hardwareConcurrency || 4),
+          deviceMemory: navCfgForWorker.fuzzDeviceMemory !== false && ssNavMemory !== null
+            ? ssNavMemory
+            : (navigator.deviceMemory || 8),
+          platform: uaSurfaceOn ? navigator.platform : undefined,
+          // B5: repeat the page persona's textual surfaces too. Without these a
+          // worker realm answered with the host's real UA and languages, which a
+          // page can read back in one round-trip.
+          userAgent: uaSurfaceOn ? navigator.userAgent : undefined,
+          appVersion: uaSurfaceOn ? navigator.appVersion : undefined,
+          language: languageSurfaceOn ? workerLanguages[0] : undefined,
+          languages: languageSurfaceOn ? workerLanguages : undefined,
+          // GAP-70: the worker realm used to answer the host's real locale and
+          // zone while the page answered the persona - a one-round-trip oracle
+          // in two lines. The locale and zone come from the same persona record
+          // the navigator accessors use, and the long zone label is the value the
+          // Date hook derived, so the worker answers exactly what the page
+          // advertises. PROP-01: that label is closure state
+          // (`ssDateZoneLabel`), not a property of the page's window.
+          // The locale and zone fields follow the SAME gates as the page's own
+          // surfaces. The page patches `Intl`'s zone and the Date labels only
+          // when `spoofedZone && persona.locale` (see the timezone block), and
+          // `persona.locale` is null whenever `navigator.shuffleLanguages` is off
+          // - so a worker that still answered a persona locale beside a native
+          // page was the exact one-round-trip oracle this shim exists to remove,
+          // in the other direction. `undefined` leaves the realm's native member
+          // alone, which is what the page also reports.
+          locale: languageSurfaceOn ? (persona.locale || workerLanguages[0]) : undefined,
+          timeZone: zoneSurfaceOn ? persona.zone : undefined,
+          zoneLabel: zoneSurfaceOn && typeof ssDateZoneLabel === 'string' ? ssDateZoneLabel : '',
+          // IMP-05: the per-offset labels, so the shim can answer the label that
+          // matches the date it is asked about instead of the install instant.
+          zoneLabels: zoneSurfaceOn && ssDateZoneLabels && typeof ssDateZoneLabels === 'object'
+            ? ssDateZoneLabels
+            : {},
+          // IMP-06: the worker realm kept the host's client hints. WorkerNavigator
+          // exposes `userAgentData`, so `postMessage(navigator.userAgentData)` from
+          // a blob worker returned the real platform and brand list beside a
+          // spoofed UA string in the same realm. Read from the navigator this page
+          // already patched (this block runs after the navigator installer) and
+          // repeat the three members a fingerprint reads.
+          userAgentData: (function () {
+            // P2 (effective persona): only when the page spoofs the client hints.
+            // With the UA surface off, `navigator.userAgentData` is the host's
+            // real object, so copying it would redeclare a native accessor with
+            // the value it already returns.
+            if (!uaSurfaceOn) return undefined;
+            try {
+              const uad = navigator.userAgentData;
+              if (!uad) return null;
+              const brands = [];
+              const list = uad.brands || [];
+              for (let i = 0; i < list.length; i++) {
+                brands.push({ brand: String(list[i].brand), version: String(list[i].version) });
+              }
+              return { brands: brands, mobile: !!uad.mobile, platform: String(uad.platform || '') };
+            } catch (e) { return null; }
+          })()
+        };
+        // P4: the worker shim template now lives in content/worker_shim.js,
+        // which defines globalThis.ssBuildWorkerShim. That file is injected
+        // before page_world_injector.js (see manifest.json MAIN-world scripts)
+        // and is independently testable by test.ts.
+        //
+        // GAP-46: that global is a named, non-native function on `window`, and
+        // calling it returned the complete list of navigator fields this
+        // extension fakes inside a worker - the extension's own inventory, in
+        // every frame, for the whole life of the document. It is a one-shot
+        // hand-off from worker_shim.js, so the text is built here and the
+        // property is removed immediately: `Object.getOwnPropertyNames(window)`
+        // returns to its native shape and the shim itself (classic below, module
+        // via `shimModuleUrl`) keeps working because both are built from the
+        // captured string.
+        const WORKER_SHIM = typeof globalThis.ssBuildWorkerShim === 'function'
+          ? globalThis.ssBuildWorkerShim(workerPersona)
+          : '';
+        try { delete globalThis.ssBuildWorkerShim; } catch (e) { /* non-configurable: nothing else to do */ }
+        // GAP-02: the module branch imports the shim as its own module so it is
+        // evaluated before the page's module. Built once, on first use, so a
+        // page that never constructs a worker never pays for it.
+        let shimModuleUrl = null;
+        const blobUrlFor = (url, isModule) => {
+          // B5: a relative worker URL cannot be resolved against a `blob:` base
+          // (`new URL('./w.js', 'blob:https://a.com/u')` throws), so embedding it
+          // verbatim made importScripts fail and the worker never ran its script.
+          // Resolve against the document first.
+          let absolute = String(url);
+          try { absolute = new URL(absolute, document.baseURI).href; } catch (e) { /* keep as-is */ }
+          if (isModule && !shimModuleUrl) {
+            shimModuleUrl = URL.createObjectURL(new Blob([WORKER_SHIM], { type: 'text/javascript' }));
+          }
+          // IMP-02: a module worker cannot call importScripts, so the bootstrap
+          // used to bail out and hand the page the REAL realm - which is exactly
+          // the oracle this shim exists to close, and modern bundlers emit
+          // `{ type: 'module' }` workers by default. Build the bootstrap as a
+          // module instead: static `import` of the absolute worker URL, then the
+          // shim body. content/worker_shim.js is a plain statement list, so it is
+          // valid in module scope without changes.
+          const prelude = isModule
+            ? 'import ' + JSON.stringify(absolute) + ';'
+            : 'importScripts(' + JSON.stringify(absolute) + ');';
+          // GAP-02: `importScripts()` (and a static `import`) executes the WHOLE
+          // page script before the next statement runs, so appending the shim
+          // after the prelude meant the page's worker read the real
+          // `navigator.userAgent` / `hardwareConcurrency` on its first line and
+          // the shim only installed afterwards. A three-line worker defeated it.
+          // The shim goes first: as a statement list ahead of `importScripts`,
+          // and - because a module's imports are evaluated in source order - as
+          // its own module imported before the page's URL.
+          const bootstrap = isModule
+            ? 'import ' + JSON.stringify(shimModuleUrl) + ';' + String.fromCharCode(10) + prelude
+            : WORKER_SHIM + String.fromCharCode(10) + prelude;
+          return URL.createObjectURL(new Blob([bootstrap], { type: 'text/javascript' }));
+        };
+        for (let i = 0; i < WORKER_GLOBALS.length; i++) {
+          const name = WORKER_GLOBALS[i];
+          const Orig = window[name];
+          if (typeof Orig !== 'function') continue;
+          // GAP-46: with no shim text there is nothing to install. Leaving the
+          // native constructor in place keeps the realm honest, where an empty
+          // shim would silently drop the persona the surface advertises.
+          if (!WORKER_SHIM) continue;
+          // GAP-31: the wrapper is registered with the toString guard and the
+          // native IDL arity below. It used to be an anonymous function
+          // expression, so `Worker.name` was 'Wrapped', `Worker.length` was 2
+          // where the IDL says 1, and `String(Worker)` printed this source -
+          // comments included. `.name === 'Wrapped'` needs no product knowledge
+          // at all, and the printed source named the shim and its purpose.
+          //
+          // `new Worker(url, options)`: `options` is `[optional]` in the IDL, so
+          // it does not count towards `length`. Read it from `arguments`.
+          const Wrapped = function (url) {
+            const options = arguments[1];
+            // IMP-02: module workers used to be passed through unshimmed because
+            // the bootstrap called importScripts, which a module worker cannot
+            // run. They now get a module bootstrap (`import "<url>"` + the shim)
+            // and are constructed with the caller's own options plus
+            // `type: 'module'`, so bundler-emitted workers keep the persona.
+            const isModule = !!(options && options.type === 'module');
+            const moduleOptions = Object.assign({}, options || {}, { type: 'module' });
+            try {
+              return new Orig(blobUrlFor(url, isModule), isModule ? moduleOptions : options);
+            } catch (e) {
+              // B5: a strict CSP (`worker-src 'self'` / `script-src 'self'`)
+              // rejects a blob: worker, so this constructor used to throw a
+              // SecurityError into page code on a call the native path accepted.
+              // Degrade to the native URL instead of breaking the page.
+              return new Orig(url, options);
+            }
+          };
+          try {
+            Object.setPrototypeOf(Wrapped, Orig);
+            Wrapped.prototype = Orig.prototype;
+            // GAP-60: sharing the native prototype is what keeps `instanceof`
+            // and the member lookup honest; `constructor` on it has to name the
+            // wrapper, exactly as it names the native on a clean realm.
+            pointConstructorAt(Wrapped.prototype, Wrapped);
+          } catch (e) { /* keep the plain wrapper */ }
+          try {
+            Object.defineProperty(window, name, {
+              value: Wrapped, enumerable: false, configurable: true, writable: true
+            });
+          } catch (e) { /* leave the native constructor in place */ }
+        }
+        // P1 (worklet clock): this block used to redefine
+        // AudioWorkletGlobalScope.prototype.currentTime as `this.__ssTime || 0`.
+        // currentTime is the audio clock a processor schedules against, not a
+        // fingerprint - pinning it to 0 froze every time-driven processor, and
+        // the `__ssTime` own property was itself an oracle. An
+        // AudioWorkletGlobalScope has no navigator, so there is no page persona
+        // to repeat there either: the realm keeps its native clock.
+        const AudioWorkletCtor = window.AudioWorkletNode;
+        if (AudioWorkletCtor && navigator.audioWorklet) {
+          log('[shapeshift][page][worker] AudioWorklet realm left on its native clock');
+        }
+
+        // --- CSS-level probes ---------------------------------------------
+        // IMP-05: the four user-preference families were the only ones answered,
+        // so the display-capability families were still fully native - and those
+        // are the ones that disagree LOUDLY with a spoofed devicePixelRatio.
+        // A page reading a Windows persona with a pixel ratio of 2 was told
+        // `color-gamut: srgb` by the JS hook and `p3` by the hardware, or read a
+        // `dynamic-range: standard` display on a machine the persona claims is a
+        // wide-gamut Retina panel. The values below are derived from the SAME
+        // `ssSpoofedPixelRatio` the page sees through window.devicePixelRatio, so
+        // the two surfaces can no longer contradict each other.
+        //
+        // Queries are compared with whitespace removed, because the same probe
+        // arrives in three shapes: `(color-gamut: p3)` from matchMedia,
+        // `(color-gamut:p3)` from a minified sheet, and `color-gamut:p3` from
+        // `CSS.supports('color-gamut', 'p3')` - which concatenates the two
+        // arguments without a space. Before, only the spaced form matched and the
+        // other two fell through to the native answer.
+        const cssNormalize = (value) => String(value).toLowerCase().replace(/\s+/g, '');
+        // First numeric literal in a media-feature value: `1920px` -> 1920,
+        // `2dppx` -> 2, `1.5` -> 1.5. null when there is none.
+        const cssNumber = (value) => {
+          const m = String(value).match(/-?\d+(?:\.\d+)?/);
+          return m ? parseFloat(m[0]) : null;
+        };
+        // `ssSpoofedPixelRatio` is null when the screen block did not run (screen
+        // protection off); a real low-DPI display is then the honest answer.
+        const narrowColorGamut = ssSpoofedPixelRatio !== null && ssSpoofedPixelRatio > 1;
+        // ORACLE-05: the panel the page was told it has, or null when the screen
+        // block did not run - in that case the native media queries are the
+        // honest answer and panelAnswer() returns null rather than guessing.
+        const panel = ssSpoofedScreen;
+        const panelDpr = ssSpoofedPixelRatio !== null ? ssSpoofedPixelRatio : 1;
+        const CSS_MEDIA_PROFILES: Array<[string, boolean]> = [
+          ['prefers-color-scheme:dark', hashString(seed + ':css:scheme') % 2 === 0],
+          // The inverse is answered explicitly: a page that reads both spellings
+          // must never get `false` twice for the same family.
+          ['prefers-color-scheme:light', hashString(seed + ':css:scheme') % 2 !== 0],
+          ['prefers-reduced-motion:reduce', hashString(seed + ':css:motion') % 4 === 0],
+          ['prefers-reduced-motion:no-preference', hashString(seed + ':css:motion') % 4 !== 0],
+          ['prefers-contrast:more', hashString(seed + ':css:contrast') % 8 === 0],
+          ['prefers-contrast:no-preference', hashString(seed + ':css:contrast') % 8 !== 0],
+          ['prefers-reduced-transparency:reduce', hashString(seed + ':css:transparency') % 8 === 0],
+          ['prefers-reduced-transparency:no-preference',
+            hashString(seed + ':css:transparency') % 8 !== 0],
+          ['prefers-reduced-data:reduce', hashString(seed + ':css:data') % 8 === 0],
+          ['prefers-reduced-data:no-preference', hashString(seed + ':css:data') % 8 !== 0],
+          // `srgb` is true on every display made this decade; `rec2020` is true on
+          // none of them. Only `p3` tracks the panel, and it tracks the spoofed
+          // ratio rather than the real one.
+          ['color-gamut:srgb', true],
+          ['color-gamut:p3', narrowColorGamut],
+          ['color-gamut:rec2020', false],
+          ['dynamic-range:standard', true],
+          ['dynamic-range:high', narrowColorGamut],
+          // Forced colours and inversion are accessibility settings a persona
+          // cannot infer, and both are rare: answer the common state and let the
+          // OS never contradict it, because these two are also readable from
+          // computed styles.
+          ['forced-colors:none', true],
+          ['forced-colors:active', false],
+          ['inverted-colors:none', true],
+          ['inverted-colors:inverted', false]
+        ];
+        const cssAnswer = (query) => {
+          const lower = cssNormalize(query);
+          for (let i = 0; i < CSS_MEDIA_PROFILES.length; i++) {
+            const key = CSS_MEDIA_PROFILES[i][0];
+            let at = lower.indexOf(key);
+            // Boundary check: `dynamic-range` must not match inside
+            // `video-dynamic-range`, a different feature with its own value.
+            while (at !== -1) {
+              const prev = at === 0 ? '' : lower.charAt(at - 1);
+              if (!/[a-z0-9-]/.test(prev)) return CSS_MEDIA_PROFILES[i][1];
+              at = lower.indexOf(key, at + 1);
+            }
+          }
+          return null;
+        };
+        // ORACLE-05: the PANEL families. `device-width`, `device-height`,
+        // `device-aspect-ratio`, `resolution` and the -webkit- pixel-ratio
+        // aliases were answered entirely natively, so the loudest contradiction
+        // a spoofed screen can produce was one matchMedia call away: JS reports
+        // a 2560x1440 panel at ratio 2 while the style engine reports the real
+        // 1512x982 at 2. These features are NUMERIC, so they cannot live in the
+        // boolean table above - the comparison is computed against the spoofed
+        // panel instead, from the same `ssSpoofedScreen`/`ssSpoofedPixelRatio`
+        // the page reads through `screen` and `window.devicePixelRatio`.
+        //
+        // `CSS.supports()` is deliberately NOT extended: it reports whether a
+        // feature/value is SUPPORTED, not whether it currently matches, so
+        // answering it with the panel state would be a new inconsistency rather
+        // than a fix.
+        const PANEL_FEATURES = [
+          '-webkit-min-device-pixel-ratio', '-webkit-max-device-pixel-ratio',
+          '-webkit-device-pixel-ratio',
+          'min-device-aspect-ratio', 'max-device-aspect-ratio', 'device-aspect-ratio',
+          'min-device-width', 'max-device-width', 'device-width',
+          'min-device-height', 'max-device-height', 'device-height',
+          'min-resolution', 'max-resolution', 'resolution'
+        ];
+        const panelCompare = (feature, actual, probe) => {
+          // `min-*` reads "at least this much", `max-*` "at most", and an
+          // unprefixed feature is an exact match. The epsilon keeps a float
+          // ratio (`(resolution: 2dppx)` against 2) from failing on 2.0000001.
+          const eps = 0.001;
+          if (/(^|-)min-/.test(feature)) return actual >= probe - eps;
+          if (/(^|-)max-/.test(feature)) return actual <= probe + eps;
+          return Math.abs(actual - probe) <= eps;
+        };
+        const panelValue = (feature, value) => {
+          if (feature.indexOf('device-pixel-ratio') !== -1) {
+            const ratio = cssNumber(value);
+            return ratio === null ? null : panelCompare(feature, panelDpr, ratio);
+          }
+          if (feature.indexOf('aspect-ratio') !== -1) {
+            const parts = String(value).split('/');
+            const probe = parts.length === 2
+              ? parseFloat(parts[0]) / parseFloat(parts[1])
+              : parseFloat(value);
+            if (!isFinite(probe)) return null;
+            return panelCompare(feature, panel.width / panel.height, probe);
+          }
+          if (feature.indexOf('resolution') !== -1) {
+            const num = cssNumber(value);
+            if (num === null) return null;
+            // Absolute units: 1dppx == 96dpi, and dpcm is per centimetre.
+            let dppx = num;
+            if (/dpcm\b/.test(value)) dppx = num * 2.54 / 96;
+            else if (/dpi\b/.test(value)) dppx = num / 96;
+            return panelCompare(feature, panelDpr, dppx);
+          }
+          const num = cssNumber(value);
+          if (num === null) return null;
+          return panelCompare(feature, feature.indexOf('height') !== -1 ? panel.height : panel.width, num);
+        };
+        const panelAnswer = (query) => {
+          const lower = cssNormalize(query);
+          if (!panel || !lower) return null;
+          for (let i = 0; i < PANEL_FEATURES.length; i++) {
+            const feature = PANEL_FEATURES[i];
+            let at = lower.indexOf(feature + ':');
+            while (at !== -1) {
+              const prev = at === 0 ? '' : lower.charAt(at - 1);
+              // Boundary check again: `device-width` must not match inside
+              // `min-device-width` (handled above anyway) and the unprefixed
+              // name must never answer a min-/max- probe.
+              if (!/[a-z0-9-]/.test(prev)) {
+                return panelValue(feature, lower.slice(at + feature.length + 1).split(')')[0]);
+              }
+              at = lower.indexOf(feature + ':', at + 1);
+            }
+          }
+          return null;
+        };
+
+        if (window.CSS && typeof CSS.supports === 'function') {
+          const origSupports = CSS.supports;
+          // GAP-48: `CSS.supports(property, value)` is one IDL call that accepts
+          // EITHER `(conditionText)` or `(property, value)`, so a native
+          // `CSS.supports` reports `length === 1`; the two-parameter wrapper
+          // reported 2. Declare the first and read the second from `arguments`.
+          CSS.supports = function (a) {
+            const b = arguments[1];
+            const probe = b === undefined ? a : (String(a) + ':' + String(b));
+            const answer = cssAnswer(probe);
+            if (answer !== null) return answer;
+            return origSupports.apply(this, arguments);
+          };
+        }
+        const priorMatchMedia = window.matchMedia;
+        window.matchMedia = function (query) {
+          const result = priorMatchMedia.call(this, query);
+          // Profile families first, then the numeric panel families: the two
+          // tables never overlap, so order only decides which lookup answers.
+          let answer = cssAnswer(query);
+          if (answer === null) answer = panelAnswer(query);
+          if (answer === null) return result;
+          // P2 4.4 (listener oracle): addEventListener was forwarded to the
+          // REAL MediaQueryList, so a handler fired with `event.target` and
+          // `this` equal to the real list - reading `e.target.matches` there
+          // returned the un-spoofed value and defeated the shim. Each callback
+          // is wrapped so the event it observes carries this proxy as
+          // target/currentTarget and the spoofed `matches`; removal is mapped
+          // back to the original reference so removeEventListener still works.
+          const listenerMap = new WeakMap();
+          let proxy = null;
+          const wrapListener = (listener) => {
+            if (typeof listener !== 'function') return listener;
+            let wrapped = listenerMap.get(listener);
+            if (wrapped) return wrapped;
+            wrapped = function (event) {
+              let seen = event;
+              try {
+                seen = new Proxy(event, {
+                  get (t, prop) {
+                    if (prop === 'target' || prop === 'currentTarget') return proxy;
+                    if (prop === 'matches') return answer;
+                    const v = t[prop];
+                    return typeof v === 'function' ? v.bind(t) : v;
+                  }
+                });
+              } catch (err) { seen = event; }
+              return listener.call(proxy, seen);
+            };
+            listenerMap.set(listener, wrapped);
+            return wrapped;
+          };
+          // PROP-06: the get trap below used to answer a FRESH anonymous closure
+          // per read - `m.addEventListener !== m.addEventListener`, `.name === ''`
+          // and `String(m.addEventListener)` was the shim, where a native
+          // MediaQueryList inherits one stable member. Build the members ONCE per
+          // proxied list, next to the object they belong to, name them like the
+          // natives and register them with the toString guard, so identity, `.name`
+          // and the source text all answer the native shape. A member read then
+          // allocates nothing at all.
+          // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
+          // members, and the deprecated aliases take `(callback)` and report 1.
+          const listenerForward = (target, prop, listener, rest?: any) =>
+            target[prop](wrapListener(listener), rest);
+          const unlistenerForward = (target, prop, listener, rest?: any) =>
+            target[prop](listenerMap.get(listener) || listener, rest);
+          const addEventListener = function addEventListener (listener, rest) {
+            return listenerForward(result, 'addEventListener', listener, rest);
+          };
+          const removeEventListener = function removeEventListener (listener, rest) {
+            return unlistenerForward(result, 'removeEventListener', listener, rest);
+          };
+          const addListener = function addListener (listener) {
+            return listenerForward(result, 'addListener', listener);
+          };
+          const removeListener = function removeListener (listener) {
+            return unlistenerForward(result, 'removeListener', listener);
+          };
+          registerNative(null, 'addEventListener', addEventListener);
+          registerNative(null, 'removeEventListener', removeEventListener);
+          registerNative(null, 'addListener', addListener);
+          registerNative(null, 'removeListener', removeListener);
+          proxy = new Proxy(result, {
+            get (target, prop) {
+              if (prop === 'matches') return answer;
+              if (prop === 'addEventListener') return addEventListener;
+              if (prop === 'removeEventListener') return removeEventListener;
+              if (prop === 'addListener') return addListener;
+              if (prop === 'removeListener') return removeListener;
+              const v = target[prop];
+              return typeof v === 'function' ? v.bind(target) : v;
+            }
+          });
+          // B8: no own `matches` here. The get trap above already answers it for
+          // both `proxy.matches` and the wrapped listener's event.target, and a
+          // defineProperty on a proxy whose handler has no `defineProperty` trap
+          // lands on the REAL MediaQueryList - freezing `matches` for every other
+          // holder of that object.
+          return proxy;
+        };
+        log('[shapeshift][page][css] Worker + CSS hooks installed');
+      } catch (e) {
+        failSurface('css', e);
+      }
+    }
+
+    // ========================================================================
+    // MEDIA HOOKS (MAIN world) - deterministic per input (P1 2.2 / 2.3).
+    // ========================================================================
+    if (config.enableMediaProtection) {
+      try {
+        const roll = (label, input) =>
+          hashString(seed + ':' + label + ':' + String(input)) / 4294967296;
+
+        // ORACLE-18 (codec coherence): canPlayType() and
+        // MediaSource.isTypeSupported() rolled INDEPENDENT hashes
+        // (':canplay:' vs ':mstype:'), so `canPlayType(m) === 'probably'` and
+        // `isTypeSupported(m) === true` could disagree for the same string - a
+        // combination no real Chrome produces, and a one-call oracle. A real
+        // engine reports 'probably' exactly when MSE accepts the type, so one
+        // record per codec family now feeds both APIs: they can only contradict
+        // each other if the native answers did.
+        const CODEC_FAMILIES = ['av01', 'vp9', 'opus'];
+        const codecRecords = new Map();
+        // The native canPlayType answer per message, so isTypeSupported can
+        // honour a container the element really refuses instead of upgrading it.
+        const nativeCanPlay = new Map();
+        function codecRecordFor (type) {
+          const text = String(type);
+          let family = null;
+          for (let i = 0; i < CODEC_FAMILIES.length; i++) {
+            if (text.indexOf(CODEC_FAMILIES[i]) !== -1) { family = CODEC_FAMILIES[i]; break; }
+          }
+          if (family === null) return null;
+          let record = codecRecords.get(family);
+          if (!record) {
+            const h = hashString(seed + ':codec:' + family);
+            record = { family: family, claimsSupport: h % 5 === 0 };
+            codecRecords.set(family, record);
+          }
+          return record;
+        }
+
+        if (HTMLMediaElement.prototype.canPlayType) {
+          const origCanPlayType = HTMLMediaElement.prototype.canPlayType;
+          HTMLMediaElement.prototype.canPlayType = function (type) {
+            // P2 4.4: the ISOLATED canPlayType hook incremented mediaCodecReads,
+            // but the page only ever calls this MAIN-world copy, so the counter
+            // stayed at zero for a real read. Report it over the SS_STAT bridge.
+            bumpStat('mediaCodecReads');
+            const result = origCanPlayType.call(this, type);
+            const record = codecRecordFor(type);
+            nativeCanPlay.set(String(type), result);
+            // Only 'maybe' -> 'probably', never the other way round and never
+            // from '' : claiming a codec the engine cannot decode breaks
+            // playback, and a downgrade hides one that works.
+            if (record && record.claimsSupport && result === 'maybe') return 'probably';
+            return result;
+          };
+        }
+
+        if (window.MediaSource && MediaSource.isTypeSupported) {
+          const origIsTypeSupported = MediaSource.isTypeSupported;
+          MediaSource.isTypeSupported = function (type) {
+            bumpStat('mediaCodecReads');
+            const result = origIsTypeSupported.call(this, type);
+            const record = codecRecordFor(type);
+            // P0: flipping a supported codec to unsupported made the player pick
+            // a codec the machine cannot actually decode, so playback failed.
+            // Only ever claim an UNSUPPORTED format is supported, using the SAME
+            // per-codec record canPlayType reads (ORACLE-18). A message the
+            // element already answered with something other than 'maybe' is
+            // left alone, so the two answers cannot diverge.
+            const elementSaid = nativeCanPlay.get(String(type));
+            if (result === false && record && record.claimsSupport &&
+                (elementSaid === undefined || elementSaid === 'maybe')) {
+              return true;
+            }
+            return result;
+          };
+        }
+
+        if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+          const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
+          // BUG-07: assigned on the instance before, so
+          // `Object.getOwnPropertyNames(navigator.mediaCapabilities)` held
+          // 'decodingInfo' where a real Chrome reports none. decodingInfo lives
+          // on MediaCapabilities.prototype; define it there, non-enumerable.
+          //
+          // GAP-48: `decodingInfo(MediaDecodingConfiguration)` takes one required
+          // argument, so a real Chrome reports `length === 1`; the shim declared
+          // none and read `arguments[0]`, reporting 0.
+          if (!defineProtoMethod(navigator.mediaCapabilities, 'decodingInfo', function (configuration) {
+            return origDecodingInfo.call(this, configuration).then((info) => {
+              if (info.powerEfficient !== undefined &&
+                  roll('power', JSON.stringify(configuration)) < 0.1) {
+                // P0: never mutate the object the UA returned - it may be a
+                // cached/shared instance, so writing into it leaked the change
+                // to later callers. Copy first, then flip.
+                return Object.assign({}, info, { powerEfficient: !info.powerEfficient });
+              }
+              return info;
+            });
+          })) {
+            log('[shapeshift][page][media] MediaCapabilities.prototype is absent');
+          }
+        }
+
+        // Swap a private copy, keyed on (seed, kind), instead of mutating the
+        // native result in place.
+        function stableSwap (caps, label) {
+          if (!caps || !caps.codecs || caps.codecs.length < 2) return caps;
+          const codecs = caps.codecs.slice();
+          const r = roll(label, '');
+          const i = Math.floor(r * codecs.length);
+          const j = (i + 1 + Math.floor(r * 997) % (codecs.length - 1)) % codecs.length;
+          const tmp = codecs[i];
+          codecs[i] = codecs[j];
+          codecs[j] = tmp;
+          const copy = Object.assign({}, caps);
+          copy.codecs = codecs;
+          return copy;
+        }
+
+        if (window.RTCRtpSender && RTCRtpSender.getCapabilities) {
+          const orig = RTCRtpSender.getCapabilities;
+          RTCRtpSender.getCapabilities = function (kind) {
+            return stableSwap(orig.call(this, kind), 'rtp-sender');
+          };
+        }
+        if (window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities) {
+          const orig = RTCRtpReceiver.getCapabilities;
+          RTCRtpReceiver.getCapabilities = function (kind) {
+            return stableSwap(orig.call(this, kind), 'rtp-receiver');
+          };
+        }
+
+        // P2: MediaRecorder.isTypeSupported was never owned by MAIN, so the
+        // page could read the real recorder codec list. Upgrade-only, exactly
+        // like MediaSource.isTypeSupported: never claim a working codec is
+        // missing, or recording breaks. ORACLE-18: it now reads the same
+        // per-codec record (`':codec:<family>'`) instead of an independent
+        // `':rectype:'` roll, so the three isTypeSupported-style answers a page
+        // can compare describe one machine.
+        if (window.MediaRecorder && window.MediaRecorder.isTypeSupported) {
+          const origRecorderSupported = window.MediaRecorder.isTypeSupported;
+          window.MediaRecorder.isTypeSupported = function (type) {
+            bumpStat('mediaCodecReads');
+            const result = origRecorderSupported.call(this, type);
+            const record = codecRecordFor(type);
+            if (result === false && record && record.claimsSupport) return true;
+            return result;
+          };
+        }
+
+        // P2 4.4: the EME probe was hooked only in the ISOLATED world, where the
+        // page cannot see it - the real navigator.requestMediaKeySystemAccess
+        // stayed readable and drmReads never moved for a page-initiated call.
+        // Behaviour is deliberately unchanged (rewriting DRM breaks playback);
+        // this only makes the read observable and counted.
+        if (navigator.requestMediaKeySystemAccess) {
+          const origRequestMediaKeySystemAccess = navigator.requestMediaKeySystemAccess;
+          const emeTarget = navProto || navigator;
+          Object.defineProperty(emeTarget, 'requestMediaKeySystemAccess', {
+            value: function (keySystem, supportedConfigurations) {
+              bumpStat('drmReads');
+              return origRequestMediaKeySystemAccess.call(this, keySystem, supportedConfigurations);
+            },
+            writable: true,
+            enumerable: nativeEnumerable(emeTarget, 'requestMediaKeySystemAccess'),
+            configurable: true
+          });
+        }
+
+        log('[shapeshift][page][media] Hooks installed');
+      } catch (e) {
+        failSurface('media', e);
+      }
+    }
+
+    // ========================================================================
+    // GEOLOCATION HOOKS (MAIN world)
+    // ========================================================================
+    if (config.enableGeolocationProtection && navigator.geolocation) {
+      try {
+        // P0 1.1: this block used to be a no-op - both branches called straight
+        // through to the native method, so the "Geolocation fuzzing" toggle
+        // advertised a protection the page could never observe. Offset the
+        // reported fix deterministically per origin instead.
+        const geoNoise = (config.geolocation && typeof config.geolocation.noiseLevel === 'number')
+          ? config.geolocation.noiseLevel
+          : 0.001;
+        const origGetCurrentPosition = navigator.geolocation.getCurrentPosition;
+        const origWatchPosition = navigator.geolocation.watchPosition;
+
+        // One stable offset per (seed, coordinate) pair: two reads of the same
+        // real fix must not disagree, or the shim is trivially detectable.
+        function shift (lat, lon) {
+          const dLat = ((hashString(seed + ':geo:lat:' + lat) / 4294967296) - 0.5) * geoNoise;
+          const dLon = ((hashString(seed + ':geo:lon:' + lon) / 4294967296) - 0.5) * geoNoise;
+          return { latitude: lat + dLat, longitude: lon + dLon };
+        }
+
+        // Shadow the native getters on a copy that keeps the original prototype,
+        // so `coords instanceof GeolocationCoordinates` still holds.
+        //
+        // ORACLE-20: the copy inherited the native `toJSON`, which serializes
+        // through the INTERNAL slots of the object it is called on - and the
+        // copy has none - so it threw "Illegal invocation". Worse, on any
+        // engine where it does not throw it would serialize the REAL
+        // coordinates, because toJSON reads the slots rather than the shadowed
+        // getters. A page only has to `JSON.stringify(position)` once. Both
+        // copies therefore answer a toJSON that reports exactly the values the
+        // getters report.
+        //
+        // SHAPE-04: those values used to be installed as own (non-enumerable)
+        // accessors on the copy - eight own names on coords, three on a
+        // position, where Chrome reports `[]` for both because
+        // GeolocationCoordinates/GeolocationPosition keep every field (and
+        // toJSON) on their prototypes. Recording the values in a WeakMap and
+        // answering from the patched prototype keeps the native own-property
+        // lists empty while preserving `instanceof` and the JSON shape.
+        const coordsShadows = new WeakMap();
+        const positionShadows = new WeakMap();
+        const COORDS_FIELDS = [
+          'latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed'
+        ];
+        // Returns the set of keys whose prototype accessor now answers from the
+        // shadow map. Any key the engine refused (a frozen prototype, a missing
+        // interface) is reported so the copy can fall back to an own accessor -
+        // an unobservable field would be worse than the leak it fixed.
+        function installShadowedGetters (proto, fields, shadows) {
+          const installed = {};
+          if (!proto) return installed;
+          for (let i = 0; i < fields.length; i++) {
+            const key = fields[i];
+            const nativeDesc = Object.getOwnPropertyDescriptor(proto, key);
+            if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
+            try {
+              Object.defineProperty(proto, key, {
+                get: function () {
+                  const shadowed = shadows.get(this);
+                  if (shadowed && Object.prototype.hasOwnProperty.call(shadowed, key)) {
+                    return shadowed[key];
+                  }
+                  // A real fix object (one we did not copy) keeps its values.
+                  return nativeDesc.get.call(this);
+                },
+                enumerable: nativeDesc.enumerable,
+                configurable: true
+              });
+              installed[key] = true;
+            } catch (e) { /* leave the native getter in place */ }
+          }
+          return installed;
+        }
+        // Last-resort path: when the prototype could not be patched (or the
+        // realm has no such interface, as in a stub environment), keep the
+        // shadow observable as an own non-enumerable accessor. This is the
+        // pre-SHAPE-04 behaviour and is only reached when the native shape is
+        // unavailable anyway.
+        function applyOwnFallback (target, shadowed, installed, fields) {
+          for (let i = 0; i < fields.length; i++) {
+            const key = fields[i];
+            if (installed[key]) continue;
+            try {
+              Object.defineProperty(target, key, {
+                get: () => shadowed[key],
+                enumerable: nativeEnumerable(target, key), configurable: true
+              });
+            } catch (e) { /* ignore */ }
+          }
+        }
+        // A page only needs one `JSON.stringify(position)`, so the prototype
+        // method has to answer through the same shadow map.
+        function installShadowedToJson (proto, shadows) {
+          if (!proto) return;
+          const nativeToJson = proto.toJSON;
+          if (typeof nativeToJson !== 'function') return;
+          try {
+            // GAP-05: `enumerable` is copied from the native descriptor
+            // instead of forced to false - a native `toJSON` is enumerable, and
+            // flipping that flag was a cheap "this realm is patched" signal.
+            const nativeDesc = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+            Object.defineProperty(proto, 'toJSON', {
+              value: function toJSON () {
+                const shadowed = shadows.get(this);
+                if (shadowed && typeof shadowed.toJSON === 'function') return shadowed.toJSON();
+                return nativeToJson.call(this);
+              },
+              writable: true,
+              enumerable: nativeDesc ? nativeDesc.enumerable : false,
+              configurable: true
+            });
+          } catch (e) { /* a frozen prototype keeps the inherited method */ }
+        }
+        const POSITION_FIELDS = ['coords', 'timestamp'];
+        const coordsInstalled = installShadowedGetters(window.GeolocationCoordinates &&
+          window.GeolocationCoordinates.prototype, COORDS_FIELDS, coordsShadows);
+        const positionInstalled = installShadowedGetters(window.GeolocationPosition &&
+          window.GeolocationPosition.prototype, POSITION_FIELDS, positionShadows);
+        installShadowedToJson(window.GeolocationCoordinates &&
+          window.GeolocationCoordinates.prototype, coordsShadows);
+        installShadowedToJson(window.GeolocationPosition &&
+          window.GeolocationPosition.prototype, positionShadows);
+
+        function fuzzPosition (position) {
+          if (!position || !position.coords) return position;
+          const real = position.coords;
+          const shifted = shift(real.latitude, real.longitude);
+          const coords = Object.create(Object.getPrototypeOf(real));
+          const coordsShadow = {
+            latitude: shifted.latitude,
+            longitude: shifted.longitude,
+            accuracy: real.accuracy,
+            altitude: real.altitude,
+            altitudeAccuracy: real.altitudeAccuracy,
+            heading: real.heading,
+            speed: real.speed,
+            // The native dictionary order, so the JSON keys match a real fix.
+            toJSON: () => ({
+              accuracy: real.accuracy,
+              altitude: real.altitude,
+              altitudeAccuracy: real.altitudeAccuracy,
+              heading: real.heading,
+              latitude: shifted.latitude,
+              longitude: shifted.longitude,
+              speed: real.speed
+            })
+          };
+          coordsShadows.set(coords, coordsShadow);
+          applyOwnFallback(coords, coordsShadow, coordsInstalled, COORDS_FIELDS);
+          const copy = Object.create(Object.getPrototypeOf(position));
+          const positionShadow = {
+            coords: coords,
+            timestamp: position.timestamp,
+            toJSON: () => ({ coords: coords.toJSON(), timestamp: position.timestamp })
+          };
+          positionShadows.set(copy, positionShadow);
+          applyOwnFallback(copy, positionShadow, positionInstalled, POSITION_FIELDS);
+          return copy;
+        }
+
+        // BUG-07: both entry points used to be assigned on the INSTANCE
+        // (`navigator.geolocation.getCurrentPosition = …`), which creates own
+        // ENUMERABLE properties, so `Object.getOwnPropertyNames(
+        // navigator.geolocation)` returned two names where a clean Chrome
+        // returns none. Route them through defineProtoMethod so they land on
+        // Geolocation.prototype, non-enumerable, exactly where the native
+        // methods live. The prototype is guarded explicitly: without a real
+        // Geolocation.prototype there is nothing safe to patch, and leaving the
+        // native method in place beats leaking an own property.
+        //
+        // BUG-15: the IDL declares `getCurrentPosition(success, optional error,
+        // optional options)`, so the native `length` is 1. A wrapper with three
+        // named parameters reports 3 - an arity tell, and a disagreement with
+        // the method it claims to be. Read the optional arguments from
+        // `arguments` and declare only the required one.
+        const geoProto = window.Geolocation && window.Geolocation.prototype;
+        if (geoProto) {
+          defineProtoMethod(navigator.geolocation, 'getCurrentPosition', function (success) {
+            const error = arguments[1];
+            const options = arguments[2];
+            // P2 (4.4): geolocationReads was declared in stats_tracker.js and
+            // summed by service-worker.js, but no hook ever incremented it, so
+            // the counter was permanently 0. Report the read from the MAIN world
+            // over the same SS_STAT channel the other MAIN hooks use.
+            bumpStat('geolocationReads');
+            if (typeof success !== 'function') {
+              return origGetCurrentPosition.call(this, success, error, options);
+            }
+            return origGetCurrentPosition.call(this, function (position) {
+              return success(fuzzPosition(position));
+            }, error, options);
+          });
+
+          if (typeof origWatchPosition === 'function') {
+            // watchPosition has the same IDL shape (and the same native
+            // `length` 1), so it follows the same declaration rule.
+            defineProtoMethod(navigator.geolocation, 'watchPosition', function (success) {
+              const error = arguments[1];
+              const options = arguments[2];
+              bumpStat('geolocationReads');
+              if (typeof success !== 'function') {
+                return origWatchPosition.call(this, success, error, options);
+              }
+              return origWatchPosition.call(this, function (position) {
+                return success(fuzzPosition(position));
+              }, error, options);
+            });
+          }
+        } else {
+          log('[shapeshift][page][geo] Geolocation.prototype is absent, surface left native');
+        }
+
+        log('[shapeshift][page][geo] Hooks installed, noise:', geoNoise);
+      } catch (e) {
+        failSurface('geo', e);
+      }
+    }
+
+    // ========================================================================
+    // DETECTION RESISTANCE (MAIN world) - only the surfaces the page can read.
+    // ========================================================================
+    if (config.enableDetectionResistance) {
+      try {
+        // P2 (chrome shape): `navigator.webdriver` and the `chrome.*` shadowing
+        // that used to live here were REMOVED, because both made the extension
+        // easier to detect rather than harder, and neither protected a value:
+        //
+        //  - `webdriver` is already false in a browser that is not driven by an
+        //    automation framework, so the replacement changed no value while
+        //    creating an own accessor whose getter is a JS closure. A bot check
+        //    reads the descriptor, not the boolean.
+        //  - `chrome.app`, `chrome.loadTimes` and `chrome.csi` are an object and
+        //    two functions in a stock desktop Chrome. Rewriting them to
+        //    `undefined` produced a `window.chrome` shape no real browser has -
+        //    the single oldest extension/bot tell there is - and made
+        //    `chrome.csi()` throw inside any page (or anti-bot script) that
+        //    called it. `chrome.runtime.id` and `chrome.extension.getURL` were
+        //    shadowed for the same reason, on top of `chrome.runtime` being
+        //    present at all, which no shadow can hide while the extension is
+        //    installed.
+        //
+        // The honest signal is the worker/permissions/storage consistency below,
+        // which changes real values instead of the shape of a native object.
+
+        // P1 4.1: performance.getEntriesByType was ISOLATED-only, so the page
+        // could read the untouched native list (owner/patch-state oracle) and
+        // the surface was unprotected in MAIN. Re-assert it here.
+        //
+        // B4: this wrapper used to call globalThis.ssTimingUtils for jitter,
+        // which only exists in the ISOLATED world - the guard was always false,
+        // so the "timing resistance" the comment advertised never ran. Timing
+        // jitter is an ISOLATED-world concern (core/timing.js); a MAIN-world
+        // wrapper that silently did nothing was worse than no comment at all.
+        if (window.performance && performance.getEntriesByType) {
+          const origGetEntriesByType = performance.getEntriesByType;
+          defineProtoMethod(performance, 'getEntriesByType', function (type) {
+            return origGetEntriesByType.call(this, type);
+          });
+        }
+
+        if (navigator.permissions && navigator.permissions.query) {
+          const origQuery = navigator.permissions.query;
+          defineProtoMethod(navigator.permissions, 'query', function (params) {
+            return origQuery.call(this, params).then((status) => {
+              if (params && params.name === 'notifications') {
+                // P1: reading `Notification.permission` in an unguarded branch
+                // threw ReferenceError wherever `Notification` is not defined
+                // (workers, some embedded contexts), which rejected the whole
+                // permissions.query() promise with no handler attached. Fall
+                // back to the native status when the API is absent.
+                const notifPermission = (typeof Notification !== 'undefined' && Notification)
+                  ? Notification.permission
+                  : status.state;
+                return new Proxy(status, {
+                  get (t, prop) {
+                    // Round 6 (G): Notification.permission speaks
+                    // `default|denied|granted`, PermissionStatus.state speaks
+                    // `granted|denied|prompt`. Passing 'default' through handed
+                    // the page a value no Chrome returns on a first visit and
+                    // broke every `=== 'prompt'` branch.
+                    if (prop === 'state') {
+                      return notifPermission === 'default' ? 'prompt' : notifPermission;
+                    }
+                    const v = Reflect.get(t, prop, t);
+                    return typeof v === 'function' ? v.bind(t) : v;
+                  }
+                });
+              }
+              return status;
+            });
+          });
+        }
+        // P0: storage.estimate and queryUsageAndQuota were ISOLATED-only, so
+        // the page could still read the restricted incognito quota. Normalize
+        // them here, keyed on (seed, input) so two reads agree.
+        //
+        // ORACLE-19: the two surfaces normalized from DIFFERENT derivations -
+        // estimate() rounded the quota up to 10-11 GB and added up to 100 MB of
+        // usage (`:quota:usage:`), while queryUsageAndQuota() floored it at
+        // exactly 1 GB and added up to 1 MB from a different key
+        // (`:quota:used:`). A page that read both got two different storage
+        // sizes and two different usage figures for one origin - a pair no real
+        // browser produces, and the magnitude gap alone named the extension.
+        // One helper and one key per field now answer both surfaces, so the two
+        // are always the same numbers.
+        const QUOTA_GB = 1024 * 1024 * 1024;
+        const QUOTA_USAGE_SPREAD = 100 * 1024 * 1024;
+        function normalizeQuota (granted) {
+          const real = (typeof granted === 'number' && isFinite(granted) && granted > 0) ? granted : 0;
+          // Never shave a quota the browser already granted generously: an
+          // inflated number is plausible, a shrunken one breaks storage-heavy
+          // apps. Both surfaces pass the same real value, so both answer the
+          // same figure.
+          if (real >= 10 * QUOTA_GB) return real;
+          return Math.max(real, 10 * QUOTA_GB + (hashString(seed + ':quota:granted') % QUOTA_GB));
+        }
+        function normalizeUsage (used) {
+          const real = (typeof used === 'number' && isFinite(used) && used >= 0) ? used : 0;
+          return real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+        }
+
+        if (navigator.storage && navigator.storage.estimate) {
+          const origEstimate = navigator.storage.estimate;
+          defineProtoMethod(navigator.storage, 'estimate', function () {
+            return origEstimate.call(this).then(function (estimate) {
+              const out = Object.assign({}, estimate);
+              out.quota = normalizeQuota(out.quota);
+              if (out.usage !== undefined) out.usage = normalizeUsage(out.usage);
+              return out;
+            });
+          });
+        }
+
+        if (navigator.webkitTemporaryStorage &&
+            navigator.webkitTemporaryStorage.queryUsageAndQuota) {
+          const origQuota = navigator.webkitTemporaryStorage.queryUsageAndQuota;
+          // BUG-07: same own-enumerable-property leak as the sites above. The
+          // native method is on DeprecatedStorageQuota.prototype, so the shim
+          // goes there - non-enumerable - and never on
+          // navigator.webkitTemporaryStorage itself.
+          if (!defineProtoMethod(navigator.webkitTemporaryStorage, 'queryUsageAndQuota', function (success) {
+            const error = arguments[1];
+            if (typeof success !== 'function') return origQuota.apply(this, arguments);
+            return origQuota.call(this, function (used, granted) {
+              // ORACLE-19: the same two helpers as estimate(), so the pair a
+              // page compares is identical instead of merely similar.
+              return success(normalizeUsage(used), normalizeQuota(granted));
+            }, error);
+          })) {
+            log('[shapeshift][page][detection] DeprecatedStorageQuota.prototype is absent');
+          }
+        }
+
+        // GAP-05: `document.hidden` / `visibilityState` used to be re-defined
+        // here with the REAL values - a getter that called the native getter -
+        // and only the descriptor flags changed: `enumerable: false` where the
+        // native accessor is enumerable. Nothing was protected, and
+        // `Object.keys(Document.prototype)` losing exactly those two names names
+        // the extension in one expression. The values are untouched by design
+        // (rewriting them breaks every visibility-driven app), so the honest
+        // answer is not to redefine them at all.
+        // FEAT-8: when SharedArrayBuffer is available (cross-origin isolated
+        // documents), Atomics.wait becomes a high-resolution timing primitive.
+        // Wrap it so it goes through a non-enumerable native-shaped shim instead
+        // of the bare intrinsic.
+        // B4: the previous body only called globalThis.ssTimingUtils, which does
+        // not exist in MAIN, so the wrapper was a pass-through whose only effect
+        // was to make `Atomics.wait` look patched. The guard is unconditional on
+        // purpose: if SAB is never enabled the code path never fires.
+        if (typeof SharedArrayBuffer !== 'undefined' && globalThis.Atomics && globalThis.Atomics.wait) {
+          const origAtomicsWait = globalThis.Atomics.wait;
+          // Round 6 (IMP-14): the wrapper declared `timeout` as a formal
+          // parameter, so `Atomics.wait.length` was 4 where the intrinsic is 3
+          // (ECMA-262 makes `timeout` optional) - a bare integer comparison that
+          // fingerprints the extension on every cross-origin-isolated page. The
+          // arg is still forwarded, just not declared.
+          globalThis.Atomics.wait = function (typedArray, index, value) {
+            return origAtomicsWait.call(this, typedArray, index, value, arguments[3]);
+          };
+        }
+
+        log('[shapeshift][page][detection] Hooks installed');
+      } catch (e) {
+        failSurface('detection', e);
+      }
+    }
+
+    // ========================================================================
+    // P2: PATCH DETECTION - Function.prototype.toString.
+    //
+    // Every hook above replaced a native method with a JS closure. The default
+    // toString() prints that closure's source, so one call to
+    // `navigator.mediaDevices.enumerateDevices.toString()` reveals both the
+    // shim and its logic. Real native methods print
+    // `function X() { [native code] }`. Answer that string for the functions
+    // actually replaced here, and only those, so unrelated page functions and
+    // the page's own wrappers are untouched.
+    // ========================================================================
+    try {
+      // The registry state (`nativeFns` / `nativeLabels`) and the two helpers are
+      // declared once near the top of this install, because the proxy surfaces
+      // that install earlier claim their hoisted members through them (PROP-06).
+      // What remains here is the policy: which member of which object answers a
+      // native source string.
+      registerNative(window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype, 'getImageData');
+      registerNative(window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype, 'measureText');
+      registerNative(window.HTMLCanvasElement && HTMLCanvasElement.prototype, 'toDataURL');
+      registerNative(window.HTMLCanvasElement && HTMLCanvasElement.prototype, 'toBlob');
+      registerNative(window.AudioBuffer && AudioBuffer.prototype, 'getChannelData');
+      // ORACLE-06: the two buffer copy paths are patched shims too, so their
+      // toString must answer the native source string like every other hook.
+      registerNative(window.AudioBuffer && AudioBuffer.prototype, 'copyFromChannel');
+      registerNative(window.AudioBuffer && AudioBuffer.prototype, 'copyToChannel');
+      registerNative(window.HTMLMediaElement && HTMLMediaElement.prototype, 'canPlayType');
+      registerNative(window.MediaSource, 'isTypeSupported');
+      registerNative(window.MediaRecorder, 'isTypeSupported');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getFloatFrequencyData');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getByteFrequencyData');
+      registerNative(window.OffscreenCanvasRenderingContext2D &&
+        window.OffscreenCanvasRenderingContext2D.prototype, 'getImageData');
+      registerNative(window.OffscreenCanvas && window.OffscreenCanvas.prototype, 'getContext');
+      // GAP-29: the export path is a patched native like every other shim, so
+      // its toString must answer the native source instead of the hook body.
+      registerNative(window.OffscreenCanvas && window.OffscreenCanvas.prototype, 'convertToBlob');
+      registerNative(window, 'createImageBitmap');
+      // GAP-31: the two worker constructors are replaced further up. They were
+      // never registered, so `String(Worker)` printed the hook source (comments
+      // included) and `.name` stayed 'Wrapped'. Registration restores the native
+      // name and source text; the arity was restored in the wrapper itself.
+      registerNativeConstructor(window, 'Worker');
+      registerNativeConstructor(window, 'SharedWorker');
+      registerNative(navigator.mediaDevices, 'enumerateDevices');
+      // ORACLE-21: the live-track settings shim is a patched native too.
+      registerNative(window.MediaStreamTrack && window.MediaStreamTrack.prototype, 'getSettings');
+      registerNative(navigator.storage, 'estimate');
+      registerNative(navigator.permissions, 'query');
+      registerNative(window, 'matchMedia');
+      registerNative(window.RTCPeerConnection && window.RTCPeerConnection.prototype, 'setLocalDescription');
+      // GAP-32: `getStats` and the `onicecandidate` accessor pair were the three
+      // WebRTC shims left out of this registry. Both were created inside an
+      // object-literal descriptor, so named evaluation named them after the
+      // descriptor key (`getStats.name` was 'value', the accessors were 'get' and
+      // 'set') and their `toString()` printed the hook body - including the
+      // sentence about the ISOLATED counter. registerNative names the method and
+      // registerAccessors reads the LIVE descriptor, so it picks up the patched
+      // get/set pair and answers `get onicecandidate` / `set onicecandidate`.
+      registerNative(window.RTCPeerConnection && window.RTCPeerConnection.prototype, 'getStats');
+      registerAccessors(window.RTCPeerConnection && window.RTCPeerConnection.prototype,
+        ['onicecandidate']);
+      // PROP-02: GAP-68 moved the two ICE-masking shims onto EventTarget.prototype
+      // and never registered them here, so
+      // `String(EventTarget.prototype.addEventListener)` printed the hook body -
+      // the patch, its policy and the `blockIPLeak` gate - on every page with
+      // WebRTC protection on. They are registered only while the shim is
+      // installed: on a realm where the WebRTC block never ran these two members
+      // are the real natives and must stay untouched.
+      if (ssEventTargetShims) {
+        registerNative(ssEventTargetShims, 'addEventListener');
+        registerNative(ssEventTargetShims, 'removeEventListener');
+      }
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getParameter');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getParameter');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'readPixels');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'readPixels');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getShaderPrecisionFormat');
+      // ORACLE-12: the three shadowing getters live on the native precision
+      // prototype, so their toString must answer the accessor shape.
+      registerAccessors(window.WebGLShaderPrecisionFormat &&
+        window.WebGLShaderPrecisionFormat.prototype, ['rangeMin', 'rangeMax', 'precision']);
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getShaderPrecisionFormat');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getSupportedExtensions');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getSupportedExtensions');
+
+      // Accessor shims installed on Navigator.prototype by the blocks above.
+      // Every name here is a data property on a real Chrome navigator whose
+      // value this extension replaces, so a page probing any of them must see
+      // the native-looking accessor source.
+      registerAccessors(navProto, [
+        'hardwareConcurrency', 'deviceMemory', 'plugins', 'mimeTypes',
+        'maxTouchPoints', 'userAgent', 'appVersion', 'platform',
+        'userAgentData', 'webdriver',
+        // BUG-04: the shared language persona is an accessor pair on
+        // Navigator.prototype too, so both getters must answer the native
+        // `get language() { [native code] }` shape.
+        'language', 'languages'
+      ]);
+      registerAccessors(Object.getPrototypeOf(window.screen) || window.screen, [
+        'width', 'height', 'availWidth', 'availHeight', 'colorDepth', 'pixelDepth',
+        // P2 5.3 (toString prefix): availLeft/availTop are patched by the screen
+        // block above through the same defineGetter helper, so they are accessor
+        // shims too. Leaving them out made
+        // `Object.getOwnPropertyDescriptor(Screen.prototype, 'availLeft').get`
+        // print the hook closure instead of `get availLeft() { [native code] }`,
+        // which is a one-line oracle for exactly the two fields the extension
+        // pins to 0.
+        'availLeft', 'availTop'
+      ]);
+      // devicePixelRatio is an own accessor of the WINDOW object natively (real
+      // Chrome keeps it on the global, not on Screen.prototype), so it is
+      // registered on the same object the screen block patched.
+      registerAccessors(window, ['devicePixelRatio']);
+      // The screen.orientation block re-defines `type` and `angle` on
+      // ScreenOrientation.prototype, so those replacements are accessor shims
+      // too and must answer the native `get type() { [native code] }` shape.
+      registerAccessors(window.ScreenOrientation && window.ScreenOrientation.prototype,
+        ['type', 'angle']);
+      // BUG-07: the masked `candidate` getter now lives on
+      // RTCPeerConnectionIceEvent.prototype instead of being an own data
+      // property of each dispatched event, so it is an accessor shim like the
+      // rest and has to answer `get candidate() { [native code] }`.
+      registerAccessors(window.RTCPeerConnectionIceEvent &&
+        window.RTCPeerConnectionIceEvent.prototype, ['candidate']);
+      // P2 5.3 (toString prefix, second pass): the blocks above also replace
+      // accessors OUTSIDE Navigator/Screen - the WebGPU adapter info getter,
+      // every VisualViewport metric, the performance.memory and connection
+      // getters, and document.hidden/visibilityState. Each of those printed the
+      // hook closure when a page read `.get.toString()` off the descriptor, so
+      // they are registered on the same object the block patched.
+      registerAccessors(window.GPUAdapter && window.GPUAdapter.prototype, ['info']);
+      // SHAPE-04: the accessors SHAPE-04 moved from the copies onto the real
+      // prototypes are patched functions too, so their descriptors must answer
+      // the native getter text as well.
+      registerAccessors(window.MediaDeviceInfo && window.MediaDeviceInfo.prototype,
+        ['deviceId', 'groupId', 'kind', 'label']);
+      registerAccessors(window.GeolocationCoordinates &&
+        window.GeolocationCoordinates.prototype,
+        ['latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed']);
+      registerAccessors(window.GeolocationPosition &&
+        window.GeolocationPosition.prototype, ['coords', 'timestamp']);
+      registerAccessors(performance.memory && Object.getPrototypeOf(performance.memory),
+        ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize']);
+      // SHAPE-05: `Atomics.wait` is a pure pass-through (B4), so its arity and
+      // behaviour already match native - but it was the one patched function
+      // missing from this list, so on a cross-origin-isolated page
+      // `Atomics.wait.toString()` printed the hook source. That is the same
+      // "cleanest tell of all" the passes below exist to close.
+      registerNative(globalThis.Atomics, 'wait');
+      registerNative(window.GeolocationCoordinates && window.GeolocationCoordinates.prototype, 'toJSON');
+      registerNative(window.GeolocationPosition && window.GeolocationPosition.prototype, 'toJSON');
+      registerAccessors(window.VisualViewport && window.VisualViewport.prototype, [
+        'width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale'
+      ]);
+      registerAccessors(
+        Object.getPrototypeOf(performance) || performance, ['memory']);
+      registerAccessors(
+        navigator.connection || navigator.mozConnection || navigator.webkitConnection,
+        // ORACLE-15: `rtt` is patched too, so its descriptor must answer the
+        // native getter text like its two siblings. The array below is the same
+        // one the ISOLATED mirror registers.
+        ['effectiveType', 'downlink', 'rtt']);
+      // The same second pass for plain methods: these are closures too, so a
+      // `.toString()` on them revealed the shim even though the values were
+      // plausible.
+      registerNative(navProto, 'requestMediaKeySystemAccess');
+      registerNative(navigator, 'getBattery');
+      registerNative(navigator, 'getGamepads');
+      // P2 5.3 (toString prefix, third pass): three more page-visible methods
+      // were patched above but never registered. `pc.addIceCandidate` and both
+      // geolocation entry points are redefined as own functions, so
+      // `.toString()` on any of them printed the hook closure - the same oracle
+      // the earlier passes closed for their siblings.
+      registerNative(window.RTCPeerConnection && window.RTCPeerConnection.prototype, 'addIceCandidate');
+      registerNative(window.Geolocation && window.Geolocation.prototype, 'getCurrentPosition');
+      registerNative(window.Geolocation && window.Geolocation.prototype, 'watchPosition');
+      registerNative(window.MediaCapabilities && window.MediaCapabilities.prototype, 'decodingInfo');
+      // P2 5.3 (toString prefix, fourth pass): two more patched methods were
+      // still printing their hook source. `navigator.gpu.requestAdapter` is the
+      // WebGPU entry point the block above replaces, and `document.fonts.check`
+      // is replaced on the FontFaceSet instance itself. Both are reachable from
+      // a stable object at guard time, so both are registered here.
+      registerNative(navigator.gpu, 'requestAdapter');
+      registerNative(document.fonts, 'check');
+      registerNative(window.Keyboard && window.Keyboard.prototype, 'getLayoutMap');
+      registerNative(window.DeprecatedStorageQuota && window.DeprecatedStorageQuota.prototype,
+        'queryUsageAndQuota');
+      registerNative(window.Performance && window.Performance.prototype,
+        'measureUserAgentSpecificMemory');
+      // IMP-03: SpeechSynthesis.getVoices is a closure on the prototype too.
+      registerNative(window.SpeechSynthesis && window.SpeechSynthesis.prototype, 'getVoices');
+      registerNative(window.RTCRtpSender, 'getCapabilities');
+      registerNative(window.RTCRtpReceiver, 'getCapabilities');
+      registerNative(performance, 'getEntriesByType');
+      // GAP-74: the Date wrappers are page-visible methods, so their toString
+      // must answer the native form like every other hook.
+      registerNative(Date.prototype, 'toString');
+      registerNative(Date.prototype, 'toTimeString');
+      registerNative(Date.prototype, 'toLocaleString');
+      registerNative(Date.prototype, 'toLocaleDateString');
+      registerNative(Date.prototype, 'toLocaleTimeString');
+      registerNativeConstructor(Intl, 'DateTimeFormat');
+      registerNative(typeof CSS !== 'undefined' ? CSS : null, 'supports');
+      // P2 5.3 (toString prefix, fifth pass): three more page-visible hooks
+      // still printed their closure source. The RTCPeerConnection CONSTRUCTOR
+      // (not just its prototype methods), the FontFaceSet iterator that the
+      // font block redefines under Symbol.iterator, and the timezone
+      // `resolvedOptions` accessor that is now patched on the prototype.
+      // registerNative already supports symbol keys because `obj[key]` works
+      // for them too.
+      registerNativeConstructor(window, 'RTCPeerConnection');
+      registerNative(document.fonts && Object.getPrototypeOf(document.fonts), Symbol.iterator);
+      registerNative(Intl.DateTimeFormat && Intl.DateTimeFormat.prototype, 'resolvedOptions');
+      // IMP-04: the locale reported by DateTimeFormat and NumberFormat must
+      // agree with navigator.language, so both resolvedOptions shims register.
+      registerNative(Intl.NumberFormat && Intl.NumberFormat.prototype, 'resolvedOptions');
+      // IMP-12: the locale-sensitive built-ins the intl block redirects.
+      registerNative(Number.prototype, 'toLocaleString');
+      registerNative(typeof BigInt !== 'undefined' ? BigInt.prototype : null, 'toLocaleString');
+      registerNative(String.prototype, 'localeCompare');
+      registerNative(String.prototype, 'toLocaleUpperCase');
+      registerNative(String.prototype, 'toLocaleLowerCase');
+      // GAP-62: the plugin shim was the one patched surface whose members were
+      // never registered, so `String(navigator.plugins.item)` printed the hook
+      // body - both the fact of the patch and its logic - and `refresh`,
+      // `values`, `keys`, `forEach` and every Plugin entry accessor did too.
+      // Register them all from the live objects (the proxy answers the same
+      // function for every read, so one registration covers the surface).
+      if (navigator.plugins && navigator.mimeTypes) {
+        const pluginArrayKeys = ['item', 'namedItem', 'refresh', 'values', 'keys', 'forEach'];
+        for (let i = 0; i < pluginArrayKeys.length; i++) {
+          registerNative(navigator.plugins, pluginArrayKeys[i]);
+          if (pluginArrayKeys[i] !== 'refresh') {
+            registerNative(navigator.mimeTypes, pluginArrayKeys[i]);
+          }
+        }
+        // Symbol keys have no printable name, but `obj[key]` works for them, so
+        // the iterators register the same way.
+        registerNative(navigator.plugins, Symbol.iterator);
+        registerNative(navigator.mimeTypes, Symbol.iterator);
+        // One Plugin entry covers the five: `makePluginEntries` builds them from
+        // one table, so every entry shares these three functions.
+        const firstPlugin = navigator.plugins[0];
+        if (firstPlugin) {
+          registerNative(firstPlugin, 'item');
+          registerNative(firstPlugin, 'namedItem');
+          registerNative(firstPlugin, 'values');
+          registerNative(firstPlugin, Symbol.iterator);
+        }
+      }
+      // ORACLE-03: the remaining six locale-reporting constructors are patched
+      // from the same table that drove the patch, so a constructor added there
+      // can never be forgotten here (an unregistered wrapper is the cleanest
+      // tell of all: `.toString()` prints the hook source).
+      for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
+        const name = INTL_LOCALE_CONSTRUCTORS[i];
+        // SHAPE-09: the constructors themselves are wrapped now, so they must
+        // answer the native source text too - an unregistered wrapper is the
+        // cleanest tell of all.
+        registerNativeConstructor(Intl, name);
+        if (name === 'DateTimeFormat' || name === 'NumberFormat') continue;
+        registerNative(Intl[name] && Intl[name].prototype, 'resolvedOptions');
+      }
+
+      // P2 (native shape): re-shape every member the registry above named, now
+      // that the registration list is complete and BEFORE the guard exists - so
+      // the replacements this pass creates are labelled for the guard in the
+      // same block that labels everything else. A `function` expression carries a
+      // non-configurable own `prototype`, so the shape cannot be edited in place:
+      // the installed function has to be replaced by one created from
+      // method/accessor shorthand, which no native shape check can separate from
+      // the real thing.
+      reshapeRegisteredMembers();
+
+      const origFnToString = Function.prototype.toString;
+      // P2 (native shape): the guard is created from method shorthand, not from a
+      // `function` expression. `Function.prototype.toString` is the most-probed
+      // function on the web, and a function expression gives it an own
+      // `prototype` that no native has - so the tell sat on the one object a
+      // detector reaches without touching any spoofed surface:
+      //   Object.getOwnPropertyNames(Function.prototype.toString)  // ['length','name','prototype']
+      //   'prototype' in Function.prototype.toString               // true
+      // Both are false / ['length','name'] for every native method here.
+      const nativeToString = {
+        toString() {
+          if (typeof this === 'function' && nativeFns.has(this)) {
+            const label = nativeLabels.get(this);
+            if (label) {
+              const parts = label.split(' ');
+              // V8 prints a setter as `set NAME(v) { [native code] }`; the
+              // parameter name is not observable through toString for a native
+              // accessor, so the canonical `(v)` form is used.
+              // GAP-57: V8 prints an accessor WITH the `function ` keyword -
+              // `function get userAgent() { [native code] }` - and this branch
+              // emitted `get userAgent() { [native code] }`. The missing keyword
+              // was itself a universal tell: one loop over
+              // `getOwnPropertyDescriptor(Navigator.prototype, k).get.toString()`
+              // separated every patched accessor from the real ones.
+              if (parts[0] === 'set' && parts.length === 2) {
+                return 'function set ' + parts[1] + '(v) { [native code] }';
+              }
+              if (parts[0] === 'get' && parts.length === 2) {
+                return 'function get ' + parts[1] + '() { [native code] }';
+              }
+              // Round 6 (C): registerNative stores a plain property name, which is
+              // a method, not an accessor - treating it as one printed
+              // `get undefined() { [native code] }`.
+              return 'function ' + label + '() { [native code] }';
+            }
+            const name = this.name ? this.name : '';
+            return 'function ' + name + '() { [native code] }';
+          }
+          return origFnToString.call(this);
+        }
+      }.toString;
+      // SHAPE-01: the guard's own function was the one registered shim with no
+      // label, so the fallback branch printed its declaration name and
+      // `String(Function.prototype.toString)` answered
+      // `function nativeToString() { [native code] }` where Chromium answers
+      // `function toString() { [native code] }` - one expression, no object and
+      // no call, detected the extension on every page and frame. Label it like
+      // every other patched native so the guard proves itself too.
+      nativeLabels.set(nativeToString, 'toString');
+      Object.defineProperty(nativeToString, 'name', { value: 'toString', configurable: true });
+      nativeFns.add(nativeToString);
+      try {
+        // Must be non-enumerable: a plain assignment would create an own
+        // enumerable property on Function.prototype itself.
+        Object.defineProperty(Function.prototype, 'toString', {
+          value: nativeToString, enumerable: false, configurable: true, writable: true
+        });
+      } catch (e) { /* ignore */ }
+
+      log('[shapeshift][page][stealth] toString guard installed');
+    } catch (e) {
+      failSurface('stealth', e);
+    }
+
+    log('[shapeshift][page] All hooks installed successfully');
+    // Readiness signal for consumers (e2e tests) that must not sample a
+    // protected surface until every MAIN-world hook is installed.
+    //
+    // C5: this used to be defined unconditionally, which made `'__ssHooksReady'
+    // in window` - and the `ss:hooks-ready` event name - a permanent, page-readable
+    // extension tell on every site, in every profile. Both now exist only when
+    // `config.debug` is on, i.e. when the user explicitly enabled diagnostics and
+    // accepted the rest of the debug surface too. The e2e fixture turns debug on
+    // through extension storage, which a page cannot do.
+    if (config.debug) {
+      try {
+        Object.defineProperty(window, '__ssHooksReady', {
+          value: true, writable: false, enumerable: false, configurable: true
+        });
+        window.dispatchEvent(new CustomEvent('ss:hooks-ready'));
+      } catch (e) { /* ignore */ }
+    }
+    } catch (installError) {
+      // A half-installed realm is worse than no install: clear the latches so
+      // the next SS_INIT_PAGE_HOOKS is not refused by a guard that claims a
+      // success which never happened.
+      ssInitialized = false;
+      realmInstalled = false;
+      if (config && config.debug) {
+        console.error('[shapeshift][page] Hook installation failed:', installError);
+      }
+    }
+  }); // NOTE: deliberately NOT `{ once: true }`. The ISOLATED bootstrap posts
+      // SS_INIT_PAGE_HOOKS after this listener is registered, so a once-listener
+      // would consume that first message and every MAIN-world hook would stay
+      // uninstalled. Re-init is prevented by the ssInitialized latch instead.
+})();

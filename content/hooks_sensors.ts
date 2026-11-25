@@ -1,0 +1,579 @@
+// Sensor and performance API protection.
+// Protects battery, performance memory, and other sensor APIs.
+(function () {
+  const installers = (globalThis.ssHookInstallers = globalThis.ssHookInstallers || []);
+
+  installers.push(function installSensorsHooks (env: SsHookEnvAny) {
+    // GAP-42: this label is the ONE source of truth for this surface:
+    // content_main.js derives the ss-* surface id from it ('ss-' + SURFACE)
+    // instead of from this installer's name, which used to disagree for
+    // fonts/sensors/detection. It is attached first so the id exists even
+    // when an early return below skips the patch.
+    const SURFACE = 'sensors';
+    installSensorsHooks.surface = SURFACE;
+    if (!env || !env.config?.enableSensorProtection) return;
+    // P0: memory/downlink getters used the streaming `noise()` helper, so every
+    // read of performance.memory returned a different value and the "jitter"
+    // drifted without bound - a trivial oracle. Key each field on (seed, field,
+    // base) so repeated reads agree, exactly like the MAIN world does.
+    const sensorSeed = (env.seed >>> 0) || 0;
+    const hashString = globalThis.ssHashString;
+    const fieldNoise = (field, scale) => {
+      if (!hashString) return 0;
+      // Round 6 (J): MAIN keys battery on ':battery' and the heap triple on
+      // ':ml' / ':mt' / ':mu'. Hashing ':sensor:<field>:<base>' here meant the two
+      // worlds reported different battery levels and heap sizes for one
+      // identity, so the key is now passed in whole.
+      const h = hashString(sensorSeed + ':' + field);
+      return ((h / 4294967296) - 0.5) * scale;
+    };
+    const { config } = env;
+    const debug = config.debug ? true : false;
+    const log = debug ? console.log : () => {};
+
+    // GAP-06: a native Navigator method is an enumerable data property of
+    // Navigator.prototype, never an own property of `navigator`. Assigning
+    // `navigator.getBattery = ...` left the page with
+    // `Object.getOwnPropertyNames(navigator) === ['getBattery','getGamepads']`
+    // and the real prototype method still callable. Define on the prototype and
+    // fall back to the instance only if that throws, so a frozen prototype can
+    // never make the protection vanish silently.
+    //
+    // PROP-15 (GAP-85): the function actually installed is now returned, so the
+    // caller can mark THAT. Marking the captured native (as every caller below
+    // used to) left the installed wrapper unmarked, so a second injection saw
+    // "not patched" and stacked a second wrapper over the first - two
+    // `sensorReads` per call and one more layer per injection. The
+    // hooks_media.js pattern is guard-and-mark-the-installed-value.
+    function defineNavMethod (name, fn) {
+      const proto = Object.getPrototypeOf(navigator) || navigator;
+      try {
+        Object.defineProperty(proto, name, {
+          value: fn, writable: true, enumerable: true, configurable: true
+        });
+        if (proto[name] === fn) return fn;
+      } catch (e) { /* fall through to the instance */ }
+      Object.defineProperty(navigator, name, {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      return fn;
+    }
+    const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'sensors');
+
+    // Battery API protection
+    safeWrap(() => {
+      if (!navigator.getBattery) return;
+
+      // PROP-15 (GAP-85): guard on what was INSTALLED and mark what was
+      // installed. The old code tested - and marked - the captured native, so
+      // the guard never held: a second injection stacked a second wrapper and
+      // every `getBattery()` counted two `sensorReads`.
+      if (globalThis.ssStealth && globalThis.ssStealth.isPatched(navigator.getBattery)) return;
+
+      const origGetBattery = navigator.getBattery;
+      const spoofedGetBattery = async function () {
+        // Track statistics
+        if (globalThis.ssStatsTracker) {
+          globalThis.ssStatsTracker.increment('sensorReads');
+        }
+
+        if (globalThis.ssTimingUtils) {
+          globalThis.ssTimingUtils.randomDelaySync();
+        }
+
+        const battery = await origGetBattery.call(this);
+
+        // Return a Proxy over the real BatteryManager so the brand, prototype,
+        // event-target identity and the other listeners stay intact. A plain
+        // object literal failed `instanceof BatteryManager` and dropped every
+        // property this file did not enumerate by hand.
+        const spoofedLevel = Math.max(0.5, Math.min(1.0, 0.75 + fieldNoise('battery', 0.1)));
+        // P1 2.6: chargingTime/dischargingTime used to be hard-coded to
+        // 0 / Infinity regardless of the real state, which contradicted the
+        // chargingchange and levelchange events this proxy still forwards
+        // from the real BatteryManager. Derive both from the real charging
+        // flag so the whole picture stays coherent.
+        const realCharging = battery.charging === true;
+        const realDischargingTime = battery.dischargingTime;
+        const spoofedChargingTime = realCharging ? 0 : Infinity;
+        const spoofedDischargingTime = realCharging
+          ? Infinity
+          : (typeof realDischargingTime === 'number' && isFinite(realDischargingTime) && realDischargingTime > 0
+            ? realDischargingTime
+            : Infinity);
+        const spoofedBattery = new Proxy(battery, {
+          get (target, prop, receiver) {
+            if (prop === 'level') return spoofedLevel;
+            if (prop === 'chargingTime') return spoofedChargingTime;
+            if (prop === 'dischargingTime') return spoofedDischargingTime;
+            const value = Reflect.get(target, prop, receiver);
+            // Bind methods to the real object so `this` is never the Proxy,
+            // which would raise Illegal invocation on native accessors.
+            return typeof value === 'function' ? value.bind(target) : value;
+          }
+        });
+
+        log('[shapeshift][sensors] Battery API spoofed, level:', spoofedLevel.toFixed(2));
+        return spoofedBattery;
+      };
+
+      const installedGetBattery = defineNavMethod('getBattery', spoofedGetBattery);
+      if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedGetBattery);
+      log('[shapeshift][sensors] Battery API hooked');
+    });
+
+    // Performance memory protection
+    safeWrap(() => {
+      if (!performance.memory) return;
+
+      const origMemory = performance.memory;
+      const baseUsed = origMemory.usedJSHeapSize || 10000000;
+      const baseLimit = origMemory.jsHeapSizeLimit || 2172649472;
+
+      // Add noise to memory values
+      const noisedMemory = {
+        get jsHeapSizeLimit() {
+          if (globalThis.ssTimingUtils) {
+            globalThis.ssTimingUtils.randomDelaySync();
+          }
+          return Math.floor(baseLimit + fieldNoise('ml', baseLimit * 0.05));
+        },
+        get totalJSHeapSize() {
+          if (globalThis.ssTimingUtils) {
+            globalThis.ssTimingUtils.randomDelaySync();
+          }
+          return Math.floor(baseUsed * 1.5 + fieldNoise('mt', baseUsed * 0.1));
+        },
+        get usedJSHeapSize() {
+          if (globalThis.ssTimingUtils) {
+            globalThis.ssTimingUtils.randomDelaySync();
+          }
+          return Math.floor(baseUsed + fieldNoise('mu', baseUsed * 0.1));
+        }
+      };
+
+      // GAP-06: `memory` is an enumerable accessor on Performance.prototype
+      // natively, not an own property of `performance`. Defining it on the
+      // instance left `Object.getOwnPropertyNames(performance)` naming this
+      // extension and kept the native getter readable.
+      try {
+        const perfProto = Object.getPrototypeOf(performance) || performance;
+        try {
+          Object.defineProperty(perfProto, 'memory', {
+            get: () => noisedMemory,
+            enumerable: true,
+            configurable: true
+          });
+        } catch (e) {
+          Object.defineProperty(performance, 'memory', {
+            get: () => noisedMemory,
+            enumerable: false,
+            configurable: true
+          });
+        }
+        log('[shapeshift][sensors] performance.memory hooked');
+      } catch (e) {
+        // May fail in some browsers
+      }
+    });
+
+    // FEAT-7: performance.measureUserAgentSpecificMemory() is the modern
+    // replacement for the deprecated performance.memory getter. It returns a
+    // Promise<{ bytes, breakdown, callable }> and is available in Chrome 91+.
+    // The page can read `bytes` directly, so the MAIN world owns the patch;
+    // the ISOLATED copy mirrors it for the self-test report.
+    safeWrap(() => {
+      if (typeof performance.measureUserAgentSpecificMemory !== 'function') return;
+      // PROP-15 (GAP-85): same rule as the two methods above - a second
+      // injection must not wrap the first wrapper again.
+      if (globalThis.ssStealth && globalThis.ssStealth.isPatched(performance.measureUserAgentSpecificMemory)) return;
+
+      const origMeasureMem = performance.measureUserAgentSpecificMemory;
+      const baseBytes = performance.memory ? (performance.memory.usedJSHeapSize || 10000000) : 10000000;
+      const memBytesNoise = Math.floor(baseBytes * 0.1);
+
+      const spoofedMeasureMem = function () {
+        if (globalThis.ssTimingUtils) {
+          globalThis.ssTimingUtils.randomDelaySync();
+        }
+        // PROP-18: this was an unguarded `ssStatsTracker.increment()` inside a
+        // function the page calls on demand, so with the tracker absent (an
+        // early bootstrap return, a stripped test realm) the patched API threw
+        // a TypeError instead of returning a memory report.
+        if (globalThis.ssStatsTracker) globalThis.ssStatsTracker.increment('sensorReads');
+        return origMeasureMem.call(this).then(function (result) {
+          if (!result || typeof result !== 'object') return result;
+          const noiseHash = hashString ? hashString(sensorSeed + ':membytes:' + baseBytes) : 0;
+          const perturbedBytes = Math.max(0, result.bytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
+          return {
+            bytes: Math.floor(perturbedBytes),
+            breakdown: result.breakdown || [],
+            callable: result.callable
+          };
+        });
+      };
+
+      // PROP-18: native `measureUserAgentSpecificMemory` is a method of
+      // `Performance.prototype`, never an own property of the `performance`
+      // instance - so defining it on the instance put an own name on an object
+      // real Chrome reports as owning nothing (one
+      // `Object.getOwnPropertyNames(performance)` away from naming the
+      // extension), and the native prototype method stayed callable beside it.
+      // It also omitted `writable: true`, so the code that replaced a writable
+      // method left a read-only one behind. Define on the prototype, copy the
+      // flags of the descriptor being replaced, and fall back to the instance
+      // only if the prototype is frozen.
+      const perfTarget = Object.getPrototypeOf(performance) || performance;
+      const nativeDesc = Object.getOwnPropertyDescriptor(perfTarget, 'measureUserAgentSpecificMemory') ||
+        Object.getOwnPropertyDescriptor(performance, 'measureUserAgentSpecificMemory');
+      const installedDesc = {
+        value: spoofedMeasureMem,
+        writable: true,
+        enumerable: nativeDesc ? nativeDesc.enumerable === true : true,
+        configurable: true
+      };
+      let installedMeasure = false;
+      try {
+        Object.defineProperty(perfTarget, 'measureUserAgentSpecificMemory', installedDesc);
+        installedMeasure = perfTarget.measureUserAgentSpecificMemory === spoofedMeasureMem;
+      } catch (e) { installedMeasure = false; }
+      if (!installedMeasure) {
+        Object.defineProperty(performance, 'measureUserAgentSpecificMemory', {
+          value: spoofedMeasureMem, writable: true, enumerable: false, configurable: true
+        });
+        installedMeasure = performance.measureUserAgentSpecificMemory === spoofedMeasureMem;
+      }
+      if (installedMeasure && globalThis.ssStealth) globalThis.ssStealth.markPatched(spoofedMeasureMem);
+      log('[shapeshift][sensors] performance.measureUserAgentSpecificMemory hooked');
+    });
+
+    // P1 2.4: performance.now() jittering was removed entirely. It ran in the
+    // ISOLATED world, where the page never observes it - so it protected
+    // nothing. Porting it to the MAIN world would be worse than useless: a
+    // +/-0.05 ms zero-mean offset is far below the resolution a timing attack
+    // needs to defeat (and a detector can average it away over a few hundred
+    // samples), while it actively corrupts performance.now() deltas for
+    // legitimate pages - animation frames, benchmark harnesses, RUM beacons.
+    // the wall-clock is deliberately not hooked either: it is coarsened by the
+    // browser and patching it breaks every clock on the page.
+
+    // Connection API protection (network information)
+    safeWrap(() => {
+      if (!navigator.connection && !navigator.mozConnection && !navigator.webkitConnection) return;
+
+      const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      if (!connection) return;
+
+      // ORACLE-15: `effectiveType` is a closed enum in Chrome
+      // (`slow-2g|2g|3g|4g`) and this table carried `wifi` twice, which no
+      // browser has ever reported - one `['slow-2g','2g','3g','4g'].includes(t)`
+      // check named the extension. Each entry now carries the downlink/rtt pair
+      // Chrome derives that type FROM, so the three reported values cannot
+      // contradict each other. This table MUST stay identical to
+      // CONNECTION_PROFILES in page_world_injector.js.
+      const CONNECTION_PROFILES = [
+        { type: '4g', downlink: 10, rtt: 50 },
+        { type: '4g', downlink: 10, rtt: 50 },
+        { type: '4g', downlink: 10, rtt: 50 },
+        { type: '4g', downlink: 5.2, rtt: 100 },
+        { type: '3g', downlink: 0.55, rtt: 300 },
+        { type: '3g', downlink: 0.4, rtt: 400 },
+        { type: '2g', downlink: 0.06, rtt: 1500 },
+        { type: 'slow-2g', downlink: 0.04, rtt: 2100 }
+      ];
+      // P0: the streaming PRNG made the advertised connection type change on
+      // every load of the same origin, and it disagreed with the MAIN world
+      // (which keys on the seed). Derive the pick from the shared hash instead.
+      const connSeed = (env.seed >>> 0) || 0;
+      const connHash = globalThis.ssHashString
+        ? globalThis.ssHashString(connSeed + ':conn')
+        : connSeed;
+      const connectionProfile = CONNECTION_PROFILES[connHash % CONNECTION_PROFILES.length];
+      const spoofedType = connectionProfile.type;
+      const spoofedDownlink = connectionProfile.downlink;
+      const spoofedRtt = connectionProfile.rtt;
+
+      // GAP-06: the three getters used to land on the INSTANCE, so
+      // `Object.getOwnPropertyNames(navigator.connection)` answered
+      // ['effectiveType','downlink','rtt'] where a real NetworkInformation owns
+      // nothing - and the native prototype getters stayed live, so
+      // `getOwnPropertyDescriptor(NetworkInformation.prototype,'downlink').get
+      // .call(connection)` still read the host's real value. Measured natively:
+      // all three are enumerable accessors on NetworkInformation.prototype.
+      const connProto = Object.getPrototypeOf(connection) || connection;
+      // One wrapper per getter: define on the prototype, and fall back to the
+      // instance only if that throws (a frozen prototype must never mean the
+      // protection silently disappears).
+      const defineConnGetter = (key, getter) => {
+        try {
+          Object.defineProperty(connProto, key, {
+            get: getter, enumerable: true, configurable: true
+          });
+          if (connection[key] !== undefined) return;
+        } catch (e) { /* fall through to the instance */ }
+        Object.defineProperty(connection, key, {
+          get: getter, enumerable: false, configurable: true
+        });
+      };
+      try {
+        defineConnGetter('effectiveType', () => {
+          if (globalThis.ssTimingUtils) {
+            globalThis.ssTimingUtils.randomDelaySync();
+          }
+          return spoofedType;
+        });
+
+        defineConnGetter('downlink', () => {
+          if (globalThis.ssTimingUtils) {
+            globalThis.ssTimingUtils.randomDelaySync();
+          }
+          return spoofedDownlink;
+        });
+
+        // ORACLE-15: rtt was left real, so a spoofed `4g` shipped beside the
+        // HOST's round-trip time. Same record as the other two.
+        defineConnGetter('rtt', () => {
+          if (globalThis.ssTimingUtils) {
+            globalThis.ssTimingUtils.randomDelaySync();
+          }
+          return spoofedRtt;
+        });
+
+        log(`[shapeshift][sensors] Connection API hooked, type: ${spoofedType}`);
+      } catch (e) {
+        // May fail in some browsers
+      }
+    });
+
+    // Keyboard layout detection via KeyboardEvent
+    //
+    // PROP-14: this used to replace `KeyboardEvent.prototype.getModifierState`
+    // with a jitter-only wrapper - in the ISOLATED world, where page script
+    // reads its own copy of the prototype and can never observe it. It then
+    // logged "hooked" and counted as an installed surface while protecting
+    // nothing, and `getModifierState` has nothing worth spoofing in the first
+    // place: the answer is `event`-derived and already correct. Same shape as
+    // content/hooks_geolocation.js - a no-op installer that keeps the label and
+    // the failure channel but does not pretend to shape a surface it cannot.
+    safeWrap(() => {
+      if (config.debug) {
+        console.log('[shapeshift][sensors] getModifierState left native; nothing here needs spoofing');
+      }
+    });
+
+    // Gamepad API protection
+    safeWrap(() => {
+      if (!navigator.getGamepads) return;
+
+      // PROP-15 (GAP-85): guard on the installed wrapper, not on the native it
+      // replaced - see the battery block above for the whole story.
+      if (globalThis.ssStealth && globalThis.ssStealth.isPatched(navigator.getGamepads)) return;
+
+      const origGetGamepads = navigator.getGamepads;
+      // GAP-07: this world answered `[]` while the MAIN copy answered a
+      // four-null list, and every shipping Chrome answers an array of N
+      // nulls (measured: 8 slots on Chromium 156) with `Array.isArray` true.
+      // `.length` is part of that contract, so both the shape and the length
+      // have to come from the platform: call the original and null the
+      // entries. A hard-coded 4 was wrong on any build with a different slot
+      // count, and `[]` was wrong on every build.
+      const spoofedGetGamepads = function () {
+        if (globalThis.ssTimingUtils) {
+          globalThis.ssTimingUtils.randomDelaySync();
+        }
+
+        const gamepads = origGetGamepads.call(this);
+        if (config.sensors?.hideGamepads === false) return gamepads;
+
+        // Null the entries in place: the native object is a plain Array (not
+        // a Gamepad[]), so this keeps `.length`, `Array.isArray` and the
+        // prototype while hiding every connected device.
+        const hidden = gamepads && typeof gamepads.length === 'number'
+          ? gamepads.slice()
+          : [];
+        for (let i = 0; i < hidden.length; i++) hidden[i] = null;
+        return hidden;
+      };
+
+      const installedGetGamepads = defineNavMethod('getGamepads', spoofedGetGamepads);
+      if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedGetGamepads);
+      log('[shapeshift][sensors] Gamepad API hooked');
+    });
+
+    // Plugin enumeration (legacy, but still used).
+    // ORACLE-16: an EMPTY PluginArray beside a Chrome UA is a one-line oracle -
+    // every shipping desktop Chrome exposes the same five PDF entries. This
+    // block used to report length 0. It now answers the real five from a table,
+    // with the native prototypes (so `instanceof Plugin` still holds), zero own
+    // keys on each entry (a real Plugin/MimeType reports none) and hoisted
+    // accessor functions (ORACLE-13: `plugins.item === plugins.item` is true
+    // natively and was false when a fresh closure was returned per read).
+    // The tables MUST stay identical to page_world_injector.js.
+    safeWrap(() => {
+      try {
+        const realPlugins = navigator.plugins;
+        const realMimeTypes = navigator.mimeTypes;
+        const PDF_PLUGIN_NAMES = [
+          'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+          'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+        ];
+        const PDF_MIME_TYPES = [
+          { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+          { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+        ];
+        // Same fallback as page_world_injector.js: without it, a host whose
+        // plugin list reads empty makes `entry instanceof Plugin` false for
+        // every entry, which is a louder oracle than the empty list.
+        const pluginProto = (realPlugins && realPlugins.length && realPlugins[0])
+          ? Object.getPrototypeOf(realPlugins[0])
+          : (globalThis.Plugin && globalThis.Plugin.prototype) || null;
+        const mimeProto = (realMimeTypes && realMimeTypes.length && realMimeTypes[0])
+          ? Object.getPrototypeOf(realMimeTypes[0])
+          : (globalThis.MimeType && globalThis.MimeType.prototype) || null;
+
+        const dictView = (values, proto) => new Proxy(proto ? Object.create(proto) : {}, {
+          get (t, prop) {
+            return Object.prototype.hasOwnProperty.call(values, prop)
+              ? values[prop] : Reflect.get(t, prop, t);
+          },
+          has (t, prop) {
+            return Object.prototype.hasOwnProperty.call(values, prop) || prop in t;
+          },
+          ownKeys () { return []; },
+          getOwnPropertyDescriptor () { return undefined; }
+        });
+
+        const makeIndexedView = (entries, names, tag, target) => {
+          const item = function item (index) {
+            const i = Number(index);
+            return Number.isInteger(i) && i >= 0 && i < entries.length ? entries[i] : null;
+          };
+          const namedItem = function namedItem (name) {
+            const i = names.indexOf(String(name));
+            return i === -1 ? null : entries[i];
+          };
+          const values = function values () { return entries[Symbol.iterator](); };
+          const keys = function keys () { return entries.keys(); };
+          const forEach = function forEach (callback, thisArg) {
+            for (let i = 0; i < entries.length; i++) callback.call(thisArg, entries[i], i);
+          };
+          return new Proxy(target || {}, {
+            get (t, prop) {
+              if (prop === 'length') return entries.length;
+              if (prop === 'item') return item;
+              if (prop === 'namedItem') return namedItem;
+              if (prop === Symbol.iterator || prop === 'values') return values;
+              if (prop === 'keys') return keys;
+              if (prop === 'forEach') return forEach;
+              if (prop === Symbol.toStringTag) return tag;
+              if (typeof prop === 'string') {
+                if (/^\d+$/.test(prop)) {
+                  const i = Number(prop);
+                  return i < entries.length ? entries[i] : undefined;
+                }
+                const byName = names.indexOf(prop);
+                if (byName !== -1) return entries[byName];
+              }
+              const v = Reflect.get(t, prop, t);
+              return typeof v === 'function' ? v.bind(t) : v;
+            },
+            has (t, prop) {
+              if (prop === 'length' || prop === 'item' || prop === 'namedItem') return true;
+              if (typeof prop === 'string') {
+                if (/^\d+$/.test(prop)) return Number(prop) < entries.length;
+                if (names.indexOf(prop) !== -1) return true;
+              }
+              return prop in t;
+            },
+            ownKeys () { return entries.map((_, i) => String(i)); },
+            getOwnPropertyDescriptor (t, prop) {
+              if (typeof prop === 'string' && /^\d+$/.test(prop) && Number(prop) < entries.length) {
+                return { value: entries[Number(prop)], writable: false, enumerable: true, configurable: true };
+              }
+              return undefined;
+            }
+          });
+        };
+
+        const pdfMimeValues = PDF_MIME_TYPES.map((spec) => ({
+          type: spec.type,
+          suffixes: spec.suffixes,
+          description: spec.description,
+          enabledPlugin: null
+        }));
+        const pdfMimeEntries = pdfMimeValues.map((values) => dictView(values, mimeProto));
+        const pluginEntries = PDF_PLUGIN_NAMES.map((name) => {
+          const values = {
+            name: name,
+            filename: 'internal-pdf-viewer',
+            description: 'Portable Document Format',
+            length: pdfMimeEntries.length
+          };
+          const item = function item (index) {
+            const n = Number(index);
+            return Number.isInteger(n) && n >= 0 && n < pdfMimeEntries.length ? pdfMimeEntries[n] : null;
+          };
+          const namedItem = function namedItem (type) {
+            const n = PDF_MIME_TYPES.map((m) => m.type).indexOf(String(type));
+            return n === -1 ? null : pdfMimeEntries[n];
+          };
+          const iterate = function values () { return pdfMimeEntries[Symbol.iterator](); };
+          return new Proxy(pluginProto ? Object.create(pluginProto) : {}, {
+            get (t, prop) {
+              if (Object.prototype.hasOwnProperty.call(values, prop)) return values[prop];
+              if (prop === 'item') return item;
+              if (prop === 'namedItem') return namedItem;
+              if (prop === Symbol.iterator) return iterate;
+              if (prop === Symbol.toStringTag) return 'Plugin';
+              if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                const n = Number(prop);
+                if (n < pdfMimeEntries.length) return pdfMimeEntries[n];
+              }
+              const v = Reflect.get(t, prop, t);
+              return typeof v === 'function' ? v.bind(t) : v;
+            },
+            has (t, prop) {
+              return Object.prototype.hasOwnProperty.call(values, prop) || prop in t;
+            },
+            ownKeys () { return []; },
+            getOwnPropertyDescriptor () { return undefined; }
+          });
+        });
+        pdfMimeValues.forEach((values) => { values.enabledPlugin = pluginEntries[0]; });
+
+        const emptyPlugins = makeIndexedView(
+          pluginEntries, PDF_PLUGIN_NAMES, 'PluginArray', realPlugins);
+        const emptyMimeTypes = makeIndexedView(
+          pdfMimeEntries, PDF_MIME_TYPES.map((m) => m.type), 'MimeTypeArray', realMimeTypes);
+
+        // P1 5.3 (own-property leak): defining these getters on the navigator
+        // INSTANCE put plugins/mimeTypes into Object.getOwnPropertyNames(
+        // navigator), which real Chrome never does - both are accessors on
+        // Navigator.prototype. Patch the prototype so the instance's own
+        // property list stays empty.
+        //
+        // P-9: both are ENUMERABLE accessors on Navigator.prototype in
+        // Chromium, so the flag is copied off the descriptor being replaced
+        // instead of hard-coded to false - the literal deleted the two names
+        // from `Object.keys(Navigator.prototype)` (AGENTS.md §3 rule 5).
+        const navTarget = Object.getPrototypeOf(navigator) || navigator;
+        const nativePlugins = Object.getOwnPropertyDescriptor(navTarget, 'plugins');
+        const nativeMimeTypes = Object.getOwnPropertyDescriptor(navTarget, 'mimeTypes');
+        Object.defineProperty(navTarget, 'plugins', {
+          get: () => emptyPlugins,
+          enumerable: nativePlugins ? nativePlugins.enumerable : false,
+          configurable: true
+        });
+        Object.defineProperty(navTarget, 'mimeTypes', {
+          get: () => emptyMimeTypes,
+          enumerable: nativeMimeTypes ? nativeMimeTypes.enumerable : false,
+          configurable: true
+        });
+
+        log('[shapeshift][sensors] Plugins/mimeTypes hidden');
+      } catch (e) {
+        // May fail if already defined
+      }
+    });
+  });
+})();

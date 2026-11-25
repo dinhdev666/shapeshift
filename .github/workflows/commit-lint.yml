@@ -1,0 +1,178 @@
+name: Commit messages
+
+# CONTRIBUTING.md section 5 is the commit standard, and a standard nobody
+# enforces is a suggestion. This job runs `scripts/commit-msg.ts` over every
+# commit a push or a pull request adds, and fails the check with the rule that
+# was broken and the message that broke it.
+#
+# It is deliberately separate from ci.yml: it needs no build and no browser, so
+# it finishes in seconds and a bad message is reported before the fifteen-minute
+# gate has even started. Merge commits are not
+# exempt - writing them through the GitHub UI is exactly how the six
+# "Merge pull request #N ..." commits that prompted this job got into main.
+#
+# The validator is TypeScript, so this job installs the devDependencies for the
+# one loader it needs (`tsx`). A base branch that still carries the pre-rename
+# `scripts/commit-msg.mjs` is judged by that copy, which is plain JavaScript and
+# runs on node alone - the install is there for the `.ts` case, not the `.mjs`
+# one.
+#
+# A squash merge inherits the pull request title, so a conventional PR title
+# keeps this job green without a manual rewrite.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+# One run per ref, like ci.yml: a second push supersedes the first instead of
+# queueing a check for a commit nobody will look at.
+concurrency:
+  group: commit-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  conventional-commits:
+    name: conventional commits
+    runs-on: ubuntu-latest
+    # The job only walks `git log` and runs one Node script, but that script is
+    # TypeScript now, so `tsx` has to be on disk.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The default shallow clone has one commit, so a range check would
+          # either judge a single commit or fail to resolve its own base.
+          fetch-depth: 0
+
+      # `pnpm install --frozen-lockfile` is the same install ci.yml does; the
+      # lockfile is the only thing that decides which tsx runs the validator.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Install the tooling
+        run: pnpm install --frozen-lockfile
+
+      # The range is computed here rather than in three event branches, because
+      # every event answers the same question - "which commits are being added?"
+      # - and the script wants one range.
+      #
+      # A pull request is checked against its own commits, `base.sha` to the
+      # branch head, NOT against `github.sha`: on a `pull_request` event that is
+      # a synthetic "Merge <sha> into <sha>" commit, and a job that judged it
+      # would fail every pull request on a message nobody wrote. The head is
+      # taken from `pull_request.head.sha` when the checkout really contains it,
+      # else fetched from `refs/pull/<n>/head` (which exists for fork branches),
+      # else the second parent of the checked-out merge commit. Each step is
+      # guarded: a fetch that fails must not paint a red X on valid commits.
+      #
+      # Three cases have no usable `before`: a brand-new branch (all zeros), a
+      # manual run, and a force-push, whose `before` names a commit the pushed
+      # history no longer contains. All three fall back to the whole reachable
+      # history. Without that fallback a forced update - the very operation that
+      # needs its new messages checked - would resolve no range at all.
+      - name: Pick the commit range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          have_commit () { git rev-parse --verify --quiet "$1^{commit}" > /dev/null; }
+          everything () { echo "args=--all" >> "$GITHUB_OUTPUT"; }
+
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            everything
+            exit 0
+          fi
+          if ! have_commit "$BASE_SHA"; then
+            echo "::notice::the pushed range starts at a commit this history no longer has; checking all of it"
+            everything
+            exit 0
+          fi
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "args=--range $BASE_SHA..$HEAD_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          head="$HEAD_SHA"
+          if ! have_commit "$head"; then
+            if git fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head" > /dev/null 2>&1; then
+              head=refs/remotes/origin/pr-head
+            elif have_commit "HEAD^2"; then
+              head=HEAD^2
+            else
+              head=HEAD
+            fi
+          fi
+          echo "args=--range $BASE_SHA..$head" >> "$GITHUB_OUTPUT"
+
+      # A pull request's workflow file comes from the base branch, but the
+      # scripts it runs come from the head, so running the branch's own validator
+      # would let a contribution loosen the rule that judges it - add a scope to
+      # SCOPES, delete the length check - and pass its own gate, which is then
+      # the gate `main` inherits. A pull request is therefore judged by the copy
+      # on its base branch, whenever the base branch has one.
+      #
+      # Only a pull request. On a push, `before` is the previous `main` tip, and
+      # a push that extends the section 5.3 table and uses the new scope in the
+      # same run would be rejected by the older copy - a rule change would have
+      # to land in one push and be usable in the next. A push is judged by the
+      # validator it carries, which is what a maintainer pushing here means.
+      - name: Check the commit messages
+        if: github.event_name == 'pull_request'
+        env:
+          ARGS: ${{ steps.range.outputs.args }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The validator is TypeScript, so it runs through tsx (the same
+          # `node --import tsx` form package.json uses). The base-branch copy is
+          # looked up under both names: a base that predates the tooling rename
+          # still carries scripts/commit-msg.mjs, and judging a pull request
+          # with "no validator on the base" would silently skip the gate.
+          VALIDATOR=scripts/commit-msg.ts
+          BASE_VALIDATOR=""
+          for candidate in scripts/commit-msg.ts scripts/commit-msg.mjs; do
+            if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA:$candidate" 2>/dev/null; then
+              BASE_VALIDATOR="$candidate"
+              break
+            fi
+          done
+          if [ -n "$BASE_VALIDATOR" ]; then
+            out="${RUNNER_TEMP:-$PWD}/commit-msg-from-base.${BASE_VALIDATOR##*.}"
+            git show "$BASE_SHA:$BASE_VALIDATOR" > "$out"
+            # An empty copy would make node exit 0 without checking anything -
+            # the same silent pass this job exists to prevent.
+            if [ -s "$out" ]; then
+              VALIDATOR="$out"
+              echo "::notice::judging with $BASE_VALIDATOR from $BASE_SHA, not from the branch"
+            fi
+          fi
+          # The copy keeps the base's own extension, because that is what decides
+          # how it has to be run: a `.mjs` base is plain JavaScript and needs
+          # nothing, a `.ts` base needs the tsx loader installed above.
+          case "$VALIDATOR" in
+            *.ts) node --import tsx "$VALIDATOR" $ARGS ;;
+            *) node "$VALIDATOR" $ARGS ;;
+          esac
+
+      # The same check for a push, a manual run and everything else, using the
+      # validator in the pushed history. The validator is a single self-contained
+      # file that imports only `node:` builtins, which is what makes the copy
+      # above safe to run on its own; a sibling import would break it.
+      - name: Check the commit messages (pushed history)
+        if: github.event_name != 'pull_request'
+        env:
+          ARGS: ${{ steps.range.outputs.args }}
+        run: node --import tsx scripts/commit-msg.ts $ARGS

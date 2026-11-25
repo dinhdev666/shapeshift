@@ -1,0 +1,1046 @@
+// Basic configuration knobs for fingerprint perturbation.
+// P10: JSDoc annotations enable `tsc --noEmit` type-checking on the core engine.
+//
+// Architecture §4: defaults, schema version and the legacy flat-key map live
+// in core/config-schema.js, which manifest.json loads first. This file builds
+// the live config object from that schema and keeps the storage load/merge
+// logic, so there is exactly one definition of what a default value is.
+(function () {
+  // GAP-78: `globalThis.ssConfigSchema || {}` degrades the inferred type to `{}`
+  // whenever the file is checked on its own, so every `schema.defaults`,
+  // `schema.presets`, ... read below reported a property that "does not exist"
+  // and the file was excluded from `tsc --noEmit` instead of being fixed. The
+  // cast teaches the checker the declared `ssConfigSchema` shape; the `|| {}`
+  // fallback still runs at runtime for a load order that skipped the schema.
+  const schema = /** @type {typeof globalThis.ssConfigSchema} */ (globalThis.ssConfigSchema || {}) as typeof globalThis.ssConfigSchema;
+  const defaults = schema.defaults || {};
+  // P1: this used to be a shallow copy, so every nested group
+  // (`config.navigator`, `config.webrtc`, ...) was the SAME object as
+  // `schema.defaults.navigator`. A hook that mutated its group in place
+  // therefore edited the process-wide defaults, and the next
+  // ssLoadConfig() call merged the mutated values back in as if the user
+  // had chosen them. Deep-clone the groups so defaults stay pristine.
+  /**
+   * Deep-clone a nested config group so defaults stay pristine.
+   * @param {Record<string, unknown>|*} v
+   * @returns {Record<string, unknown>|*}
+   */
+  const cloneGroup = (v: unknown): unknown => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+    const out = {} as Record<string, unknown>;
+    for (const gk in v) {
+      const val = v[gk];
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        out[gk] = cloneGroup(val);
+      } else {
+        out[gk] = val;
+      }
+    }
+    return out;
+  };
+  /** @type {Record<string, unknown>} */
+  const config = {} as Record<string, unknown>;
+  for (const k in defaults) config[k] = cloneGroup(defaults[k]);
+
+  // GAP-24: `syncConfig` decides whether the settings follow the signed-in
+  // account. The literal default lives in core/config-schema.js, not here, but
+  // a stored config written by an older build has no such key at all - so the
+  // live config always carries it, read through the schema when it is declared
+  // there and normalised to a boolean either way. Anything that is not exactly
+  // `true` means "keep this device's settings local", which is the safe
+  // direction for a switch that controls whether data leaves the device.
+  const SYNC_CONFIG_KEY = 'syncConfig';
+  if (typeof config[SYNC_CONFIG_KEY] !== 'boolean') config[SYNC_CONFIG_KEY] = false;
+
+  // Round 6 (IMP-03): `config` is also the LIVE config - it is published as
+  // `globalThis.ssConfig` and mutated in place by publishConfig(), which is why
+  // ssLoadConfig rebuilt its "defaults" base from this same object and thereby
+  // made the previous USER config the base. Any key the validator drops, or that
+  // storage is missing, then resolved to the stale user value instead of the
+  // schema default, and a later failed read published old settings AS defaults.
+  // Keep one pristine copy that nothing publishes and nothing mutates.
+  /** @type {Record<string, unknown>} */
+  const pristineDefaults = {} as Record<string, unknown>;
+  for (const k in config) pristineDefaults[k] = cloneGroup(config[k]);
+  /**
+   * Whether a stored config object asks for cross-device config sync.
+   * @param {*} cfg - Stored (unvalidated) config object.
+   * @returns {boolean} True only when the flag is exactly `true`.
+   */
+  // GAP-37: the read is own-property only. With an own "__proto__" member (what
+  // `JSON.parse('{"__proto__": {"syncConfig": true}}')` produces) a bare read
+  // answered `true` for a flag the user never set, and this predicate gates the
+  // one path that copies settings between devices.
+  const syncConfigWanted = (cfg: any): boolean => !!cfg && typeof cfg === 'object' &&
+    Object.prototype.hasOwnProperty.call(cfg, SYNC_CONFIG_KEY) &&
+    cfg[SYNC_CONFIG_KEY] === true;
+
+  const LEGACY_FLAT_TO_NESTED = schema.flatToNested || {};
+
+  // GAP-37: `{"__proto__": {...}}` in a stored or imported config used to be
+  // applied as a PROTOTYPE SET rather than as a key. `JSON.parse` produces an
+  // own "__proto__" data property, so `out[k] = stored[k]` in the copy loops
+  // below ran the inherited setter, the next `for...in` then enumerated the
+  // inherited members as if they were config keys, and Options Import could
+  // therefore persist `debug: true` (or `syncConfig: true`) without the key ever
+  // appearing in the UI. `constructor` was already dropped by the known-key
+  // check in ssValidateConfig, so these three names are skipped everywhere a
+  // key from an untrusted object is copied - which is the only outcome that
+  // cannot mutate a prototype.
+  const UNSAFE_CONFIG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+  /**
+   * True when a key from an untrusted config object may be copied.
+   * @param {string} key - Config key.
+   * @returns {boolean} False for the names that would mutate a prototype.
+   */
+  const isSafeConfigKey = (key: string): boolean => !UNSAFE_CONFIG_KEYS.has(key);
+
+  // PROP-20 (and PROP-07 below): the guard above is silent, and it has to be -
+  // a rejected name must never be copied. The consequence was that a stored
+  // config carrying `constructor` or `__proto__` was cleaned before
+  // ssValidateConfig ever saw it, so the one place that names a bad key and
+  // reports it never ran, and Diagnostics showed a healthy config while the
+  // value the user thought was stored was gone. ssNormalizeConfig now records
+  // each name it refuses, keyed on the object it returns, and ssValidateConfig
+  // folds that list into the SAME `dropped` report - one path, one diagnostic.
+  //
+  // The carrier is a WeakMap rather than a property on the returned object: the
+  // normalised config is persisted, JSON-serialised and diffed by the Options
+  // page, and any extra own key - even a non-enumerable one - would be a shape
+  // change in a value that every frame reads. A caller that normalises and then
+  // validates a COPY simply gets no carry-over, which is correct: that copy
+  // never went through the guard.
+  /** @type {WeakMap<object, string[]>} */
+  const normalizeRefusedKeys = new WeakMap();
+
+  // Config schema version (Architecture §4). Storing the version lets a future
+  // release migrate an old ssConfig instead of silently reading keys that no
+  // longer mean what they used to.
+  const CONFIG_VERSION = schema.version || 1;
+  config.ssConfigVersion = CONFIG_VERSION;
+
+  // One-shot migrations keyed by the version they upgrade *from*. Each entry
+  // rewrites a stored config object in place and the chain runs until the
+  // stored version reaches CONFIG_VERSION.
+  const CONFIG_MIGRATIONS = schema.migrations || {};
+
+  /**
+   * Run one-shot config version migrations.
+   * @param {Record<string, unknown>} stored - Stored config object.
+   * @returns {Record<string, unknown>} Migrated config.
+   */
+  globalThis.ssMigrateConfig = function (stored: Record<string, unknown>): Record<string, unknown> {
+    if (!stored || typeof stored !== 'object') return stored;
+    // GAP-78: `stored.ssConfigVersion` is `unknown`; narrowing it with
+    // Number.isInteger does not carry the number type through the ternary, so
+    // `version + 1` looked like arithmetic on `unknown`. The Number() cast is a
+    // pure type aid - the target is already a number when it is reachable.
+    /** @type {number} */
+    let version = Number.isInteger(stored.ssConfigVersion) ? Number(stored.ssConfigVersion) : 0;
+    while (version < CONFIG_VERSION) {
+      const step = CONFIG_MIGRATIONS[version];
+      if (typeof step !== 'function') { stored.ssConfigVersion = CONFIG_VERSION; break; }
+      stored = step(stored);
+      const next = Number.isInteger(stored.ssConfigVersion) ? Number(stored.ssConfigVersion) : version + 1;
+      if (next <= version) { stored.ssConfigVersion = CONFIG_VERSION; break; }
+      version = next;
+    }
+    return stored;
+  };
+
+  /**
+   * Normalize a stored config: migrate, fold legacy flat keys into nested
+   * groups, apply profile preset overrides, and map legacy flags.
+   * @param {Record<string, unknown>} stored - Raw stored config.
+   * @returns {Record<string, unknown>} Normalized config.
+   */
+  globalThis.ssNormalizeConfig = function (stored: Record<string, unknown>): Record<string, unknown> {
+    if (!stored || typeof stored !== 'object') return {};
+    /** @type {Record<string, unknown>} */
+    let out = {} as Record<string, unknown>;
+    // PROP-20/PROP-07: the names this pass refused, folded into the single
+    // ssValidateConfig report once the object is final. Collected locally
+    // because the migration step below may RETURN a different object, so the
+    // carrier is attached to whatever object actually leaves this function.
+    /** @type {string[]} */
+    const refused = [];
+    const refuse = (key: string): void => { if (refused.indexOf(key) === -1) refused.push(key); };
+    // GAP-37: skip the names that would set a prototype instead of a key (the
+    // Import path reaches this line with a JSON.parsed object that can carry
+    // an own "__proto__").
+    for (const k in stored) {
+      if (isSafeConfigKey(k)) out[k] = stored[k];
+      else refuse(k);
+    }
+    // SHAPE-25: the migration contract allows a step to RETURN a new object
+    // (`stored = step(stored)`), but this call was a bare statement, so a step
+    // written that way was silently discarded - including its version stamp, so
+    // the next save re-stamped the current version and the migration could never
+    // run again. Keep the returned object.
+    out = globalThis.ssMigrateConfig(out) || out;
+
+    // FEAT-2: apply profile preset overrides BEFORE the flat-key fold. A preset
+    // key can itself be a legacy flat name (`webrtcMode`), and applying it after
+    // the fold left it as an unknown top-level key that ssValidateConfig()
+    // dropped on the next save. The fold below writes the user's stored flat
+    // value over the preset, so an explicit choice still wins.
+    const PROFILE_PRESETS = schema.presets || {};
+    // GAP-78: `out.profile` is `unknown`; narrowing to a string keeps the
+    // preset lookup indexable and is exactly the old truthiness test for every
+    // value that could ever be a profile name.
+    const profileName = typeof out.profile === 'string' ? out.profile : '';
+    if (profileName && PROFILE_PRESETS[profileName] && profileName !== 'balanced') {
+      const preset = PROFILE_PRESETS[profileName];
+      for (const pk in preset) {
+        if (Object.prototype.hasOwnProperty.call(out, pk)) continue;
+        // GAP-64: a preset key can itself be a legacy flat alias whose real
+        // home is a NESTED group (`webrtcMode` -> `webrtc.mode`). The
+        // hasOwnProperty test above only sees top-level spellings, and no
+        // persisted config ever carries one - Options saves the nested group,
+        // so `webrtcMode` is always absent and the alias was always admitted.
+        // The fold below then wrote `light.webrtcMode: 'off'` straight over the
+        // user's stored `webrtc.mode: 'relay-only'`: selecting the Light profile
+        // silently dropped WebRTC protection and the IP the user asked to hide
+        // leaked, with no toast and no dropped-key report. Skip the preset key
+        // when its fold target is already an own sub-key of the stored group.
+        const foldTarget = LEGACY_FLAT_TO_NESTED[pk];
+        if (foldTarget) {
+          const group = out[foldTarget[0]];
+          if (group && typeof group === 'object' && !Array.isArray(group) &&
+              Object.prototype.hasOwnProperty.call(group, foldTarget[1])) continue;
+        }
+        out[pk] = preset[pk];
+      }
+    }
+
+    for (const flatKey in LEGACY_FLAT_TO_NESTED) {
+      if (!Object.prototype.hasOwnProperty.call(out, flatKey)) continue;
+      const pair = LEGACY_FLAT_TO_NESTED[flatKey];
+      // Round 6 (K): `webrtcMode` and the phantom `mode` alias fold into the
+      // same target, and `mode` is declared last - so a save payload that
+      // carried both (the Options page rebuilds `config` from the flat defaults,
+      // which expand `webrtc.mode` into `mode`) always ended with the STALE
+      // alias winning. The WebRTC policy select therefore never persisted while
+      // the UI said "Settings saved". When both are STORED keys the real key is
+      // authoritative and the alias is dropped. This must test `stored`, not
+      // `out`: the loop deletes `out.webrtcMode` as soon as it folds it, so a
+      // guard reading `out` here would never see it.
+      if (flatKey === 'mode' &&
+          Object.prototype.hasOwnProperty.call(stored, 'webrtcMode') &&
+          stored.webrtcMode !== stored.mode) {
+        delete out[flatKey];
+        refuse(flatKey);
+        continue;
+      }
+      // PROP-07: the STORED NESTED GROUP outranks any flat alias that targets
+      // it. The rule above settled the two flat spellings of one group; this one
+      // settles the flat-vs-nested case, and it is a privacy bug rather than a
+      // UI one: a config carrying `{ webrtc: { mode: 'relay-only' }, mode: 'off' }`
+      // (an import from a newer build, a hand edit, a sync replica merged beside
+      // a local store) folded the alias LAST, so the stored `relay-only` policy
+      // silently became `off` and the IP the user asked to hide leaked - with an
+      // empty `dropped`, because the fold had already consumed the key. The
+      // nested group is the shape Options actually saves (AGENTS.md §6), so it is
+      // the authoritative spelling everywhere; the alias is dropped, and named
+      // only when it disagreed. An alias that merely repeats the stored value
+      // changes nothing, and reporting it would toast "Dropped invalid keys" on
+      // an ordinary save.
+      const storedTarget = stored[pair[0]];
+      if (storedTarget && typeof storedTarget === 'object' && !Array.isArray(storedTarget) &&
+          Object.prototype.hasOwnProperty.call(storedTarget, pair[1])) {
+        if (storedTarget[pair[1]] !== out[flatKey]) refuse(flatKey);
+        delete out[flatKey];
+        continue;
+      }
+      // CORE-05: read the value from the normalized object, not from `stored`.
+      // A preset that writes a legacy flat name (profile 'maximum' sets
+      // `webrtcMode: 'relay-only'`) only exists on `out`; gating on
+      // `hasOwnProperty(stored, flatKey)` skipped it, so selecting the profile
+      // applied nothing and ssValidateConfig then reported the preset key as an
+      // unknown top-level key - the user saw "Dropped invalid keys" on save and
+      // the WebRTC policy never changed.
+      const value = out[flatKey];
+      /** @type {Record<string, unknown>} */
+      const src = (out[pair[0]] && typeof out[pair[0]] === 'object' && !Array.isArray(out[pair[0]]))
+        ? /** @type {Record<string, unknown>} */ (out[pair[0]] as Record<string, unknown>)
+        : /** @type {Record<string, unknown>} */ (config[pair[0]] || {}) as Record<string, unknown>;
+      const merged = {} as Record<string, unknown>;
+      // GAP-37 (nested path): a group carried in a stored/imported config can
+      // hold an own "__proto__" too, and copying it would set the merged group's
+      // prototype instead of a key - invisible in the UI, readable by every hook.
+      // PROP-20: it is also recorded, as `group.subKey` - the spelling
+      // ssValidateConfig already uses for a nested drop - so the refusal reaches
+      // Diagnostics instead of vanishing here.
+      for (const gk in src) {
+        if (isSafeConfigKey(gk)) merged[gk] = src[gk];
+        else refuse(pair[0] + '.' + gk);
+      }
+      merged[pair[1]] = value;
+      out[pair[0]] = merged;
+      // The legacy flat key has been folded into its nested group; remove it
+      // so ssValidateConfig() never sees the flat name as an unknown top-level
+      // key and wrongly drops it (and toasts "Dropped invalid keys" on save).
+      delete out[flatKey];
+    }
+
+    // FEAT-1: backward-compat mapping from legacy surface flags to the
+    // consistent enable*Protection convention. If the stored config has the
+    // old flag and not the new one, copy the value to the new key so both
+    // worlds (which check the new key) see the same state. This runs AFTER
+    // the preset so a legacy override beats a preset default.
+    const LEGACY_FLAG_MAP = {
+      enableCanvasNoise: 'enableCanvasProtection',
+      enableWebGLMasking: 'enableWebGlProtection',
+      enableAudioNoise: 'enableAudioProtection',
+    };
+    for (const oldKey in LEGACY_FLAG_MAP) {
+      if (Object.prototype.hasOwnProperty.call(out, oldKey) && !Object.prototype.hasOwnProperty.call(out, LEGACY_FLAG_MAP[oldKey])) {
+        out[LEGACY_FLAG_MAP[oldKey]] = out[oldKey];
+      }
+    }
+
+    // PROP-21: `timingJitter` is a 0-20 ms magnitude, and core/timing.js has
+    // always accepted the BOOLEAN spelling too (`true` -> 5 ms), because that is
+    // what an older build wrote and what a hand-edited config still carries.
+    // ssValidateConfig only accepts a number, so `{ timingJitter: true }` was
+    // repaired here into a value validate then dropped - the documented
+    // affordance was accepted by the engine and refused by the gate that guards
+    // it. Normalise the boolean in this step, before the clamp below, so both
+    // spellings reach the hooks as the same number. The numeric path is
+    // untouched: a slider value is already a number and only gets clamped.
+    if (out.timingJitter === true) out.timingJitter = 5;
+    else if (out.timingJitter === false) out.timingJitter = 0;
+
+    // SHAPE-26: an out-of-range number used to be dropped by ssValidateConfig,
+    // so ssLoadConfig fell back to the schema DEFAULT (`canvasNoiseStrength: 12`
+    // became 2) while the per-origin override path clamped the identical value
+    // against the identical bounds (becoming 10). Same number, two outcomes, and
+    // the user's intent was thrown away rather than moved to the boundary. Clamp
+    // here, in the repair step, so validate still sees a legal value and the
+    // documented "validate rejects, sanitize clamps" split stays true.
+    //
+    // P-10: this is also where an integer-only numeric key is TRUNCATED.
+    // core/hash.js hands its loop `Math.trunc(kdfIterations)`, so a stored 1000.7
+    // passed ssValidateConfig and this clamp untouched while the KDF ran 1000
+    // rounds - the number Options showed was not the number the derivation used.
+    // Truncating here (rather than rounding) is deliberate: it is the same
+    // operation the KDF performs, so the stored value IS the effective one by
+    // construction and not by two implementations agreeing. The other bounded keys
+    // are fractional by contract (rotationIntervalHours 0.5, audioNoiseStrength
+    // 1e-7), so the integer set is named explicitly.
+    const clampInto = (target: Record<string, unknown>, key: string, bounds: number[], dottedKey: string): void => {
+      const v = target[key];
+      if (typeof v !== 'number' || !Number.isFinite(v)) return;
+      const clamped = (v < bounds[0]) ? bounds[0] : ((v > bounds[1]) ? bounds[1] : v);
+      target[key] = CONFIG_INTEGER_KEYS[dottedKey] ? Math.trunc(clamped) : clamped;
+    };
+    for (const key in out) {
+      const bounds = CONFIG_NUMERIC_BOUNDS[key];
+      if (bounds) { clampInto(out, key, bounds, key); continue; }
+      const group = out[key] as Record<string, unknown>;
+      if (!group || typeof group !== 'object' || Array.isArray(group)) continue;
+      for (const gk in group) {
+        const gBounds = CONFIG_NUMERIC_BOUNDS[key + '.' + gk];
+        if (gBounds) clampInto(group, gk, gBounds, key + '.' + gk);
+      }
+    }
+    // PROP-20/PROP-07: hand the names this pass refused to the validator, which
+    // owns the one diagnostic. Attached to the final object (after migration and
+    // the preset/fold repairs), because that is the object its caller validates.
+    if (refused.length > 0) normalizeRefusedKeys.set(out, refused);
+    return out;
+  };
+
+  // -------------------------------------------------------------------------
+  // BUG-13: one definition of "is this origin protected?".
+  //
+  // The popup read `siteEntry.enabled !== false` and ignored `pausedUntil`,
+  // while content/bootstrap.js treated a lapsed pause as active. A timed pause
+  // that had already expired therefore showed "Protection paused / real
+  // fingerprint visible" in the popup on a page the engine was spoofing - the
+  // UI contradicted the engine about the one thing the user trusts it for.
+  // Both call sites ask this function instead of re-deriving the rule, so they
+  // cannot disagree again.
+  // -------------------------------------------------------------------------
+
+  // A corrupt `pausedUntil` keeps the origin paused - the conservative
+  // direction, because the entry is an explicit user pause and a data problem
+  // must not silently undo it. That decision used to be invisible: the popup
+  // says "paused", bootstrap skips its hooks, and nothing anywhere explains why
+  // the site never comes back. Record it on the same session-scoped
+  // ss_diagnostics channel ssValidateConfig already uses for dropped keys, so
+  // the Diagnostics pane can name the bad entry instead of the user guessing.
+  // Only the raw value travels: this predicate is called per origin and does not
+  // know (or need) which origin it is answering for.
+  // GAP-16: this file runs in every frame of every tab, and it used to
+  // read-modify-write `ss_diagnostics` itself for its two page-side reports.
+  // That bypassed the worker's serialised queue (enqueueDiagnostics /
+  // updateDiagnostics exist precisely because overlapping merges lose fields): a
+  // frame that had read `{ failedInstallers: 4 }` a moment before the worker
+  // recorded a `lastWorkerError` wrote its stale copy back, the worker error
+  // vanished, and Diagnostics went green after a bad load. The page now SENDS
+  // the fields it knows about and the worker - the only writer of the key -
+  // merges them under its queue. Nothing here touches session storage.
+  let diagnosticReportWarned = false;
+  /**
+   * Ask the worker to merge a diagnostics patch into ss_diagnostics.
+   * @param {Record<string, unknown>} patch - Fields to record; the worker
+   *   whitelists them, so an unexpected key can never reach the pane.
+   * @returns {void}
+   */
+  const reportDiagnostic = (patch: Record<string, unknown>): void => {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.runtime) return;
+      if (typeof chrome.runtime.sendMessage !== 'function') return;
+      const pending = chrome.runtime.sendMessage({ type: 'SS_DIAGNOSTIC', patch: patch });
+      if (!pending || typeof pending.catch !== 'function') return;
+      pending.catch(function (error) {
+        // CORE-04: a diagnostic that never reaches the worker is exactly the
+        // blind spot these fields exist to close, so the dead channel is logged
+        // - once per page context, because this runs on every page load.
+        if (diagnosticReportWarned) return;
+        diagnosticReportWarned = true;
+        console.warn('[shapeshift][config] Could not report a diagnostic to the worker:',
+          (error && error.message) ? error.message : String(error));
+      });
+    } catch (e) { /* diagnostics are best-effort */ }
+  };
+
+  let corruptPauseReported = null;
+  /**
+   * Best-effort: report an unusable `pausedUntil` for the Diagnostics pane.
+   * @param {unknown} raw - The stored pausedUntil value that failed to parse.
+   * @returns {void}
+   */
+  const reportCorruptPause = (raw: unknown): void => {
+    let value = '';
+    try {
+      value = String(raw).slice(0, 80);
+    } catch (e) {
+      value = '(unstringifiable)';
+    }
+    // One report per page context: ssOriginEnabled runs on every navigation, so a
+    // corrupt entry would otherwise message the worker on every load.
+    if (value === corruptPauseReported) return;
+    corruptPauseReported = value;
+    reportDiagnostic({ corruptPauseUntil: value, corruptPauseAt: new Date().toISOString() });
+  };
+
+  // PROP-19: this mirrors reportCorruptPause for the dropped-key report.
+  // ssValidateConfig runs once per document in EVERY frame (and again on every
+  // navigation) against the same stored config, and this file runs in all of
+  // them - so one permanently invalid stored key cost one SS_DIAGNOSTIC message
+  // and one worker session write per frame per navigation, forever. Two rules
+  // fix that without hiding the problem: the LIST that travels is capped, so a
+  // hand-edited store with fifty stray keys cannot write fifty entries, and a
+  // report is skipped when its (sorted, capped) signature is the one this
+  // context already sent. A different set of bad keys still reports, so a second
+  // corruption is not swallowed by the first - the gate sits on the signature,
+  // not on "have I ever reported".
+  const MAX_REPORTED_INVALID_KEYS = 12;
+  let invalidKeysReported = null;
+  /**
+   * Best-effort: report the keys ssValidateConfig refused, once per signature.
+   * @param {string[]} dropped - Every dropped key, in discovery order.
+   * @returns {void}
+   */
+  const reportInvalidConfigKeys = (dropped: string[]): void => {
+    const shown = dropped.slice().sort().slice(0, MAX_REPORTED_INVALID_KEYS);
+    // `String()` because the type of a name that came out of an untrusted object
+    // is not a string by construction; a NUL separator because no config key can
+    // contain one, so two different lists cannot fold onto one signature.
+    const signature = shown.map((k) => String(k)).join('\u0000');
+    if (signature === invalidKeysReported) return;
+    invalidKeysReported = signature;
+    reportDiagnostic({ invalidConfigKeys: shown, invalidConfigAt: new Date().toISOString() });
+  };
+
+  /**
+   * Decide whether protection is ON for a stored site entry.
+   * Absence of an entry means protected. A pause is explicit
+   * ({ enabled: false }) and a timed pause carries pausedUntil; once that
+   * instant has passed the origin is protected again.
+   * @param {Record<string, unknown>|undefined} entry - ss_site_settings[origin].
+   * @param {number} [now] - Epoch ms, injectable for tests.
+   * @returns {boolean} True when protection is on for this origin.
+   */
+  globalThis.ssOriginEnabled = function (entry: Record<string, unknown> | undefined, now?: number): boolean {
+    // No entry at all is the normal, protected state (AGENTS.md §6).
+    if (!entry || typeof entry !== 'object') return true;
+    if (entry.enabled !== false) return true;
+
+    // An indefinite pause carries no usable deadline, so it stays paused. A
+    // garbage timestamp is treated the same way: a pause the user asked for is
+    // never silently lifted because the timestamp failed to parse. It is
+    // reported instead, so the UI can explain the stuck pause.
+    const until = entry.pausedUntil;
+    let untilMs = null;
+    if (typeof until === 'number' && Number.isFinite(until)) {
+      untilMs = until;
+    } else if (typeof until === 'string' && until !== '') {
+      const parsed = Date.parse(until);
+      if (Number.isFinite(parsed)) untilMs = parsed;
+    }
+    if (untilMs === null) {
+      if (typeof until !== 'undefined') reportCorruptPause(until);
+      return false;
+    }
+
+    // A pause must expire against real time; nothing here feeds seed
+    // derivation, which is what the lint exception says.
+    const reference = typeof now === 'number' && Number.isFinite(now) ? now : Date.now(); // ss-lint-allow: wall-clock
+    return untilMs <= reference;
+  };
+
+  // -------------------------------------------------------------------------
+  // IMP-2: Config schema validation at load time.
+  //
+  // A stored ssConfig can contain unknown keys, wrong types, or out-of-range
+  // numbers (hand-edited, synced from an older build, or corrupted). Hooks
+  // silently ignore unknown keys, so the corruption is invisible until a
+  // surface misbehaves. Validate after normalization and drop anything that
+  // does not match the schema, recording dropped keys in ss_diagnostics so the
+  // Diagnostics pane can surface it.
+  // -------------------------------------------------------------------------
+  const CONFIG_NUMERIC_BOUNDS = {
+    canvasNoiseStrength: [0, 10],
+    webglJitter: [0, 10],
+    audioNoiseStrength: [0, 1],
+    'geolocation.noiseLevel': [0, 1],
+    kdfIterations: [1, 200000],
+    rotationIntervalHours: [0.5, 8760],
+    timingJitter: [0, 20],
+    saltGuardIntervalMinutes: [1, 1440],
+  };
+  // P-10: the numeric keys whose contract is a whole number, in the same dotted
+  // spelling CONFIG_NUMERIC_BOUNDS uses. Every other bounded key is fractional by
+  // design (`rotationIntervalHours: 0.5`, `audioNoiseStrength: 1e-7`), so the
+  // truncation in ssNormalizeConfig must not be a blanket Math.trunc.
+  const CONFIG_INTEGER_KEYS = { kdfIterations: true };
+  // IMP-06: derived from core/config-schema.js, not re-declared here. The local
+  // map this replaces listed `persona` only, so `webrtc.mode`, `profile` and
+  // `rotationReloadScope` accepted any string: `{ profile: 'bogus' }` passed
+  // validation, was persisted, and was then silently replaced by a hard-coded
+  // fallback in the hooks. Nested groups are addressed with a dotted key
+  // (`webrtc.mode`): that is the shape the nested-group branch of
+  // ssValidateConfig looks up, and the shape CONFIG_NUMERIC_BOUNDS already uses
+  // for `geolocation.noiseLevel`.
+  const CONFIG_STRING_ENUM_KEYS = schema.stringEnums || {};
+
+  /**
+   * Validate a normalized config against the schema. Unknown keys, wrong
+   * types, out-of-range numbers, and unknown string enums are dropped.
+   * @param {Record<string, unknown>} cfg - Normalized config object.
+   * @returns {{ valid: Record<string, unknown>, dropped: string[] }}
+   */
+  globalThis.ssValidateConfig = function (cfg: Record<string, unknown>): { valid: Record<string, unknown>; dropped: string[] } {
+    if (!cfg || typeof cfg !== 'object') return { valid: {}, dropped: [] };
+    /** @type {Record<string, unknown>} */
+    const valid = {} as Record<string, unknown>;
+    /** @type {string[]} */
+    const dropped = [];
+    // PROP-07/PROP-20: the keys ssNormalizeConfig refused are not visible to the
+    // loop below - it deletes a shadowed alias and never copies an unsafe name -
+    // so they enter the report here, from the carrier the normaliser left on this
+    // very object. They are DROPPED keys, not invalid values: the caller's
+    // `dropped` list is what tells Options to say "N keys were ignored".
+    const refusedByNormalize = normalizeRefusedKeys.get(cfg);
+    if (refusedByNormalize) {
+      for (const refusedKey of refusedByNormalize) {
+        if (dropped.indexOf(refusedKey) === -1) dropped.push(refusedKey);
+      }
+    }
+    const knownKeys = new Set(Object.keys(defaults));
+    knownKeys.add('ssConfigVersion');
+
+    for (const key in cfg) {
+      // GAP-37: a prototype key is refused here too, and refused VISIBLY (as a
+      // dropped key) rather than silently - a stored config that carries one is
+      // a hand-edited or imported file, and the Diagnostics pane should name it.
+      if (!isSafeConfigKey(key)) {
+        dropped.push(key);
+        continue;
+      }
+      if (!knownKeys.has(key)) {
+        dropped.push(key);
+        continue;
+      }
+      const v = cfg[key] as Record<string, unknown> | boolean | number | string | undefined;
+      const def = defaults[key] as Record<string, unknown> | number | boolean | string | undefined;
+
+      // GAP-24: the sync switch is NORMALISED, not rejected. A hand-edited or
+      // older store can carry `"true"`, `1` or nothing at all, and dropping the
+      // key would (a) report it through the invalidConfigKeys diagnostic and
+      // (b) leave the live config without a value for the one flag that decides
+      // whether preferences leave the device. Only the literal `true` enables
+      // sync; everything else is the documented off state.
+      if (key === SYNC_CONFIG_KEY) {
+        valid[key] = v === true;
+        continue;
+      }
+
+      // Numeric scalar: type + bounds.
+      if (typeof def === 'number') {
+        if (typeof v !== 'number' || !Number.isFinite(v)) { dropped.push(key); continue; }
+        const bounds = CONFIG_NUMERIC_BOUNDS[key];
+        if (bounds && (v < bounds[0] || v > bounds[1])) { dropped.push(key); continue; }
+        valid[key] = v;
+        continue;
+      }
+
+      // Boolean scalar.
+      if (typeof def === 'boolean') {
+        if (typeof v !== 'boolean') { dropped.push(key); continue; }
+        valid[key] = v;
+        continue;
+      }
+
+      // String enum (persona).
+      if (typeof def === 'string') {
+        const allowed = CONFIG_STRING_ENUM_KEYS[key];
+        if (typeof v !== 'string' || (allowed && allowed.indexOf(v) === -1)) { dropped.push(key); continue; }
+        valid[key] = v;
+        continue;
+      }
+
+      // Nested group: validate each known sub-key.
+      if (def && typeof def === 'object' && !Array.isArray(def)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const g = {} as Record<string, unknown>;
+          for (const gk in def) {
+            const gv = v[gk];
+            if (typeof gv === 'undefined') continue;
+            const gDef = def[gk];
+            if (typeof gDef === 'boolean') {
+              if (typeof gv !== 'boolean') { dropped.push(key + '.' + gk); continue; }
+              g[gk] = gv;
+            } else if (typeof gDef === 'number') {
+              if (typeof gv !== 'number' || !Number.isFinite(gv)) { dropped.push(key + '.' + gk); continue; }
+              const gBounds = CONFIG_NUMERIC_BOUNDS[key + '.' + gk];
+              if (gBounds && (gv < gBounds[0] || gv > gBounds[1])) { dropped.push(key + '.' + gk); continue; }
+              g[gk] = gv;
+            } else if (typeof gDef === 'string') {
+              const gAllowed = CONFIG_STRING_ENUM_KEYS[key + '.' + gk];
+              if (typeof gv !== 'string' || (gAllowed && gAllowed.indexOf(gv) === -1)) { dropped.push(key + '.' + gk); continue; }
+              g[gk] = gv;
+            } else {
+              g[gk] = gv;
+            }
+          }
+          // GAP-90: the loop above walks the SCHEMA, not the input, so a
+          // sub-key the schema does not declare disappeared without a word -
+          // the exact silent drop the top-level branch was fixed for, just one
+          // level down. A nested key written by a newer build (or a typo in a
+          // hand-edited store) is now named in invalidConfigKeys as
+          // `group.subKey`, so Diagnostics says which value went missing.
+          for (const gk of Object.keys(v)) {
+            if (!isSafeConfigKey(gk)) { dropped.push(key + '.' + gk); continue; }
+            if (!Object.prototype.hasOwnProperty.call(def, gk)) dropped.push(key + '.' + gk);
+          }
+          valid[key] = g;
+        } else {
+          dropped.push(key);
+        }
+        continue;
+      }
+
+      // Fallback: keep the value as-is.
+      valid[key] = v;
+    }
+
+    // Report dropped keys so the UI can show them. GAP-16: through the worker's
+    // merge, not by rewriting the key here - see reportDiagnostic above.
+    // PROP-19: capped and deduped per context; the returned list stays complete.
+    if (dropped.length > 0) reportInvalidConfigKeys(dropped);
+
+    return { valid, dropped };
+  };
+
+  // -------------------------------------------------------------------------
+  // SHAPE-14: the per-origin `noiseOverrides` merge, in one place.
+  //
+  // content/bootstrap.js used to do this inline: it collected only the
+  // override's own sub-keys and then REPLACED the group, so an override of
+  // `navigator.hardwareConcurrency` reset every sibling flag for that origin -
+  // and because the hooks read `flag !== false`, a globally disabled surface came
+  // back on for that one site while Options still showed it off. The `else` arm
+  // also admitted any value (`webrtc: { mode: 'nonsense' }`) and the numeric key
+  // set was the hand-maintained bounds table instead of the schema.
+  //
+  // The merge lives here so it has one definition, can be tested directly, and
+  // inherits the schema the rest of the loader already enforces.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Apply a stored per-origin override object to an effective config.
+   * @param {Record<string, unknown>} base - Effective config (cloned, not mutated).
+   * @param {Record<string, unknown>} overrides - Stored `noiseOverrides` (untrusted).
+   * @returns {{config: Record<string, unknown>, applied: string[], dropped: string[]}}
+   *   The patched config plus which keys were applied and which were refused.
+   */
+  globalThis.ssMergeOriginOverrides = function (base: Record<string, unknown>, overrides: Record<string, unknown>): {
+    config: Record<string, unknown>;
+    applied: string[];
+    dropped: string[];
+  } {
+    /** @type {Record<string, unknown>} */
+    const src = (base && typeof base === 'object') ? base : {} as Record<string, unknown>;
+    /** @type {Record<string, unknown>} */
+    const out = {} as Record<string, unknown>;
+    // GAP-37: the same prototype-key guard as the normalize/validate copies, so
+    // no path in this file can turn a key from an untrusted object into a
+    // prototype.
+    for (const k in src) { if (isSafeConfigKey(k)) out[k] = src[k]; }
+    /** @type {string[]} */
+    const applied = [];
+    /** @type {string[]} */
+    const dropped = [];
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+      return { config: out, applied, dropped };
+    }
+    const defaults = schema.defaults || {};
+    const enums = schema.stringEnums || {};
+    const bounds = CONFIG_NUMERIC_BOUNDS;
+    const kindOf = function (key: string): string {
+      if (!Object.prototype.hasOwnProperty.call(defaults, key)) return 'unknown';
+      const d = defaults[key];
+      if (typeof d === 'boolean') return 'boolean';
+      if (typeof d === 'number') return 'number';
+      if (typeof d === 'string') return 'string';
+      if (d && typeof d === 'object' && !Array.isArray(d)) return 'group';
+      return 'unknown';
+    };
+
+    for (const key in overrides) {
+      const value = overrides[key] as Record<string, unknown> | boolean | number | string | undefined;
+      const kind = kindOf(key);
+      if (kind === 'unknown') { dropped.push(key); continue; }
+      if (kind === 'boolean') {
+        if (typeof value === 'boolean') { out[key] = value; applied.push(key); } else dropped.push(key);
+        continue;
+      }
+      if (kind === 'number') {
+        if (typeof value !== 'number' || !Number.isFinite(value)) { dropped.push(key); continue; }
+        const b = bounds[key];
+        out[key] = b ? Math.min(Math.max(value, b[0]), b[1]) : value;
+        applied.push(key);
+        continue;
+      }
+      if (kind === 'string') {
+        const allowed = enums[key];
+        if (typeof value !== 'string' || (allowed && allowed.indexOf(value) === -1)) { dropped.push(key); continue; }
+        out[key] = value;
+        applied.push(key);
+        continue;
+      }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) { dropped.push(key); continue; }
+      const gDef: Record<string, unknown> = defaults[key] as Record<string, unknown> | undefined || {};
+      const current: Record<string, unknown> = (src[key] && typeof src[key] === 'object' && !Array.isArray(src[key])) ? src[key] as Record<string, unknown> : {};
+      // Start from the EFFECTIVE group: an override that sets one sub-key must
+      // not silently reset its siblings.
+      const merged = {} as Record<string, unknown>;
+      for (const gk in current) { if (isSafeConfigKey(gk)) merged[gk] = current[gk]; }
+      let touched = false;
+      for (const gk in value) {
+        const gv = value[gk];
+        const gKey = key + '.' + gk;
+        const gDefault = gDef[gk];
+        if (typeof gDefault === 'boolean') {
+          if (typeof gv === 'boolean') { merged[gk] = gv; touched = true; } else dropped.push(gKey);
+        } else if (typeof gDefault === 'number') {
+          if (typeof gv !== 'number' || !Number.isFinite(gv)) { dropped.push(gKey); continue; }
+          const gb = bounds[gKey];
+          merged[gk] = gb ? Math.min(Math.max(gv, gb[0]), gb[1]) : gv;
+          touched = true;
+        } else if (typeof gDefault === 'string') {
+          const gAllowed = enums[gKey];
+          if (typeof gv === 'string' && (!gAllowed || gAllowed.indexOf(gv) !== -1)) { merged[gk] = gv; touched = true; } else dropped.push(gKey);
+        } else {
+          // No schema declaration for this sub-key: refuse it instead of handing
+          // the hooks a value the schema never validates.
+          dropped.push(gKey);
+        }
+      }
+      if (touched) { out[key] = merged; applied.push(key); }
+    }
+    return { config: out, applied, dropped };
+  };
+
+  globalThis.ssConfig = config;
+
+  // The numeric bounds table is published so a reader can inspect the same
+  // clamp ssMergeOriginOverrides applies below, instead of re-deriving the
+  // limits. scripts/tests/config.ts reads it as the oracle for that clamp.
+  globalThis.ssConfigNumericBounds = CONFIG_NUMERIC_BOUNDS;
+
+  // GAP-36: a failed `ssConfig` read used to resolve to the defaults with a log
+  // gated on `config.debug` - the MODULE-LEVEL defaults object, which
+  // ssLoadConfig never writes (it publishes the merged result to
+  // globalThis.ssConfig), so the condition was permanently false and the one
+  // diagnostic in this path could not print. A document whose read failed then
+  // ran every hook against the schema defaults (canvas noise 2 instead of the
+  // user's 10, a surface the user switched off back on) while Options kept
+  // showing the saved values, and nothing anywhere recorded that this document
+  // ignored them.
+  //
+  // Two decisions here are deliberate:
+  //
+  //   * The report field is `invalidConfigKeys`, the one page-side field the
+  //     worker's PAGE_DIAGNOSTIC_FIELDS already whitelists and renders as
+  //     "Rejected settings". A dedicated `configLoadFailed` field would be the
+  //     clearer name, but the whitelist lives in background/service-worker.js
+  //     and adding a field the worker discards would be a second silent sink.
+  //     A failed read rejects the WHOLE stored object for this document, so
+  //     naming `ssConfig` there is exactly what happened.
+  //   * The console line is gated on the LIVE flag, read off
+  //     globalThis.ssConfig at call time - never the parse-time snapshot that
+  //     made the old log unreachable. The worker report above it is
+  //     unconditional, so a debug-off page still leaves a trace in Diagnostics.
+  let configLoadFailureReported = false;
+  /**
+   * Make a failed ssConfig read visible once per page context.
+   * @param {unknown} error - The storage error.
+   * @returns {void}
+   */
+  const reportConfigLoadFailure = (error: unknown): void => {
+    // GAP-78: `error` is `unknown`, so reading `.message` off it is not a legal
+    // property read; casting to the one shape every rejection in this file
+    // carries keeps the typecheck honest without changing the runtime message.
+    const errObj = /** @type {{ message?: string }} */ (error as { message?: string });
+    const message = (error && errObj.message) ? errObj.message : String(error);
+    // Once per page context: a broken store fails on every load and on every
+    // config change (the onChanged listener reloads), and a report per call
+    // would bury the pane's other fields.
+    if (configLoadFailureReported) return;
+    configLoadFailureReported = true;
+    const live = globalThis.ssConfig;
+    if (live && typeof live === 'object' && live.debug === true) {
+      console.warn('[shapeshift][config] Failed to load stored config, running on defaults:', message);
+    }
+    reportDiagnostic({
+      invalidConfigKeys: ['ssConfig (unreadable: this document ran on defaults)'],
+      invalidConfigAt: new Date().toISOString()
+    });
+  };
+
+  // GAP-77: publishing a config used to REPLACE globalThis.ssConfig with a new
+  // object. Hooks capture the config reference at install time
+  // (content/hooks_canvas.js:26 keeps `env.config`), so after a Settings save
+  // `ssConfig.canvasNoiseStrength` read 9 while the installed hook kept reading
+  // 2 from the object nobody had touched again - switching a surface off did
+  // nothing to an open tab, and the toast still said "Settings saved". The live
+  // object is now mutated IN PLACE: keys that disappeared are deleted, the rest
+  // are assigned, and the identity every installed hook holds survives. The
+  // function returns the live object, so a caller (content/bootstrap.js) can
+  // assert `env.config === globalThis.ssConfig`.
+  /**
+   * Merge `next` into the live ssConfig object without replacing it.
+   * @param {Record<string, unknown>} next - The freshly merged config.
+   * @returns {Record<string, unknown>} The live config object.
+   */
+  const publishConfig = (next: Record<string, unknown>): Record<string, unknown> => {
+    const live = globalThis.ssConfig;
+    if (!live || typeof live !== 'object' || Array.isArray(live)) {
+      globalThis.ssConfig = next;
+      return next;
+    }
+    for (const k in live) {
+      if (isSafeConfigKey(k) && !Object.prototype.hasOwnProperty.call(next, k)) delete live[k];
+    }
+    for (const k in next) {
+      if (isSafeConfigKey(k)) live[k] = next[k];
+    }
+    return live;
+  };
+
+  /**
+   * Load stored config from chrome.storage.local, merge with defaults.
+   * @returns {Promise<Record<string, unknown>>} Resolved merged config.
+   */
+  globalThis.ssLoadConfig = async function (): Promise<Record<string, unknown>> {
+    // GAP-93: this used to be a SHALLOW copy, so `defaultConfig.navigator` (and
+    // every other group) was the module's own default object. A caller that
+    // mutated `ssConfig.navigator.fuzzDeviceMemory` in place therefore edited
+    // the defaults themselves, and the next ssLoadConfig() handed the mutation
+    // back as if the user had chosen it. Deep-copy on every read so the schema
+    // defaults stay pristine - from `pristineDefaults`, not from `config`, which
+    // publishConfig() overwrites with the last user config (round 6, IMP-03).
+    const defaultConfig = /** @type {Record<string, unknown>} */ ({});
+    for (const k in pristineDefaults) defaultConfig[k] = cloneGroup(pristineDefaults[k]);
+    try {
+      const hasStorage = typeof chrome !== "undefined" && !!chrome.storage && !!chrome.storage.local;
+      if (!hasStorage) return publishConfig(defaultConfig);
+      const result = await new Promise<{ ssConfig?: Record<string, unknown> }>((resolve, reject) => {
+        chrome.storage.local.get(['ssConfig'], (r) => {
+          if (chrome.runtime && chrome.runtime.lastError) reject(chrome.runtime.lastError);
+          else resolve(r);
+        });
+      });
+      const stored = globalThis.ssNormalizeConfig(result.ssConfig || {});
+      const validated = globalThis.ssValidateConfig(stored);
+      const merged = /** @type {Record<string, unknown>} */ ({});
+      for (const k in defaultConfig) merged[k] = cloneGroup(defaultConfig[k]);
+      for (const key in validated.valid) {
+        const v = validated.valid[key];
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const base = (defaultConfig[key] && typeof defaultConfig[key] === 'object') ? defaultConfig[key] : {};
+          const g = {};
+          for (const gk in base) g[gk] = base[gk];
+          for (const gk in v) g[gk] = v[gk];
+          merged[key] = g;
+        } else {
+          merged[key] = v;
+        }
+      }
+      const live = publishConfig(merged);
+      // Report dropped keys AFTER `merged` exists: reading it here used to hit
+      // the temporal dead zone, throw, and hand back bare defaults - so one
+      // unknown key reset every stored setting on every page load.
+      if (validated.dropped.length > 0 && live.debug) {
+        console.log('[shapeshift][config] Dropped invalid keys:', validated.dropped);
+      }
+      if (live.debug) console.log('[shapeshift][config] Loaded config:', live);
+      return live;
+    } catch (e) {
+      // GAP-36: record it and log once per page context (see
+      // reportConfigLoadFailure above), then hand back a usable config - a
+      // failed read must not leave the page unprotected.
+      reportConfigLoadFailure(e);
+      // GAP-77: publish in place here too, so a document that fell back to
+      // defaults still runs on the same object every installed hook holds.
+      return publishConfig(defaultConfig);
+    }
+  };
+
+  // CORE-11: the sync mirror is best-effort, but a SILENT failure was not: a
+  // user signed into a second browser simply never received the settings and
+  // nothing explained why. Log once per page context (the listener fires on every
+  // change, so an unconditional log would bury the console).
+  let syncMirrorWarned = false;
+  const reportSyncFailure = (error: unknown): void => {
+    if (syncMirrorWarned) return;
+    syncMirrorWarned = true;
+    // GAP-78: same `unknown` cast as reportConfigLoadFailure.
+    const errObj = /** @type {{ message?: string }} */ (error as { message?: string });
+    const message = (error && errObj.message) ? errObj.message : String(error);
+    console.warn('[shapeshift][config] Settings sync unavailable, profile mirror skipped:', message);
+  };
+  // CORE-11: adopting a synced config writes it to local, which re-triggers the
+  // onChanged mirror and echoed the object straight back into sync - a write per
+  // page load on the quota. The flag suppresses exactly that echo.
+  let suppressSyncMirror = false;
+
+  // GAP-15: manifest.json loads this file through content_scripts[0] with
+  // `all_frames: true`, so every frame of every tab registered the mirror below
+  // and pushed the same object into chrome.storage.sync - one Settings save on a
+  // page with 30 iframes cost 30+ writes against Chrome's documented quota, and
+  // once a quota was spent the mirror failed and cross-device sync stopped
+  // silently for the whole window. Only the extension's own pages own the
+  // setting, so only they mirror it. A frame whose protocol is http/https/file/
+  // about reports false and never writes; the worker realm has no Location at
+  // all, and is privileged by definition.
+  const ownsSyncMirror = (): boolean => {
+    try {
+      if (typeof location === 'undefined' || !location) return true;
+      return location.protocol === 'chrome-extension:';
+    } catch (e) {
+      return false;
+    }
+  };
+
+  // P2: changing a setting in Options used to leave every already-open tab on
+  // the stale config until a manual reload, because only the salt had a
+  // storage.onChanged listener. Rebuild the live config whenever ssConfig
+  // changes so the next read on an open page sees the new values.
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !changes.ssConfig) return;
+      // P2 7.1 (seed epoch): the epoch is the single observer of "the
+      // derivation inputs moved". It was defined in core/hash.js but never
+      // bumped anywhere, so a hook that recorded the epoch it derived under
+      // would have waited forever. A config edit changes which surfaces are on
+      // and with what magnitude, so it must advance the epoch before the new
+      // config is published.
+      if (typeof globalThis.ssBumpSeedEpoch === 'function') globalThis.ssBumpSeedEpoch();
+      // Every frame still reloads its live config (that is the P2 fix), but only
+      // the mirror below is gated - see ownsSyncMirror.
+      globalThis.ssLoadConfig().catch(() => {});
+      // Feature 5.2: mirror the new config into chrome.storage.sync so another
+      // signed-in browser picks the same settings up. Only the config travels;
+      // ss_salt never leaves chrome.storage.local, so syncing a profile cannot
+      // clone this machine's identity. Best-effort: sync may be unavailable or
+      // disabled, and that must never break the local load path.
+      //
+      // GAP-24: and only when the user asked for it. `syncConfig` defaults to
+      // false, so the mirror is off until it is switched on - which is what
+      // PRIVACY.md claimed while the mirror ran unconditionally. Turning the
+      // switch off stops every future write; the replica already in sync is
+      // left alone (clearing it is Chrome's Sync UI, not ours).
+      try {
+        if (ownsSyncMirror() && syncConfigWanted(changes.ssConfig.newValue) &&
+            chrome.storage.sync && !suppressSyncMirror) {
+          chrome.storage.sync.set({ ssConfig: changes.ssConfig.newValue }, function () {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            if (error) reportSyncFailure(error);
+          });
+        }
+      } catch (e) { reportSyncFailure(e); }
+    });
+  }
+
+  // Feature 5.2: a fresh machine that signs into the same profile has no local
+  // ssConfig yet but may have one in sync. Adopt it once, and only when local
+  // is absent, so an offline edit on this machine is never overwritten.
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync && ownsSyncMirror()) {
+    try {
+      chrome.storage.sync.get(['ssConfig'], function (synced) {
+        if (!synced || !synced.ssConfig) return;
+        // GAP-24: this machine has no local config to ask, so the replica's own
+        // flag is the only witness to whether the user ever opted in. With the
+        // default (false) nothing is adopted anywhere, and a store that holds a
+        // stale replica can no longer hand a new browser settings the user never
+        // agreed to share.
+        if (!syncConfigWanted(synced.ssConfig)) return;
+        chrome.storage.local.get(['ssConfig', 'ssConfigResetAt'], function (local) {
+          if (local && local.ssConfig) return;
+          // BUG-01: "Reset all" clears both areas and then writes the defaults
+          // back to local. If that final write fails, local stays empty - which
+          // is the exact state this adopt path treats as "a fresh machine, take
+          // the synced copy". A deliberate reset must not be resurrected by a
+          // sync replica, so the marker the reset leaves behind vetoes adoption.
+          // No clock is involved: the marker only says "this device was reset on
+          // purpose", and the local write path is the thing that clears it.
+          if (local && local.ssConfigResetAt) return;
+          // P1: the adopted object used to be written verbatim. A config that
+          // came from an older build (or a hand-edited sync store) then kept its
+          // old schema version and flat legacy keys, so the very next
+          // ssLoadConfig() call had to repair it - and any hook that read the
+          // raw store in between saw un-normalized values. Run it through the
+          // same normalize+migrate path the local read uses, and stamp the
+          // current schema version before it is persisted.
+          // GAP-78: `synced.ssConfig` is `unknown` off the storage read; the
+          // guard above proved it is truthy, and ssNormalizeConfig re-checks it
+          // is an object, so the cast only teaches the typechecker what the
+          // runtime already enforces.
+          const adopted = globalThis.ssNormalizeConfig(
+            /** @type {Record<string, unknown>} */ (synced.ssConfig as Record<string, unknown>));
+          adopted.ssConfigVersion = CONFIG_VERSION;
+          // CORE-11: mark this write as an adoption so the onChanged listener
+          // does not mirror it straight back. Cleared on the next task, after
+          // the change event has been dispatched.
+          suppressSyncMirror = true;
+          chrome.storage.local.set({ ssConfig: adopted }, function () {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            // CORE-04: this used to be an empty catch. A failed adoption is the
+            // one case where the user's settings vanish without a trace.
+            if (error) {
+              const errObj = /** @type {{ message?: string }} */ (error);
+              console.warn('[shapeshift][config] Could not adopt the synced settings:', errObj.message || error);
+            }
+            setTimeout(function () { suppressSyncMirror = false; }, 0);
+          });
+        });
+      });
+    } catch (e) { /* sync unavailable */ }
+  }
+})();

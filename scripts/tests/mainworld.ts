@@ -1,0 +1,2374 @@
+// WS-A suite: the MAIN-world injector (content/page_world_injector.js) and its
+// ISOLATED mirror (content/hooks_navigator.js).
+//
+// Two kinds of assertion live here, and both matter:
+//
+//  1. RUNTIME. Most of these items are about what a page can OBSERVE, so the
+//     suite builds a small fake realm (Navigator/Geolocation/Keyboard/
+//     MediaCapabilities/SpeechSynthesis/RTC*/AudioBuffer/Worker + the media
+//     query engine), runs the real injector inside it, drives the real
+//     SS_INIT_PAGE_HOOKS handshake, and then interrogates the patched objects
+//     the way a fingerprinter would: own-property lists, descriptor flags,
+//     function arity and names, iterator output, write-then-read round trips.
+//     A grep cannot fail on a proxy that forgets Symbol.iterator; this can.
+//
+//  2. SOURCE. Three things are unreachable from a fake realm - the exact
+//     property shape of a real RTCPeerConnectionIceEvent, Chrome's own
+//     `@media` engine, and a genuine module worker - plus the proof-of-absence
+//     checks ("no instance assignment left anywhere"). Those run against the
+//     file text with comments stripped, which is the repo convention, so the
+//     prose explaining a removal cannot satisfy its own assertion.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import { completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS } from '../lib/handshake-fixture.ts';
+import { loadHookSupport } from '../lib/hook-support.ts';
+
+export const name = 'main world (WS-A)';
+
+const SEED = 20260214;
+// GAP-01: the handshake payload must carry every top-level boolean the real
+// config has. `completeConfig` derives that list from the injector itself, so a
+// key added there cannot leave this fixture out of shape.
+// Windows persona: it is the one whose speech voices carry a stable name prefix
+// (`Microsoft …`), so the voice filter is assertable without a real TTS engine.
+const CONFIG = Object.assign(completeConfig(), {
+  persona: 'windows',
+  // The injector routes every install/failure line through `log`, which is a
+  // no-op unless debug is on - and the suite asserts on those lines.
+  debug: true,
+  enableCanvasProtection: true,
+  enableWebglProtection: true,
+  enableAudioProtection: true,
+  enableFontProtection: true,
+  enableWebRTCProtection: true,
+  enableUserAgentProtection: true,
+  enableKeyboardProtection: true,
+  enableTouchProtection: true,
+  enableDetectionResistance: true,
+  enableGeolocationProtection: true,
+  enableMediaProtection: true,
+  enableMediaDeviceProtection: true,
+  enableSensorProtection: true,
+  enableTimezoneProtection: true,
+  enableScreenProtection: true,
+  enableVisualViewportProtection: true,
+  // Header consistency: the language persona ships OFF by default, because
+  // `navigator.language`/`languages` are derived from the Accept-Language
+  // request header, which a content script cannot change. This suite asserts the
+  // behaviour of the spoof itself (BUG-04), so it turns the toggle back on
+  // explicitly - and the default-off direction is pinned by scripts/tests/config.ts
+  // plus the e2e User-Agent test.
+  navigator: Object.assign({}, completeConfig().navigator, { shuffleLanguages: true }),
+  // `off` on purpose: BUG-06 is about the mode where the setter stores the
+  // handler natively and the WeakMap stays empty.
+  webrtc: { mode: 'off' }
+});
+
+/**
+ * Strip `//` comments so proof-of-absence checks cannot be satisfied by the
+ * prose that documents a removal (same rule as scripts/verify.ts).
+ * @param {string} src - JavaScript source.
+ * @returns {string} Source with line comments removed.
+ */
+function stripJsComments (src) {
+  return src
+    .split(String.fromCharCode(10))
+    .map((l) => {
+      // Drop a trailing `//` comment while keeping `https://` URLs intact.
+      const idx = l.search(/(^|[^:])\/\//);
+      return idx === -1 ? l : l.slice(0, idx + 1);
+    })
+    .filter((l) => !l.trim().startsWith('//'))
+    .join(String.fromCharCode(10));
+}
+
+
+/**
+ * FNV-1a over a byte list, so two exports can be compared by content instead of
+ * by object identity.
+ * @param {number[]} bytes - Exported bytes.
+ * @returns {number} The 32-bit digest.
+ */
+function digestBytes (bytes) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i] & 0xff;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * GAP-29: draw a glyph-shaped block into an OffscreenCanvas of a realm and
+ * export it, returning the canvas (so the backing store can be inspected after
+ * the export) and a digest of the bytes the encoder produced.
+ * @param {object} realm - Sandbox that supplies OffscreenCanvas.
+ * @param {number} width - Canvas width in pixels.
+ * @param {number} height - Canvas height in pixels.
+ * @returns {Promise<{canvas: object, digest: number}>} Canvas and digest.
+ */
+async function exportOffscreen (realm, width, height) {
+  const canvas = new realm.OffscreenCanvas(width, height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillText('ShapeShift 1.0', 4, 20);
+  const blob = await canvas.convertToBlob({ type: 'image/webp', quality: 0.4 });
+  return { canvas: canvas, digest: digestBytes(blob.__bytes) };
+}
+
+// ---------------------------------------------------------------------------
+// The fake realm.
+//
+// Deliberately a browser-SHAPED object graph, not a mock of the injector: every
+// class below mirrors where the real API keeps its members (methods on the
+// prototype, accessors on the prototype, empty instances), because the items
+// under test are exactly about that placement. A stub that put everything on
+// the instance would make the wrong implementation pass.
+// ---------------------------------------------------------------------------
+function buildRealm (origin) {
+  const captured = {
+    workers: [], blobs: [], matchMediaCalls: [], toBlobCalls: [],
+    offscreenExports: [], dataUrlCalls: [], mediaLists: []
+  };
+
+  // --- Navigator -----------------------------------------------------------
+  function Navigator () {}
+  const defineNav = (prop, getter) => {
+    Object.defineProperty(Navigator.prototype, prop, {
+      get: getter, enumerable: true, configurable: true
+    });
+  };
+
+  // --- Geolocation ---------------------------------------------------------
+  // SHAPE-04: the real interfaces keep every field (and toJSON) on the
+  // prototype and report `[]` from getOwnPropertyNames, so the stubs do too -
+  // otherwise the copy an accessor leak hides behind would not be modelled.
+  function GeolocationCoordinates (latitude, longitude, accuracy) {
+    Object.defineProperty(this, '__fix', {
+      value: { latitude: latitude, longitude: longitude, accuracy: accuracy },
+      writable: true, configurable: true
+    });
+  }
+  Object.defineProperties(GeolocationCoordinates.prototype, {
+    latitude: { get: function () { return this.__fix.latitude; }, enumerable: true, configurable: true },
+    longitude: { get: function () { return this.__fix.longitude; }, enumerable: true, configurable: true },
+    accuracy: { get: function () { return this.__fix.accuracy; }, enumerable: true, configurable: true },
+    altitude: { get: function () { return null; }, enumerable: true, configurable: true },
+    altitudeAccuracy: { get: function () { return null; }, enumerable: true, configurable: true },
+    heading: { get: function () { return null; }, enumerable: true, configurable: true },
+    speed: { get: function () { return null; }, enumerable: true, configurable: true }
+  });
+  GeolocationCoordinates.prototype.toJSON = function () {
+    return {
+      accuracy: this.accuracy,
+      altitude: this.altitude,
+      altitudeAccuracy: this.altitudeAccuracy,
+      heading: this.heading,
+      latitude: this.latitude,
+      longitude: this.longitude,
+      speed: this.speed
+    };
+  };
+  function GeolocationPosition (coords, timestamp) {
+    Object.defineProperty(this, '__position', {
+      value: { coords: coords, timestamp: timestamp }, writable: true, configurable: true
+    });
+  }
+  Object.defineProperties(GeolocationPosition.prototype, {
+    coords: { get: function () { return this.__position.coords; }, enumerable: true, configurable: true },
+    timestamp: { get: function () { return this.__position.timestamp; }, enumerable: true, configurable: true }
+  });
+  GeolocationPosition.prototype.toJSON = function () {
+    return { coords: this.coords.toJSON(), timestamp: this.timestamp };
+  };
+  function Geolocation () {}
+  Geolocation.prototype.getCurrentPosition = function (success, _error, _options) {
+    if (typeof success === 'function') {
+      success(new GeolocationPosition(new GeolocationCoordinates(51.5, -0.12, 20), 1700000000000));
+    }
+    return undefined;
+  };
+  Geolocation.prototype.watchPosition = function (_success, _error, _options) {
+    return 1;
+  };
+
+  // --- Keyboard ------------------------------------------------------------
+  function Keyboard () {}
+  Keyboard.prototype.getLayoutMap = function () {
+    return Promise.resolve(new Map([['KeyQ', 'q'], ['KeyW', 'w']]));
+  };
+
+  // --- MediaCapabilities ---------------------------------------------------
+  function MediaCapabilities () {}
+  MediaCapabilities.prototype.decodingInfo = function (_configuration) {
+    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true });
+  };
+
+  // --- DeprecatedStorageQuota ---------------------------------------------
+  function DeprecatedStorageQuota () {}
+  DeprecatedStorageQuota.prototype.queryUsageAndQuota = function (success, _error) {
+    if (typeof success === 'function') success(0, 0);
+  };
+
+  // --- Performance ---------------------------------------------------------
+  function Performance () {}
+  Performance.prototype.getEntriesByType = function () { return []; };
+  Performance.prototype.measureUserAgentSpecificMemory = function () {
+    return Promise.resolve({ bytes: 12345, breakdown: [] });
+  };
+  // SHAPE-04: `performance.memory` returns a MemoryInfo whose three readings are
+  // PROTOTYPE getters and whose own-property list is empty - that placement is
+  // the whole point of the assertion, so the stub mirrors it exactly.
+  function MemoryInfo () {}
+  Object.defineProperties(MemoryInfo.prototype, {
+    jsHeapSizeLimit: { get: () => 2172649472, enumerable: true, configurable: true },
+    totalJSHeapSize: { get: () => 40000000, enumerable: true, configurable: true },
+    usedJSHeapSize: { get: () => 25000000, enumerable: true, configurable: true }
+  });
+  const memoryInfo = new MemoryInfo();
+  Object.defineProperty(Performance.prototype, 'memory', {
+    get: () => memoryInfo, enumerable: true, configurable: true
+  });
+  const performance = new Performance();
+
+  // --- SpeechSynthesis -----------------------------------------------------
+  function SpeechSynthesis () {}
+  SpeechSynthesis.prototype.getVoices = function () {
+    return [
+      { name: 'Microsoft David - English (United States)', lang: 'en-US', default: true },
+      { name: 'Microsoft Zira - English (United States)', lang: 'en-US', default: false },
+      { name: 'Samantha', lang: 'en-US', default: false },
+      { name: 'Google US English', lang: 'en-US', default: false }
+    ];
+  };
+  const speechSynthesis = new SpeechSynthesis();
+
+  // --- WebRTC --------------------------------------------------------------
+  function RTCIceCandidate (init) { Object.assign(this, init || {}); }
+  function RTCSessionDescription (init) { Object.assign(this, init || {}); }
+  function RTCPeerConnectionIceEvent (type, init) {
+    // `type`/`bubbles` come from Event.prototype in a browser; keeping them as
+    // non-enumerable own fields here mirrors that, so `Object.keys(event)` is
+    // [] natively and the masked-candidate check is meaningful.
+    Object.defineProperty(this, 'type', { value: type, configurable: true });
+    Object.defineProperty(this, 'bubbles', { value: false, configurable: true });
+    Object.defineProperty(this, '__candidate', {
+      value: (init && init.candidate) || null, writable: true, configurable: true
+    });
+  }
+  // The real event exposes `candidate` as an accessor on the PROTOTYPE, which
+  // is what the BUG-07 fix has to keep (an own data property would list the
+  // field and name the extension).
+  Object.defineProperty(RTCPeerConnectionIceEvent.prototype, 'candidate', {
+    get: function () { return this.__candidate; },
+    enumerable: true,
+    configurable: true
+  });
+
+  // PROP-02: the two listener shims live on EventTarget.prototype in a browser,
+  // not on RTCPeerConnection.prototype, so the realm needs the real hierarchy or
+  // the patch has nowhere to install and the registry entry can never be proved.
+  // EventTarget carries the listener store for every target, as it does natively.
+  function EventTarget () {}
+  EventTarget.prototype.addEventListener = function (type, listener) {
+    if (!this.__listeners) this.__listeners = [];
+    this.__listeners.push([type, listener]);
+  };
+  EventTarget.prototype.removeEventListener = function (type, listener) {
+    if (!this.__listeners) return;
+    this.__listeners = this.__listeners.filter((p) => p[0] !== type || p[1] !== listener);
+  };
+  EventTarget.prototype.dispatchEvent = function () { return true; };
+
+  function RTCPeerConnection (configuration?, constraints?) {
+    this.configuration = configuration;
+    this.constraints = constraints;
+    this.__listeners = [];
+    this.__onicecandidate = null;
+  }
+  RTCPeerConnection.prototype = Object.create(EventTarget.prototype);
+  Object.defineProperty(RTCPeerConnection.prototype, 'constructor', {
+    value: RTCPeerConnection, writable: true, enumerable: false, configurable: true
+  });
+  RTCPeerConnection.prototype.setLocalDescription = function (_description) {
+    return Promise.resolve();
+  };
+  RTCPeerConnection.prototype.addIceCandidate = function (_candidate) {
+    return Promise.resolve();
+  };
+  RTCPeerConnection.prototype.getStats = function () { return Promise.resolve(new Map()); };
+  // Native `onicecandidate` is an accessor pair on the prototype with a null
+  // default, exactly like the real IDL attribute.
+  Object.defineProperty(RTCPeerConnection.prototype, 'onicecandidate', {
+    get: function () { return this.__onicecandidate; },
+    set: function (handler) { this.__onicecandidate = typeof handler === 'function' ? handler : null; },
+    enumerable: true,
+    configurable: true
+  });
+
+  const navigator = Object.create(Navigator.prototype);
+  defineNav('hardwareConcurrency', () => 8);
+  defineNav('deviceMemory', () => 8);
+  defineNav('platform', () => 'Win32');
+  defineNav('userAgent', () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav('appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav('language', () => 'en-US');
+  defineNav('languages', () => ['en-US', 'en']);
+  defineNav('webdriver', () => false);
+  defineNav('maxTouchPoints', () => 0);
+  defineNav('plugins', () => []);
+  defineNav('mimeTypes', () => []);
+  defineNav('geolocation', () => new Geolocation());
+  defineNav('keyboard', () => new Keyboard());
+  defineNav('mediaCapabilities', () => new MediaCapabilities());
+  defineNav('webkitTemporaryStorage', () => new DeprecatedStorageQuota());
+  // SHAPE-04: MediaDeviceInfo keeps its four fields on the prototype, so the
+  // masked copies must answer through the same placement. The backing store is a
+  // WeakMap (a real implementation keeps internal slots), so the instance owns
+  // no property either.
+  const deviceInfoSlots = new WeakMap();
+  function MediaDeviceInfo (init) { deviceInfoSlots.set(this, init); }
+  Object.defineProperties(MediaDeviceInfo.prototype, {
+    deviceId: { get: function () { return deviceInfoSlots.get(this).deviceId; }, enumerable: true, configurable: true },
+    groupId: { get: function () { return deviceInfoSlots.get(this).groupId; }, enumerable: true, configurable: true },
+    kind: { get: function () { return deviceInfoSlots.get(this).kind; }, enumerable: true, configurable: true },
+    label: { get: function () { return deviceInfoSlots.get(this).label; }, enumerable: true, configurable: true },
+    toJSON: {
+      value: function toJSON () {
+        return {
+          deviceId: this.deviceId, groupId: this.groupId,
+          kind: this.kind, label: this.label
+        };
+      },
+      writable: true, enumerable: false, configurable: true
+    }
+  });
+  const mediaDeviceList = () => [
+    new MediaDeviceInfo({ deviceId: 'real-mic-id', groupId: 'real-group', kind: 'audioinput', label: 'Real Mic' }),
+    new MediaDeviceInfo({ deviceId: 'real-cam-id', groupId: 'real-group', kind: 'videoinput', label: 'Real Cam' })
+  ];
+  // A real `navigator.mediaDevices` is one MediaDevices instance whose methods
+  // live on the prototype and whose identity is stable across reads - both
+  // matter here, because the hook patches THAT prototype.
+  function MediaDevices () {}
+  MediaDevices.prototype.enumerateDevices = () => Promise.resolve(mediaDeviceList());
+  const mediaDevices = new MediaDevices();
+  defineNav('mediaDevices', () => mediaDevices);
+  defineNav('storage', () => ({ estimate: () => Promise.resolve({ quota: 0, usage: 0 }) }));
+  defineNav('permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
+  defineNav('connection', () => ({ effectiveType: '4g', downlink: 10 }));
+
+  // --- Screen --------------------------------------------------------------
+  function Screen () {}
+  const screen = Object.create(Screen.prototype);
+  Object.defineProperty(Screen.prototype, 'width', {
+    get: () => 1920, enumerable: true, configurable: true
+  });
+  Object.defineProperty(Screen.prototype, 'height', {
+    get: () => 1080, enumerable: true, configurable: true
+  });
+
+  // --- Document ------------------------------------------------------------
+  function Document () {}
+  Object.defineProperty(Document.prototype, 'hidden', {
+    get: function () { return false; }, enumerable: true, configurable: true
+  });
+  Object.defineProperty(Document.prototype, 'visibilityState', {
+    get: function () { return 'visible'; }, enumerable: true, configurable: true
+  });
+  const document = new Document();
+  document.baseURI = 'https://ws-a.test/page';
+
+  // --- Audio ---------------------------------------------------------------
+  function AudioBuffer (channels) { this.__channels = channels; }
+  AudioBuffer.prototype.getChannelData = function (channel) { return this.__channels[channel]; };
+  AudioBuffer.prototype.numberOfChannels = function () { return this.__channels.length; };
+  function AudioContext () {}
+  function AnalyserNode () {}
+  AnalyserNode.prototype.getFloatFrequencyData = function (array) { array.fill(-30); };
+
+  // --- Canvas / WebGL ------------------------------------------------------
+  // PROP-03/04 put the export paths under test, so the canvas has to be a real
+  // pixel buffer the encoder reads at CALL time: `toDataURL`/`toBlob` copy
+  // whatever the backing store holds when they are invoked, exactly like the
+  // browser's. A canvas whose bytes differ therefore means an export that saw
+  // pixels a hook wrote - and `digestBytes` stands in for the PNG encoder, so two
+  // exports agree iff they encoded the same pixels.
+  function CanvasRenderingContext2D (canvas) {
+    this.canvas = canvas || null;
+  }
+  CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    if (this.canvas) data.set(this.canvas.__pixels.subarray(0, data.length));
+    return { data: data, width: w, height: h };
+  };
+  CanvasRenderingContext2D.prototype.createImageData = function (w, h) {
+    return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+  };
+  CanvasRenderingContext2D.prototype.putImageData = function (image) {
+    if (!this.canvas) return;
+    this.canvas.__pixels.set(image.data.subarray(0, this.canvas.__pixels.length));
+  };
+  CanvasRenderingContext2D.prototype.drawImage = function (source) {
+    if (!this.canvas || !source || !source.__pixels) return;
+    this.canvas.__pixels.set(source.__pixels.subarray(0, this.canvas.__pixels.length));
+  };
+  CanvasRenderingContext2D.prototype.fillText = function (text, x) {
+    if (!this.canvas) return;
+    const seedByte = String(text).length + Number(x || 0);
+    const pixels = this.canvas.__pixels;
+    for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 37 + seedByte * 11) & 0xff;
+  };
+  CanvasRenderingContext2D.prototype.fillRect = function () {
+    if (this.canvas) this.canvas.__pixels.fill(64);
+  };
+  function HTMLCanvasElement (width?, height?) {
+    this.__w = width === undefined ? 300 : width;
+    this.__h = height === undefined ? 150 : height;
+    this.__pixels = new Uint8ClampedArray(Math.max(0, this.__w * this.__h * 4));
+    this.__context = null;
+    this.__gl = null;
+  }
+  // width/height are IDL attributes on the prototype in a browser and writing one
+  // resizes the backing store - which is what `scratch.width = source.width`
+  // does in the export path.
+  Object.defineProperties(HTMLCanvasElement.prototype, {
+    width: {
+      get () { return this.__w; },
+      set (value) {
+        this.__w = Number(value) || 0;
+        this.__pixels = new Uint8ClampedArray(Math.max(0, this.__w * this.__h * 4));
+      },
+      enumerable: true, configurable: true
+    },
+    height: {
+      get () { return this.__h; },
+      set (value) {
+        this.__h = Number(value) || 0;
+        this.__pixels = new Uint8ClampedArray(Math.max(0, this.__w * this.__h * 4));
+      },
+      enumerable: true, configurable: true
+    }
+  });
+  HTMLCanvasElement.prototype.getContext = function (kind) {
+    // A canvas holds ONE context type: asking for '2d' on a canvas that already
+    // answers a WebGL context returns null, exactly like Chromium. PROP-03 exists
+    // because the export hook read that null as "nothing to noise".
+    if (kind === 'webgl' || kind === 'webgl2' || kind === 'experimental-webgl') {
+      if (!this.__gl) this.__gl = new WebGLStub(this);
+      return this.__gl;
+    }
+    if (this.__gl) return null;
+    if (!this.__context) this.__context = new CanvasRenderingContext2D(this);
+    return this.__context;
+  };
+  // A WebGL drawing buffer cannot be read through getImageData; the only way its
+  // pixels become exportable is `drawImage`, which is exactly the path the
+  // scratch canvas uses. The stub keeps the "drawing buffer" in the same pixel
+  // store and paints it through drawImage, so an export that skips the scratch
+  // hands the encoder THESE bytes - the pristine frame.
+  function WebGLStub (canvas) {
+    this.canvas = canvas;
+  }
+  WebGLStub.prototype.renderProbe = function (seedByte) {
+    const pixels = this.canvas.__pixels;
+    for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 29 + seedByte * 13) & 0xff;
+  };
+  HTMLCanvasElement.prototype.toDataURL = function (type) {
+    const digest = digestBytes(this.__pixels);
+    captured.dataUrlCalls.push({ type: type, digest: digest });
+    return 'data:' + (type || 'image/png') + ';base64,' + digest.toString(16);
+  };
+  // GAP-30: the third argument has to be observable, so the stub records the
+  // argument list it was actually called with. The native signature is
+  // `toBlob(callback, optional type, optional quality)` and reports length 1.
+  // PROP-04 needs the native ASYNC contract too: the callback fires after the
+  // call returns, so a shim that noised the live store and restored it from the
+  // callback overwrote whatever the page drew in between.
+  HTMLCanvasElement.prototype.toBlob = function (callback) {
+    const digest = digestBytes(this.__pixels);
+    captured.toBlobCalls.push({
+      argCount: arguments.length,
+      type: arguments[1],
+      quality: arguments[2],
+      digest: digest
+    });
+    if (typeof callback === 'function') {
+      const blob = { type: arguments[1] || 'image/png', __digest: digest };
+      queueMicrotask(function () { callback(blob); });
+    }
+  };
+  Document.prototype.createElement = function (tag) {
+    return String(tag).toLowerCase() === 'canvas' ? new HTMLCanvasElement() : {};
+  };
+
+  // --- OffscreenCanvas -----------------------------------------------------
+  // GAP-29: the offscreen exporter needs a real pixel buffer, not a stub that
+  // returns a constant. `convertToBlob` copies the backing store at CALL time -
+  // exactly when the browser's encoder reads it - so an export whose bytes
+  // differ can only be an export that saw pixels the hook wrote.
+  function OffscreenCanvasRenderingContext2D (canvas) {
+    this.canvas = canvas;
+  }
+  OffscreenCanvasRenderingContext2D.prototype.fillText = function (text, x) {
+    // A glyph-shaped ramp rather than a flat fill: real text rasterisation is
+    // what the leak exposed, and a varying buffer makes noise visible.
+    const seedByte = String(text).length + Number(x || 0);
+    const pixels = this.canvas.__pixels;
+    for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 37 + seedByte * 11) & 0xff;
+  };
+  OffscreenCanvasRenderingContext2D.prototype.fillRect = function () {
+    this.canvas.__pixels.fill(64);
+  };
+  OffscreenCanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    data.set(this.canvas.__pixels.subarray(0, data.length));
+    return { data: data, width: w, height: h };
+  };
+  OffscreenCanvasRenderingContext2D.prototype.createImageData = function (w, h) {
+    return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+  };
+  OffscreenCanvasRenderingContext2D.prototype.putImageData = function (image) {
+    this.canvas.__pixels.set(image.data.subarray(0, this.canvas.__pixels.length));
+  };
+  function OffscreenCanvas (width, height) {
+    this.width = width;
+    this.height = height;
+    this.__pixels = new Uint8ClampedArray(Math.max(0, width * height * 4));
+    this.__context = null;
+  }
+  // PROP-03: an offscreen canvas can hold a WebGL context too, and then it has no
+  // 2d context at all - the case `convertToBlob` used to export untouched.
+  OffscreenCanvasRenderingContext2D.prototype.drawImage = function (source) {
+    if (!source || !source.__pixels) return;
+    this.canvas.__pixels.set(source.__pixels.subarray(0, this.canvas.__pixels.length));
+  };
+  OffscreenCanvas.prototype.getContext = function (kind) {
+    if (kind === 'webgl' || kind === 'webgl2' || kind === 'experimental-webgl') {
+      if (!this.__gl) this.__gl = new WebGLStub(this);
+      return this.__gl;
+    }
+    if (kind !== '2d' || this.__gl) return null;
+    if (!this.__context) this.__context = new OffscreenCanvasRenderingContext2D(this);
+    return this.__context;
+  };
+  OffscreenCanvas.prototype.convertToBlob = function (options) {
+    captured.offscreenExports.push({
+      type: options && options.type,
+      quality: options && options.quality
+    });
+    return Promise.resolve({
+      type: (options && options.type) || 'image/png',
+      __bytes: Array.prototype.slice.call(this.__pixels)
+    });
+  };
+  function HTMLMediaElement () {}
+  HTMLMediaElement.prototype.canPlayType = function () { return 'probably'; };
+  function MediaSource () {}
+  MediaSource.isTypeSupported = function () { return true; };
+  function MediaRecorder () {}
+  MediaRecorder.isTypeSupported = function () { return true; };
+
+  // --- Workers -------------------------------------------------------------
+  function Blob (parts, options) {
+    this.__parts = parts;
+    this.type = (options && options.type) || '';
+  }
+  function URLStub () {}
+  URLStub.createObjectURL = function (blob) {
+    captured.blobs.push(blob);
+    return 'blob:https://ws-a.test/' + (captured.blobs.length - 1);
+  };
+  // `new URL(x, base)` is used to absolutise a relative worker URL; keep the
+  // native WHATWG parser so that path is exercised as written. It must be a real
+  // constructor (`new URL(...).href`), not a function returning a string.
+  function URLWithBase (path, base) {
+    const resolved = base === undefined
+      ? new globalThis.URL(String(path))
+      : new globalThis.URL(String(path), String(base));
+    this.href = resolved.href;
+  }
+  URLWithBase.createObjectURL = URLStub.createObjectURL;
+  function Worker (url, options) {
+    captured.workers.push({ url: url, options: options });
+    this.url = url;
+    this.options = options;
+  }
+  function SharedWorker (url, options) {
+    captured.workers.push({ url: url, options: options, shared: true });
+  }
+
+  // --- media query engine --------------------------------------------------
+  // PROP-06: the listener members record what they were given and can fire, so a
+  // test can prove the wrapper still hands the page a spoofed `matches` after the
+  // members stopped being per-read closures.
+  function MediaQueryList (query, matches) {
+    this.media = query;
+    this.matches = matches;
+    this.__listeners = [];
+  }
+  MediaQueryList.prototype.addEventListener = function (type, listener) {
+    this.__listeners.push([type, listener]);
+  };
+  MediaQueryList.prototype.removeEventListener = function (type, listener) {
+    this.__listeners = this.__listeners.filter((p) => p[0] !== type || p[1] !== listener);
+  };
+  MediaQueryList.prototype.addListener = function (listener) {
+    this.__listeners.push(['change', listener]);
+  };
+  MediaQueryList.prototype.removeListener = function (listener) {
+    this.__listeners = this.__listeners.filter((p) => p[0] !== 'change' || p[1] !== listener);
+  };
+  MediaQueryList.prototype.__fire = function (matches) {
+    const event = { type: 'change', matches: matches, target: this, currentTarget: this };
+    this.__listeners.slice().forEach((pair) => pair[1].call(this, event));
+  };
+  // GATE-18: recorded on `captured` so a test can prove a query the hook does
+  // not model was FORWARDED to the platform instead of being answered by the
+  // hook. That behaviour is the real content of the IMP-05 coverage note (the
+  // injector closes the JS path and leaves the CSS path alone); the assertion
+  // used to grep the source comment for the words instead.
+  const matchMediaCalls = captured.matchMediaCalls;
+  const matchMedia = function (query) {
+    matchMediaCalls.push(query);
+    // The REAL engine answering with the un-spoofed host state (low-DPI,
+    // sRGB, no accessibility preferences): every value the hook gets wrong
+    // therefore shows up as the native answer, not as a lucky match. The list is
+    // recorded so a test can fire it and see what a listener was handed.
+    const real = new MediaQueryList(query, false);
+    captured.mediaLists.push(real);
+    return real;
+  };
+
+  const sandbox: Record<string, any> = {
+    // `ontouchstart` lives on the window's PROTOTYPE CHAIN in a browser (the
+    // WindowEventHandlers mixin), which is the whole reason `delete
+    // window.ontouchstart` used to be a no-op. It is inherited here for the
+    // same reason, so BUG-09 is tested against the situation that broke.
+    __handlerProto: { ontouchstart: null },
+    // A Retina host: the spoofed ratio derived from it is what the CSS
+    // color-gamut/dynamic-range families have to agree with.
+    devicePixelRatio: 2,
+    console: { log: () => {}, error: () => {}, warn: () => {} },
+    crypto: {
+      getRandomValues (buf) {
+        for (let i = 0; i < buf.length; i++) buf[i] = (i * 37 + 11) & 0xff;
+        return buf;
+      }
+    },
+    // GAP-47: `location.origin` is the postMessage target origin, so an
+    // opaque frame (`data:` / srcdoc / about:blank) is modelled by building the
+    // realm with origin 'null'.
+    location: {
+      origin: origin === undefined ? 'https://ws-a.test' : origin,
+      href: 'https://ws-a.test/page'
+    },
+    Navigator, Geolocation, GeolocationCoordinates, GeolocationPosition,
+    Keyboard, MediaCapabilities, DeprecatedStorageQuota, MediaDeviceInfo, MediaDevices,
+    MemoryInfo, Performance, SpeechSynthesis, EventTarget, RTCPeerConnection,
+    RTCPeerConnectionIceEvent,
+    RTCIceCandidate, RTCSessionDescription, Document, AudioBuffer, AudioContext,
+    AnalyserNode, CanvasRenderingContext2D, HTMLCanvasElement,
+    OffscreenCanvas, OffscreenCanvasRenderingContext2D, HTMLMediaElement,
+    MediaSource, MediaRecorder, Worker, SharedWorker, Blob, URL: URLWithBase,
+    navigator, document, performance, speechSynthesis, Screen, screen,
+    matchMedia, MediaQueryList,
+    // `CSS.supports` answers like a browser that supports nothing special; the
+    // hook's own profile has to win for the spoofed families.
+    CSS: { supports: () => false },
+    setTimeout, clearTimeout, queueMicrotask,
+    captured
+  };
+  sandbox.window = sandbox;
+  const posted = [];
+  const logs = [];
+  sandbox.console = {
+    log: (...a) => logs.push(a.map(String).join(' ')),
+    error: () => {},
+    warn: () => {}
+  };
+  sandbox.addEventListener = (type, fn) => { if (type === 'message') sandbox.__onmessage = fn; };
+  sandbox.postMessage = (data, origin) => { posted.push({ data, origin }); };
+  return { sandbox, posted, logs };
+}
+
+/**
+ * Run the injector inside a fresh fake realm and drive the real handshake.
+ * @param {object} [config] - Config payload for SS_INIT_PAGE_HOOKS.
+ * @returns {object} Realm handles: sandbox, captured, logs, dispatch.
+ */
+function installInjector (root, config?, origin?) {
+  const realm = buildRealm(origin);
+  const sandbox = realm.sandbox;
+  createContext(sandbox);
+  // content/worker_shim.js is injected before the injector in the manifest (it
+  // defines globalThis.ssBuildWorkerShim), and the worker block needs it: load
+  // the real file rather than a stand-in, so a broken template fails here.
+  runInContext(
+    readFileSync(join(root, 'build', 'content/worker_shim.js'), 'utf8'),
+    sandbox,
+    { filename: 'worker_shim.js' }
+  );
+  runInContext(
+    readFileSync(join(root, 'build', 'content/page_world_injector.js'), 'utf8'),
+    sandbox,
+    { filename: 'page_world_injector.js' }
+  );
+  // The contextified inner global is NOT the outer sandbox object, and the
+  // injector rejects any message whose `event.source` is not `window`.
+  const innerGlobal = runInContext('globalThis', sandbox);
+  // `ontouchstart` lives on the window's PROTOTYPE CHAIN in a browser (the
+  // WindowEventHandlers mixin), which is why `delete window.ontouchstart` is a
+  // no-op there. Put it on the contextified global's chain for the same reason -
+  // the vm global does not inherit the outer sandbox object's prototype.
+  Object.setPrototypeOf(innerGlobal, sandbox.__handlerProto);
+  // GAP-01: `dispatch()` posts the genuine handshake; `dispatch(payloadConfig)`
+  // posts whatever payload the test wants, which is how the forged-message
+  // cases are driven on a realm that has not latched yet.
+  const dispatch = (payloadConfig?) => {
+    const event = {
+      source: innerGlobal,
+      origin: sandbox.location.origin,
+      data: {
+        type: 'SS_INIT_PAGE_HOOKS',
+        protocol: 1,
+        config: payloadConfig || config || CONFIG,
+        seed: SEED
+      }
+    };
+    if (typeof sandbox.__onmessage === 'function') sandbox.__onmessage(event);
+  };
+  return {
+    sandbox,
+    innerGlobal,
+    captured: sandbox.captured,
+    posted: realm.posted,
+    logs: realm.logs,
+    dispatch
+  };
+}
+
+/**
+ * Run the WS-A assertions.
+ * @param {{assert: Function, section: Function, read: Function}} h - Host harness.
+ * @returns {void}
+ */
+export async function run (h) {
+  h.section(name);
+
+  const injectorSrc = h.read('content/page_world_injector.js');
+  const injectorCode = stripJsComments(injectorSrc);
+  const navigatorSrc = h.read('content/hooks_navigator.js');
+  const navigatorCode = stripJsComments(navigatorSrc);
+
+  // =========================================================================
+  // BUG-05 - accessor shims must not answer `.name === ''`.
+  // =========================================================================
+  h.assert('BUG-05: registerAccessors names the getter and setter it installed',
+    injectorCode.includes("value: 'get ' + key") &&
+    injectorCode.includes("value: 'set ' + key") &&
+    injectorCode.includes("Object.defineProperty(desc.get, 'name'") &&
+    injectorCode.includes("Object.defineProperty(desc.set, 'name'"),
+    'an accessor shim still reports an empty .name');
+
+  const main = installInjector(h.ROOT);
+  main.dispatch();
+  const w = main.sandbox;
+
+  // =========================================================================
+  // GAP-01 - a page-forged, incomplete handshake must not consume the latch.
+  // `sanitizeConfig({})` answers `{}`, which is truthy, so the empty payload
+  // used to latch the one-shot guard, install nothing, and drop the genuine
+  // handshake that arrives after the PBKDF2 derivation.
+  // =========================================================================
+  {
+    const forged = installInjector(h.ROOT);
+    forged.dispatch({});
+    const forgedNav = Object.getPrototypeOf(forged.sandbox.navigator);
+    const forgedUa = Object.getOwnPropertyDescriptor(forgedNav, 'userAgent');
+    h.assert('GAP-01: an empty payload installs nothing',
+      !forgedUa || typeof forgedUa.get !== 'function' ||
+      forgedUa.get.name !== 'get userAgent',
+      'an empty handshake still patched navigator.userAgent');
+    // The genuine handshake must still install on that same realm: the latch
+    // stayed open because the payload was refused, not because it was accepted.
+    forged.dispatch();
+    const afterNav = Object.getPrototypeOf(forged.sandbox.navigator);
+    const afterUa = Object.getOwnPropertyDescriptor(afterNav, 'userAgent');
+    h.assert('GAP-01: the genuine handshake still lands after a refused payload',
+      !!afterUa && typeof afterUa.get === 'function' && afterUa.get.name === 'get userAgent',
+      'the empty payload burned the latch, so the real config was ignored');
+    const partial = installInjector(h.ROOT);
+    partial.dispatch({ enableCanvasNoise: true });
+    const partialNav = Object.getPrototypeOf(partial.sandbox.navigator);
+    const partialUa = Object.getOwnPropertyDescriptor(partialNav, 'userAgent');
+    h.assert('GAP-01: a one-key payload is refused without latching',
+      !partialUa || typeof partialUa.get !== 'function' ||
+      partialUa.get.name !== 'get userAgent',
+      'a one-key payload installed the userAgent hook');
+    h.assert('GAP-01: the completeness check covers the injector key list',
+      BOOLEAN_KEYS.length >= 25 &&
+      injectorCode.includes("typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean'"),
+      'the completeness loop is missing from the handshake');
+  }
+
+  // A second realm with IP-leak blocking ON: the candidate masking, the
+  // addIceCandidate rewrite and the `candidate` accessor all switch on with
+  // `webrtc.mode`, and BUG-06 needs the other branch. Two realms keep both
+  // branches honest instead of testing one and assuming the other.
+  const masked = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+    webrtc: { mode: 'block-host-srflx' }
+  }));
+  masked.dispatch();
+  const mw = masked.sandbox;
+  const navProto = Object.getPrototypeOf(w.navigator);
+
+  const uaDesc = Object.getOwnPropertyDescriptor(navProto, 'userAgent');
+  h.assert('BUG-05: a patched navigator getter is named `get <prop>`',
+    !!uaDesc && typeof uaDesc.get === 'function' && uaDesc.get.name === 'get userAgent',
+    'getter .name was ' + JSON.stringify(uaDesc && uaDesc.get && uaDesc.get.name));
+
+  // =========================================================================
+  // SHAPE-11 - the two worlds must pick the same Chrome release, from real
+  // releases only. The ISOLATED copy filtered the table by the live major and
+  // then spliced the host major onto the picked build; the inlined MAIN copy
+  // filtered and fell back to the newest entry. For one seed they advertised
+  // two different never-shipped versions.
+  // =========================================================================
+  {
+    const coreTarget: Record<string, any> = {};
+    new Function('globalThis', h.read('core/chrome-versions.js'))(coreTarget);
+    const corePick = coreTarget.ssPickChromeVersion;
+    const table = coreTarget.ssChromeStableVersions;
+    const inlineMatch = /const pickChromeVersion = function \(hash, hostMajor\) \{[\s\S]*?\n {8}\};/
+      .exec(injectorCode);
+    let inlinePick = null;
+    if (inlineMatch) {
+      inlinePick = new Function('CHROME_STABLE_VERSIONS',
+        inlineMatch[0] + '\nreturn pickChromeVersion;')(table);
+    }
+    h.assert('SHAPE-11: the MAIN copy of the version policy is present and evaluable',
+      typeof inlinePick === 'function' && typeof corePick === 'function',
+      'the MAIN policy could not be extracted, so nothing pins the two worlds together');
+    if (typeof inlinePick === 'function') {
+      const mismatches = [];
+      const illegal = [];
+      const majors = [null, 138, 141, 156];
+      for (let hash = 0; hash < 256; hash++) {
+        for (const realMajor of majors) {
+          const a = corePick(hash, realMajor);
+          const b = inlinePick(hash, realMajor);
+          if (JSON.stringify(a) !== JSON.stringify(b)) {
+            mismatches.push('hash=' + hash + ' realMajor=' + realMajor +
+              ' ISOLATED=' + JSON.stringify(a) + ' MAIN=' + JSON.stringify(b));
+          }
+          if (a && table.indexOf(a.full) === -1) {
+            illegal.push(hash + '/' + realMajor + '=' + a.full);
+          }
+        }
+      }
+      h.assert('SHAPE-11: both worlds pick the same Chrome release for every seed and host major',
+        mismatches.length === 0,
+        mismatches.slice(0, 3).join('; '));
+      h.assert('SHAPE-11: every picked version is a release that actually shipped',
+        illegal.length === 0,
+        'fabricated releases: ' + illegal.slice(0, 3).join(', '));
+      h.assert('SHAPE-11: a host newer than the whole table keeps its own release',
+        corePick(0, 156) === null && corePick(0, 141).full.indexOf('141.') === 0,
+        'a 156 client was handed a fabricated or downgraded release');
+    }
+  }
+
+  // =========================================================================
+  // BUG-06 - onicecandidate must fall back to the captured native getter.
+  // =========================================================================
+  h.assert('BUG-06: the onicecandidate getter falls back to the captured native getter',
+    injectorCode.includes('onIceDesc.get.call(this)'),
+    'the getter still reports null when the WeakMap is empty');
+
+  const pc = new w.RTCPeerConnection({});
+  const handler = function onIce () {};
+  pc.onicecandidate = handler;
+  h.assert('BUG-06: a handler assigned in `webrtc.mode: off` reads back as itself',
+    pc.onicecandidate === handler,
+    'pc.onicecandidate did not round-trip, so `prev` re-assignment dead-ends');
+
+  // =========================================================================
+  // SHAPE-10 - one throw in the install preamble must not leave a latched realm
+  // that claims to be protected while nothing was patched.
+  // =========================================================================
+  {
+    const broken = installInjector(h.ROOT);
+    const brokenNavProto = Object.getPrototypeOf(broken.sandbox.navigator);
+    // The reference is the UNPATCHED getter, compared by IDENTITY. Comparing
+    // `.name` (what this used to do) proves nothing: the language itself names a
+    // plain `get userAgent` accessor "get userAgent", so the assertion passed
+    // whether or not a hook had installed.
+    const pristineGet = Object.getOwnPropertyDescriptor(brokenNavProto, 'userAgent').get;
+    // The sabotage has to hit something the install preamble still READS, and it
+    // has to be visible from inside the realm. It was `Date.UTC`, which GAP-88
+    // removed from the preamble (the zone signatures are a committed table now),
+    // so this assertion had quietly stopped sabotaging anything and its reverts
+    // still passed. `hardwareConcurrency` is read by the host-hints capture on
+    // every install through `Navigator.prototype`, an object the realm shares, so
+    // the getter throws inside the outer try - the half-installed realm SHAPE-10
+    // is about.
+    const pristineCores = Object.getOwnPropertyDescriptor(brokenNavProto, 'hardwareConcurrency');
+    Object.defineProperty(brokenNavProto, 'hardwareConcurrency', {
+      configurable: true,
+      get () { throw new RangeError('sabotaged preamble'); }
+    });
+    broken.dispatch();
+    const brokenUa = Object.getOwnPropertyDescriptor(brokenNavProto, 'userAgent');
+    // GAP-59 removed the `__ssRealm` object entirely, so the latch itself is no
+    // longer observable - which is the point. What a page (and this test) CAN
+    // observe is the consequence: after the preamble throws, no surface is
+    // patched. "The latch was cleared" is only worth anything if it shows up as
+    // "the surfaces stayed native".
+    h.assert('SHAPE-10: a failed install leaves the surfaces native',
+      !brokenUa || brokenUa.get === pristineGet,
+      'a surface was installed by an install that reported failure');
+    // The retry path: once the environment behaves, the same realm installs. If
+    // the closure latch had latched `true` on the failed attempt, this second
+    // handshake would be refused and `userAgent` would keep the pristine getter
+    // - so this assertion IS the latch test, without naming the latch.
+    Object.defineProperty(brokenNavProto, 'hardwareConcurrency', pristineCores);
+    broken.dispatch();
+    const retriedUa = Object.getOwnPropertyDescriptor(brokenNavProto, 'userAgent');
+    h.assert('SHAPE-10: a retried handshake installs after the failure is gone',
+      !!retriedUa && retriedUa.get !== pristineGet,
+      'the realm refused the retry, so its install latch never cleared');
+  }
+
+  // =========================================================================
+  // BUG-07 - seven instance patches moved to their prototypes.
+  // =========================================================================
+  const instanceLeaks = [
+    ['navigator.geolocation', w.navigator.geolocation],
+    ['navigator.keyboard', w.navigator.keyboard],
+    ['navigator.mediaCapabilities', w.navigator.mediaCapabilities],
+    ['navigator.webkitTemporaryStorage', w.navigator.webkitTemporaryStorage],
+    ['performance', w.performance]
+  ];
+  const leaked = instanceLeaks
+    .filter(([, obj]) => Object.getOwnPropertyNames(obj).length > 0)
+    .map(([label, obj]) => label + '=' + JSON.stringify(Object.getOwnPropertyNames(obj)));
+  h.assert('BUG-07: no patched method is left as an own property of the instance',
+    leaked.length === 0,
+    leaked.join(', '));
+
+  const protoSites = [
+    [w.Geolocation, 'getCurrentPosition'],
+    [w.Geolocation, 'watchPosition'],
+    [w.Keyboard, 'getLayoutMap'],
+    [w.MediaCapabilities, 'decodingInfo'],
+    [w.DeprecatedStorageQuota, 'queryUsageAndQuota'],
+    [w.Performance, 'measureUserAgentSpecificMemory'],
+    [w.RTCPeerConnection, 'setLocalDescription'],
+    // Only redefined when the IP-leak block is on (see the second realm).
+    [mw.RTCPeerConnection, 'addIceCandidate']
+  ];
+  // GAP-58 corrected: the shims used to be defined with a HARD-CODED
+  // `enumerable: false`, which is what the old version of this assertion
+  // required. Measured on Chromium 156, every one of these methods is
+  // `{enumerable: true, configurable: true, writable: true}` on its native
+  // prototype - so a non-enumerable shim hid a name that a clean browser lists,
+  // and `Object.keys(Geolocation.prototype)` was itself the tell. The rule is now
+  // "inherit the flag from the descriptor being replaced", and that is what this
+  // pins: writable and configurable like a native, and enumerable matching the
+  // native it shadows.
+  const badDescriptors = protoSites.filter(([Ctor, key]) => {
+    if (!Ctor || !Ctor.prototype) return true;
+    const desc = Object.getOwnPropertyDescriptor(Ctor.prototype, key);
+    return !desc || desc.enumerable !== true || desc.writable !== true ||
+      desc.configurable !== true;
+  }).map(([_Ctor, key]) => key);
+  h.assert('BUG-07: the prototype shims carry the native enumerable/writable flags',
+    badDescriptors.length === 0,
+    'wrong descriptor on: ' + badDescriptors.join(', '));
+
+  // The ICE event keeps an empty own-property list, and the masked value is
+  // served from the prototype accessor.
+  const iceEvent = new mw.RTCPeerConnectionIceEvent('icecandidate', {
+    candidate: new mw.RTCIceCandidate({ candidate: 'candidate:1 1 udp 1 10.0.0.9 5000 typ host' })
+  });
+  h.assert('BUG-07: a dispatched ICE event lists no own properties',
+    Object.keys(iceEvent).length === 0 &&
+    Object.getOwnPropertyNames(iceEvent).indexOf('candidate') === -1 &&
+    !Object.prototype.hasOwnProperty.call(iceEvent, 'candidate'),
+    'the masked candidate is still an own enumerable property: ' +
+    JSON.stringify(Object.keys(iceEvent)));
+
+  const iceDesc = Object.getOwnPropertyDescriptor(w.RTCPeerConnectionIceEvent.prototype, 'candidate');
+  h.assert('BUG-07: the masked candidate is served by a prototype accessor',
+    !!iceDesc && typeof iceDesc.get === 'function' && iceDesc.enumerable === true,
+    'the event prototype lost its native `candidate` accessor shape');
+
+  // =========================================================================
+  // BUG-15 - declarative arity has to match the IDL.
+  // =========================================================================
+  h.assert('BUG-15: geolocation wrappers declare one parameter, the rest read arguments',
+    w.Geolocation.prototype.getCurrentPosition.length === 1 &&
+    w.Geolocation.prototype.watchPosition.length === 1,
+    'getCurrentPosition.length=' + w.Geolocation.prototype.getCurrentPosition.length +
+    ' watchPosition.length=' + w.Geolocation.prototype.watchPosition.length);
+  h.assert('BUG-15: optional-description methods declare no parameters',
+    w.RTCPeerConnection.prototype.setLocalDescription.length === 0 &&
+    mw.RTCPeerConnection.prototype.addIceCandidate.length === 0,
+    'setLocalDescription.length=' + w.RTCPeerConnection.prototype.setLocalDescription.length +
+    ' addIceCandidate.length=' + mw.RTCPeerConnection.prototype.addIceCandidate.length);
+
+  // The behaviour behind those arities must survive: a fuzzed fix still reaches
+  // the success callback, and an undefined description still defers to native.
+  let reported = null;
+  w.navigator.geolocation.getCurrentPosition(function (position) { reported = position; });
+  h.assert('BUG-07: the relocated geolocation shim still fuzzes the reported fix',
+    !!reported && typeof reported.coords.latitude === 'number' &&
+    Math.abs(reported.coords.latitude - 51.5) < 0.01 &&
+    reported.coords.latitude !== 51.5,
+    'getCurrentPosition no longer shifts the coordinates');
+
+  // =========================================================================
+  // BUG-09 - `delete window.ontouchstart` cannot remove an inherited accessor.
+  // =========================================================================
+  h.assert('BUG-09: the post-delete state is checked, not assumed',
+    injectorCode.includes("if ('ontouchstart' in target) {") &&
+    injectorCode.includes('function hideTouchHandler (target)'),
+    'the fallback still only runs when `delete` throws');
+  h.assert('BUG-09: a shadowed touch handler reads as absent',
+    w.ontouchstart === undefined,
+    'window.ontouchstart read ' + JSON.stringify(w.ontouchstart));
+  h.assert('BUG-09: the shadow is non-enumerable like the native handler',
+    (() => {
+      const desc = Object.getOwnPropertyDescriptor(w, 'ontouchstart');
+      return !desc || desc.enumerable === false;
+    })(),
+    'the touch shadow showed up in Object.keys(window)');
+
+  // =========================================================================
+  // SHAPE-01..09 - the tells a page could read in one line (audit round 4).
+  // =========================================================================
+  // SHAPE-01: the guard's own function was the one registered shim without a
+  // label, so it printed its declaration name instead of the native text.
+  // Built-ins live on the contextified global, not on the sandbox object.
+  const g = main.innerGlobal;
+  const guardSource = String(g.Function.prototype.toString);
+  h.assert('SHAPE-01: the toString guard describes itself as `toString`',
+    guardSource === 'function toString() { [native code] }' &&
+    g.Function.prototype.toString.name === 'toString',
+    'String(Function.prototype.toString) answered ' + JSON.stringify(guardSource));
+
+  // SHAPE-02: the IDL is `constructor(optional RTCConfiguration = {})`, so a
+  // real Chromium reports length 0 (verified in Chromium 141).
+  h.assert('SHAPE-02: RTCPeerConnection keeps the one-argument IDL arity',
+    w.RTCPeerConnection.length === 0,
+    'RTCPeerConnection.length=' + w.RTCPeerConnection.length);
+
+  // SHAPE-03: `gpu.requestAdapter = …` would create an own enumerable property
+  // on the GPU instance; the defineProtoMethod helper is the only correct path.
+  h.assert('SHAPE-03: the WebGPU adapter request is a prototype method',
+    injectorCode.includes("defineProtoMethod(gpu, 'requestAdapter'") &&
+    !/gpu\.requestAdapter\s*=[^=]/.test(injectorCode),
+    'requestAdapter is still defined on the instance');
+
+  // SHAPE-05: the pass-through wrapper must still answer the native source text.
+  h.assert('SHAPE-05: the Atomics.wait pass-through is registered with the guard',
+    injectorCode.includes("registerNative(globalThis.Atomics, 'wait')"),
+    'Atomics.wait.toString() still prints the hook source');
+
+  // SHAPE-04: the three copy surfaces must keep an empty own-property list, the
+  // way a native MemoryInfo / GeolocationCoordinates / GeolocationPosition does.
+  const memoryRead = w.performance.memory;
+  h.assert('SHAPE-04: performance.memory keeps an empty own-property list',
+    !!memoryRead && Object.getOwnPropertyNames(memoryRead).length === 0,
+    'own names: ' + JSON.stringify(Object.getOwnPropertyNames(memoryRead || {})));
+  h.assert('SHAPE-04: the memory readings are still spoofed and self-consistent',
+    !!memoryRead &&
+    typeof memoryRead.usedJSHeapSize === 'number' &&
+    typeof memoryRead.totalJSHeapSize === 'number' &&
+    memoryRead.totalJSHeapSize > memoryRead.usedJSHeapSize &&
+    memoryRead.jsHeapSizeLimit > memoryRead.totalJSHeapSize &&
+    memoryRead.usedJSHeapSize !== 25000000,
+    'used=' + JSON.stringify(memoryRead && memoryRead.usedJSHeapSize) +
+    ' total=' + JSON.stringify(memoryRead && memoryRead.totalJSHeapSize));
+
+  let reportedFix = null;
+  w.navigator.geolocation.getCurrentPosition(function (position) { reportedFix = position; });
+  h.assert('SHAPE-04: the geolocation copies carry no own property',
+    !!reportedFix &&
+    Object.getOwnPropertyNames(reportedFix).length === 0 &&
+    Object.getOwnPropertyNames(reportedFix.coords).length === 0,
+    'position=' + JSON.stringify(Object.getOwnPropertyNames(reportedFix || {})) +
+    ' coords=' + JSON.stringify(Object.getOwnPropertyNames((reportedFix || {}).coords || {})));
+  h.assert('SHAPE-04: the geolocation copy still shifts the fix and serializes natively',
+    !!reportedFix && Math.abs(reportedFix.coords.latitude - 51.5) < 0.01 &&
+    reportedFix.coords.latitude !== 51.5 &&
+    JSON.parse(JSON.stringify(reportedFix)).coords.latitude === reportedFix.coords.latitude,
+    'the copy no longer reports the shifted fix through JSON');
+
+  // SHAPE-04 (media list): each masked copy is a real MediaDeviceInfo with an
+  // empty own-property list - the placement the prototype shadows now keep.
+  const maskedDevices = await w.navigator.mediaDevices.enumerateDevices();
+  h.assert('SHAPE-04: a masked MediaDeviceInfo copy carries no own property',
+    maskedDevices.length > 0 &&
+    maskedDevices.every((d) => Object.getOwnPropertyNames(d).length === 0) &&
+    maskedDevices.every((d) => d instanceof w.MediaDeviceInfo),
+    'own names: ' + JSON.stringify(maskedDevices.map((d) => Object.getOwnPropertyNames(d))));
+  h.assert('SHAPE-04: the masked copy still hides the real device and group ids',
+    maskedDevices.every((d) => d.deviceId !== 'real-mic-id' && d.deviceId !== 'real-cam-id') &&
+    maskedDevices.every((d) => !d.groupId || d.groupId !== 'real-group') &&
+    JSON.parse(JSON.stringify(maskedDevices[0])).deviceId === maskedDevices[0].deviceId &&
+    maskedDevices[0].kind === 'audioinput',
+    'device ids: ' + JSON.stringify(maskedDevices.map((d) => d.deviceId + '/' + d.groupId)));
+
+  // SHAPE-09: an omitted locales argument must resolve to the persona locale, so
+  // the FORMATTING agrees with the locale resolvedOptions() reports.
+  const localeProbe = new g.Intl.NumberFormat();
+  const claimedLocale = localeProbe.resolvedOptions().locale;
+  h.assert('SHAPE-09: a default Intl.NumberFormat formats with the locale it claims',
+    localeProbe.format(1234.5) === new g.Intl.NumberFormat(claimedLocale).format(1234.5),
+    'default format=' + JSON.stringify(localeProbe.format(1234.5)) +
+    ' claimed locale=' + JSON.stringify(claimedLocale) +
+    ' explicit=' + JSON.stringify(new g.Intl.NumberFormat(claimedLocale).format(1234.5)));
+  const dateProbe = new g.Intl.DateTimeFormat();
+  const claimedDateLocale = dateProbe.resolvedOptions().locale;
+  h.assert('SHAPE-09: a default Intl.DateTimeFormat formats with the locale it claims',
+    dateProbe.format(0) === new g.Intl.DateTimeFormat(claimedDateLocale).format(0),
+    'default=' + JSON.stringify(dateProbe.format(0)) +
+    ' claimed locale=' + JSON.stringify(claimedDateLocale));
+  h.assert('SHAPE-09: the wrapped constructors keep their native identity',
+    String(g.Intl.NumberFormat) === 'function NumberFormat() { [native code] }' &&
+    new g.Intl.NumberFormat() instanceof g.Intl.NumberFormat,
+    'the wrapper is visible: ' + JSON.stringify(String(g.Intl.NumberFormat)));
+
+  // =========================================================================
+  // BUG-08 - the audio proxy must survive every way of reading samples.
+  // =========================================================================
+  const live = new Float32Array(8);
+  live[0] = 0.5; live[1] = 0.25; live[2] = 0.125; live[3] = -0.5;
+  const buffer = new w.AudioBuffer([live]);
+  const view = buffer.getChannelData(0);
+  const indexReads = [];
+  for (let i = 0; i < live.length; i++) indexReads.push(view[i]);
+
+  h.assert('BUG-08: index reads are noised but stay within the noise strength',
+    indexReads.every((v, i) => Math.abs(v - live[i]) < 1e-6) &&
+    indexReads.some((v, i) => v !== live[i]),
+    'index reads returned the raw samples');
+
+  const spread = [...view];
+  h.assert('BUG-08: the iterator yields the same noised samples as index reads',
+    spread.length === live.length && spread.every((v, i) => v === indexReads[i]),
+    'spreading the view bypassed the noise');
+
+  const forEachSeen = [];
+  view.forEach((v, i) => { forEachSeen[i] = v; });
+  const valuesSeen = Array.from(view.values());
+  const entriesSeen = Array.from(view.entries());
+  h.assert('BUG-08: forEach, values() and entries() agree with the index reads',
+    forEachSeen.every((v, i) => v === indexReads[i]) &&
+    valuesSeen.every((v, i) => v === indexReads[i]) &&
+    entriesSeen.every(([i, v]) => v === indexReads[i] && v === spread[i]),
+    'a non-index iteration path still returns the raw samples');
+
+  // Every value that lands in a Float32Array is rounded to f32 on the way in, so
+  // noised doubles and a noised f32 copy agree only to ~1e-7. The point of the
+  // assertion is that the noise is CARRIED, not that the bits match.
+  const near = (a, b) => Math.abs(a - b) < 1e-6;
+  const fromView = Float32Array.from(view);
+  const fromLive = Float32Array.from(live);
+  h.assert('BUG-08: Float32Array.from(view) carries the noise instead of the raw array',
+    fromView.length === live.length &&
+    near(fromView[0], spread[0]) &&
+    near(fromView[3], spread[3]) &&
+    fromView.some((v, i) => v !== fromLive[i]),
+    'Float32Array.from read the raw array');
+
+  h.assert('BUG-08: subarray views carry the same noise and the right length',
+    view.subarray(1, 3).length === 2 &&
+    near(view.subarray(1, 3)[0], spread[1]) &&
+    near(view.subarray(1, 3)[1], spread[2]) &&
+    near(view.slice(0, 2)[0], spread[0]) &&
+    view.slice(0, 2)[0] !== live[0],
+    'subarray/slice handed back un-noised samples');
+
+  // Write-then-read has to round-trip, or generated audio is silently dropped.
+  view[2] = 0.5;
+  h.assert('BUG-08: a written index reads back exactly what was written',
+    view[2] === 0.5 && live[2] === 0.5,
+    'view[2]=' + view[2] + ' live[2]=' + live[2]);
+  view.subarray(4, 6)[0] = 0.75;
+  h.assert('BUG-08: a write through a subarray view reaches the parent view',
+    view[4] === 0.75 && live[4] === 0.75,
+    'a write through subarray() was dropped');
+  view.set([0.5, 0.125], 6);
+  h.assert('BUG-08: set() reaches the buffer and reads back un-noised',
+    view[6] === 0.5 && view[7] === 0.125 && live[7] === 0.125,
+    'set() neither reached the buffer nor cleared the noise');
+
+  // The untouched neighbours must still be noised, and identity must be stable.
+  h.assert('BUG-08: untouched neighbours stay noised after a write',
+    view[0] === indexReads[0] && view[1] === indexReads[1] && view[0] !== live[0],
+    'a write cleared the noise on unrelated indices');
+
+  h.assert('BUG-08: the proxy keeps the native view contract',
+    buffer.getChannelData(0) === view &&
+    view.length === live.length &&
+    view instanceof Float32Array,
+    'the view lost identity, length or its typed-array surface');
+
+  // ORACLE-06: `view.buffer` used to BE the live ArrayBuffer, so
+  // `new Float32Array(view.buffer)[i]` and `copyFromChannel()` read the real
+  // samples and the noise was a one-line detour. The buffer now carries the
+  // noised copy, at the same length, while the raw live data stays different.
+  const byteView = new Float32Array(view.buffer);
+  h.assert('ORACLE-06: the byte-level views carry the noise, not the raw samples',
+    view.buffer !== live.buffer &&
+    view.buffer.byteLength === live.buffer.byteLength &&
+    byteView.length === live.length &&
+    byteView.some((v, i) => v !== live[i]) &&
+    byteView.every((v, i) => near(v, view[i])) &&
+    view.buffer === view.buffer,
+    'a page can read the raw samples through getChannelData(0).buffer');
+  h.assert('ORACLE-06: the buffer property is stable across reads',
+    view.buffer === view.buffer && view.buffer.byteLength === live.buffer.byteLength,
+    'the noised snapshot changed between two reads');
+
+  // GAP-03: the descriptor path. Without a `getOwnPropertyDescriptor` trap the
+  // proxy's [[GetOwnProperty]] forwarded to the target, so one call -
+  // `Object.getOwnPropertyDescriptor(view, i).value` or its plural/Reflect twin -
+  // returned the RAW sample while every `view[i]` read was noised.
+  {
+    const rawIndex = 1;                                    // never written above
+    const fromDescriptor = Object.getOwnPropertyDescriptor(view, rawIndex);
+    h.assert('GAP-03: a descriptor read is noised like an index read',
+      !!fromDescriptor && near(fromDescriptor.value, view[rawIndex]) &&
+      fromDescriptor.value !== live[rawIndex],
+      'getOwnPropertyDescriptor handed back the raw sample ' + live[rawIndex]);
+    const plural = Object.getOwnPropertyDescriptors(view)[rawIndex];
+    h.assert('GAP-03: getOwnPropertyDescriptors answers the same noised value',
+      !!plural && near(plural.value, view[rawIndex]),
+      'the plural descriptor map disagreed with the index read');
+    h.assert('GAP-03: Reflect.getOwnPropertyDescriptor answers the same noised value',
+      near(Reflect.getOwnPropertyDescriptor(view, rawIndex).value, view[rawIndex]),
+      'Reflect bypassed the noise');
+    h.assert('GAP-03: the descriptor still looks native',
+      fromDescriptor.writable === true && fromDescriptor.enumerable === true &&
+      fromDescriptor.configurable === true &&
+      Object.keys(view).length === view.length,
+      'the synthetic descriptor lost a native flag');
+    // Non-index keys keep the target's own-descriptor answer. `length` is a
+    // prototype accessor on a typed array, so a native realm answers
+    // `undefined` here too - the trap must not invent an own property.
+    h.assert('GAP-03: non-index keys keep the native own-descriptor answer',
+      Object.getOwnPropertyDescriptor(view, 'length') === undefined &&
+      view.length === live.length,
+      'the descriptor trap invented an own property');
+  }
+
+  // =========================================================================
+  // BUG-04 - one language persona, one key, both worlds.
+  // =========================================================================
+  const languages = w.navigator.languages;
+  h.assert('BUG-04: navigator.language is languages[0] and the list is a copy',
+    Array.isArray(languages) && languages.length > 0 &&
+    w.navigator.language === languages[0] &&
+    w.navigator.languages !== languages,
+    'language/languages disagreed or handed out the same array');
+  // ORACLE-22 changed what "a real tuple" can be: the locale is paired with the
+  // zone, and the zone is now pinned to the host zone's own COUNTRY, so the
+  // persona language may legitimately BE the host's (a Vietnamese host answers
+  // vi-VN, which a fixed foreign-language whitelist rejected as "the host
+  // locale"). The invariant the assertion is for is the SHAPE - one well-formed
+  // BCP-47 primary tag followed by prefixes of it - not which language was
+  // drawn.
+  h.assert('BUG-04: the language persona is a real BCP-47 tuple, not the raw host list',
+    /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(String(languages[0])) &&
+    languages.slice(1).every((tag) => String(languages[0]).indexOf(String(tag)) === 0) &&
+    languages.length >= 2,
+    'the spoofed list was ' + JSON.stringify(languages));
+  // GAP-58: `language`/`languages` are enumerable accessors on the native
+  // Navigator.prototype (measured on Chromium 156), so the shim has to be too -
+  // a non-enumerable shadow is missing from `Object.keys(Navigator.prototype)`.
+  // What must NOT happen is the property appearing as an OWN property of the
+  // navigator instance: that is the one-line oracle this assertion is for.
+  h.assert('BUG-04: language/languages live on Navigator.prototype with native flags',
+    Object.getOwnPropertyNames(w.navigator).length === 0 &&
+    (() => {
+      const desc = Object.getOwnPropertyDescriptor(navProto, 'languages');
+      const lang = Object.getOwnPropertyDescriptor(navProto, 'language');
+      return !!desc && !!lang &&
+        desc.enumerable === true && lang.enumerable === true &&
+        desc.configurable === true && lang.configurable === true &&
+        typeof desc.get === 'function' && typeof lang.get === 'function';
+    })(),
+    'an own language shadow is a one-line oracle, and a non-enumerable one is a tell');
+
+  // The worker realm must repeat the SPOOFED list, not the host one.
+  h.assert('BUG-04: the worker persona repeats the spoofed language list',
+    injectorCode.includes('ssNavLanguages') &&
+    injectorCode.includes('ssNavLanguages.slice()'),
+    'the worker shim still copies the real navigator.languages');
+
+  // ISOLATED mirror: the same record, the same seed, so both worlds agree. The
+  // language table itself moved into core/persona.js (ORACLE-02), which is what
+  // keeps the locale and the timezone from being drawn independently.
+  const personaCode = stripJsComments(h.read('core/persona.js'));
+  h.assert('BUG-04: the ISOLATED mirror derives the persona from the same record',
+    navigatorCode.includes('ssCreatePersona(navSeed') &&
+    navigatorCode.includes('persona.languages') &&
+    personaCode.includes('LOCALE_ZONES') &&
+    navigatorCode.includes("defineGetter(navTarget, \"language\"") &&
+    navigatorCode.includes("defineGetter(navTarget, \"languages\"") &&
+    !navigatorCode.includes(':nav:langorder'),
+    'hooks_navigator.js still rotates the real list');
+
+  const isolatedLangs = runIsolatedNavigator(h);
+  h.assert('BUG-04: MAIN and ISOLATED agree on the spoofed languages',
+    JSON.stringify(isolatedLangs.languages) === JSON.stringify(languages) &&
+    isolatedLangs.language === w.navigator.language,
+    'MAIN=' + JSON.stringify(languages) + ' ISOLATED=' + JSON.stringify(isolatedLangs));
+
+  // `shuffleLanguages` is the toggle the Options page renders for this exact
+  // behaviour. It was read only by the ISOLATED copy - which no page can
+  // observe - so switching it off changed nothing the user could see. Both
+  // worlds must honour it: MAIN through the install condition, ISOLATED through
+  // the same one, so turning it off leaves the real locale in place in both.
+  const untouched = runIsolatedNavigator(h, false);
+  h.assert('BUG-04: shuffleLanguages off leaves the real locale in the ISOLATED mirror',
+    untouched.language === 'de-DE' &&
+    JSON.stringify(untouched.languages) === JSON.stringify(['de-DE', 'de']),
+    'the mirror still spoofed ' + JSON.stringify(untouched));
+  // ORACLE-04 widened this: `shuffleLanguages` used to gate ONLY the navigator
+  // accessors, so switching it off left Intl answering a locale the navigator no
+  // longer reported. One predicate now decides both surfaces.
+  h.assert('BUG-04: shuffleLanguages gates the MAIN-world installs too',
+    /if \(languageSpoofEnabled\) \{[\s\S]{0,400}defineProperty\(navProto, 'languages'/.test(injectorCode) &&
+    /const languageSpoofEnabled = [\s\S]{0,240}shuffleLanguages !== false/.test(injectorCode),
+    'the page-visible install ignored the toggle the Options page renders');
+
+  // =========================================================================
+  // IMP-04 - Intl resolvedOptions must agree with navigator.language.
+  // =========================================================================
+  // Intl is a vm built-in, not a property of the sandbox object, so it has to be
+  // exercised from INSIDE the realm the injector patched.
+  const dtfOptions = runInContext(
+    'new Intl.DateTimeFormat("en-US").resolvedOptions()', w);
+  const nfOptions = runInContext(
+    'new Intl.NumberFormat("en-US").resolvedOptions()', w);
+  h.assert('IMP-04: both Intl formatters report the navigator locale',
+    dtfOptions.locale === w.navigator.language && nfOptions.locale === w.navigator.language,
+    'DateTimeFormat=' + dtfOptions.locale + ' NumberFormat=' + nfOptions.locale);
+  h.assert('IMP-04: the reported calendar and numbering system are coherent',
+    dtfOptions.calendar === 'gregory' && dtfOptions.numberingSystem === 'latn' &&
+    nfOptions.numberingSystem === 'latn',
+    'a locale was reported beside a calendar/numberingSystem it cannot have');
+
+  // =========================================================================
+  // IMP-05 - the display-capability media families.
+  // =========================================================================
+  const answer = (query) => w.matchMedia(query).matches;
+  const gamutRows = [
+    ['(color-gamut: srgb)', true],
+    ['(color-gamut: p3)', w.devicePixelRatio > 1],
+    ['(color-gamut: rec2020)', false],
+    ['(dynamic-range: standard)', true],
+    ['(dynamic-range: high)', w.devicePixelRatio > 1],
+    ['(forced-colors: none)', true],
+    ['(inverted-colors: none)', true]
+  ];
+  const wrongRows = gamutRows
+    .filter(([query, expected]) => answer(query) !== expected)
+    .map(([query, expected]) => query + ' expected ' + expected + ' got ' + answer(query));
+  h.assert('IMP-05: the new media families answer from the spoofed panel',
+    wrongRows.length === 0,
+    wrongRows.join('; '));
+  h.assert('IMP-05: color-gamut and dynamic-range track the spoofed pixel ratio',
+    injectorCode.includes('narrowColorGamut') &&
+    injectorCode.includes('ssSpoofedPixelRatio') &&
+    injectorCode.includes("'color-gamut:p3'"),
+    'the display families are not derived from devicePixelRatio');
+  h.assert('IMP-05: CSS.supports answers the same profile as matchMedia',
+    w.CSS.supports('color-gamut', 'p3') === w.matchMedia('(color-gamut: p3)').matches &&
+    w.CSS.supports('(prefers-reduced-data: reduce)') ===
+      w.matchMedia('(prefers-reduced-data: reduce)').matches,
+    'the two CSS entry points disagree, which is itself an oracle');
+
+  // =========================================================================
+  // IMP-03 - speech voices follow the persona.
+  // =========================================================================
+  const voices = w.speechSynthesis.getVoices();
+  // GAP-58: enumerable, like the native method it replaces (measured on
+  // Chromium 156). The instance must still carry no own property.
+  h.assert('IMP-03: getVoices is patched on SpeechSynthesis.prototype',
+    Object.getOwnPropertyNames(w.speechSynthesis).length === 0 &&
+    Object.getOwnPropertyDescriptor(w.SpeechSynthesis.prototype, 'getVoices').enumerable === true,
+    'the voice hook landed on the instance, or hid the name natively lists');
+  h.assert('IMP-03: a Windows persona only hears Windows voices',
+    voices.length > 0 && voices.length < 4 &&
+    voices.every((voice) => voice.name.indexOf('Microsoft') === 0) &&
+    voices.every((voice) => voice.name !== 'Samantha'),
+    'voices=' + JSON.stringify(voices.map((v) => v.name)));
+  h.assert('IMP-03: the voice order is deterministic across reads',
+    JSON.stringify(w.speechSynthesis.getVoices().map((v) => v.name)) ===
+      JSON.stringify(voices.map((v) => v.name)),
+    'two enumerations of an unchanged list disagreed');
+  h.assert('IMP-03: the voice shim is registered with the toString guard',
+    injectorCode.includes("registerNative(window.SpeechSynthesis") &&
+    injectorCode.includes("'getVoices'"),
+    'getVoices would still print its hook source');
+
+  // =========================================================================
+  // GAP-05 - a patch that changes only descriptor flags is a pure tell.
+  // `document.hidden` / `visibilityState` were re-defined with the REAL values
+  // and `enumerable: false` (native: enumerable), so `Object.keys(
+  // Document.prototype)` lost exactly those two names while nothing was
+  // protected. `navigator.webdriver` did change a value but also dropped the
+  // native enumerable flag.
+  // =========================================================================
+  {
+    const docProto = w.Document.prototype;
+    const hiddenDesc = Object.getOwnPropertyDescriptor(docProto, 'hidden');
+    const visDesc = Object.getOwnPropertyDescriptor(docProto, 'visibilityState');
+    h.assert('GAP-05: document.hidden/visibilityState keep their native shape',
+      !!hiddenDesc && hiddenDesc.enumerable === true &&
+      !!visDesc && visDesc.enumerable === true &&
+      Object.keys(docProto).indexOf('hidden') !== -1 &&
+      Object.keys(docProto).indexOf('visibilityState') !== -1,
+      'a visibility accessor was re-defined with a non-native descriptor');
+    const wdDesc = Object.getOwnPropertyDescriptor(navProto, 'webdriver');
+    h.assert('GAP-05: navigator.webdriver keeps the native enumerable flag',
+      !!wdDesc && wdDesc.enumerable === true,
+      'webdriver enumerable=' + (wdDesc && wdDesc.enumerable));
+    const posProto = w.GeolocationPosition.prototype;
+    const toJsonDesc = Object.getOwnPropertyDescriptor(posProto, 'toJSON');
+    h.assert('GAP-05: GeolocationPosition.toJSON keeps the native enumerable flag',
+      !!toJsonDesc && toJsonDesc.enumerable ===
+        Object.getOwnPropertyDescriptor({ toJSON () {} }, 'toJSON').enumerable,
+      'toJSON enumerable=' + (toJsonDesc && toJsonDesc.enumerable));
+  }
+
+  // =========================================================================
+  // IMP-02 - module workers must be shimmed, not passed through.
+  // =========================================================================
+  h.assert('IMP-02: the module pass-through is gone',
+    !injectorCode.includes('if (isModule) return new Orig(url, options);') &&
+    injectorCode.includes("'import ' + JSON.stringify(absolute) + ';'") &&
+    injectorCode.includes("Object.assign({}, options || {}, { type: 'module' })"),
+    'a module worker still reaches the page realm unshimmed');
+
+  new w.Worker('./module-worker.js', { type: 'module', name: 'worker-1' });
+  const moduleCall = main.captured.workers[main.captured.workers.length - 1];
+  const moduleBootstrap = main.captured.blobs.length
+    ? main.captured.blobs[main.captured.blobs.length - 1].__parts.join('')
+    : '';
+  h.assert('IMP-02: a module worker gets an `import` bootstrap and keeps its options',
+    !!moduleCall && /^blob:/.test(String(moduleCall.url)) &&
+    moduleCall.options.type === 'module' &&
+    moduleCall.options.name === 'worker-1' &&
+    moduleBootstrap.indexOf('import "blob:') === 0 &&
+    moduleBootstrap.indexOf('import "https://ws-a.test/module-worker.js";') > 0,
+    'module worker bootstrap was ' + JSON.stringify(moduleBootstrap.slice(0, 80)));
+  // GAP-02: a module's imports evaluate in source order, so the shim module
+  // must come FIRST. It used to be appended after the page's import, which let
+  // the page module read the real navigator on its first line.
+  h.assert('GAP-02: the shim module is imported before the page module',
+    moduleBootstrap.indexOf('import "blob:') <
+      moduleBootstrap.indexOf('import "https://ws-a.test/module-worker.js";'),
+    'module bootstrap ran the page before the shim');
+
+  new w.Worker('./classic-worker.js', { name: 'worker-2' });
+  const classicCall = main.captured.workers[main.captured.workers.length - 1];
+  const classicBootstrap = main.captured.blobs[main.captured.blobs.length - 1].__parts.join('');
+  h.assert('IMP-02: a classic worker still gets importScripts and its own options',
+    classicBootstrap.indexOf('importScripts("https://ws-a.test/classic-worker.js");') !== -1 &&
+    classicCall.options.type === undefined &&
+    classicCall.options.name === 'worker-2',
+    'classic worker bootstrap was ' + JSON.stringify(classicBootstrap.slice(0, 80)));
+  // GAP-02: `importScripts` runs the page's whole script before returning, so
+  // the shim has to be the first statement of the bootstrap, not the last.
+  h.assert('GAP-02: the classic shim body runs before importScripts',
+    classicBootstrap.indexOf('importScripts(') >
+      classicBootstrap.indexOf('navigator'),
+    'the classic bootstrap still calls importScripts first');
+
+  // =========================================================================
+  // GAP-26 / GAP-59 - the realm must publish nothing about itself.
+  // =========================================================================
+  // Both of these used to be checked by reaching into `window.__ssRealm` and
+  // reading `installed`, `brand`, `mark` and `realNav`. GAP-59 deleted that
+  // object precisely because a page could do the same thing, so the old
+  // assertions were reading the leak they were supposed to prevent. The check is
+  // now the one a fingerprinter actually runs: walk every own property of the
+  // window and see whether any of it names this extension or answers a host
+  // value the persona replaced.
+  {
+    const windowNames = Object.getOwnPropertyNames(main.innerGlobal);
+    h.assert('GAP-26: the window carries no realm record at all',
+      windowNames.indexOf('__ssRealm') === -1 &&
+      !windowNames.some((n) => /realm|shapeshift/i.test(n)),
+      'window still names the realm: ' +
+        windowNames.filter((n) => /realm|shapeshift/i.test(n)).join(', '));
+
+    // The captured base was a PLAIN OBJECT of pre-patch readings, so that is the
+    // shape searched for: any plain (non-interface) object hanging off the window
+    // that answers the host's 8 cores and 8 GB. Deliberately not a scan of every
+    // window property - the persona legitimately picks 8 cores on a windows
+    // profile, and the patched `navigator` is an interface instance whose
+    // prototype is Navigator.prototype, not Object.prototype. Checked by VALUE,
+    // so renaming a field is not a fix.
+    const isPlainRecord = (value) => {
+      if (!value || typeof value !== 'object') return false;
+      const proto = Object.getPrototypeOf(value);
+      return proto === Object.prototype || proto === null;
+    };
+    const leaked = [];
+    windowNames.forEach((key) => {
+      let value = null;
+      try { value = main.innerGlobal[key]; } catch (e) { return; }
+      if (!isPlainRecord(value)) return;
+      let cores = null;
+      let memory = null;
+      try { cores = value.hardwareConcurrency; } catch (e) { cores = null; }
+      try { memory = value.deviceMemory; } catch (e) { memory = null; }
+      if (cores === 8 && memory === 8) leaked.push(key);
+    });
+    h.assert('GAP-26: no plain record on the window carries the pre-patch readings',
+      leaked.length === 0,
+      'a captured base of host values is reachable through ' + leaked.join(', '));
+
+    h.assert('GAP-26: the captured base lives in this file as a closure variable',
+      injectorCode.includes('let realNavBase = null;') &&
+      !/realm\.realNav/.test(injectorCode),
+      'the base is still stored on a page-visible object');
+  }
+
+  // =========================================================================
+  // GAP-29 - OffscreenCanvas.convertToBlob exported the drawn pixels.
+  // =========================================================================
+  {
+    // The same drawing in an UNPATCHED realm is the reference: with the hook in
+    // place the bytes must differ from what was drawn, and the difference must
+    // be the noise rather than the canvas being left mutated.
+    const unpatched = installInjector(h.ROOT);
+    const drawn = await exportOffscreen(unpatched.sandbox, 8, 4);
+    const exported = await exportOffscreen(w, 8, 4);
+    h.assert('GAP-29: convertToBlob exports noised bytes, not the drawn ones',
+      exported.digest !== drawn.digest,
+      'the exported PNG bytes were the pristine rasterisation ' + exported.digest);
+    const second = await exportOffscreen(w, 8, 4);
+    h.assert('GAP-29: two exports of one canvas agree and neither accumulates noise',
+      second.digest === exported.digest,
+      'a second export returned ' + second.digest + ' after ' + exported.digest);
+    h.assert('GAP-29: the canvas is left exactly as the page drew it',
+      JSON.stringify(Array.from(second.canvas.__pixels)) ===
+        JSON.stringify(Array.from(drawn.canvas.__pixels)),
+      'the backing store kept the noised pixels after the export');
+    const exportCall = w.captured.offscreenExports[w.captured.offscreenExports.length - 1];
+    h.assert('GAP-29: convertToBlob forwards the caller’s encode options',
+      !!exportCall && exportCall.type === 'image/webp' && exportCall.quality === 0.4,
+      'the encoder was called with ' + JSON.stringify(exportCall));
+    const convertSource = runInContext(
+      'Function.prototype.toString.call(OffscreenCanvas.prototype.convertToBlob)', w);
+    h.assert('GAP-29: convertToBlob keeps the native shape',
+      w.OffscreenCanvas.prototype.convertToBlob.name === 'convertToBlob' &&
+      w.OffscreenCanvas.prototype.convertToBlob.length === 0 &&
+      convertSource === 'function convertToBlob() { [native code] }',
+      'convertToBlob reports name=' + w.OffscreenCanvas.prototype.convertToBlob.name +
+      ' length=' + w.OffscreenCanvas.prototype.convertToBlob.length +
+      ' source=' + convertSource);
+  }
+
+  // =========================================================================
+  // GAP-30 - toBlob dropped its third argument, so `quality` was ignored.
+  // =========================================================================
+  {
+    const canvas = new w.HTMLCanvasElement();
+    canvas.toBlob(function () {}, 'image/jpeg', 0.1);
+    const call = w.captured.toBlobCalls[w.captured.toBlobCalls.length - 1];
+    h.assert('GAP-30: toBlob forwards type and quality to the real encoder',
+      !!call && call.type === 'image/jpeg' && call.quality === 0.1,
+      'the encoder saw ' + JSON.stringify(call));
+    h.assert('GAP-30: toBlob still forwards the callback in first position',
+      !!call && call.argCount === 3,
+      'the native method was called with ' + (call && call.argCount) + ' arguments');
+  }
+
+  // =========================================================================
+  // GAP-31 - the worker constructors were never registered as natives.
+  // =========================================================================
+  {
+    const pairs = [
+      ['Worker', w.Worker],
+      ['SharedWorker', w.SharedWorker]
+    ];
+    const wrongShape = pairs.filter(([key, ctor]) => {
+      // Chromium 156 reports `length === 1` for both IDL constructors
+      // (`new Worker(url, optional options)`), and `name` is the interface name.
+      const desc = Object.getOwnPropertyDescriptor(w, key);
+      return !ctor || ctor.name !== key || ctor.length !== 1 ||
+        !desc || desc.enumerable !== false || desc.configurable !== true ||
+        desc.writable !== true;
+    }).map(([key]) => key);
+    h.assert('GAP-31: the worker constructors keep their native name, arity and descriptor',
+      wrongShape.length === 0,
+      'still non-native: ' + wrongShape.join(', ') + ' (names ' +
+        pairs.map(([key, ctor]) => key + '=' + (ctor && ctor.name) + '/' + (ctor && ctor.length)).join(' ') + ')');
+
+    const sources = pairs.map(([key]) => {
+      try { return key + '=' + runInContext('Function.prototype.toString.call(' + key + ')', w); } catch (e) { return key + '=threw'; }
+    });
+    const leakedSource = sources.filter((line) => line.indexOf('[native code]') === -1 ||
+      line.indexOf('importScripts') !== -1 || line.indexOf('arguments') !== -1);
+    h.assert('GAP-31: String(Worker) and String(SharedWorker) answer the native source',
+      leakedSource.length === 0,
+      sources.join(' | '));
+
+    // The wrapper still has to BE the constructor a worker comes from, or the
+    // shape would match by giving up on the patch.
+    const probe = new w.Worker('./probe-worker.js');
+    h.assert('GAP-31: the wrapped constructor is still the one that builds workers',
+      Object.getPrototypeOf(probe) === w.Worker.prototype &&
+      w.captured.workers.length > 0 &&
+      /^blob:/.test(String(w.captured.workers[w.captured.workers.length - 1].url)),
+      'a constructed worker did not go through the shim bootstrap');
+  }
+
+  // =========================================================================
+  // GAP-32 - the getStats and onicecandidate shims printed their own source.
+  // =========================================================================
+  {
+    const rtcpProto = w.RTCPeerConnection.prototype;
+    const getStats = rtcpProto.getStats;
+    const iceDescriptor = Object.getOwnPropertyDescriptor(rtcpProto, 'onicecandidate');
+    const getStatsSource = runInContext(
+      'Function.prototype.toString.call(RTCPeerConnection.prototype.getStats)', w);
+    const iceGetSource = runInContext(
+      'String(Function.prototype.toString.call(' +
+      'Object.getOwnPropertyDescriptor(RTCPeerConnection.prototype, "onicecandidate").get))', w);
+    const iceSetSource = runInContext(
+      'String(Function.prototype.toString.call(' +
+      'Object.getOwnPropertyDescriptor(RTCPeerConnection.prototype, "onicecandidate").set))', w);
+    h.assert('GAP-32: getStats reports the native name and source',
+      getStats.name === 'getStats' &&
+      getStatsSource === 'function getStats() { [native code] }',
+      'name=' + getStats.name + ' source=' + getStatsSource);
+    h.assert('GAP-32: the onicecandidate pair reports the native accessor shape',
+      !!iceDescriptor && typeof iceDescriptor.get === 'function' &&
+      typeof iceDescriptor.set === 'function' &&
+      iceDescriptor.get.name === 'get onicecandidate' &&
+      iceDescriptor.set.name === 'set onicecandidate' &&
+      iceDescriptor.get.length === 0 && iceDescriptor.set.length === 1 &&
+      // GAP-57: Chromium 156 prints an accessor WITH the `function` keyword -
+      // measured with @playwright/test against the shipped build - so the
+      // registry's output has to match that byte for byte.
+      iceGetSource === 'function get onicecandidate() { [native code] }' &&
+      iceSetSource === 'function set onicecandidate(v) { [native code] }',
+      'get=' + (iceDescriptor && iceDescriptor.get && iceDescriptor.get.name) +
+      ' set=' + (iceDescriptor && iceDescriptor.set && iceDescriptor.set.name) +
+      ' src=' + iceGetSource);
+    h.assert('GAP-32: the onicecandidate descriptor flags stay native',
+      !!iceDescriptor && iceDescriptor.enumerable === true &&
+      iceDescriptor.configurable === true,
+      'enumerable=' + (iceDescriptor && iceDescriptor.enumerable) +
+      ' configurable=' + (iceDescriptor && iceDescriptor.configurable));
+    const probePc = new w.RTCPeerConnection({});
+    const iceHandler = function onIce () {};
+    probePc.onicecandidate = iceHandler;
+    h.assert('GAP-32: the onicecandidate accessor pair still round-trips a handler',
+      probePc.onicecandidate === iceHandler,
+      'the masked setter or the getter stopped reporting the page handler');
+  }
+
+  // =========================================================================
+  // GAP-46 - the worker shim builder stayed on `window` after install.
+  // =========================================================================
+  {
+    const builderType = runInContext('typeof globalThis.ssBuildWorkerShim', w);
+    h.assert('GAP-46: the worker shim builder does not survive the install',
+      builderType === 'undefined' && !('ssBuildWorkerShim' in w),
+      'a page can still call the builder: typeof=' + builderType);
+    // Removing it must not cost the patch: the classic and module paths were
+    // already driven above from the captured string, so the shim text is proved
+    // present in the bootstrap the page's own worker runs.
+    const lastBootstrap = w.captured.blobs.length
+      ? w.captured.blobs[w.captured.blobs.length - 1].__parts.join('')
+      : '';
+    h.assert('GAP-46: the worker patch still runs its shim without the builder',
+      lastBootstrap.indexOf('hardwareConcurrency') !== -1 &&
+      lastBootstrap.indexOf('importScripts(') !== -1,
+      'the bootstrap lost the persona: ' + JSON.stringify(lastBootstrap.slice(0, 80)));
+  }
+
+  // =========================================================================
+  // GAP-47 - statistics from an opaque origin were dropped by postMessage.
+  // `postMessage(data, 'null')` throws `SyntaxError: Invalid target origin
+  // 'null'`, so a data:/srcdoc frame's canvas reads never reached the counters.
+  // =========================================================================
+  {
+    const opaque = installInjector(h.ROOT, undefined, 'null');
+    opaque.dispatch();
+    new w.CanvasRenderingContext2D().getImageData(0, 0, 2, 2);
+    new opaque.sandbox.CanvasRenderingContext2D().getImageData(0, 0, 2, 2);
+    // The bridge batches for STAT_FLUSH_MS (500 ms) before it posts.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const statPosts = (realm) => realm.posted.filter(
+      (entry) => entry.data && entry.data.type === 'SS_STAT');
+    const topPost = statPosts(main).pop();
+    const opaquePost = statPosts(opaque).pop();
+    h.assert('GAP-47: an opaque frame posts its counts with a target origin it can match',
+      !!opaquePost && opaquePost.origin === '*' &&
+      !!opaquePost.data.counts && opaquePost.data.counts.canvasReads > 0,
+      'posted ' + JSON.stringify(opaquePost && { origin: opaquePost.origin, counts: opaquePost.data.counts }));
+    h.assert('GAP-47: a frame with a real origin still posts to that strict origin',
+      !!topPost && topPost.origin === 'https://ws-a.test' &&
+      !!topPost.data.counts && topPost.data.counts.canvasReads > 0,
+      'posted ' + JSON.stringify(topPost && { origin: topPost.origin, counts: topPost.data.counts }));
+  }
+
+  // =========================================================================
+  // GAP-48 - four arities disagreed with the platform's.
+  // Measured in the repo's Playwright Chromium (HeadlessChrome/156.0.8078.4):
+  // CSS.supports 1, HTMLCanvasElement.prototype.toBlob 1, MediaCapabilities
+  // .prototype.decodingInfo 1, the devicePixelRatio setter 1 and its getter 0.
+  // =========================================================================
+  {
+    const dprDescriptor = Object.getOwnPropertyDescriptor(w, 'devicePixelRatio');
+    const arities = [
+      ['CSS.supports', w.CSS.supports.length, 1],
+      ['HTMLCanvasElement.prototype.toBlob', w.HTMLCanvasElement.prototype.toBlob.length, 1],
+      ['MediaCapabilities.prototype.decodingInfo',
+        w.MediaCapabilities.prototype.decodingInfo.length, 1],
+      ['devicePixelRatio setter', dprDescriptor && dprDescriptor.set &&
+        dprDescriptor.set.length, 1],
+      ['devicePixelRatio getter', dprDescriptor && dprDescriptor.get &&
+        dprDescriptor.get.length, 0]
+    ];
+    const wrongArities = arities
+      .filter(([, actual, native]) => actual !== native)
+      .map(([label, actual, native]) => label + '=' + actual + ' (native ' + native + ')');
+    h.assert('GAP-48: the patched arities match the ones Chromium reports',
+      wrongArities.length === 0,
+      wrongArities.join(', '));
+    h.assert('GAP-48: the narrowed signatures still answer every call shape',
+      typeof w.CSS.supports('color-gamut', 'p3') === 'boolean' &&
+      typeof w.CSS.supports('(prefers-reduced-data: reduce)') === 'boolean' &&
+      /powerEfficient/.test(JSON.stringify(Object.keys(
+        await w.navigator.mediaCapabilities.decodingInfo({ type: 'file', video: {} })
+      ))),
+      'the one-parameter signatures stopped handling the two-argument forms');
+  }
+
+  // =========================================================================
+  // PROP-01..06 - audit round 5: the tells one expression could read.
+  // =========================================================================
+  // PROP-01: the long zone label the Date hook substitutes was published as an
+  // ENUMERABLE `ssDateZoneLabel` on the page window. Listing it in
+  // core/stealth.js concealed nothing - that sweep runs in the ISOLATED world
+  // while the injector installs in MAIN - so `Object.keys(window).filter(k =>
+  // k.includes('ss'))` named the extension outright. The value is closure state
+  // now, and both readers of it (the Date substitution and the worker persona)
+  // still have to agree.
+  {
+    const enumerableSs = runInContext(
+      'Object.keys(globalThis).filter(function (k) { return /^ss[A-Za-z0-9_]*$/.test(k); })' +
+      '.join(",")', w);
+    h.assert('PROP-01: no enumerable ss* name survives on the page window',
+      enumerableSs === '',
+      'Object.keys(window) still names ' + enumerableSs);
+    h.assert('PROP-01: the zone label is not a window property at all',
+      runInContext('"ssDateZoneLabel" in globalThis || ' +
+        'typeof globalThis.ssDateZoneLabel !== "undefined"', w) === false &&
+      !injectorCode.includes('globalThis.ssDateZoneLabel'),
+      'window.ssDateZoneLabel is still published');
+    // The value must still reach the page's own Date, and the worker realm has
+    // to be handed the SAME label - otherwise the two worlds disagree about the
+    // zone in exactly the way GAP-70 closed.
+    const dateText = runInContext('new Date(1234567890123).toString()', w);
+    const dateLabel = (/\(([^()]*)\)\s*$/.exec(String(dateText)) || [])[1];
+    const workerBootstrap = w.captured.blobs.length
+      ? w.captured.blobs[w.captured.blobs.length - 1].__parts.join('')
+      : '';
+    h.assert('PROP-01: the label is a closure value that still reaches both readers',
+      typeof dateLabel === 'string' && dateLabel.length > 0 &&
+      workerBootstrap.indexOf(JSON.stringify(dateLabel)) !== -1,
+      'date=' + JSON.stringify(dateText) + ' workerPersona=' +
+        JSON.stringify((/var P=(\{[^;]*\});/.exec(workerBootstrap) || [])[1]));
+  }
+
+  // PROP-02: `addEventListener`/`removeEventListener` were patched on
+  // EventTarget.prototype but never registered with the toString guard, so the
+  // two most-inherited functions in the platform printed the hook body - the
+  // ICE gate, the `blockIPLeak` policy and the wrapper - through one
+  // `String(EventTarget.prototype.addEventListener)`.
+  {
+    const clean = installInjector(h.ROOT);
+    const cleanNames = Object.getOwnPropertyNames(clean.sandbox.EventTarget.prototype).sort();
+    const patchedNames = Object.getOwnPropertyNames(w.EventTarget.prototype).sort();
+    h.assert('PROP-02: the listener shims sit on EventTarget.prototype, not on the connection',
+      JSON.stringify(patchedNames) === JSON.stringify(cleanNames) &&
+      Object.getOwnPropertyNames(w.RTCPeerConnection.prototype).indexOf('addEventListener') === -1,
+      'EventTarget.prototype gained ' +
+        JSON.stringify(patchedNames.filter((k) => cleanNames.indexOf(k) === -1)) +
+        ' and RTCPeerConnection.prototype carries ' +
+        JSON.stringify(Object.getOwnPropertyNames(w.RTCPeerConnection.prototype)));
+    const listenerShapes = ['addEventListener', 'removeEventListener'].map((key) => {
+      const fn = w.EventTarget.prototype[key];
+      return {
+        key: key,
+        name: fn.name,
+        length: fn.length,
+        source: runInContext(
+          'Function.prototype.toString.call(EventTarget.prototype.' + key + ')', w)
+      };
+    });
+    const wrongShapes = listenerShapes.filter((shape) =>
+      shape.name !== shape.key || shape.length !== 2 ||
+      shape.source !== 'function ' + shape.key + '() { [native code] }');
+    h.assert('PROP-02: both listener shims answer the native name, arity and source',
+      wrongShapes.length === 0,
+      wrongShapes.map((s) => s.key + ' name=' + s.name + ' length=' + s.length +
+        ' source=' + s.source).join(' | '));
+  }
+
+  // PROP-03: a WebGL canvas has no 2d context, so `toDataURL()`/`toBlob()` fell
+  // through to the real drawing buffer and exported a pristine GPU frame -
+  // `const gl = c.getContext('webgl'); gl.drawArrays(...); c.toBlob(cb)` was a
+  // complete render fingerprint with no hooked API on the path.
+  const glCanvas = new w.HTMLCanvasElement(4, 4);
+  {
+    const gl = glCanvas.getContext('webgl');
+    gl.renderProbe(7);
+    const pristine = digestBytes(Array.from(glCanvas.__pixels));
+    glCanvas.toDataURL();
+    const png = w.captured.dataUrlCalls[w.captured.dataUrlCalls.length - 1];
+    const blob = await new Promise<any>((resolve) => glCanvas.toBlob(resolve));
+    h.assert('PROP-03: a WebGL canvas exports noised bytes through toDataURL',
+      !!png && png.digest !== pristine,
+      'the PNG bytes were the pristine drawing buffer ' + pristine);
+    h.assert('PROP-03: the same canvas exports noised bytes through toBlob',
+      !!blob && blob.__digest !== pristine,
+      'the blob bytes were the pristine drawing buffer ' + pristine);
+    h.assert('PROP-03: both exporters apply one dose of the same noise',
+      !!png && !!blob && png.digest === blob.__digest,
+      'toDataURL=' + (png && png.digest) + ' toBlob=' + (blob && blob.__digest) +
+        ' (equal bytes mean the noise was applied exactly once from the drawn frame)');
+
+    // convertToBlob is the third exporter and the one whose restore was chained
+    // onto its promise, so the WebGL case is checked there too.
+    const glOffscreen = new w.OffscreenCanvas(4, 2);
+    glOffscreen.getContext('webgl').renderProbe(5);
+    const glOffscreenDrawn = digestBytes(Array.from(glOffscreen.__pixels));
+    const glOffscreenBlob = await glOffscreen.convertToBlob({ type: 'image/png' });
+    h.assert('PROP-03: a WebGL OffscreenCanvas exports noised bytes through convertToBlob',
+      digestBytes(glOffscreenBlob.__bytes) !== glOffscreenDrawn &&
+      digestBytes(Array.from(glOffscreen.__pixels)) === glOffscreenDrawn,
+      'the exported bytes were the pristine drawing buffer ' + glOffscreenDrawn +
+        ' (exported ' + digestBytes(glOffscreenBlob.__bytes) + ')');
+  }
+
+  // PROP-04: the export noised the LIVE backing store and restored it from the
+  // encoder's callback. toBlob is asynchronous, so for the whole await the
+  // page's canvas was noised and any draw made in that window was thrown away by
+  // the restore; two overlapping exports read an already-noised store and applied
+  // a second dose; an encode that never settled left the canvas poisoned for the
+  // life of the document.
+  {
+    const canvas = new w.HTMLCanvasElement(4, 2);
+    const ctx = canvas.getContext('2d');
+    ctx.fillText('A', 1);
+    const drawn = digestBytes(Array.from(canvas.__pixels));
+    let exported = null;
+    await new Promise<void>((resolve) => {
+      canvas.toBlob((blob) => { exported = blob; resolve(); });
+      // What a page does constantly: keep painting while the encoder runs.
+      ctx.fillText('B', 3);
+    });
+    const afterDraw = digestBytes(Array.from(canvas.__pixels));
+    h.assert('PROP-04: a draw between toBlob and its callback survives the export',
+      afterDraw !== drawn && digestBytes(Array.from(canvas.__pixels)) === afterDraw,
+      'the canvas kept ' + digestBytes(Array.from(canvas.__pixels)) +
+        ' instead of what the page drew (' + afterDraw + ')');
+    h.assert('PROP-04: the blob still carries the frame that was exported',
+      !!exported && exported.__digest !== drawn && exported.__digest !== afterDraw,
+      'blob=' + (exported && exported.__digest) + ' first=' + drawn +
+        ' second=' + afterDraw);
+
+    const overlap = new w.HTMLCanvasElement(4, 2);
+    overlap.getContext('2d').fillText('C', 2);
+    const overlapDrawn = digestBytes(Array.from(overlap.__pixels));
+    const pair = await Promise.all([
+      new Promise<any>((resolve) => overlap.toBlob(resolve)),
+      new Promise<any>((resolve) => overlap.toBlob(resolve))
+    ]);
+    h.assert('PROP-04: two overlapping toBlob calls agree and accumulate no extra noise',
+      !!pair[0] && !!pair[1] && pair[0].__digest === pair[1].__digest &&
+      digestBytes(Array.from(overlap.__pixels)) === overlapDrawn,
+      'first=' + (pair[0] && pair[0].__digest) + ' second=' + (pair[1] && pair[1].__digest) +
+        ' canvas=' + digestBytes(Array.from(overlap.__pixels)) + ' drawn=' + overlapDrawn);
+
+    // The same contract for the OffscreenCanvas exporter, whose restore was
+    // chained onto its promise.
+    const offscreen = new w.OffscreenCanvas(6, 3);
+    offscreen.getContext('2d').fillText('D', 1);
+    const offscreenDrawn = digestBytes(Array.from(offscreen.__pixels));
+    const offscreenPair = await Promise.all([
+      offscreen.convertToBlob({ type: 'image/png' }),
+      offscreen.convertToBlob({ type: 'image/png' })
+    ]);
+    h.assert('PROP-04: convertToBlob leaves the page canvas alone and never compounds noise',
+      digestBytes(offscreenPair[0].__bytes) === digestBytes(offscreenPair[1].__bytes) &&
+      digestBytes(Array.from(offscreen.__pixels)) === offscreenDrawn,
+      'first=' + digestBytes(offscreenPair[0].__bytes) +
+        ' second=' + digestBytes(offscreenPair[1].__bytes) +
+        ' canvas=' + digestBytes(Array.from(offscreen.__pixels)) + ' drawn=' + offscreenDrawn);
+
+    // The mechanism, not just the symptom: no export path may keep a snapshot to
+    // write back, because the write-back IS the window a draw can fall into.
+    // Comments are stripped here on purpose: the why-note above the helper names
+    // the mechanism it replaced, so a raw-text search would fail on the prose that
+    // documents the removal.
+    const exportCode = stripJsComments(h.read('content/page_world_injector.js'));
+    h.assert('PROP-04: no exporter keeps a pending restore of the live canvas',
+      !exportCode.includes('pendingRestore') &&
+      !exportCode.includes('pendingBlobRestore') &&
+      exportCode.includes('noisedScratch('),
+      'an export still snapshots and restores the page canvas');
+  }
+
+  // PROP-05: the worker realm invented three navigator members (`locale`,
+  // `timeZone`, `zoneLabel`) that WorkerNavigator does not have, and the two Date
+  // patches printed their own source. Both are one-expression detectors inside a
+  // realm the page owns, so both are checked here in a realm shaped like a real
+  // worker - a prototype that owns the members and an instance that owns nothing.
+  {
+    const buildWorkerRealm = () => {
+      const sandbox: Record<string, any> = { console: { log: () => {} } };
+      sandbox.self = sandbox;
+      sandbox.globalThis = sandbox;
+      createContext(sandbox);
+      // All SEVEN members the shim shadows exist on a real WorkerNavigator, so
+      // the reference prototype declares all seven. Anything the shim ADDS is
+      // then a name no browser defines, which is the whole point.
+      runInContext(
+        'function WorkerNavigator () {}\n' +
+        'var NATIVE_NAV = ["hardwareConcurrency", "deviceMemory", "platform",\n' +
+        '  "userAgent", "appVersion", "language", "languages"];\n' +
+        'for (var i = 0; i < NATIVE_NAV.length; i++) {\n' +
+        '  (function (key) {\n' +
+        '    Object.defineProperty(WorkerNavigator.prototype, key, {\n' +
+        '      get: function () { return key === "languages" ? ["en-US"] : "host"; },\n' +
+        '      enumerable: true, configurable: true });\n' +
+        '  })(NATIVE_NAV[i]);\n' +
+        '}\n' +
+        'globalThis.navigator = Object.create(WorkerNavigator.prototype);',
+        sandbox);
+      return sandbox;
+    };
+    const cleanWorker = buildWorkerRealm();
+    const shimWorker = buildWorkerRealm();
+    const bootstrap = w.captured.blobs.length
+      ? w.captured.blobs[w.captured.blobs.length - 1].__parts.join('')
+      : '';
+    // The classic bootstrap is the shim body followed by the `importScripts`
+    // call, so the body is everything before it - the text a worker really runs.
+    const shimSource = bootstrap.slice(0, bootstrap.indexOf('importScripts('));
+    runInContext(shimSource, shimWorker, { filename: 'worker-bootstrap.js' });
+    const workerNames = (realm) => runInContext(
+      'Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).sort().join(",")', realm);
+    const invented = runInContext(
+      '["locale", "timeZone", "zoneLabel"].filter(function (k) { return k in navigator; })' +
+      '.join(",")', shimWorker);
+    h.assert('PROP-05: the shim invents no navigator member the platform does not have',
+      invented === '' && workerNames(shimWorker) === workerNames(cleanWorker) &&
+      runInContext('Object.getOwnPropertyNames(navigator).length', shimWorker) === 0,
+      'invented ' + JSON.stringify(invented) + ' names=' + workerNames(shimWorker) +
+        ' native=' + workerNames(cleanWorker));
+    h.assert('PROP-05: the persona still reaches the worker realm',
+      runInContext('navigator.userAgent', shimWorker) === w.navigator.userAgent &&
+      runInContext('navigator.languages.length > 0', shimWorker) === true,
+      'ua=' + runInContext('navigator.userAgent', shimWorker) +
+        ' page=' + w.navigator.userAgent);
+    const dateShapes = ['toString', 'toTimeString'].map((key) => ({
+      key: key,
+      name: runInContext('Date.prototype.' + key + '.name', shimWorker),
+      length: runInContext('Date.prototype.' + key + '.length', shimWorker),
+      source: runInContext('String(Date.prototype.' + key + ')', shimWorker)
+    }));
+    const wrongDateShapes = dateShapes.filter((shape) =>
+      shape.name !== shape.key || shape.length !== 0 ||
+      shape.source !== 'function ' + shape.key + '() { [native code] }');
+    h.assert('PROP-05: the patched Date members answer the native name, arity and source',
+      wrongDateShapes.length === 0,
+      wrongDateShapes.map((s) => s.key + ' name=' + s.name + ' length=' + s.length +
+        ' source=' + s.source).join(' | '));
+    const workerDateLabel = (/\(([^()]*)\)\s*$/.exec(
+      String(runInContext('new Date(1234567890123).toString()', shimWorker))) || [])[1];
+    const pageDateLabel = (/\(([^()]*)\)\s*$/.exec(
+      String(runInContext('new Date(1234567890123).toString()', w))) || [])[1];
+    h.assert('PROP-05: the worker Date reports the same zone label as the page',
+      typeof pageDateLabel === 'string' && pageDateLabel.length > 0 &&
+      workerDateLabel === pageDateLabel,
+      'worker=' + JSON.stringify(workerDateLabel) + ' page=' + JSON.stringify(pageDateLabel));
+    h.assert('PROP-05: the Date descriptor keeps the flags of the member it replaces',
+      runInContext('Object.getOwnPropertyDescriptor(Date.prototype, "toString")' +
+        '.enumerable === false', shimWorker) === true &&
+      runInContext('"toString" in new Date(0) && (function () {' +
+        'for (var k in new Date(0)) if (k === "toString") return true; return false; })()',
+      shimWorker) === false,
+      'the replacement is enumerable where the native member is not');
+
+    // IMP-04: the worker realm kept the HOST's Intl answer, so
+    // `new Intl.DateTimeFormat().resolvedOptions().timeZone` - the probe the
+    // shim's own GAP-70 note names - disagreed with `navigator.language` in the
+    // same realm. It must now match what the page reports.
+    const workerZone = runInContext(
+      'new Intl.DateTimeFormat().resolvedOptions().timeZone', shimWorker);
+    const pageZone = runInContext('new Intl.DateTimeFormat().resolvedOptions().timeZone', w);
+    const workerLocale = runInContext(
+      'new Intl.NumberFormat().resolvedOptions().locale', shimWorker);
+    const pageLocale = runInContext('new Intl.NumberFormat().resolvedOptions().locale', w);
+    h.assert('IMP-04: the worker Intl reports the persona zone and locale the page reports',
+      typeof workerZone === 'string' && workerZone.length > 0 &&
+      workerZone === pageZone && workerLocale === pageLocale,
+      'worker=' + JSON.stringify([workerZone, workerLocale]) +
+      ' page=' + JSON.stringify([pageZone, pageLocale]));
+    h.assert('IMP-04: the patched resolvedOptions still answers the native source',
+      runInContext('String(Intl.DateTimeFormat.prototype.resolvedOptions)', shimWorker) ===
+      'function resolvedOptions() { [native code] }',
+      runInContext('String(Intl.DateTimeFormat.prototype.resolvedOptions)', shimWorker));
+
+    // IMP-05: the label is a function of the DATE, not of install time.
+    const winterLabel = runInContext('new Date(0).toString()', shimWorker);
+    const winterPageLabel = runInContext('new Date(0).toString()', w);
+    // The two realms do NOT share a native locale: the page realm is the
+    // browser-shaped stub (its Date prints the zone name in the persona locale)
+    // while the worker realm is a bare VM context (its Date prints the process
+    // locale). Comparing the label TEXT across them therefore compares ICU
+    // language data, not the hook - this suite saw `Indochina Time` against
+    // `Giờ Đông Dương` for one zone after the IP-plausibility change picked a
+    // different (same-country) zone, with the product behaving correctly. The
+    // exact-text invariant lives in tests/e2e/extension.spec.ts, where both
+    // realms run in the same browser and share one ICU. What is asserted here is
+    // what a VM can decide: the worker carries a real label (not a bare offset
+    // and not an empty group), and the page's label is the one its own persona
+    // locale and zone produce.
+    const winterWorkerLabel = /\(([^()]*)\)\s*$/.exec(winterLabel)[1];
+    const winterOffsetPart = (text) => String(text).replace(/\([^()]*\)\s*$/, '');
+    h.assert('IMP-05: the worker reports a real zone label for an old date',
+      typeof winterWorkerLabel === 'string' && winterWorkerLabel.length > 0 &&
+      !/^GMT[+-]/.test(winterWorkerLabel) &&
+      winterOffsetPart(winterLabel) === winterOffsetPart(winterPageLabel),
+      'worker=' + JSON.stringify(winterLabel) + ' page=' + JSON.stringify(winterPageLabel));
+    const pagePersonaLocale = runInContext(
+      'new Intl.DateTimeFormat().resolvedOptions().locale', w);
+    const pagePersonaZone = runInContext(
+      'new Intl.DateTimeFormat().resolvedOptions().timeZone', w);
+    const expectedPageLabel = (function () {
+      try {
+        const parts = new Intl.DateTimeFormat(pagePersonaLocale, {
+          timeZone: pagePersonaZone, timeZoneName: 'long'
+        }).formatToParts(new Date(0));
+        for (const part of parts) if (part.type === 'timeZoneName') return part.value;
+      } catch (e) { /* fall through */ }
+      return null;
+    })();
+    // ICU renders one zone name with different SPACE characters on different
+    // platforms and tzdata versions - a French label can carry a no-break space
+    // where another build puts an ASCII one - and the CI runner's ICU is not this
+    // machine's. Compare the text a reader would see (every Unicode space run
+    // collapsed to one ASCII space) and print the code points when the two still
+    // disagree, so a real substitution bug stays diagnosable.
+    const normalizeLabel = (text) => String(text).replace(/\s+/g, ' ').trim();
+    const codePoints = (text) => Array.from(String(text)).map((c) => c.codePointAt(0)).join(',');
+    // `winterPageLabel` is the WHOLE `Date.toString()` line; the comparison needs
+    // the trailing `(Zone Name)` group, exactly like `winterWorkerLabel` above.
+    // Comparing the whole line against a bare label is how this assertion first
+    // shipped, and it only passed on a host whose label ICU renders as a bare
+    // offset (the `/^GMT[+-]/` escape) - the Linux CI runner, whose host zone is
+    // UTC, is where it surfaced.
+    const winterPageLabelText = /\(([^()]*)\)\s*$/.exec(winterPageLabel)[1];
+    h.assert('IMP-05: the page label is the persona zone’s own label',
+      expectedPageLabel === null ||
+      normalizeLabel(expectedPageLabel) === normalizeLabel(winterPageLabelText) ||
+      /^GMT[+-]/.test(expectedPageLabel),
+      'page=' + JSON.stringify(winterPageLabelText) + ' [' + codePoints(winterPageLabelText) + ']' +
+      ' persona=' + JSON.stringify([pagePersonaZone, pagePersonaLocale, expectedPageLabel]) +
+      ' [' + codePoints(expectedPageLabel) + ']');
+
+    // IMP-12: the locale-sensitive built-ins were still native, so a page could
+    // read the host locale out of `(1234.5).toLocaleString()` beside a spoofed
+    // `Intl.NumberFormat` in the same expression.
+    h.assert('IMP-12: the default-locale built-ins format with the persona locale',
+      runInContext('(1234.5).toLocaleString()', w) ===
+      runInContext('(1234.5).toLocaleString(' + JSON.stringify(pageLocale) + ')', w) &&
+      runInContext('"a".localeCompare("b")', w) ===
+      runInContext('"a".localeCompare("b", ' + JSON.stringify(pageLocale) + ')', w),
+      'page locale=' + JSON.stringify(pageLocale) +
+      ' default=' + runInContext('(1234.5).toLocaleString()', w));
+    h.assert('IMP-12: the built-in wrappers keep the native name and arity',
+      ['toLocaleString:0', 'localeCompare:1', 'toLocaleUpperCase:0'].every((pair) => {
+        const parts = pair.split(':');
+        const proto = parts[0] === 'localeCompare' || parts[0] === 'toLocaleUpperCase'
+          ? 'String.prototype' : 'Number.prototype';
+        return runInContext(proto + '.' + parts[0] + '.name', w) === parts[0] &&
+          runInContext(proto + '.' + parts[0] + '.length', w) === Number(parts[1]) &&
+          runInContext('String(' + proto + '.' + parts[0] + ')', w) ===
+            'function ' + parts[0] + '() { [native code] }';
+      }),
+      'Number.prototype.toLocaleString length=' +
+        runInContext('Number.prototype.toLocaleString.length', w));
+
+    // IMP-14: the Atomics wrapper declared a fourth parameter the intrinsic does
+    // not have, so `Atomics.wait.length` was 4 where every browser says 3.
+    h.assert('IMP-14: Atomics.wait keeps the native arity',
+      runInContext('typeof Atomics === "undefined" || Atomics.wait.length === 3', w) === true,
+      'Atomics.wait.length=' + runInContext(
+        'typeof Atomics === "undefined" ? "n/a" : Atomics.wait.length', w));
+
+    // IMP-06: WorkerNavigator exposes `userAgentData`, and every OTHER identity
+    // member was shadowed - so a worker answered the host's real client hints
+    // beside the persona UA the same shim had just installed. The realm below
+    // carries the member natively, so the shim has to SHADOW it (not invent it):
+    // the name list stays the platform's, the flags stay the ones being
+    // replaced, and both accessors still print as native.
+    const uadSandbox: Record<string, any> = { console: { log: () => {} } };
+    uadSandbox.self = uadSandbox;
+    uadSandbox.globalThis = uadSandbox;
+    createContext(uadSandbox);
+    runInContext(
+      'function WorkerNavigator () {}\n' +
+      'var UAD = { brands: [{ brand: "HostBrand", version: "1" }], mobile: false,\n' +
+      '  platform: "HostOS", getHighEntropyValues: function () { return "host"; } };\n' +
+      'var NAV = ["hardwareConcurrency", "deviceMemory", "platform", "userAgent",\n' +
+      '  "appVersion", "language", "languages"];\n' +
+      'for (var i = 0; i < NAV.length; i++) {\n' +
+      '  (function (key) {\n' +
+      '    Object.defineProperty(WorkerNavigator.prototype, key, {\n' +
+      '      get: function () { return key === "languages" ? ["en-US"] : "host"; },\n' +
+      '      enumerable: true, configurable: true });\n' +
+      '  })(NAV[i]);\n' +
+      '}\n' +
+      'Object.defineProperty(WorkerNavigator.prototype, "userAgentData", {\n' +
+      '  get: function () { return UAD; }, enumerable: true, configurable: true });\n' +
+      'globalThis.navigator = Object.create(WorkerNavigator.prototype);',
+      uadSandbox);
+    const keysBefore = runInContext(
+      'Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).sort().join(",")', uadSandbox);
+    runInContext(readFileSync(join(h.ROOT, 'build', 'content/worker_shim.js'), 'utf8'), uadSandbox,
+      { filename: 'worker_shim.js' });
+    uadSandbox.__persona = {
+      hardwareConcurrency: 8, deviceMemory: 8, platform: 'PersonaOS',
+      userAgent: 'persona-ua', appVersion: 'persona-app', locale: 'en-GB',
+      timeZone: 'Europe/London', zoneLabel: 'British Summer Time (London)',
+      zoneLabels: {}, languages: ['en-GB'],
+      userAgentData: {
+        brands: [{ brand: 'Chromium', version: '156' }], mobile: false, platform: 'PersonaOS'
+      }
+    };
+    runInContext(runInContext('ssBuildWorkerShim(__persona)', uadSandbox), uadSandbox,
+      { filename: 'worker-uad.js' });
+    const keysAfter = runInContext(
+      'Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).sort().join(",")', uadSandbox);
+    h.assert('IMP-06: the worker client hints report the persona, not the host',
+      runInContext('navigator.userAgentData.platform', uadSandbox) === 'PersonaOS' &&
+      runInContext('navigator.userAgentData.brands[0].brand', uadSandbox) === 'Chromium' &&
+      runInContext('navigator.userAgentData.mobile', uadSandbox) === false,
+      runInContext('JSON.stringify([navigator.userAgentData.platform,' +
+        ' navigator.userAgentData.brands])', uadSandbox));
+    h.assert('IMP-06: the client-hint shadow adds no name and no own property',
+      keysAfter === keysBefore &&
+      runInContext('Object.getOwnPropertyNames(navigator).length', uadSandbox) === 0,
+      'before=' + keysBefore + ' after=' + keysAfter);
+    const uadGetter = 'String(Object.getOwnPropertyDescriptor(' +
+      'Object.getPrototypeOf(navigator), "userAgentData").get)';
+    h.assert('IMP-06: the client-hint accessors print as native',
+      runInContext(uadGetter, uadSandbox) === 'function get userAgentData() { [native code] }' &&
+      runInContext('String(navigator.userAgentData.getHighEntropyValues)', uadSandbox) ===
+      'function getHighEntropyValues() { [native code] }' &&
+      runInContext('Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator),' +
+        ' "userAgentData").enumerable', uadSandbox) === true,
+      runInContext(uadGetter, uadSandbox));
+  }
+
+  // PROP-06: the proxy-backed surfaces answered a FRESH anonymous closure (or a
+  // fresh `.bind`) for every read of a named member, so `x.m === x.m` was false,
+  // `.name` was '' and `String(x.m)` printed the shim - three probes for one
+  // expression, on surfaces a page reaches without any product knowledge.
+  {
+    const probeInRealm = (fn) => {
+      Object.defineProperty(w, '__probeFn', {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      try { return runInContext('String(__probeFn)', w); } finally { delete w.__probeFn; }
+    };
+    const memberChecks = (label, obj, keys, arities) => {
+      const bad = [];
+      keys.forEach((key) => {
+        const first = obj[key];
+        const second = obj[key];
+        const source = probeInRealm(first);
+        if (first !== second) bad.push(label + '.' + key + ' is a fresh function per read');
+        else if (typeof first !== 'function') bad.push(label + '.' + key + ' is not callable');
+        else if (first.name !== key) bad.push(label + '.' + key + '.name=' + JSON.stringify(first.name));
+        else if (first.length !== arities[key]) {
+          bad.push(label + '.' + key + '.length=' + first.length + ' (native ' + arities[key] + ')');
+        } else if (source !== 'function ' + key + '() { [native code] }') {
+          bad.push(label + '.' + key + ' prints ' + JSON.stringify(source));
+        }
+      });
+      return bad;
+    };
+    const touchList = w.matchMedia('(pointer: coarse)');
+    const cssList = w.matchMedia('(prefers-color-scheme: dark)');
+    const memberShape = { addEventListener: 2, removeEventListener: 2, addListener: 1, removeListener: 1 };
+    const memberKeys = ['addEventListener', 'removeEventListener', 'addListener', 'removeListener'];
+    const matchMediaProblems = memberChecks('touch matchMedia', touchList, memberKeys, memberShape)
+      .concat(memberChecks('css matchMedia', cssList, memberKeys, memberShape));
+    h.assert('PROP-06: both matchMedia proxies hand out stable, native-shaped members',
+      matchMediaProblems.length === 0,
+      matchMediaProblems.join(' | '));
+    // Identity is only worth having if the member still DOES its job: a stable
+    // function that forgot to wrap the listener would pass every shape check
+    // above and reopen the listener oracle the wrapper exists to close. The real
+    // list is fired with the OPPOSITE answer to the spoofed one, so a listener
+    // that saw the real value is caught regardless of which persona is active.
+    const listenerProbe = w.matchMedia('(pointer: coarse)');
+    const realList = w.captured.mediaLists[w.captured.mediaLists.length - 1];
+    const spoofedMatches = listenerProbe.matches;
+    let observed = null;
+    const handler = function (event) {
+      observed = { self: this.matches, target: event.target.matches,
+        currentTarget: event.currentTarget.matches };
+    };
+    listenerProbe.addEventListener('change', handler);
+    realList.__fire(!spoofedMatches);
+    h.assert('PROP-06: the hoisted member is still the listener wrapper',
+      !!observed && observed.self === spoofedMatches &&
+      observed.target === spoofedMatches && observed.currentTarget === spoofedMatches,
+      'the listener observed ' + JSON.stringify(observed) + ' with the real list ' +
+        'firing ' + !spoofedMatches);
+    listenerProbe.removeEventListener('change', handler);
+    realList.__fire(!spoofedMatches);
+    h.assert('PROP-06: the hoisted pair still maps a removal back to the real listener',
+      observed !== null && realList.__listeners.length === 0,
+      'after removeEventListener the list still holds ' +
+        JSON.stringify(realList.__listeners.map((pair) => pair[0])));
+
+    const layoutMap = await w.navigator.keyboard.getLayoutMap();
+    const layoutKeys = ['get', 'has', 'keys', 'values', 'entries'];
+    const layoutProblems = memberChecks('KeyboardLayoutMap', layoutMap, layoutKeys,
+      { get: 1, has: 1, keys: 0, values: 0, entries: 0 });
+    h.assert('PROP-06: the KeyboardLayoutMap members are stable and native-shaped',
+      layoutProblems.length === 0,
+      layoutProblems.join(' | '));
+    h.assert('PROP-06: Symbol.iterator answers the same function as entries, as Map does',
+      layoutMap[Symbol.iterator] === layoutMap.entries &&
+      layoutMap.get('KeyQ') === 'q' && layoutMap.has('KeyW') === true &&
+      Array.from(layoutMap.keys()).length === layoutMap.size,
+      'iterator=' + probeInRealm(layoutMap[Symbol.iterator]) +
+        ' entries=' + probeInRealm(layoutMap.entries));
+  }
+
+  // =========================================================================
+  // Coverage note and the determinism floor.
+  // =========================================================================
+  // GATE-18: this used to grep the injector's own comment for the words
+  // "never"/"not covered"/"CANNOT". A prose assertion cannot fail for a code
+  // reason and cannot pass for one either: rewording the comment broke it, and a
+  // hook that answered every media query itself (the actual regression the note
+  // warns about) kept it green. The behaviour it stands for is now asserted:
+  // the JS path IS closed (a spoofed family answers from the panel, already
+  // checked above) and a family the injector does not model is forwarded to the
+  // platform unchanged instead of being fabricated.
+  const unmodelledFamily = '(prefers-reduced-transparency: reduce)';
+  const beforeForward = w.captured.matchMediaCalls.length;
+  const forwardedAnswer = answer(unmodelledFamily);
+  const forwardedCalls = w.captured.matchMediaCalls.slice(beforeForward);
+  h.assert('IMP-05: an unmodelled media family is forwarded to the platform, not fabricated',
+    forwardedCalls.length === 1 && forwardedCalls[0] === unmodelledFamily && forwardedAnswer === false,
+    'forwarded=' + JSON.stringify(forwardedCalls) + ' answer=' + forwardedAnswer);
+
+  // A block that threw would have been swallowed by its own try/catch, so the
+  // realm is also checked for "Failed" logs: the WS-A edits must not break any
+  // neighbouring surface, and the seven touch points below must all report an
+  // install (a silent early exit is how a hook stays uninstalled).
+  const failedBlocks = main.logs.filter((line) => line.indexOf('Failed') !== -1);
+  h.assert('no protection block failed to install in a browser-shaped realm',
+    failedBlocks.length === 0,
+    failedBlocks.join(' | '));
+  const installedTags = ['[page][audio]', '[page][webrtc]', '[page][ua]', '[page][speech]',
+    '[page][kbd]', '[page][css]', '[page][geo]', '[page][touch]', '[page][detection]'];
+  const missingTags = installedTags.filter((tag) => !main.logs.some((l) => l.indexOf(tag) !== -1));
+  h.assert('every WS-A surface reports that it installed',
+    missingTags.length === 0,
+    'no install log for: ' + missingTags.join(', '));
+
+  h.assert('every value in the injector stays deterministic',
+    !/(^|[^.\w])Math\.random\s*\(/.test(injectorCode) &&
+    !injectorCode.includes('Date.now(') &&
+    !injectorCode.includes('performance.now('),
+    'a nondeterministic source reached a page-observable derivation');
+}
+
+/**
+ * Install content/hooks_navigator.js in its own realm and read the languages it
+ * reports. This is the ISOLATED half of BUG-04: if the two sides key the
+ * language persona differently, the page and the worker disagree about the
+ * locale, which is the oracle the item exists to close.
+ * @param {{read: Function}} h - Host harness.
+ * @returns {{language: string, languages: string[]}} Values the mirror reports.
+ */
+function runIsolatedNavigator (h, shuffleLanguages?) {
+  const shuffle = shuffleLanguages === undefined ? true : shuffleLanguages;
+  function Navigator () {}
+  Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {
+    get: () => 8, enumerable: true, configurable: true
+  });
+  Object.defineProperty(Navigator.prototype, 'deviceMemory', {
+    get: () => 8, enumerable: true, configurable: true
+  });
+  Object.defineProperty(Navigator.prototype, 'language', {
+    get: () => 'de-DE', enumerable: true, configurable: true
+  });
+  Object.defineProperty(Navigator.prototype, 'languages', {
+    get: () => ['de-DE', 'de'], enumerable: true, configurable: true
+  });
+  const navigator = Object.create(Navigator.prototype);
+  const sandbox: Record<string, any> = {
+    console: { log: () => {} },
+    navigator,
+    // The real hash, so the two sides are compared on the derivation they
+    // actually ship rather than on a stand-in.
+    ssHashString: null
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  createContext(sandbox);
+  runInContext(h.read('core/hash.js'), sandbox, { filename: 'hash.js' });
+  // The persona module is a manifest dependency loaded before every hook file,
+  // so the mirror under test has to see it exactly like the extension does.
+  runInContext(h.read('core/persona.js'), sandbox, { filename: 'persona.js' });
+  // The hook file runs its install body through the shared wrapper, which is a
+  // manifest dependency loaded before every hook, so the realm needs it first.
+  loadHookSupport(sandbox);
+  runInContext(h.read('content/hooks_navigator.js'), sandbox, { filename: 'hooks_navigator.js' });
+  runInContext(`(function () {
+    var installers = globalThis.ssHookInstallers || [];
+    var env = {
+      seed: ${SEED},
+      // The real config always carries every boolean (ssNormalizeConfig fills
+      // the defaults), so the mirror is driven with the same shape: without
+      // enableUserAgentProtection it would skip the language persona, because
+      // the MAIN world installs that persona from its user-agent block.
+      config: {
+        enableNavigatorFuzz: true,
+        enableUserAgentProtection: true,
+        navigator: { shuffleLanguages: ${shuffle} }
+      }
+    };
+    for (var i = 0; i < installers.length; i++) installers[i](env);
+  })();`, sandbox, { filename: 'drive-hooks.js' });
+  return runInContext(
+    '({ language: navigator.language, languages: navigator.languages.slice() })', sandbox);
+}

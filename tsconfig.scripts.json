@@ -1,0 +1,13 @@
+{
+  "//": "Type-check project for the Node tooling. The runtime project (tsconfig.json) covers only the shipped .ts sources; the tooling under scripts/ runs in Node and the two root configs (eslint.config.ts, playwright.config.ts) are loaded by their own tools, so they need the Node globals on top of the DOM/chrome types the runtime uses. `allowImportingTsExtensions` is what lets a script import `./lib/emit.ts` by its real filename - Node's loader and tsx both require the extension, and noEmit means nothing is ever written.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "include": ["scripts/**/*.ts", "eslint.config.ts", "playwright.config.ts"],
+  "exclude": ["dist/", "build/", "node_modules/"]
+}

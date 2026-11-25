@@ -1,0 +1,205 @@
+// P1: ESLint flat config for ShapeShift.
+//
+// The project ships no bundler — content scripts are manifest-listed files that
+// share one isolated-world global scope. This config uses the typescript-eslint
+// parser for the Node tooling and SUPPLEMENTS (not replaces) the regex gates in
+// scripts/verify.ts, which enforce project-specific invariants like no
+// Math.random in seed paths and no network calls.
+//
+// Two trees, two parsers:
+//   build/**/*.js     the COMPILED runtime - the exact text Chrome loads - which
+//                     is plain ES2022 script and keeps the browser global set
+//                     declared below. `pnpm run lint` compiles first, so the
+//                     linted tree is always the current one.
+//   scripts/**/*.ts   the Node tooling, which is TypeScript and is type-checked
+//                     by `pnpm run typecheck:scripts` (tsc -p
+//                     tsconfig.scripts.json). ESLint here only adds the rules
+//                     tsc cannot express.
+//
+// The runtime `.ts` sources stay out of ESLint on purpose: tsc --noEmit owns
+// them, and the shipped style (a space before every parameter list) is pinned by
+// the substring gates in scripts/verify.ts.
+import tseslint from 'typescript-eslint';
+
+export default [
+  {
+    ignores: [
+      'core/**/*.ts',
+      'content/**/*.ts',
+      'background/**/*.ts',
+      'popup/**/*.ts',
+      'options/**/*.ts',
+      'dist/**',
+    ],
+  },
+  {
+    files: ['build/**/*.js'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'script',
+      // The runtime scripts share globals via globalThis ss* assignments, so the
+      // full browser global set must be declared or every file reports
+      // hundreds of no-undef warnings and the gate becomes noise.
+      globals: {
+        chrome: 'readonly',
+        globalThis: 'readonly',
+        window: 'readonly',
+        document: 'readonly',
+        navigator: 'readonly',
+        location: 'readonly',
+        localStorage: 'readonly',
+        sessionStorage: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+        setInterval: 'readonly',
+        clearInterval: 'readonly',
+        requestAnimationFrame: 'readonly',
+        cancelAnimationFrame: 'readonly',
+        queueMicrotask: 'readonly',
+        console: 'readonly',
+        Math: 'readonly',
+        JSON: 'readonly',
+        Object: 'readonly',
+        Array: 'readonly',
+        String: 'readonly',
+        Number: 'readonly',
+        Boolean: 'readonly',
+        Date: 'readonly',
+        Error: 'readonly',
+        RegExp: 'readonly',
+        Promise: 'readonly',
+        Map: 'readonly',
+        Set: 'readonly',
+        WeakMap: 'readonly',
+        WeakSet: 'readonly',
+        Symbol: 'readonly',
+        Proxy: 'readonly',
+        Reflect: 'readonly',
+        Infinity: 'readonly',
+        NaN: 'readonly',
+        undefined: 'readonly',
+        isFinite: 'readonly',
+        isNaN: 'readonly',
+        parseInt: 'readonly',
+        parseFloat: 'readonly',
+        escape: 'readonly',
+        unescape: 'readonly',
+        encodeURIComponent: 'readonly',
+        decodeURIComponent: 'readonly',
+        Float32Array: 'readonly',
+        Float64Array: 'readonly',
+        Int32Array: 'readonly',
+        Uint32Array: 'readonly',
+        Uint8Array: 'readonly',
+        Uint8ClampedArray: 'readonly',
+        Int8Array: 'readonly',
+        ArrayBuffer: 'readonly',
+        DataView: 'readonly',
+        Blob: 'readonly',
+        File: 'readonly',
+        URL: 'readonly',
+        URLSearchParams: 'readonly',
+        TextEncoder: 'readonly',
+        TextDecoder: 'readonly',
+        OfflineAudioContext: 'readonly',
+        AudioContext: 'readonly',
+        AudioWorkletGlobalScope: 'readonly',
+        AudioBuffer: 'readonly',
+        AnalyserNode: 'readonly',
+        OffscreenCanvas: 'readonly',
+        HTMLCanvasElement: 'readonly',
+        HTMLMediaElement: 'readonly',
+        CanvasRenderingContext2D: 'readonly',
+        OffscreenCanvasRenderingContext2D: 'readonly',
+        WebGLRenderingContext: 'readonly',
+        WebGL2RenderingContext: 'readonly',
+        RTCPeerConnection: 'readonly',
+        RTCRtpSender: 'readonly',
+        RTCRtpReceiver: 'readonly',
+        RTCSessionDescription: 'readonly',
+        mediaDevices: 'readonly',
+        ClipboardItem: 'readonly',
+        EventTarget: 'readonly',
+        Event: 'readonly',
+        CustomEvent: 'readonly',
+        MessageEvent: 'readonly',
+        MessageChannel: 'readonly',
+        BroadcastChannel: 'readonly',
+        SharedArrayBuffer: 'readonly',
+        Atomics: 'readonly',
+        WebGLShaderPrecisionFormat: 'readonly',
+        performance: 'readonly',
+        Document: 'readonly',
+        DocumentFragment: 'readonly',
+        MediaSource: 'readonly',
+        MediaRecorder: 'readonly',
+        TextMetrics: 'readonly',
+        CSS: 'readonly',
+        Notification: 'readonly',
+        KeyboardEvent: 'readonly',
+        crypto: 'readonly',
+        Worker: 'readonly',
+      },
+    },
+    rules: {
+      // Project-specific: the seed chain must never call Math.random.
+      // verify.ts pins this via regex; ESLint catches it during edit.
+      'no-restricted-properties': [
+        'error',
+        {
+          object: 'Math',
+          property: 'random',
+          message: 'Use the seeded PRNG from core/prng.js',
+        },
+      ],
+      // General hygiene
+      'no-undef': 'error',
+      // Catch params are exempt: `catch (e) { /* ignore */ }` idiom.
+      'no-unused-vars': [
+        'error',
+        {
+          args: 'after-used',
+          argsIgnorePattern: '^_',
+          caughtErrors: 'all',
+          caughtErrorsIgnorePattern: '^.*$',
+          varsIgnorePattern: '^_',
+        },
+      ],
+      'no-redeclare': 'error',
+      'no-fallthrough': 'error',
+    },
+  },
+  {
+    files: ['scripts/**/*.ts', 'eslint.config.ts', 'playwright.config.ts'],
+    languageOptions: {
+      // The tooling is ESM TypeScript; the parser is the only thing that can
+      // read the annotations. Type-aware rules are deliberately NOT enabled:
+      // `tsc -p tsconfig.scripts.json` is the type checker, and a second,
+      // slower one here would only duplicate it.
+      parser: tseslint.parser,
+      sourceType: 'module',
+    },
+    plugins: { '@typescript-eslint': tseslint.plugin },
+    rules: {
+      // `no-undef` cannot see TypeScript's own scope rules and reports every
+      // type-only name; tsc owns undefined names in this tree.
+      'no-undef': 'off',
+      // The base rule and the TypeScript one disagree about what a "use" is
+      // (a type annotation, a JSDoc type, an `import type`), so the base rule
+      // is off and the TS-aware one replaces it.
+      'no-unused-vars': 'off',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {
+          args: 'after-used',
+          argsIgnorePattern: '^_',
+          caughtErrors: 'all',
+          caughtErrorsIgnorePattern: '^.*$',
+          varsIgnorePattern: '^_',
+        },
+      ],
+      'no-redeclare': 'off',
+      '@typescript-eslint/no-redeclare': 'error',
+    },
+  },
+];

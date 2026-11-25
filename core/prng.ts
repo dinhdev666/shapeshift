@@ -1,0 +1,58 @@
+// Deterministic pseudo-random generator (Xoshiro128**).
+// Produces stable noise for a given seed, in every realm.
+// Based on xoshiro128** by Blackman and Vigna.
+// P10: JSDoc annotations enable `tsc --noEmit` type-checking on the core engine.
+(function () {
+  /**
+   * Xoshiro128** PRNG seeded from a 32-bit integer.
+   * @param {number} seed - 32-bit seed value.
+   * @returns {() => number} A function returning floats in [0, 1).
+   */
+  function createPRNG (seed: number): () => number {
+    // Initialize state using SplitMix32
+    /** @param {number} a - Seed value. */
+    function splitmix32(a: number): () => number {
+      /** @returns {number} */
+      return function(): number {
+        a |= 0;
+        a = a + 0x9e3779b9 | 0;
+        let t = a ^ a >>> 16;
+        t = Math.imul(t, 0x21f0aaad);
+        t = t ^ t >>> 15;
+        t = Math.imul(t, 0x735a2d97);
+        return ((t = t ^ t >>> 15) >>> 0) / 4294967296;
+      };
+    }
+
+    const smix = splitmix32(seed >>> 0);
+    const state = new Uint32Array(4);
+    // P2: splitmix32 returns a float in [0, 1), so multiplying by 0xFFFFFFFF
+    // could never reach 0xFFFFFFFF and mapped the top of the range with a
+    // ~2^-32 bias. Multiplying by 2^32 covers the full 32-bit space uniformly.
+    state[0] = (smix() * 0x100000000) >>> 0;
+    state[1] = (smix() * 0x100000000) >>> 0;
+    state[2] = (smix() * 0x100000000) >>> 0;
+    state[3] = (smix() * 0x100000000) >>> 0;
+    // Guard against the all-zero state, which would make xoshiro emit zeros forever.
+    if (state[0] === 0 && state[1] === 0 && state[2] === 0 && state[3] === 0) state[0] = 1;
+    function rotl(x: number, k: number): number {
+      return ((x << k) | (x >>> (32 - k))) >>> 0;
+    }
+
+    return function next(): number {
+      const result = rotl(Math.imul(state[1], 5), 7) * 9;
+      const t = (state[1] << 9) >>> 0;
+
+      state[2] ^= state[0];
+      state[3] ^= state[1];
+      state[1] ^= state[2];
+      state[0] ^= state[3];
+      state[2] ^= t;
+      state[3] = rotl(state[3], 11);
+
+      return (result >>> 0) / 4294967296;
+    };
+  }
+
+  globalThis.ssCreatePRNG = createPRNG;
+})();

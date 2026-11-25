@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ShapeShift — Settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <div class="aurora" aria-hidden="true"><span class="blob b1"></span><span class="blob b2"></span><span class="blob b3"></span></div>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="side-brand">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="23" height="23" fill="none">
+            <defs>
+              <linearGradient id="ssMarkOptions" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#5eead4"/>
+                <stop offset=".52" stop-color="#818cf8"/>
+                <stop offset="1" stop-color="#c084fc"/>
+              </linearGradient>
+              <linearGradient id="ssRingOptions" x1="8" y1="8" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#5eead4"/>
+                <stop offset=".52" stop-color="#818cf8"/>
+                <stop offset="1" stop-color="#c084fc"/>
+              </linearGradient>
+            </defs>
+            <g transform="rotate(45 16 16)">
+              <rect x="7.4" y="7.4" width="17.2" height="17.2" rx="4.6" stroke="url(#ssMarkOptions)" stroke-width="2.6"/>
+            </g>
+            <circle cx="16" cy="16" r="4.4" fill="url(#ssMarkOptions)"/>
+          </svg>
+        </span>
+        <div><strong>ShapeShift</strong><span>control room</span></div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-panel="overview" aria-current="page"><span class="nav-dot"></span>Overview</button>
+        <button class="nav-item" data-panel="surfaces"><span class="nav-dot"></span>Surfaces</button>
+        <button class="nav-item" data-panel="network"><span class="nav-dot"></span>Network &amp; media</button>
+        <button class="nav-item" data-panel="identity"><span class="nav-dot"></span>Identity</button>
+        <button class="nav-item" data-panel="sites"><span class="nav-dot"></span>Sites</button>
+        <button class="nav-item" data-panel="advanced"><span class="nav-dot"></span>Advanced</button>
+        <button class="nav-item" data-panel="about"><span class="nav-dot"></span>About</button>
+      </nav>
+
+      <div class="side-foot">
+        <span id="sideStatus" role="status" aria-live="polite">All changes saved</span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div role="status" aria-live="polite">
+          <h1 id="panelTitle">Overview</h1>
+          <p id="panelSub">Control how ShapeShift reshapes your fingerprint.</p>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn ghost" id="resetAllBtn" type="button">Reset all</button>
+          <button class="btn primary" id="saveBtn" type="button">Save changes</button>
+        </div>
+      </header>
+
+      <section class="panel active" id="panel-overview">
+        <div class="hero-card">
+          <div class="hero-ring"><svg viewBox="0 0 96 96" width="88" height="88" aria-hidden="true" focusable="false"><circle class="ring-track" cx="48" cy="48" r="40"/><circle class="ring-progress" id="overviewRing" cx="48" cy="48" r="40"/></svg><span id="overviewScore" role="img" aria-label="0 percent of surfaces on">0</span></div>
+          <div class="hero-text">
+            <div class="pill"><span class="dot"></span><span id="overviewStatus">Protection active</span></div>
+            <h2>Deterministic, per-origin fingerprint shaping</h2>
+            <p>Every protected origin receives its own seeded noise profile across the enabled surfaces below. Nothing leaves your browser.</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="stat"><span class="stat-value" id="statSurfaces">0</span><span class="stat-label">Surfaces on</span></div>
+          <div class="stat"><span class="stat-value" id="statSites">0</span><span class="stat-label">Sites shaped</span></div>
+          <div class="stat"><span class="stat-value" id="statSignals">0</span><span class="stat-label">Signals intercepted</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Quick presets</h2><span class="muted">One click, tuned profiles</span></div>
+          <div class="preset-row">
+            <button class="preset" data-preset="light" type="button"><strong>Light</strong><span>Minimal noise for fragile apps</span></button>
+            <button class="preset" data-preset="balanced" type="button"><strong>Balanced</strong><span>Everyday privacy, nothing breaks</span></button>
+            <button class="preset" data-preset="maximum" type="button"><strong>Maximum</strong><span>Maximum divergence, some sites may misbehave</span></button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-surfaces">
+        <div class="card">
+          <div class="card-head"><h2>Rendering surfaces</h2><span class="muted">Canvas, WebGL, audio, fonts</span></div>
+          <div id="groupSurfaces" class="rows"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-network">
+        <div class="card">
+          <div class="card-head"><h2>Network &amp; media</h2><span class="muted">WebRTC, devices, sensors</span></div>
+          <div id="groupNetwork" class="rows"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-identity">
+        <div class="card">
+          <div class="card-head"><h2>Identity model</h2><span class="muted">Seeding and rotation</span></div>
+          <div id="groupIdentity" class="rows"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Manual rotation</h2><span class="muted">Force a brand new identity</span></div>
+          <p class="muted card-note">Generates a fresh salt, so every site sees a new device. Open tabs reload only when "Reload tabs on rotation" is on, and then only the tabs your "Rotation reload scope" allows - the toast names how many tabs actually reloaded.</p>
+          <button class="btn danger" id="rotateNowBtn" type="button">Generate new identity</button>
+          <p class="muted card-note" id="nextRotation">No rotation recorded yet</p>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-sites">
+        <div class="card">
+          <div class="card-head"><h2>Per-site rules</h2><span class="muted">Paused origins appear here</span></div>
+          <div id="siteList" class="rows"></div>
+          <div class="site-add">
+            <input type="text" id="newSiteInput" placeholder="example.com" autocomplete="off" spellcheck="false" aria-label="Domain to pause protection on">
+            <button class="btn ghost" id="addSiteBtn" type="button">Pause on this site</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Per-origin overrides</h2><span class="muted">Custom rotation and persona for specific sites</span></div>
+          <div id="overrideList" class="rows"></div>
+          <div class="site-add">
+            <input type="text" id="overrideSiteInput" placeholder="example.com" autocomplete="off" spellcheck="false" aria-label="Domain to override">
+            <select id="overrideRotationHours" class="input--small" aria-label="Rotation interval for this origin">
+              <option value="">No auto-rotation</option>
+              <option value="0.5">Every 30 min</option>
+              <option value="1">Every 1 hour</option>
+              <option value="6">Every 6 hours</option>
+              <option value="12">Every 12 hours</option>
+              <option value="24">Every 24 hours</option>
+            </select>
+            <select id="overridePersona" class="input--small" aria-label="Persona for this origin">
+              <option value="">Auto persona</option>
+              <option value="windows">Windows</option>
+              <option value="mac">macOS</option>
+              <option value="linux">Linux</option>
+            </select>
+            <input type="number" id="overrideNoiseLevel" class="input--small" min="0" max="1" step="0.001" placeholder="geo noise" aria-label="Geolocation noise level for this origin">
+            <button class="btn ghost" id="addOverrideBtn" type="button">Add override</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-advanced">
+        <div class="card">
+          <div class="card-head"><h2>Cryptography</h2><span class="muted">Seed derivation strength</span></div>
+          <div id="groupCrypto" class="rows"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Diagnostics</h2><span class="muted">Console verbosity</span></div>
+          <div id="groupDebug" class="rows"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Hook health</h2><span class="muted">Installers that failed on the last page load</span></div>
+          <div id="diagnosticsBody" class="rows" aria-live="polite"></div>
+          <div class="site-add">
+            <button class="btn ghost" id="refreshDiagnosticsBtn" type="button">Refresh</button>
+            <button class="btn ghost" id="exportDiagnosticsBtn" type="button">Export diagnostics</button>
+            <button class="btn ghost" id="copyDiagnosticsBtn" type="button">Copy diagnostics</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Live self-test</h2><span class="muted">Real values beside what a site sees</span></div>
+          <p class="muted card-note">Samples every surface in the active tab and reports one digest per surface. The real-values list is sampled on this machine with no ShapeShift hook installed, so a surface that differs from it was reshaped, and a surface that matches was left alone.</p>
+          <div id="selfTestRealBody" class="rows" aria-live="polite"></div>
+          <div id="selfTestBody" class="rows" aria-live="polite"></div>
+          <div class="site-add">
+            <button class="btn ghost" id="runSelfTestBtn" type="button">Run self-test</button>
+            <button class="btn ghost" id="runLocalSelfTestBtn" type="button">Sample this machine</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Keyboard shortcuts</h2><span class="muted">Read live from the browser</span></div>
+          <p class="muted card-note">These bindings are read from the browser, so a shortcut you rebound in chrome://extensions/shortcuts shows up here. Chrome only opens that page from the address bar.</p>
+          <div id="shortcutsBody" class="rows"></div>
+          <div class="site-add">
+            <button class="btn ghost" id="shortcutsUrlBtn" type="button">Open shortcuts page</button>
+            <button class="btn ghost" id="copyShortcutsUrlBtn" type="button">Copy URL</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Configuration backup</h2><span class="muted">Move your profile between machines</span></div>
+          <p class="muted card-note">Export writes your current settings to a JSON file. Import reads the file, shows every setting it would change, and applies nothing until you confirm. The salt stays local and is never exported.</p>
+          <div class="site-add">
+            <button class="btn ghost" id="exportConfigBtn" type="button">Export JSON</button>
+            <button class="btn ghost" id="importConfigBtn" type="button">Import JSON</button>
+            <button class="btn ghost" id="exportStatsBtn" type="button">Export statistics</button>
+            <input type="file" id="importConfigFile" accept="application/json,.json" hidden>
+          </div>
+          <!-- PROP-28: the review is the one async region on this page that was
+               not a live region. The role groups the verdict rows with the two
+               buttons that follow them, and polite announcement means the review
+               is read after the click that produced it, not over it. -->
+          <div id="importReview" class="rows" role="group" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-about">
+        <div class="card about">
+          <h2>ShapeShift</h2>
+          <p class="muted">Per-origin browser fingerprint shaping for Chromium (Manifest V3). Built from the ground up with a deterministic-noise engine, per-origin salt derivation, and a two-world hook architecture.</p>
+          <ul class="about-list">
+            <li><span>Version</span><strong id="aboutVersion">1.0.0</strong></li>
+            <li><span>Engine</span><strong>Noise + KDF, per origin</strong></li>
+            <li><span>Data</span><strong>Local only, never uploaded</strong></li>
+            <li><span>Licence</span><strong>MIT</strong></li>
+            <li><span>Source</span><strong><a href="https://github.com/dinhdev666/shapeshift" target="_blank" rel="noreferrer">dinhdev666/shapeshift</a></strong></li>
+            <li><span>Origins protected</span><strong id="aboutSites">0</strong></li>
+            <li><span>Signals intercepted</span><strong id="aboutSignals">0</strong></li>
+            <li><span>Identities rotated</span><strong id="aboutRotations">0</strong></li>
+          </ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../core/config-schema.js"></script>
+  <script src="../core/config.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

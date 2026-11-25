@@ -1,0 +1,279 @@
+// Fingerprint sampler utilities for debugging/testing.
+(function () {
+  const hash = globalThis.ssHashString || (s => s.length);
+  // GAP-11: `debug` used to be snapshotted here, at parse time - and when this
+  // file evaluates, `globalThis.ssConfig` is still the DEFAULTS object; the
+  // merged stored config is assigned later, inside the async ssLoadConfig() that
+  // bootstrap.js awaits. So `debug` was always false and the sample log below
+  // could never print, even with debug enabled in Options. Read the live config
+  // at the call site instead.
+  function debugEnabled () {
+    return !!(globalThis.ssConfig && globalThis.ssConfig.debug);
+  }
+  function dlog (..._args: unknown[]) {
+    if (!debugEnabled()) return;
+    try {
+      console.log.apply(console, arguments);
+    } catch (e) { /* a console that refuses must not break the sample */ }
+  }
+
+  function safe (fn, fallback) {
+    try {
+      return fn();
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function toHex (num) {
+    return (num >>> 0).toString(16);
+  }
+
+  function sampleCanvas () {
+    const canvas = document.createElement("canvas");
+    canvas.width = 32;
+    canvas.height = 32;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return "noctx";
+    ctx.fillStyle = "#f60";
+    ctx.fillRect(0, 0, 32, 32);
+    ctx.fillStyle = "#069";
+    ctx.fillRect(2, 2, 29, 29);
+    ctx.fillStyle = "#fff";
+    ctx.fillText("ss", 4, 16);
+    return canvas.toDataURL();
+  }
+
+  function sampleAudio () {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return "no-audio";
+    const ctx = new AC();
+    const buffer = ctx.createBuffer(1, 16, 44100);
+    const channel = buffer.getChannelData(0);
+    const sample = Array.from(channel.slice(0, 5));
+    if (typeof ctx.close === "function") ctx.close();
+    return sample;
+  }
+
+  function sampleNavigator () {
+    const nav: any = window.navigator || {};
+    return {
+      hardwareConcurrency: nav.hardwareConcurrency,
+      deviceMemory: nav.deviceMemory,
+      languages: Array.isArray(nav.languages) ? nav.languages.slice() : nav.languages,
+      platform: nav.platform,
+      userAgent: nav.userAgent,
+      maxTouchPoints: nav.maxTouchPoints
+    };
+  }
+
+  // P0 1.3: the old path injected <script src="chrome-extension://..."> into
+  // the page DOM so a MAIN-world helper could sample WebGL. That was observable
+  // by any page script (MutationObserver, resource timing entries, message
+  // listeners) and it ran on every load. MAIN world now owns the WebGL hooks,
+  // and manifest.json exposes no web_accessible_resources, so the injection is
+  // gone: a dangling chrome.runtime.getURL() would only produce a failed
+  // request plus a 1s timeout. Sample from the ISOLATED copy instead.
+  function sampleWebGL () {
+    const canvas = document.createElement("canvas");
+    const gl = safe(
+      () => canvas.getContext("webgl") || canvas.getContext("experimental-webgl"),
+      null
+    );
+    if (!gl) return "no-webgl";
+    const dbg = safe(() => gl.getExtension("WEBGL_debug_renderer_info"), null);
+    return {
+      vendor: safe(() => gl.getParameter(gl.VENDOR), null),
+      renderer: safe(() => gl.getParameter(gl.RENDERER), null),
+      unmaskedVendor: dbg ? safe(() => gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), null) : null,
+      unmaskedRenderer: dbg ? safe(() => gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL), null) : null
+    };
+  }
+
+  function sampleScreen () {
+    const s: any = window.screen || {};
+    return {
+      width: s.width, height: s.height, availWidth: s.availWidth, availHeight: s.availHeight,
+      // P-7: availLeft/availTop are patched in both worlds now; sampling them is
+      // what would show a regression instead of leaving the claim unverified.
+      availLeft: s.availLeft, availTop: s.availTop,
+      colorDepth: s.colorDepth, pixelDepth: s.pixelDepth
+    };
+  }
+
+  function sampleTimezone () {
+    const ro: any = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
+      ? Intl.DateTimeFormat().resolvedOptions() : {};
+    return { timeZone: ro.timeZone, locale: ro.locale };
+  }
+
+  function sampleFonts () {
+    const fonts = (document && document.fonts) ? document.fonts : null;
+    if (!fonts) return "no-fonts";
+    return {
+      size: (typeof fonts.size === 'number') ? fonts.size : null,
+      checkArial: safe(() => fonts.check('16px Arial'), null)
+    };
+  }
+
+  function sampleWebRTC () {
+    return {
+      hasRTCPeerConnection: typeof RTCPeerConnection !== 'undefined' || typeof webkitRTCPeerConnection !== 'undefined',
+      hasGetUserMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+    };
+  }
+
+  function sampleSensors () {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    return {
+      onLine: navigator.onLine,
+      effectiveType: conn ? conn.effectiveType : null,
+      deviceMemory: navigator.deviceMemory,
+      hardwareConcurrency: navigator.hardwareConcurrency
+    };
+  }
+
+  function sampleTouch () {
+    return {
+      maxTouchPoints: navigator.maxTouchPoints,
+      ontouchstart: typeof ontouchstart !== 'undefined'
+    };
+  }
+
+  function sampleUserAgent () {
+    return {
+      userAgent: navigator.userAgent,
+      appVersion: navigator.appVersion,
+      platform: navigator.platform,
+      languages: Array.isArray(navigator.languages) ? navigator.languages.slice() : navigator.languages
+    };
+  }
+
+  function sampleMedia () {
+    return {
+      hasMediaSource: typeof MediaSource !== 'undefined',
+      mp4: (typeof MediaSource !== 'undefined') ? safe(() => MediaSource.isTypeSupported('video/mp4'), null) : null,
+      webm: (typeof MediaSource !== 'undefined') ? safe(() => MediaSource.isTypeSupported('video/webm'), null) : null
+    };
+  }
+
+  function sampleGeolocation () {
+    return { hasGeolocation: !!(navigator.geolocation) };
+  }
+
+  function sampleDetection () {
+    return {
+      hidden: document.hidden,
+      visibilityState: document.visibilityState,
+      hasStorageEstimate: !!(navigator.storage && navigator.storage.estimate)
+    };
+  }
+
+  function sampleWebGPU () {
+    return { hasGPU: !!(navigator.gpu) };
+  }
+
+  function sampleKeyboard () {
+    return { hasKeyboard: !!(navigator.keyboard) };
+  }
+
+  function sampleViewport () {
+    const vv = window.visualViewport;
+    if (!vv) return "no-viewport";
+    return { width: vv.width, height: vv.height, scale: vv.scale };
+  }
+
+  // Feature 7.3: a surface is only really covered when the sampler reached it.
+  // Hashing the literal string "no-webgl"/"no-audio" produced a perfectly plausible
+  // digest, so the self-test reported success on a tab where nothing had been shaped.
+  // Name the reason instead of burying it in a hash.
+  //
+  // SHAPE-15: the sampler call, the composite letter, the sentinel it produces
+  // and the text shown for it used to be four hand-maintained lists in this one
+  // function. Seventeen samplers produced a sentinel but only eleven had a
+  // message, and the sole consumer was `UNAVAILABLE[sample]` - so a THROWN
+  // screen, timezone, webrtc, sensors, touch, useragent, media, geolocation,
+  // detection, webgpu or keyboard sampler answered success with a digest and no
+  // warning at all. One table now drives all four, and `<id>-error` text is
+  // derived, so a new surface cannot be added without a label.
+  const SURFACES = [
+    { id: 'canvas', letter: 'C', error: 'canvas-error', sample: sampleCanvas, raw: true,
+      unavailable: { 'noctx': 'Canvas 2D context is not available in this tab' } },
+    { id: 'webgl', letter: 'W', error: 'webgl-error', sample: sampleWebGL,
+      unavailable: { 'no-webgl': 'WebGL is not available in this tab' } },
+    { id: 'audio', letter: 'A', error: 'audio-error', sample: sampleAudio,
+      unavailable: { 'no-audio': 'Web Audio is not available in this tab' } },
+    { id: 'navigator', letter: 'N', error: 'nav-error', sample: sampleNavigator },
+    { id: 'screen', letter: 'S', error: 'screen-error', sample: sampleScreen },
+    { id: 'timezone', letter: 'T', error: 'timezone-error', sample: sampleTimezone },
+    { id: 'fonts', letter: 'F', error: 'fonts-error', sample: sampleFonts,
+      unavailable: { 'no-fonts': 'FontFaceSet is not available in this tab' } },
+    { id: 'webrtc', letter: 'R', error: 'webrtc-error', sample: sampleWebRTC },
+    { id: 'sensors', letter: 'E', error: 'sensors-error', sample: sampleSensors },
+    { id: 'touch', letter: 'H', error: 'touch-error', sample: sampleTouch },
+    { id: 'useragent', letter: 'U', error: 'useragent-error', sample: sampleUserAgent },
+    { id: 'media', letter: 'M', error: 'media-error', sample: sampleMedia },
+    { id: 'geolocation', letter: 'G', error: 'geolocation-error', sample: sampleGeolocation },
+    { id: 'detection', letter: 'D', error: 'detection-error', sample: sampleDetection },
+    { id: 'webgpu', letter: 'P', error: 'webgpu-error', sample: sampleWebGPU },
+    { id: 'keyboard', letter: 'K', error: 'keyboard-error', sample: sampleKeyboard },
+    { id: 'viewport', letter: 'V', error: 'viewport-error', sample: sampleViewport,
+      unavailable: { 'no-viewport': 'visualViewport is not available in this tab' } }
+  ];
+
+  /**
+   * The sentence shown for a sentinel a sampler returned.
+   * @param {object} surface - One SURFACES entry.
+   * @param {string} sentinel - The string the sampler answered with.
+   * @returns {string|null} Warning text, or null when the sentinel is unknown.
+   */
+  function unavailableText (surface, sentinel) {
+    if (surface.unavailable && surface.unavailable[sentinel]) return surface.unavailable[sentinel];
+    if (sentinel === surface.error) return 'The ' + surface.id + ' sampler threw';
+    return null;
+  }
+
+  // Structured form used by the Options self-test: the composite digest plus the
+  // per-surface digests and the list of surfaces the sampler could not reach.
+  async function testFingerprintReport () {
+    const samples: Record<string, unknown> = {};
+    const parts: Record<string, string> = {};
+    const warnings = [];
+    let composite = '';
+    for (let i = 0; i < SURFACES.length; i++) {
+      const surface = SURFACES[i];
+      const sample = safe(surface.sample, surface.error);
+      samples[surface.id] = sample;
+      // Canvas is hashed as its raw data URL; the others as JSON, exactly as
+      // before - the composite digest is compared across versions, so the
+      // refactor must not change a single byte of it.
+      parts[surface.id] = toHex(hash(surface.raw ? String(sample) : JSON.stringify(sample)));
+      composite += surface.letter + parts[surface.id];
+      if (typeof sample === 'string') {
+        const text = unavailableText(surface, sample);
+        if (text) warnings.push(text);
+      }
+    }
+
+    dlog("[shapeshift][test] samples", {
+      canvas: typeof samples.canvas === "string" ? samples.canvas.slice(0, 32) + "..." : samples.canvas,
+      webgl: samples.webgl,
+      audio: samples.audio,
+      navigator: samples.navigator
+    });
+
+    return {
+      composite: composite,
+      parts: parts,
+      warnings: warnings
+    };
+  }
+
+  async function testFingerprint () {
+    const report = await testFingerprintReport();
+    return report.composite;
+  }
+
+  globalThis.ssTestFingerprint = testFingerprint;
+  globalThis.ssTestFingerprintReport = testFingerprintReport;
+})();

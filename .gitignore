@@ -1,0 +1,48 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Dependency caches
+node_modules/
+npm-debug.log*
+yarn-error.log*
+package-lock.json
+
+# Build artifacts
+dist/
+*.log
+coverage/
+.parcel-cache/
+.turbo/
+*.map
+*.tsbuildinfo
+
+# Compiled runtime output. The sources are TypeScript (core/*.ts, ...); `build/`
+# holds the type-stripped `.js` that the manifest loads and that `dist/` is
+# copied from. It is generated on every build and must never be committed.
+build/
+
+# Playwright / test artifacts
+playwright-report/
+test-results/
+blob-local/
+blob-trace/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Env/config secrets
+.env
+.env.local
+.env.*.local
+*.zip
+
+# Third-party reference checkouts.
+# CONTRIBUTING.md section 1 keeps "Original work only" among its absolute rules,
+# so a local `refers/` checkout must never reach a commit. Ignoring it is a
+# backstop, not permission: `git add -A` must not be able to publish someone
+# else's source tree from this working copy.
+refers/

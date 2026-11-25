@@ -1,0 +1,172 @@
+# AGENTS.md — ShapeShift
+
+Guidance for AI coding agents (and humans acting like them) working in this repository.
+
+## 1. What this project is
+
+**ShapeShift** is a Chromium Manifest V3 extension that gives every website a different, stable device fingerprint. Created by **Phạm Văn Định**, it ships with a premium control-room UI.
+
+Core idea: derive a deterministic PRNG seed from `(persistent salt, page origin)` and use it to perturb every fingerprinting surface in the **Protected surfaces** table in `README.md`. A surface that a page can read through a `content/hooks_<surface>.ts` file gets an ISOLATED installer; the ones the page observes directly are patched in the MAIN world as well.
+
+## 2. Repository layout
+
+```
+manifest.json                 MV3 manifest (permissions, content scripts, WAR)
+background/service-worker.ts  Rotation alarms, stats aggregation, message router
+core/                         Pure engine, no DOM assumptions
+  config-schema.ts              Defaults, group table, presets (the one source)
+  config.ts                     Config load/merge/defaults from chrome.storage
+  hash.ts                       Deterministic seed derivation (KDF)
+  prng.ts                       Xoshiro128** PRNG
+  persona.ts                    One frozen persona record per (salt, origin)
+  antibot.ts                    Anti-bot challenge guard consulted before any install
+  salts.ts                      Persistent per-install salt management
+  timing.ts                     Timing/jitter helpers used by hooks
+  stealth.ts                    Patch tracking + global cleanup
+  chrome-versions.ts            Chrome version table shared by UA and WebGL
+  global-types.d.ts             Ambient types for the globals core/ publishes
+content/                      Content scripts (ISOLATED world unless noted)
+  hooks_*.ts                    One file per protected surface
+  hook_support.ts               Shared ssHookWrap every hook install body runs through
+  bootstrap.ts                  Builds PRNG/env from config + origin
+  stats_tracker.ts              Counts intercepted reads
+  test_fingerprint.ts           Self-test harness (diagnostic only)
+  content_main.ts               Installs all registered hooks
+  page_world_injector.ts        MAIN world: page-visible patches + bridge
+  worker_shim.ts                MAIN world: worker-realm shim
+popup/                        Toolbar popup — status, per-site toggle, rotation
+options/                      Full-page settings UI (the "control room")
+scripts/                      Node utilities (verify, compile, build, icons, migration)
+build/                        GENERATED: the type-stripped .js Chrome loads
+dist/                         GENERATED: packaged build/ + docs, git-ignored
+```
+
+The tooling is TypeScript too: `scripts/**/*.ts` plus `eslint.config.ts` and
+`playwright.config.ts` are type-checked by `tsconfig.scripts.json` and run
+through `tsx` (`node --import tsx scripts/<name>.ts`). `tsconfig.json` covers the
+shipped runtime only, `tsconfig.e2e.json` the Playwright suite.
+
+The runtime sources are TypeScript; `build/` holds the `.js` that the manifest
+actually loads. `scripts/compile.ts` produces it by stripping the type
+annotations and nothing else (see `scripts/lib/emit.ts`), so the emitted text
+is the source text minus the types. Never edit `build/` or `dist/` by hand, and
+never commit them.
+
+## 3. Non-negotiable rules
+
+1. **Namespace is `ss` / `ss`-prefixed.** The retired `fp`-prefixed namespace must not come back. New globals, storage keys, and message types must use the `ss` prefix.
+   - Storage keys: `ssConfig`, `ss_salt`, `ss_stats`, `ss_site_settings`, `ss_rotation_info`, `ss_diagnostics` — the full contract is section 6
+   - Globals: `ssConfig`, `ssPRNG`, `ssNoise`, `ssEnv`, `ssReady`, `ssStealth`, ...
+   - Messages: `UPDATE_STATS` (ISOLATED → worker counters), `SS_STAT` (MAIN → ISOLATED statistics bridge), `SS_INIT_PAGE_HOOKS` (ISOLATED → MAIN handshake), `SS_INJECT_MAIN` (opaque-frame injection request), `SS_GET_SALT` (a frame asking the worker for the install salt)
+2. **No network calls, ever.** The extension is fully offline and collects nothing. Do not add `fetch`/`XMLHttpRequest`/analytics to runtime code.
+3. **Determinism is the product.** The same `(salt, origin, config)` must always produce the same spoofed values. Never introduce `Math.random()` or `Date.now()` into a seed-derivation path — use the seeded PRNG from `core/prng.ts`.
+4. **Isolated vs MAIN world.** Anything a page can observe must be patched in the MAIN world (`content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms). ISOLATED-world files only load config and compute values. Do not `eval` page code from an ISOLATED script.
+5. **Every hook is reversible and descriptor-faithful.** Register through `globalThis.ssHookInstallers` and guard with `ssStealth.isPatched()` / `markPatched()`.
+   A patch that REPLACES an existing member must copy the flags off the descriptor it replaces — Chromium's prototype getters and methods are **enumerable**, so redefining a shadowed native as `enumerable: false` deletes its name from `Object.keys`: one `Object.keys(Navigator.prototype)` count then tells a page the extension is installed. Use `nativeEnumerable(obj, prop)` in `content/page_world_injector.ts` rather than a literal flag.
+   `enumerable: false` is correct only for a member that genuinely did not exist before (a new shim). Keep it non-enumerable and, where it shadows nothing, leave the global budget alone: every new `ss*` name is a tell.
+
+## 4. Adding a new protected surface
+
+1. Create `content/hooks_<surface>.ts` following the existing file shape: push an installer onto `globalThis.ssHookInstallers`, guard with `ssStealth`, read values from `ssConfig`, perturb using `ssPRNG`, and call `ssStatsTracker.increment('<surface>Reads')`.
+2. Add the file to the **ISOLATED** `content_scripts[0].js` array in `manifest.json`, before `bootstrap.js`. A core helper the surface needs goes in that same array with the other `core/` entries, ahead of the hooks (`core/antibot.ts` is the example).
+3. If the page must see the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. `web_accessible_resources` stays empty on purpose, so nothing is injected by URL.
+4. Add the default to `core/config-schema.ts`, a `GROUPS` entry (which renders the toggle) in `options/options.ts`, and a chip in the `popup/popup.ts` module list if it deserves one.
+5. Document it in `README.md` (feature list + Protected APIs table).
+
+## 5. UI conventions
+
+The UI is intentionally opinionated: deep-space glass, aurora accents, Inter for text and JetBrains Mono for numerics.
+
+- Reuse the CSS variables in `options/options.css` and `popup/popup.css` (`--bg-0`, `--surface`, `--stroke`, `--accent`, `--text-dim`, ...). Do not hard-code new hex colors unless you also add a variable.
+- Accent gradient = `linear-gradient(120deg, var(--accent), var(--accent-2))`.
+- Interactive elements need `:hover`, `:active`, and `:focus-visible` states.
+- Respect `@media (prefers-reduced-motion: reduce)`.
+- Build DOM with `document.createElement` + `textContent`. Never inject user or page-derived strings via `innerHTML`.
+- All user-facing copy is English, sentence case, no trailing period on labels.
+
+## 6. Storage contract
+
+| Key | Shape | Owner |
+|---|---|---|
+| `ssConfig` | flat config object (see `options/options.ts` `DEFAULTS` and `core/config-schema.ts`), including `syncConfig` (boolean, default `false`) | options page |
+| `ss_salt` | hex string | `core/salts.ts` |
+| `ss_stats` | counters, e.g. `totalCanvasReads`, `sitesProtected` | `stats_tracker.ts` / service worker |
+| `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: object } }` | written by `background/service-worker.ts` (`SS_UPDATE_SITE_SETTING`, serialised through one queue), read by popup + options. A controller sends a delta (`patch` / `unset` / `clear`) rather than the whole map, so two open UIs cannot revert each other. The only exception is a page-local write when the worker answers nothing at all (a dead channel); it is never used for an explicit `success: false` |
+| `ss_rotation_info` | `{ lastRotation: ISO, rotationCount: number }` | service worker |
+| `ss_rotation_history` | `Array<{ at: ISO, scope: "global" \| "<origin>", reason: string }>`, capped at 10. "Clear history" in Settings → Identity empties it (the `ss_rotation_info` counter is a lifetime tally and is left alone) | service worker |
+| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, bootstrapFailureReason?, bootstrapFailureAt? }` (storage.session). `corruptSalt`/`corruptSaltAt` record the first time `core/salts.ts` found an unusable stored salt (a legacy or hand-edited value that is not a 32-hex-digit string) and had to replace it, so a silently regenerated identity is visible instead of looking like a first-run install; `corruptSiteSettings`/`corruptSiteSettingsAt` record the first read that found `ss_site_settings` was not a plain object (a string, an array, `null`), so a map that has been replaced by garbage is visible instead of reading as "no sites"; `lastWorkerError`/`lastWorkerErrorAt` record an unexpected throw inside a router handler, so Diagnostics can show a worker that is failing silently; `installedSurfaces`/`installedSurfaceCount` are the surface labels the last page installed, so a surface that never ran is visible instead of counted; `failedSurfaces` is the distinct, sanitised list of surface labels whose installer threw (top-frame report replaces, a subframe only fills it while empty), so the UI can name the failure instead of counting it | `background/service-worker.ts` (sole writer; `core/config.ts` only sends `SS_DIAGNOSTIC`) |
+| `ss_salt_generation` | integer generation counter (chrome.storage.local) | `background/service-worker.ts` (salt-change guard) |
+| `ss_tab_gen_<tabId>` | integer generation stamp (chrome.storage.session) | `background/service-worker.ts` (salt-change guard) |
+| `ss_inject_<documentId>` | short-lived marker (chrome.storage.session) | `background/service-worker.ts` — dedupes `SS_INJECT_MAIN` so one opaque-origin document is not injected twice |
+| `ssConfigResetAt` | ISO timestamp of the last deliberate "Reset all" (chrome.storage.local) | `options/options.ts`, honoured by `core/config.ts` |
+
+`ss_rotation_info` is written only by the worker, through the same serialised
+queue as `ss_rotation_history`, so two rotations cannot lose a `rotationCount`
+increment.
+
+`syncConfig` is the only switch that decides whether `chrome.storage.sync` is
+used at all. It ships `false`: nothing is written to `.sync` and nothing is
+adopted from it, so settings stay on this device. With it on, `ssConfig` is
+mirrored and a local copy still wins; the salt never travels through sync.
+
+Absence of an origin in `ss_site_settings` means **protection is ON** for that origin. A pause is recorded explicitly as `{ enabled: false }`, and `ssOriginEnabled(entry, now)` in `core/config.ts` is the single definition of "is this origin protected?" — a pause whose `pausedUntil` has lapsed counts as resumed.
+
+The `ss_salt_generation` counter and `ss_tab_gen_<tabId>` per-tab stamps are
+internal implementation details of the bfcache staleness guard: they ensure a
+tab restored from the back/forward cache is reloaded after a salt rotation.
+They are not surfaced to the UI.
+
+## 7. Commands
+
+```bash
+pnpm run compile      # strip the TypeScript sources into build/ (the runtime tree)
+pnpm run verify       # compile, then structural + syntax check of the whole extension
+pnpm run lint         # compile, then the gate in lint mode, ESLint and Prettier
+pnpm test             # compile, the gate, then the core unit tests
+pnpm run typecheck    # tsc --noEmit over every runtime .ts source, then the tooling and the e2e project
+pnpm run typecheck:scripts # tsc -p tsconfig.scripts.json over scripts/ + the root configs
+pnpm run typecheck:e2e # tsc -p tsconfig.e2e.json over tests/e2e only
+pnpm run build        # compile, gate, then package build/ into dist/
+pnpm run icons        # regenerate images/icon*.png
+pnpm run migrate      # one-shot fp* -> ss* migration (idempotent)
+pnpm run test:e2e     # Playwright + axe; run `node --import tsx scripts/build.ts` first
+pnpm run lint:commits # Conventional Commits check over the branch history
+```
+
+`verify`, `lint` and `test` compile first, so a plain `pnpm run verify` always
+checks the current sources. `node --import tsx scripts/verify.ts` on its own does not: it
+needs a `build/` tree and says so if one is missing.
+
+Run `pnpm run verify` before every commit. CI also runs `scripts/test.ts`,
+ESLint, Prettier, `tsc --noEmit` (runtime sources plus the tooling and
+`tests/e2e` projects),
+the hot-path benchmark and the Playwright/axe
+suite, so "verify is green" is the floor, not the whole gate. Browser tests load
+`dist/` (see `tests/e2e/fixtures.ts`), so they fail on a clean clone until
+`node --import tsx scripts/build.ts` has run. The build needs Node 22.13+ for
+`module.stripTypeScriptTypes`, and every script runs through `tsx`
+(`node --import tsx scripts/<name>.ts`), which is a devDependency.
+
+## 8. Manual verification checklist
+
+1. `chrome://extensions` → Developer mode → **Load unpacked** → pick `build/` (or `dist/` for the packaged tree).
+2. Open https://amiunique.org/fingerprint and confirm the console shows `[shapeshift][page] All hooks installed successfully`.
+3. Toggle the popup switch off, reload, confirm the site now sees real values.
+4. Press **Generate new identity** in Settings → Identity, reload, confirm the fingerprint changed but stays stable across further reloads.
+5. Verify no `fp`-prefixed keys remain in `chrome.storage.local`.
+
+## 9. Commit conventions
+
+The full standard — types, scopes, body and footer rules, breaking changes — lives in
+[`CONTRIBUTING.md`](CONTRIBUTING.md) section 5. The short version:
+
+- Conventional Commits: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `perf:`, `build:`, `ci:`, `style:`, `revert:`.
+- Scope by area where useful: `feat(options): ...`, `fix(webgl): ...`.
+- Subject is imperative, lowercase, no trailing period, max 72 characters.
+- `BREAKING CHANGE:` footer plus `!` after the type for breaking changes.
+- One logical change per commit. Never commit `node_modules/` or build output.
+- Keep the working tree clean: `git status` must show only intended files.
+- The standard is enforced: `pnpm run lint:commits` checks the branch history and
+  `.github/workflows/commit-lint.yml` checks every commit a push or PR adds.
+  Merge commits are not exempt — squash-merge with a conventional PR title, or
+  write `chore: merge pull request #N from <branch>`.

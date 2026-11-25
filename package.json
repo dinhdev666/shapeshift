@@ -1,0 +1,53 @@
+{
+  "name": "shapeshift",
+  "version": "3.0.0",
+  "description": "ShapeShift - per-origin browser fingerprint shaping for Chrome (MV3).",
+  "author": "Phạm Văn Định",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.0.0",
+  "repository": {
+    "type": "git",
+    "url": "git@github.com:dinhdev666/shapeshift.git"
+  },
+  "homepage": "https://github.com/dinhdev666/shapeshift",
+  "scripts": {
+    "compile": "node --disable-warning=ExperimentalWarning --import tsx scripts/compile.ts",
+    "verify": "pnpm run compile && node --import tsx scripts/verify.ts",
+    "lint": "pnpm run compile && node --import tsx scripts/verify.ts --lint && eslint . && prettier --check .",
+    "test": "pnpm run compile && node --import tsx scripts/verify.ts && node --import tsx scripts/test.ts",
+    "build": "node --disable-warning=ExperimentalWarning --import tsx scripts/build.ts",
+    "bench": "node --import tsx scripts/bench.ts",
+    "icons": "node --import tsx scripts/generate-icons.ts",
+    "migrate": "node --import tsx scripts/rename-namespace.ts",
+    "bump": "node --import tsx scripts/bump-version.ts",
+    "lint:eslint": "eslint .",
+    "lint:prettier": "prettier --check .",
+    "lint:commits": "node --import tsx scripts/commit-msg.ts --all",
+    "format": "prettier --write .",
+    "dev": "node --import tsx scripts/watch.ts",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json && tsc -p tsconfig.e2e.json",
+    "typecheck:scripts": "tsc -p tsconfig.scripts.json",
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json",
+    "test:e2e": "playwright test",
+    "test:a11y": "playwright test tests/e2e/a11y.spec.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.47.0",
+    "@types/chrome": "^0.3.8",
+    "@types/node": "^22",
+    "axe-core": "^4.10.0",
+    "axe-playwright": "^2.2.2",
+    "eslint": "^9.0.0",
+    "jiti": "^2.7.0",
+    "prettier": "^3.3.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.5.0",
+    "typescript-eslint": "^8.74.0"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}

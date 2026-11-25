@@ -1,0 +1,219 @@
+name: CI
+
+# `scripts/verify.ts` and the unit tests are the core of the automated gate.
+# Running them on every push is what makes that gate meaningful: without CI a
+# broken hook file could land and nobody would notice until the extension
+# failed to load.
+#
+# Every gate the repository has is wired here, in the order a contributor runs
+# them locally (see AGENTS.md section 7):
+#
+#   verify job    build -> verify --lint -> test -> eslint -> prettier -> tsc
+#                 -> bench (one leg only)      [plus icons on one leg]
+#   e2e job       build -> playwright install -> test:e2e (needs: verify)
+#
+# `scripts/build.ts` runs BEFORE `scripts/verify.ts` because verify fails when
+# dist/ is absent, and the packaging it produces is what the browser job loads.
+# The hot-path benchmark is gated to a single leg on purpose: it measures
+# wall-clock time against a fixed ceiling, so three runners would report three
+# different numbers for one commit. The e2e job is separate because Playwright
+# and a chromium install are the slowest and least portable part of the gate.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+# One run per ref: a second push supersedes the first instead of queueing a
+# stale matrix behind it and burning runner minutes on code nobody will merge.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    # A hung step used to run for GitHub's six-hour default. Nothing in this
+    # job legitimately takes more than a few minutes.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      # GATE-19: this was a 2x2 product (both OSes x both Node LTS releases),
+      # which meant four full gate runs to prove three things. Windows and Linux
+      # differ in path handling and line endings, and 22 vs 24 differ in the APIs
+      # the scripts use, so the useful information is the corners, not the grid:
+      # Linux on both LTS releases, and Windows on the one that ships. Three legs,
+      # explicitly listed, so adding a leg is a deliberate change.
+      # Node 20 reached end of life in April 2026. The floor is now 22.13, which
+      # is where `module.stripTypeScriptTypes` - the type stripper the build
+      # emits through - became available; see scripts/lib/emit.ts.
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '22'
+          - os: ubuntu-latest
+            node: '24'
+          - os: windows-latest
+            node: '22'
+    steps:
+      - uses: actions/checkout@v4
+
+      # pnpm must exist before `actions/setup-node` runs its `cache: pnpm`
+      # step, otherwise setup-node fails with "Unable to locate executable
+      # file: pnpm". Do NOT pass `version` here: the action then reads the
+      # exact version from the `packageManager` field in package.json, and
+      # specifying both makes the action fail with
+      # "Multiple versions of pnpm specified".
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'pnpm'
+
+      # P1: install dev dependencies (eslint, prettier) alongside the
+      # dependency-free runtime scripts.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The icon check runs before the build: scripts/build.ts copies images/
+      # into dist/, and regenerating them afterwards would leave the packaged
+      # tree holding the previous branding.
+      - name: Icons match the brand spec
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        run: |
+          node --import tsx scripts/generate-icons.ts
+          # PROP-37: `git diff` only sees tracked files, so a brand change that
+          # added a new icon size passed this step while shipping an unbuilt
+          # asset. The porcelain report is not empty for an added file, and the
+          # diff still covers a modified one.
+          git status --porcelain --untracked-files=all -- images
+          test -z "$(git status --porcelain --untracked-files=all -- images)"
+          git diff --exit-code -- images
+
+      # GATE-20: the build runs BEFORE the structural gate, because
+      # `verify.ts` now fails under CI when dist/ does not exist (a runner that
+      # never packaged the extension must not report "fresh"). build.ts runs the
+      # gate itself - once with --no-dist, then again after copying - so a
+      # structural failure still stops the job before any packaging happens.
+      - name: Build package
+        run: node --import tsx scripts/build.ts
+
+      # `--lint` runs every structural check and then adds the lint rules,
+      # so a second plain run only duplicated the whole gate's output.
+      - name: Structural verification + lint rules
+        run: node --import tsx scripts/verify.ts --lint
+
+      - name: Unit tests
+        run: node --import tsx scripts/test.ts
+
+      # P1: ESLint + Prettier as separate steps so failures are clearly
+      # attributed to formatting/style vs. structural issues.
+      - name: ESLint
+        run: pnpm run lint:eslint
+
+      - name: Prettier check
+        run: pnpm run lint:prettier
+
+      # P10: type-check the core engine with JSDoc + tsc --noEmit.
+      - name: Type-check core
+        run: pnpm run typecheck
+
+      # The canvas/audio hot path is the only place where a correct but slow
+      # rewrite would still pass every other check. GATE-19: the harness compares
+      # a wall-clock per-sample measurement against a fixed ceiling, so running it
+      # on three runners meant three different answers for one number. One leg,
+      # the fastest one, reports it; the ceiling has headroom for a shared runner.
+      - name: Hot-path benchmark
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        run: node --import tsx scripts/bench.ts
+
+      - name: Upload dist
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shapeshift-dist
+          # `dist` uploads the directory itself so the artifact arrives as a
+          # complete unpacked extension tree.
+          path: dist
+          if-no-files-found: error
+
+  # P5 + P14: browser-level integration tests run as a separate job so they
+  # need Chromium + the browser binaries. They only run on one OS/Node combo
+  # to avoid duplicating the ~30 s browser install across the matrix.
+  e2e:
+    name: e2e (chromium)
+    runs-on: ubuntu-latest
+    # The gate must pass before a browser is downloaded and an extension is
+    # packaged: a red verify run made this job fail too, one Chromium install
+    # later, for a reason it could never report.
+    needs: verify
+    # Chromium download + install is the slow part; 20 minutes covers a cold
+    # cache with headroom while still failing a genuinely hung run.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Omit `version`: pnpm/action-setup reads it from package.json's
+      # `packageManager` field and errors out if both are specified.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Pin the exact Playwright build in the cache key: an `install` after a
+      # version bump has to fetch the new browser revision, and a key derived
+      # from the lockfile alone would restore the previous one.
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      # The browser download is the single slowest step here (~30 s cold, and
+      # minutes behind a throttled CDN). Cache the browser tree, not the npm
+      # packages: setup-node already caches the pnpm store.
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}-
+
+      - name: Install Playwright browsers
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Build extension
+        run: node --import tsx scripts/build.ts
+
+      # `playwright test` picks up every spec, including the axe audit in
+      # tests/e2e/a11y.spec.ts, so a second `test:a11y` run only duplicated it.
+      - name: Run e2e + accessibility tests
+        run: pnpm run test:e2e
+
+      # playwright.config.js records a trace on the first retry and a
+      # screenshot on failure, both into test-results/. They were written to
+      # the runner and thrown away, so a CI-only flake could not be inspected.
+      - name: Upload Playwright diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-diagnostics
+          path: |
+            test-results
+            playwright-report
+          retention-days: 7
+          if-no-files-found: ignore

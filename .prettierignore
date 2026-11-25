@@ -1,0 +1,43 @@
+dist/
+node_modules/
+*.log
+playwright-report/
+test-results/
+blob-local/
+blob-trace/
+
+# SHAPE-28: this file used to claim that "new tooling files" were checked and
+# that individual files were re-included with `!` lines. Both claims were false:
+# gitignore semantics never re-include a file whose parent directory is excluded,
+# so `!content/worker_shim.js`, `!scripts/watch.mjs` and `!scripts/bump-version.mjs`
+# did nothing, and `prettier --check .` validated no file under core/, content/,
+# background/, popup/, options/ or scripts/ at all.
+#
+# The real scope is now stated instead of implied: the shipped source uses a
+# style Prettier cannot express (a space before every function's parameter list,
+# which the substring-based gates in scripts/ depend on), so those directories
+# are excluded deliberately and permanently. What IS checked is the Playwright
+# suite under tests/, plus the JSON/YAML config at the root - see the
+# "formatting scope" check in scripts/verify.mjs, which fails if this file grows
+# an inert `!` line or if that checked set ever becomes empty.
+core/
+content/
+background/
+popup/
+options/
+scripts/
+
+# Markdown is long-form prose with hand-tuned wrapping.
+*.md
+
+# Existing HTML files use hand-crafted formatting
+*.html
+
+# Lockfile and machine-generated formats
+pnpm-lock.yaml
+
+# Manifest uses 4-space indent (Chrome convention); package.json and locale
+# JSON use a pre-existing style that should not be churned.
+manifest.json
+package.json
+_locales/

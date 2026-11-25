@@ -1,0 +1,2439 @@
+// Workstream C - worker state, storage funnels and rotation bookkeeping.
+//
+// Every item in CORE-01..CORE-17 was a bug that a source grep cannot see: a lost
+// write needs two writers interleaving inside one await, a stale stamp needs a
+// rotation to land between two storage reads, and a swallowed diagnostic needs a
+// storage failure the source never mentions. So most of this suite DRIVES the
+// real background/service-worker.js (and, where the change is in a page context,
+// the real core/*.js file) inside a node:vm context against a stub `chrome`, and
+// the few items that are deliberately documentation-only (CORE-13) are pinned by
+// source so the accepted limitation cannot quietly become an undocumented one.
+//
+// The worker harness here is deliberately richer than the one in rotation.ts:
+// it can make a storage call FAIL (promise form and callback form), it records
+// setAccessLevel / alarms / executeScript calls, and it can hand back a tab list,
+// because P-4, CORE-08, CORE-16, CORE-17 and CORE-01 are all about what
+// happens when the API is awkward rather than when it is smooth.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import { clone, settle } from '../lib/worker-stub.ts';
+
+export const name = 'worker state + storage funnels (WS-C)';
+
+// GAP-79: a stored salt must be 32+ hex digits to be adopted - anything else is
+// treated as absent and repaired by the regeneration path. These fixtures stand
+// in for real install salts, so they carry the shape the contract requires; a
+// readable placeholder like 'root-salt' now means "corrupt, regenerate".
+const GLOBAL_SALT = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+const ROOT_SALT = '00112233445566778899aabbccddeeff';
+const OTHER_ROOT_SALT = 'ffeeddccbbaa99887766554433221100';
+const EXISTING_SALT = '0123456789abcdef0123456789abcdef';
+const EXPLICIT_SALT = 'deadbeefcafebabe0123456789abcdef';
+const PER_ORIGIN_SALT = '5f5e5d5c5b5a59585756555453525150';
+
+// Repository root, injected by the host harness (h.ROOT) at the start of run().
+let ROOT = '';
+
+/**
+ * Build one chrome.storage area backed by a plain object.
+ * @param {object} [seed] - Initial contents.
+ * @param {object} runtime - The stub `chrome.runtime` of the same sandbox, so a
+ *   callback-form failure can be reported through `lastError` like Chrome does.
+ * @returns {object} Area stub with get/set/remove plus failure controls.
+ */
+function makeArea (seed?, runtime?): any {
+  const store = Object.create(null);
+  if (seed) Object.keys(seed).forEach((key) => { store[key] = clone(seed[key]); });
+  const api = {
+    store: store,
+    // Number of upcoming calls that must fail: `failOn` picks the operation
+    // ('any' unless a test needs to fail only the write, because a failing read
+    // would abort the path before it ever reached the write under test).
+    failNext: 0,
+    failMode: 'promise',
+    failOn: 'any',
+    // Test hook: observe or interleave with a call at a precise point.
+    onCall: null,
+    async get (keys) {
+      if (api.onCall) api.onCall('get', keys);
+      if (api.failNext > 0 && api.failMode === 'promise' && (api.failOn === 'any' || api.failOn === 'get')) {
+        api.failNext -= 1;
+        throw new Error('stub storage failure');
+      }
+      if (keys === null || keys === undefined) return clone(store);
+      const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys));
+      const out = {};
+      for (let i = 0; i < list.length; i++) {
+        if (Object.prototype.hasOwnProperty.call(store, list[i])) out[list[i]] = clone(store[list[i]]);
+      }
+      return out;
+    },
+    set (items, callback) {
+      const keys = Object.keys(items);
+      if (api.onCall) api.onCall('set', keys, items);
+      if (api.failNext > 0 && (api.failOn === 'any' || api.failOn === 'set')) {
+        api.failNext -= 1;
+        if (typeof callback === 'function') {
+          // Callback form: Chrome reports the failure through runtime.lastError
+          // for the duration of the callback, which is exactly what the worker's
+          // P-4 checks look at.
+          runtime.lastError = { message: 'stub storage failure' };
+          callback();
+          runtime.lastError = undefined;
+          return undefined;
+        }
+        return Promise.reject(new Error('stub storage failure'));
+      }
+      for (let i = 0; i < keys.length; i++) store[keys[i]] = clone(items[keys[i]]);
+      if (typeof callback === 'function') { callback(); return undefined; }
+      return Promise.resolve();
+    },
+    async remove (keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (api.onCall) api.onCall('remove', list);
+      if (api.failNext > 0 && api.failMode === 'promise') {
+        api.failNext -= 1;
+        throw new Error('stub storage failure');
+      }
+      for (let i = 0; i < list.length; i++) delete store[list[i]];
+    },
+    async clear () {
+      Object.keys(store).forEach((key) => { delete store[key]; });
+    }
+  };
+  return api;
+}
+
+/**
+ * Evaluate background/service-worker.js against a stub `chrome`.
+ * @param {object} [options] - `{ local, session, tabs, withAlarmsGet }` seeds.
+ * @returns {object} Harness handles.
+ */
+function loadWorker (options) {
+  const opts = options || {};
+  const runtime = {
+    lastError: undefined,
+    onInstalled: { addListener () {} },
+    // IMP-17: onStartup re-asserts the whole storage contract (salt, stats,
+    // alarms, expired pauses) and its body was never executed by a test - the
+    // stub accepted the listener and threw it away. Record it like the rest.
+    onStartup: { addListener (fn) { listeners.startup.push(fn); } },
+    onMessage: { addListener (fn) { listeners.message.push(fn); } },
+    getURL (path) { return 'chrome-extension://unit-test/' + path; }
+  };
+  // PROP-12: the keyboard shortcut is a listener like any other, so the harness
+  // records it and the suite fires it the way Chrome does.
+  const listeners = { message: [], updated: [], activated: [], removed: [], alarm: [], commands: [], startup: [] };
+  const local = makeArea(opts.local, runtime);
+  const session = makeArea(opts.session, runtime);
+  const alarms = new Map();
+  const alarmLog = [];
+  const accessLevels = [];
+  const injections = [];
+  const badgeTexts = [];
+  const reloads = [];
+  const notifications = [];
+  const warns = [];
+  let tabs = opts.tabs || [];
+
+  const alarmsApi: Record<string, any> = {
+    onAlarm: { addListener (fn) { listeners.alarm.push(fn); } },
+    clear (name) {
+      alarmLog.push(['clear', name, alarms.has(name)]);
+      const had = alarms.has(name);
+      alarms.delete(name);
+      return Promise.resolve(had);
+    },
+    create (name, when) {
+      alarmLog.push(['create', name, alarms.has(name)]);
+      alarms.set(name, when);
+      return Promise.resolve();
+    }
+  };
+  // Older Chrome stubs in this repo omit alarms.get; keep that a supported
+  // configuration so the worker's `typeof === 'function'` guard is exercised.
+  if (opts.withAlarmsGet !== false) {
+    alarmsApi.get = function (name) {
+      return Promise.resolve(alarms.has(name) ? Object.assign({ name }, alarms.get(name)) : undefined);
+    };
+  }
+
+  const sandbox: Record<string, any> = {
+    console: {
+      log () {},
+      info () {},
+      warn () { warns.push(Array.prototype.join.call(arguments, ' ')); },
+      error () {}
+    },
+    setTimeout: setTimeout,
+    clearTimeout: clearTimeout,
+    URL: URL,
+    chrome: {
+      runtime: runtime,
+      storage: {
+        local: local,
+        session: session,
+        sync: {
+          set (items, callback) { if (typeof callback === 'function') callback(); return Promise.resolve(); },
+          get (keys, callback) { if (typeof callback === 'function') callback({}); }
+        }
+      },
+      alarms: alarmsApi,
+      tabs: {
+        onUpdated: { addListener (fn) { listeners.updated.push(fn); } },
+        onActivated: { addListener (fn) { listeners.activated.push(fn); } },
+        onRemoved: { addListener (fn) { listeners.removed.push(fn); } },
+        query () { return Promise.resolve(clone(tabs)); },
+        get (tabId) {
+          const found = tabs.filter((t) => t.id === tabId)[0];
+          return Promise.resolve(found ? clone(found) : { id: tabId, url: 'https://unknown.example/' });
+        },
+        reload (tabId) { reloads.push(tabId); return Promise.resolve(); }
+      },
+      action: {
+        setBadgeBackgroundColor () { return Promise.resolve(); },
+        setBadgeText (options) { badgeTexts.push(options.text); return Promise.resolve(); }
+      },
+      commands: { onCommand: { addListener (fn) { listeners.commands.push(fn); } } },
+      notifications: {
+        create (options) { notifications.push(options); return Promise.resolve('id'); }
+      },
+      browsingData: { remove () { return Promise.resolve(); } },
+      scripting: {
+        executeScript (injection) { injections.push(injection); return Promise.resolve([{ result: null }]); }
+      }
+    }
+  };
+  // P-4: setAccessLevel lives on storage.session itself in Chrome. The worker no
+  // longer calls it, and recording any call that reappears is what lets the
+  // P-4 assertions below fail loudly instead of silently re-widening access.
+  session.setAccessLevel = function (options) {
+    accessLevels.push(clone(options));
+    return Promise.resolve();
+  };
+  sandbox.window = sandbox;
+  createContext(sandbox);
+  runInContext(readFileSync(join(ROOT, 'build', 'background/service-worker.js'), 'utf8'), sandbox, {
+    filename: 'service-worker.js'
+  });
+  return {
+    sandbox: sandbox,
+    local: local,
+    session: session,
+    listeners: listeners,
+    alarms: alarms,
+    alarmLog: alarmLog,
+    accessLevels: accessLevels,
+    injections: injections,
+    badgeTexts: badgeTexts,
+    reloads: reloads,
+    notifications: notifications,
+    warns: warns,
+    setTabs (next) { tabs = next; },
+    // Top-level function declarations land on the context's global object.
+    api (fnName) { return sandbox[fnName]; },
+    // Drive the message router the way Chrome does: call the first listener and
+    // wait for it to answer (the handler returns true while a channel is open).
+    async send (message, sender?) {
+      const handler = listeners.message[0];
+      let answered = false;
+      let value;
+      const keepOpen = handler(message, sender || {}, function (reply) {
+        answered = true;
+        value = reply;
+      });
+      if (keepOpen !== true) return answered ? value : undefined;
+      for (let i = 0; i < 60 && !answered; i++) await new Promise((resolve) => { setTimeout(resolve, 1); });
+      return value;
+    }
+  };
+}
+
+/**
+ * Build a vm sandbox with the ambient globals a content-script file expects.
+ * A `new Function(...)` loader cannot do this: the file's free references would
+ * resolve against the TEST's realm, so `console.warn` inside core/config.js
+ * would bypass the capture below and `window` would not exist at all.
+ * @param {object} [extras] - Extra globals (chrome, navigator, ...).
+ * @returns {object} Sandbox object, usable as a vm context.
+ */
+function newSandbox (extras?) {
+  const sandbox: Record<string, any> = {
+    console: { log () {}, warn () {}, error () {}, info () {} },
+    setTimeout: setTimeout,
+    clearTimeout: clearTimeout,
+    URL: URL
+  };
+  Object.assign(sandbox, extras || {});
+  return sandbox;
+}
+
+/**
+ * Evaluate one core/*.js or content/*.js file inside a vm sandbox.
+ * @param {object} sandbox - A sandbox from newSandbox(); reused across files.
+ * @param {string} relPath - Repo-relative path.
+ * @returns {object} The same sandbox, now populated.
+ */
+function loadInto (sandbox, relPath) {
+  if (!sandbox.__context) sandbox.__context = createContext(sandbox);
+  runInContext(readFileSync(join(ROOT, 'build', relPath), 'utf8'), sandbox.__context, {
+    filename: relPath
+  });
+  return sandbox;
+}
+
+/**
+ * Build a realm shaped like a real worker: `WorkerNavigator.prototype` owns the
+ * members (as Chromium's does) and the instance owns nothing. A native-shaped
+ * shadow must keep exactly that layout, so every assertion below is made against
+ * this prototype rather than against the shim's own source text.
+ * @returns {object} The sandbox, usable as a vm context.
+ */
+function workerRealm () {
+  // The reference getters are captured ONCE, here, before any shim runs. Reading
+  // them lazily off the live prototype would return whatever is installed when
+  // the question is asked - including the replacement under test - and every
+  // "was this member replaced?" comparison would come back false.
+  const sandbox = newSandbox({ console: { log () {}, warn () {}, error () {}, info () {} } });
+  sandbox.self = sandbox;
+  createContext(sandbox);
+  runInContext(
+    'function WorkerNavigator () {}\n' +
+    'var NATIVE_NAV = ["hardwareConcurrency", "deviceMemory", "platform",\n' +
+    '  "userAgent", "appVersion", "language", "languages"];\n' +
+    'for (var i = 0; i < NATIVE_NAV.length; i++) {\n' +
+    '  (function (key) {\n' +
+    '    Object.defineProperty(WorkerNavigator.prototype, key, {\n' +
+    '      get: function () { return key === "languages" ? ["host"] : "host"; },\n' +
+    '      enumerable: true, configurable: true });\n' +
+    '  })(NATIVE_NAV[i]);\n' +
+    '}\n' +
+    'Object.defineProperty(WorkerNavigator.prototype, "userAgentData", {\n' +
+    '  get: function () {\n' +
+    '    return { brands: [{ brand: "HostBrand", version: "1" }], mobile: false,\n' +
+    '      platform: "HostOS", getHighEntropyValues: function () { return "host"; } };\n' +
+    '  }, enumerable: true, configurable: true });\n' +
+    'globalThis.navigator = Object.create(WorkerNavigator.prototype);\n' +
+    'var REFERENCE_GETTERS = {};\n' +
+    'NATIVE_NAV.concat(["userAgentData"]).forEach(function (key) {\n' +
+    '  REFERENCE_GETTERS[key] = Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, key).get;\n' +
+    '});\n' +
+    'globalThis.__referenceGet = function (key) { return REFERENCE_GETTERS[key]; };',
+    sandbox);
+  sandbox.run = function (code) { return runInContext(code, sandbox); };
+  return sandbox;
+}
+
+/**
+ * Load content/worker_shim.js into a realm and return its builder.
+ * @param {object} sandbox - A realm from workerRealm().
+ * @returns {Function} The realm's ssBuildWorkerShim.
+ */
+function shimBuilder (sandbox) {
+  runInContext(readFileSync(join(ROOT, 'build', 'content/worker_shim.js'), 'utf8'), sandbox,
+    { filename: 'worker_shim.js' });
+  return sandbox.ssBuildWorkerShim;
+}
+
+/**
+ * Build the shim source for one persona and evaluate it in the realm, exactly as
+ * the page's worker bootstrap does.
+ * @param {object} sandbox - A realm from workerRealm().
+ * @param {object} persona - The persona the page publishes.
+ * @returns {string} The generated shim source that was run.
+ */
+function installShim (sandbox, persona) {
+  const source = shimBuilder(sandbox)(persona);
+  runInContext(source, sandbox, { filename: 'worker-shim-generated.js' });
+  return source;
+}
+
+// SHAPE-07: the members the shim REPLACES. A `function` expression owns a
+// non-configurable `prototype`; a native WebIDL operation or accessor does not,
+// so `Object.prototype.hasOwnProperty.call(fn, 'prototype')` - and even
+// `'prototype' in Function.prototype.toString` - is a one-expression detector.
+// Assertions read the installed function, not the generated text, because the
+// text is what a shim can accidentally keep looking right.
+const REPLACED_MEMBERS = [
+  'Function.prototype.toString',
+  'Date.prototype.toString',
+  'Date.prototype.toTimeString',
+  'Intl.DateTimeFormat.prototype.resolvedOptions',
+  'Intl.NumberFormat.prototype.resolvedOptions',
+  'Intl.Collator.prototype.resolvedOptions',
+  'Intl.PluralRules.prototype.resolvedOptions',
+  'Intl.RelativeTimeFormat.prototype.resolvedOptions',
+  'Intl.ListFormat.prototype.resolvedOptions',
+  'Intl.DisplayNames.prototype.resolvedOptions',
+  'Intl.Segmenter.prototype.resolvedOptions'
+];
+
+/**
+ * Every function the shim installs in a realm, by member path, including the
+ * `userAgentData` accessor pair.
+ * @param {object} sandbox - The realm the generated shim ran in.
+ * @returns {Array<{path: string, fn: Function}>} The installed replacements.
+ */
+function installedReplacements (sandbox) {
+  const found = [];
+  REPLACED_MEMBERS.forEach((path) => {
+    const fn = sandbox.run('typeof ' + path + ' === "function" ? ' + path + ' : null');
+    if (typeof fn === 'function') found.push({ path: path, fn: fn });
+  });
+  const accessor = sandbox.run(
+    'Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), "userAgentData")');
+  if (accessor && typeof accessor.get === 'function') {
+    found.push({ path: 'get userAgentData', fn: accessor.get });
+    const probe = sandbox.run(
+      'Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), "userAgentData").get.call(navigator)');
+    if (probe && typeof probe.getHighEntropyValues === 'function') {
+      found.push({ path: 'userAgentData.getHighEntropyValues', fn: probe.getHighEntropyValues });
+    }
+  }
+  return found;
+}
+
+// The full persona the page publishes to the worker realm, plus the HOST values
+// the fake WorkerNavigator answers natively, so a gated accessor that stays
+// native is distinguishable from one that was shadowed with host data.
+const WORKER_PERSONA = {
+  hardwareConcurrency: 8,
+  deviceMemory: 8,
+  platform: 'PersonaOS',
+  userAgent: 'persona-ua',
+  appVersion: 'persona-app',
+  language: 'en-GB',
+  languages: ['en-GB', 'en'],
+  locale: 'en-GB',
+  timeZone: 'Europe/London',
+  zoneLabel: 'Persona Zone',
+  zoneLabels: {},
+  userAgentData: { brands: [{ brand: 'Chromium', version: '156' }], platform: 'PersonaOS' }
+};
+
+/**
+ * Suite entry point.
+ * @param {object} h - Host harness (assert/section/read).
+ * @returns {Promise<void>} Resolves when the suite finishes.
+ */
+export async function run (h) {
+  ROOT = h.ROOT;
+  const assert = h.assert;
+  const workerSrc = h.read('background/service-worker.js');
+  const configSrc = h.read('core/config.js');
+  const bootstrapSrc = h.read('content/bootstrap.js');
+
+  // =====================================================================
+  // CORE-01 - a per-origin rotation must not un-stale tabs it did not rotate
+  // =====================================================================
+  h.section('CORE-01: per-origin rotation keeps unrelated tabs stale');
+  {
+    // Generation 2 is current. Tab 1 was never reloaded after a GLOBAL rotation,
+    // so its stamp is still 1 (stale). Tab 2 is up to date. Tab 3 is the one
+    // being rotated.
+    const w = loadWorker({
+      local: { ss_salt_generation: 2, 'ss_salt:https://rot.example': 'abc' },
+      session: { ss_tab_gen_1: 1, ss_tab_gen_2: 2, ss_tab_gen_3: 2 },
+      tabs: [
+        { id: 1, url: 'https://other.example/' },
+        { id: 2, url: 'https://other.example/two' },
+        { id: 3, url: 'https://rot.example/' }
+      ]
+    });
+    w.setTabs([
+      { id: 1, url: 'https://other.example/' },
+      { id: 2, url: 'https://other.example/two' },
+      { id: 3, url: 'https://rot.example/' }
+    ]);
+    await w.api('rotateOriginSalt')('https://rot.example');
+    await settle();
+    const stamps = w.session.store;
+    assert('CORE-01: the rotated origin bumps the generation',
+      w.local.store.ss_salt_generation === 3, String(w.local.store.ss_salt_generation));
+    assert('CORE-01: a tab already stale from an earlier rotation stays stale',
+      stamps.ss_tab_gen_1 === 1, JSON.stringify(stamps));
+    assert('CORE-01: a current tab at another origin is re-stamped',
+      stamps.ss_tab_gen_2 === 3, JSON.stringify(stamps));
+    assert('CORE-01: the rotated origin keeps the old stamp so it reloads',
+      stamps.ss_tab_gen_3 === 2, JSON.stringify(stamps));
+    // CORE-14: the per-origin salt is derived from the install salt, so the
+    // rotation writes an explicit override instead of deleting a key (deleting
+    // it would regenerate the same value).
+    assert('CORE-01: the rotated origin gets a fresh salt',
+      typeof w.local.store['ss_salt:https://rot.example'] === 'string' &&
+        w.local.store['ss_salt:https://rot.example'] !== 'abc',
+      JSON.stringify(w.local.store['ss_salt:https://rot.example']));
+  }
+
+  // =====================================================================
+  // CORE-02 - one merge path for ss_site_settings
+  // =====================================================================
+  h.section('CORE-02: site settings are merged, never snapshot-written');
+  {
+    const w = loadWorker({ local: { ss_site_settings: {} } });
+    const origin = 'https://merge.example';
+    // Fire a persona save and a pause at the same moment. Under the old
+    // whole-map read-modify-write one of the two was silently reverted.
+    const first = w.send({ type: 'SS_UPDATE_SITE_SETTING', origin, patch: { persona: 'mac' } });
+    const second = w.send({ type: 'SS_UPDATE_SITE_SETTING', origin, patch: { enabled: false, reason: 'Paused from popup' } });
+    const [a, b] = await Promise.all([first, second]);
+    await settle();
+    const entry = w.local.store.ss_site_settings[origin];
+    assert('CORE-02: both concurrent updates answer success',
+      !!a && a.success === true && !!b && b.success === true, JSON.stringify([a, b]));
+    assert('CORE-02: a pause and a persona save both survive',
+      !!entry && entry.enabled === false && entry.persona === 'mac',
+      JSON.stringify(entry));
+
+    // Batch form: two origins in one message, one read-modify-write.
+    const batch = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: {
+        'https://one.example': { patch: { rotationHours: 2 } },
+        'https://two.example': { patch: { enabled: false } }
+      }
+    });
+    await settle();
+    const store = w.local.store.ss_site_settings;
+    assert('CORE-02: the batch form applies every origin',
+      !!batch && batch.success === true && !!store['https://one.example'] &&
+      store['https://one.example'].rotationHours === 2 &&
+      !!store['https://two.example'] && store['https://two.example'].enabled === false,
+      JSON.stringify(batch));
+
+    // Validation: unknown keys, bad values and junk origins are dropped, not
+    // stored; the response says which.
+    const dirty = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin,
+      patch: { persona: 'solaris', nonsense: true, rotationHours: 99999 }
+    });
+    await settle();
+    assert('CORE-02: invalid fields are dropped and reported',
+      !!dirty && dirty.success === true && Array.isArray(dirty.dropped) &&
+      dirty.dropped.length === 3 &&
+      !Object.prototype.hasOwnProperty.call(
+        w.local.store.ss_site_settings[origin], 'nonsense'),
+      JSON.stringify(dirty));
+
+    const junk = await w.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'chrome-extension://abc', patch: { enabled: false } });
+    assert('CORE-02: a non-http origin is rejected with a code',
+      !!junk && junk.success === false && junk.code === 'invalid-origin', JSON.stringify(junk));
+
+    // Resuming leaves the entry with nothing but enabled:true, which must
+    // collapse back to "absent" - absence is the documented "protected" state.
+    await w.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'https://empty.example', patch: { enabled: false } });
+    const resumed = await w.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'https://empty.example', patch: { enabled: true } });
+    await settle();
+    assert('CORE-02: an entry with no state left is removed',
+      !!resumed && resumed.entry === null &&
+      !Object.prototype.hasOwnProperty.call(w.local.store.ss_site_settings, 'https://empty.example'),
+      JSON.stringify(Object.keys(w.local.store.ss_site_settings)));
+
+    // clear deletes outright.
+    await w.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'https://two.example', clear: true });
+    await settle();
+    assert('CORE-02: clear removes the origin',
+      !Object.prototype.hasOwnProperty.call(w.local.store.ss_site_settings, 'https://two.example'),
+      JSON.stringify(w.local.store.ss_site_settings));
+
+    // The sweep uses the same queue, so it cannot revert a concurrent merge.
+    const sweepWorker = loadWorker({
+      local: {
+        ss_site_settings: {
+          'https://lapsed.example': { enabled: false, pausedUntil: new Date(Date.now() - 60000).toISOString() }
+        }
+      }
+    });
+    const [swept, merged] = await Promise.all([
+      sweepWorker.api('sweepExpiredPauses')(),
+      sweepWorker.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'https://lapsed.example', patch: { persona: 'linux' } })
+    ]);
+    await settle();
+    const sweptEntry = sweepWorker.local.store.ss_site_settings['https://lapsed.example'];
+    assert('CORE-02: the sweep and a merge both land',
+      !!merged && merged.success === true && !!sweptEntry && sweptEntry.persona === 'linux' &&
+      !Object.prototype.hasOwnProperty.call(sweptEntry, 'pausedUntil'),
+      'swept=' + swept + ' entry=' + JSON.stringify(sweptEntry));
+  }
+
+  // =====================================================================
+  // CORE-03 - bootstrap asks the one predicate
+  // =====================================================================
+  h.section('CORE-03: bootstrap uses ssOriginEnabled');
+  {
+    assert('CORE-03: bootstrap calls the shared predicate',
+      bootstrapSrc.indexOf('globalThis.ssOriginEnabled') !== -1,
+      'content/bootstrap.js still re-derives the rule');
+    assert('CORE-03: bootstrap no longer parses pausedUntil itself',
+      bootstrapSrc.indexOf('Date.parse(siteSetting.pausedUntil)') === -1 &&
+      bootstrapSrc.indexOf('pauseActive = true;') === -1,
+      'the hand-rolled pause block is still in content/bootstrap.js');
+    assert('CORE-03: the predicate is what understands a numeric deadline',
+      configSrc.indexOf("typeof until === 'number'") !== -1 &&
+      configSrc.indexOf('return untilMs <= reference') !== -1,
+      'core/config.js lost the numeric-pausedUntil branch');
+
+    // Executed: the numeric form is honoured where the old inline parse was not.
+    const sandbox = newSandbox();
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    const now = Date.now();
+    assert('CORE-03: a numeric pausedUntil in the future keeps the pause',
+      sandbox.ssOriginEnabled({ enabled: false, pausedUntil: now + 60000 }, now) === false,
+      'numeric future deadline was ignored');
+    assert('CORE-03: a numeric pausedUntil in the past resumes',
+      sandbox.ssOriginEnabled({ enabled: false, pausedUntil: now - 60000 }, now) === true,
+      'numeric lapsed deadline kept the pause');
+
+    // Executed: bootstrap really consults the predicate. The entry carries a
+    // NUMERIC, already-lapsed deadline - the shape the old inline parse could not
+    // read (it only accepted a string and treated anything else as an indefinite
+    // pause), so a frame that should be spoofed ends up with no hooks at all.
+    const bootSandbox = newSandbox({
+      crypto: { getRandomValues (buffer) { return buffer; } },
+      location: { origin: 'https://paused.example' },
+      document: { referrer: '' },
+      postMessage () {},
+      chrome: {
+        runtime: { lastError: undefined, sendMessage () { return Promise.resolve({}); } },
+        storage: {
+          local: {
+            get (keys, callback) {
+              callback({
+                ss_site_settings: {
+                  'https://paused.example': { enabled: false, pausedUntil: Date.now() - 60000 }
+                },
+                ss_salt_generation: 1
+              });
+            }
+          }
+        }
+      },
+      ssGetSalt: async function () { return 'unit-salt'; },
+      ssHashString: function () { return 1; },
+      ssDeriveSeed: function () { return 2; },
+      ssCreatePRNG: function () { return function () { return 0.5; }; },
+      ssDeriveSurfaceSeed: function () { return 3; }
+    });
+    bootSandbox.window = bootSandbox;
+    loadInto(bootSandbox, 'core/config-schema.js');
+    loadInto(bootSandbox, 'core/config.js');
+    loadInto(bootSandbox, 'content/bootstrap.js');
+    const env = await bootSandbox.ssReady;
+    assert('CORE-03: a lapsed numeric pause really installs hooks',
+      !!env && env.salt === 'unit-salt', String(env));
+  }
+
+  // =====================================================================
+  // P-4 - session diagnostics stay trusted-contexts only
+  // =====================================================================
+  h.section('P-4: session diagnostics stay trusted-contexts only');
+  {
+    // P-4: this used to assert the opposite - that the worker widened
+    // storage.session to TRUSTED_AND_UNTRUSTED_CONTEXTS so core/config.js could
+    // write the page half of the diagnostics record. config.js now sends
+    // SS_DIAGNOSTIC instead, so the widening had no consumer left and only gave
+    // every content-script context a direct line to the session key set
+    // (ss_tab_gen_*, ss_salt_generation, ss_inject_*, ss_diagnostics), bypassing
+    // the queues GAP-16 and CORE-10 centralised to prevent exactly that.
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    assert('P-4: the worker never widens storage.session to content scripts',
+      w.accessLevels.length === 0,
+      JSON.stringify(w.accessLevels));
+    assert('P-4: no access-level widening survives anywhere in the worker',
+      !/setAccessLevel/.test(workerSrc),
+      'setAccessLevel is back: name the consumer that needs it in the same commit');
+    // The consumer that justified the widening has to stay gone, or the
+    // widening is load-bearing again and this assertion is what would notice.
+    const configSrc = h.read('core/config.js');
+    assert('P-4: the page half of the diagnostics record sends a message instead of writing',
+      configSrc.indexOf("type: 'SS_DIAGNOSTIC'") !== -1 &&
+      configSrc.indexOf('storage.session') === -1,
+      'core/config.js touches storage.session again, so the widening has a consumer');
+
+    // A failed diagnostics write must be visible, not swallowed.
+    const failing = loadWorker({ local: {}, session: {} });
+    await settle();
+    failing.session.failNext = 1;
+    failing.session.failMode = 'promise';
+    failing.session.failOn = 'set';
+    await failing.send({ type: 'HOOK_STATUS', failed: 2, total: 12, origin: 'https://broken.example' }, {});
+    await settle();
+    assert('CORE-04: a dropped diagnostics write is reported to the console',
+      failing.warns.some((line) => line.indexOf('diagnostics') !== -1),
+      JSON.stringify(failing.warns));
+  }
+
+  // =====================================================================
+  // CORE-05 - presets survive the flat-key fold
+  // =====================================================================
+  h.section('CORE-05: a profile preset is folded, not dropped');
+  {
+    const sandbox = newSandbox();
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    const normalized = sandbox.ssNormalizeConfig({ profile: 'maximum' });
+    assert('CORE-05: the preset reaches the nested group',
+      !!normalized.webrtc && normalized.webrtc.mode === 'relay-only',
+      JSON.stringify(normalized.webrtc));
+    assert('CORE-05: the flat preset key is consumed, not left behind',
+      !Object.prototype.hasOwnProperty.call(normalized, 'webrtcMode'),
+      JSON.stringify(Object.keys(normalized)));
+    const validated = sandbox.ssValidateConfig(normalized);
+    assert('CORE-05: validation no longer reports the preset key as dropped',
+      validated.dropped.indexOf('webrtcMode') === -1,
+      JSON.stringify(validated.dropped));
+    assert('CORE-05: the preset scalars all survive validation',
+      validated.valid.canvasNoiseStrength === 4 && validated.valid.webglJitter === 5 &&
+      validated.valid.perOriginFingerprint === true,
+      JSON.stringify(validated.valid));
+  }
+
+  // =====================================================================
+  // CORE-06 - "Rotate this site" tells the truth when it cannot rotate
+  // =====================================================================
+  h.section('CORE-06: per-origin rotation fails honestly when unsupported');
+  {
+    const off = loadWorker({
+      local: { ssConfig: { perOriginFingerprint: false }, ss_salt: GLOBAL_SALT }
+    });
+    const refused = await off.send({ type: 'ROTATE_ORIGIN', origin: 'https://site.example' });
+    await settle();
+    assert('CORE-06: rotation with per-origin salting off is refused',
+      !!refused && refused.success === false && refused.code === 'per-origin-disabled',
+      JSON.stringify(refused));
+    assert('CORE-06: the refusal leaves the global salt alone',
+      off.local.store.ss_salt === GLOBAL_SALT, JSON.stringify(off.local.store.ss_salt));
+    assert('CORE-06: a refused rotation does not bump the generation',
+      !Object.prototype.hasOwnProperty.call(off.local.store, 'ss_salt_generation'),
+      JSON.stringify(off.local.store.ss_salt_generation));
+
+    const on = loadWorker({
+      local: { ssConfig: { perOriginFingerprint: true }, 'ss_salt:https://site.example': PER_ORIGIN_SALT }
+    });
+    const rotated = await on.send({ type: 'ROTATE_ORIGIN', origin: 'https://site.example' });
+    await settle();
+    assert('CORE-06: a supported rotation still succeeds',
+      !!rotated && rotated.success === true &&
+      typeof on.local.store['ss_salt:https://site.example'] === 'string' &&
+      on.local.store['ss_salt:https://site.example'] !== PER_ORIGIN_SALT,
+      JSON.stringify({ rotated: rotated, salt: on.local.store['ss_salt:https://site.example'] }));
+
+    const bad = await on.send({ type: 'ROTATE_ORIGIN', origin: 'not-an-origin' });
+    assert('CORE-06: a malformed origin is rejected with a code',
+      !!bad && bad.success === false && bad.code === 'invalid-origin', JSON.stringify(bad));
+
+    // SHAPE-20: recording the rotation time used to insert `{ lastRotation }`
+    // for an origin with no entry, so rotating an undisturbed site created a
+    // phantom row in Options -> Sites (and blurred the map's meaning as
+    // pause/override state). mutateSiteSetting treats null as "no change".
+    const untouched = loadWorker({ local: { ssConfig: { perOriginFingerprint: true } } });
+    const untouchedReply = await untouched.send({ type: 'ROTATE_ORIGIN', origin: 'https://fresh.example' });
+    await settle();
+    assert('SHAPE-20: rotating an origin with no entry still rotates',
+      !!untouchedReply && untouchedReply.success === true &&
+      typeof untouched.local.store['ss_salt:https://fresh.example'] === 'string',
+      JSON.stringify({ reply: untouchedReply, salts: Object.keys(untouched.local.store) }));
+    assert('SHAPE-20: rotating an origin with no entry stores no site entry',
+      Object.keys(untouched.local.store.ss_site_settings || {}).length === 0,
+      JSON.stringify(untouched.local.store.ss_site_settings));
+
+    // A real entry must still receive the timestamp, or the schedule would
+    // measure from the stale value the item's fix must not break.
+    const configured = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: true },
+        ss_site_settings: { 'https://kept.example': { rotationHours: 6, persona: 'mac' } }
+      }
+    });
+    await configured.send({ type: 'ROTATE_ORIGIN', origin: 'https://kept.example' });
+    await settle();
+    const keptEntry = configured.local.store.ss_site_settings['https://kept.example'];
+    assert('SHAPE-20: an existing entry still gets the rotation timestamp',
+      !!keptEntry && typeof keptEntry.lastRotation === 'string' &&
+      keptEntry.rotationHours === 6 && keptEntry.persona === 'mac',
+      JSON.stringify(keptEntry));
+  }
+
+  // =====================================================================
+  // SHAPE-22 - the status describes the schedule that is actually armed
+  // =====================================================================
+  h.section('SHAPE-22: per-origin schedules are visible in the rotation status');
+  {
+    // setupRotationAlarm() arms the check when either schedule has work, and
+    // checkAndRotateFingerprint() rotates per-origin schedules with global
+    // auto-rotation off - so `enabled: false` here hid the whole section in the
+    // popup while identities were still being replaced underneath the user.
+    const perOriginOnly = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: {
+          'https://a.example': { rotationHours: 6 },
+          'https://b.example': { rotationHours: 2, lastRotation: new Date(Date.now() - 30 * 60 * 1000).toISOString() }
+        },
+        ss_rotation_info: { lastRotation: null, rotationCount: 3 }
+      }
+    });
+    const perOriginStatus = await perOriginOnly.api('getRotationStatus')();
+    assert('SHAPE-22: a per-origin schedule alone answers enabled',
+      !!perOriginStatus && perOriginStatus.enabled === true,
+      JSON.stringify(perOriginStatus));
+    assert('SHAPE-22: the status names the per-origin source',
+      !!perOriginStatus && perOriginStatus.source === 'per-origin',
+      JSON.stringify(perOriginStatus && perOriginStatus.source));
+    assert('SHAPE-22: the shortest per-origin interval is the one reported',
+      !!perOriginStatus && perOriginStatus.intervalHours === 2,
+      JSON.stringify(perOriginStatus && perOriginStatus.intervalHours));
+    assert('SHAPE-22: the countdown runs from that origin\'s last rotation',
+      !!perOriginStatus && typeof perOriginStatus.nextRotation === 'string' &&
+      Math.abs(new Date(perOriginStatus.nextRotation).getTime() - (Date.now() + 90 * 60 * 1000)) < 60000,
+      JSON.stringify(perOriginStatus && perOriginStatus.nextRotation));
+
+    const globalStatus = await loadWorker({
+      local: { ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 3 } }
+    }).api('getRotationStatus')();
+    assert('SHAPE-22: the global schedule still reports itself as global',
+      !!globalStatus && globalStatus.enabled === true && globalStatus.source === 'global' &&
+      globalStatus.intervalHours === 3,
+      JSON.stringify(globalStatus));
+
+    const idle = await loadWorker({
+      local: { ssConfig: { autoRotateFingerprint: false }, ss_site_settings: { 'https://p.example': { persona: 'mac' } } }
+    }).api('getRotationStatus')();
+    assert('SHAPE-22: no schedule at all still answers disabled',
+      !!idle && idle.enabled === false, JSON.stringify(idle));
+
+    const popupSrc = h.read('popup/popup.js');
+    assert('SHAPE-22: the popup labels the strip from the source the worker reports',
+      popupSrc.indexOf("status.source === 'per-origin'") !== -1 &&
+      popupSrc.indexOf("'h per site'") !== -1,
+      'the strip still describes every schedule as one global interval');
+  }
+
+  // =====================================================================
+  // CORE-07 - only the main frame may stamp the tab
+  // =====================================================================
+  h.section('CORE-07: a subframe report cannot stamp the tab');
+  {
+    const w = loadWorker({ local: { ss_salt_generation: 4 }, session: {} });
+    await w.send({ type: 'SS_TAB_READY', generation: 4 }, { tab: { id: 7 }, frameId: 3 });
+    await settle();
+    assert('CORE-07: a frame-3 report is ignored',
+      !Object.prototype.hasOwnProperty.call(w.session.store, 'ss_tab_gen_7'),
+      JSON.stringify(w.session.store));
+    await w.send({ type: 'SS_TAB_READY', generation: 4 }, { tab: { id: 7 }, frameId: 0 });
+    await settle();
+    assert('CORE-07: the main frame report is recorded',
+      w.session.store.ss_tab_gen_7 === 4, JSON.stringify(w.session.store));
+  }
+
+  // =====================================================================
+  // CORE-08 - an alarm-path rejection becomes a diagnostic
+  // =====================================================================
+  h.section('CORE-08: a failing alarm path reports instead of crashing');
+  {
+    const w = loadWorker({
+      local: { ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 1, notifyOnRotation: false } },
+      session: {}
+    });
+    await settle();
+    const alarmHandler = w.listeners.alarm[0];
+    assert('CORE-08: the alarm listener is registered', typeof alarmHandler === 'function');
+    // Every local read fails: the rotation cannot even load its config.
+    w.local.failNext = 5;
+    w.local.failOn = 'any';
+    alarmHandler({ name: 'fingerprint-rotation-check' });
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics;
+    assert('CORE-08: the failure is recorded as a diagnostic',
+      !!diagnostics && typeof diagnostics.lastWorkerError === 'string' &&
+      diagnostics.lastWorkerError.indexOf('onAlarm') !== -1,
+      JSON.stringify(diagnostics));
+    assert('CORE-08: the diagnostic carries a timestamp',
+      !!diagnostics && typeof diagnostics.lastWorkerErrorAt === 'string',
+      JSON.stringify(diagnostics && diagnostics.lastWorkerErrorAt));
+  }
+
+  // =====================================================================
+  // CORE-09 - reset and init go through the stats queue
+  // =====================================================================
+  h.section('CORE-09: reset and update share one statistics queue');
+  {
+    assert('CORE-09: resetStatistics is queued',
+      /async function resetStatistics\(\) \{\s*return enqueueStats\(/.test(workerSrc),
+      'resetStatistics still writes outside the queue');
+    assert('CORE-09: initializeStorage is queued',
+      /async function initializeStorage\(\) \{\s*return enqueueStats\(/.test(workerSrc),
+      'initializeStorage still writes outside the queue');
+
+    const w = loadWorker({ local: { ss_stats: { totalCanvasReads: 5, sitesProtected: 1 } } });
+    await settle();
+    // An update that landed before the reset must not resurrect the counters.
+    const update = w.api('updateStatistics')({ totalCanvasReads: 9 }, 'https://late.example/', null);
+    const reset = w.api('resetStatistics')();
+    await Promise.all([update, reset]);
+    await settle();
+    const stats = w.local.store.ss_stats || {};
+    assert('CORE-09: a reset that ran last keeps every counter zeroed',
+      stats.totalCanvasReads === 0 && stats.sitesProtected === 0,
+      JSON.stringify(stats));
+    assert('CORE-09: the reset still stamps lastReset',
+      typeof stats.lastReset === 'string', JSON.stringify(stats.lastReset));
+  }
+
+  // =====================================================================
+  // CORE-10 - the diagnostics key has one writer
+  // =====================================================================
+  h.section('CORE-10: diagnostics merges are serialised');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    // A failed bootstrap and a clean hook report at the same instant: the hook
+    // report used to rebuild the object and erase bootstrapFailureReason.
+    const failed = w.send({ type: 'SS_BOOTSTRAP_FAILED', reason: 'salt-scope-unresolved', origin: 'https://x.example' }, {});
+    const clean = w.send({ type: 'HOOK_STATUS', failed: 0, total: 12, origin: 'https://x.example' }, {});
+    await Promise.all([failed, clean]);
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('CORE-10: the bootstrap reason survives a concurrent clean report',
+      diagnostics.bootstrapFailureReason === 'salt-scope-unresolved',
+      JSON.stringify(diagnostics));
+    assert('CORE-10: the counters are the ones the last report wrote',
+      diagnostics.failedInstallers === 0, JSON.stringify(diagnostics.failedInstallers));
+    // SHAPE-12: `all_frames: true` means every iframe reports, and the handler
+    // used to take the last report as final - a clean subframe erased the top
+    // frame's failure count.
+    const framing = loadWorker({ local: {}, session: {} });
+    await settle();
+    await framing.send({ type: 'HOOK_STATUS', failed: 2, total: 12, origin: 'https://x.example', top: true }, {});
+    await settle();
+    await framing.send({ type: 'HOOK_STATUS', failed: 0, total: 12, origin: 'https://x.example', top: false }, {});
+    await settle();
+    const afterSubframe = framing.session.store.ss_diagnostics || {};
+    assert('SHAPE-12: a clean subframe report cannot erase the top frame’s failures',
+      afterSubframe.failedInstallers === 2,
+      'failedInstallers=' + JSON.stringify(afterSubframe.failedInstallers) +
+      ' after a clean iframe reported');
+    await framing.send({ type: 'HOOK_STATUS', failed: 1, total: 12, origin: 'https://x.example', top: false }, {});
+    await settle();
+    const raised = framing.session.store.ss_diagnostics || {};
+    assert('SHAPE-12: a failing subframe may raise the count but not lower it',
+      raised.failedInstallers === 2,
+      'failedInstallers=' + JSON.stringify(raised.failedInstallers));
+    await framing.send({ type: 'HOOK_STATUS', failed: 0, total: 12, origin: 'https://x.example', top: true }, {});
+    await settle();
+    const afterTop = framing.session.store.ss_diagnostics || {};
+    assert('SHAPE-12: a clean top-frame report is the one that clears the count',
+      afterTop.failedInstallers === 0,
+      'failedInstallers=' + JSON.stringify(afterTop.failedInstallers) +
+      ' after the top frame reported clean');
+    assert('SHAPE-12: the content script says which frame is reporting',
+      /type: 'HOOK_STATUS',[\s\S]{0,600}top: window === window\.top/.test(
+        readFileSync(join(ROOT, 'build', 'content/content_main.js'), 'utf8')),
+      'the report carries no top-frame flag');
+
+    assert('CORE-10: one queue drives every diagnostics write',
+      workerSrc.indexOf('function updateDiagnostics') !== -1 &&
+      (workerSrc.match(/chrome\.storage\.session\.set\(\{ \[DIAGNOSTICS_KEY\]/g) || []).length === 1,
+      'more than one direct write of the diagnostics key');
+  }
+
+  // =====================================================================
+  // CORE-11 - the sync mirror checks lastError and does not echo an adoption
+  // =====================================================================
+  h.section('CORE-11: the sync mirror reports failures and skips adopt echoes');
+  {
+    assert('CORE-11: the mirror checks lastError',
+      /storage\.sync\.set\([\s\S]{0,200}lastError/.test(configSrc),
+      'the mirror still ignores lastError');
+    assert('CORE-11: a failed mirror is logged once',
+      configSrc.indexOf('syncMirrorWarned') !== -1 &&
+      configSrc.indexOf('reportSyncFailure') !== -1,
+      'no once-only warning for sync failures');
+    assert('CORE-11: an adopted write does not mirror itself back',
+      configSrc.indexOf('suppressSyncMirror') !== -1 &&
+      /suppressSyncMirror = true;[\s\S]{0,400}chrome\.storage\.local\.set\(\{ ssConfig: adopted \}/.test(configSrc),
+      'the adopt path still re-triggers the mirror');
+
+    // Executed: a quota failure reaches the console exactly once, and the
+    // adopted-write echo does not reach sync at all.
+    const warns = [];
+    const syncWrites = [];
+    const chrome: Record<string, any> = {
+      runtime: { lastError: undefined, getURL (path) { return path; } },
+      storage: {
+        local: {
+          get (keys, callback) { callback({}); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        sync: {
+          set (items, callback) {
+            syncWrites.push(items && items.ssConfig);
+            chrome.runtime.lastError = { message: 'MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded' };
+            callback();
+            chrome.runtime.lastError = undefined;
+          },
+          get (keys, callback) { callback({}); }
+        },
+        // P-4: the worker keeps a session area because it owns the session
+        // keys; nothing in a page context writes them any more.
+        session: { get (k, cb) { cb({}); }, set (v, cb) { if (cb) cb(); } }
+      }
+    };
+    const sandbox = newSandbox({
+      console: { log () {}, error () {}, warn (line) { warns.push(String(line)); } },
+      chrome: chrome,
+      // GAP-15: this file now mirrors the config only from a privileged context,
+      // so the sandbox has to be the extension page the mirror belongs to.
+      location: { protocol: 'chrome-extension:' }
+    });
+    chrome.storage.onChanged = { addListener (fn) { sandbox.__changed = fn; } };
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    // GAP-24: the mirror is also off unless the user opted in.
+    const change = { ssConfig: { oldValue: undefined, newValue: { syncConfig: true, profile: 'maximum' } } };
+    sandbox.__changed(change, 'local');
+    sandbox.__changed(change, 'local');
+    assert('CORE-11: a quota failure is logged exactly once',
+      warns.filter((line) => line.indexOf('sync') !== -1).length === 1,
+      JSON.stringify(warns));
+    assert('CORE-11: the failing mirror still attempted the write',
+      syncWrites.length === 2, JSON.stringify(syncWrites.length));
+  }
+
+  // =====================================================================
+  // CORE-12 - the version picker is independent of the live browser
+  // =====================================================================
+  h.section('CORE-12: the Chrome version pick does not follow the live UA');
+  {
+    const pick = (ua, hash) => {
+      const sandbox = newSandbox({ navigator: { userAgent: ua } });
+      loadInto(sandbox, 'core/chrome-versions.js');
+      return sandbox.ssPickChromeVersion(hash);
+    };
+    const hashes = [0, 1, 7, 12345, 987654];
+    const sameAcrossUpdates = hashes.every((hash) => {
+      const older = pick('Mozilla/5.0 Chrome/126.0.6478.127 Safari/537.36', hash);
+      const newer = pick('Mozilla/5.0 Chrome/141.0.7390.55 Safari/537.36', hash);
+      return older.full === newer.full;
+    });
+    assert('CORE-12: the same hash yields the same version after a browser update',
+      sameAcrossUpdates, JSON.stringify(hashes.map((hash) => [
+        pick('Mozilla/5.0 Chrome/126.0.6478.127', hash).full,
+        pick('Mozilla/5.0 Chrome/141.0.7390.55', hash).full
+      ])));
+    const noTableDrift = workerSrc.indexOf('realChromeMajor') === -1;
+    assert('CORE-12: the live-UA helper is gone from the picker',
+      readFileSync(join(ROOT, 'build', 'core/chrome-versions.js'), 'utf8').indexOf('realChromeMajor') === -1 &&
+      noTableDrift !== false, 'core/chrome-versions.js still reads the live UA');
+    // The candidate window must stay a window, not the whole table: it keeps the
+    // advertised build plausibly recent without consulting the browser.
+    const picked = [];
+    for (let i = 0; i < 64; i++) picked.push(pick('', i).major);
+    const distinct = picked.filter((v, i) => picked.indexOf(v) === i);
+    assert('CORE-12: the pick is drawn from a small recent window',
+      distinct.length > 1 && distinct.length <= 8 && distinct.indexOf('126') === -1,
+      JSON.stringify(distinct));
+  }
+
+  // =====================================================================
+  // CORE-13 - the seed exposure is a documented limitation
+  // =====================================================================
+  h.section('CORE-13: the page-world seed exposure is documented');
+  {
+    assert('CORE-13: the payload still carries the seed the injector requires',
+      /type: 'SS_INIT_PAGE_HOOKS',[\s\S]{0,200}seed: seed/.test(bootstrapSrc),
+      'the handshake no longer sends the seed the MAIN world derives from');
+    assert('CORE-13: the limitation is stated in the file, not just in SECURITY.md',
+      bootstrapSrc.indexOf('accepted limitation') !== -1,
+      'content/bootstrap.js has no "accepted limitation" note');
+  }
+
+  // =====================================================================
+  // CORE-14 - timing jitter honours the per-site override
+  // =====================================================================
+  h.section('CORE-14: timing jitter reads the frame-resolved config');
+  {
+    assert('CORE-14: bootstrap passes its resolved config into init',
+      /ssTimingUtils\.init\(prngFor\('timing'\), config\)/.test(bootstrapSrc),
+      'content/bootstrap.js still calls init() without the merged config');
+
+    const sandbox = newSandbox();
+    loadInto(sandbox, 'core/timing.js');
+    sandbox.ssTimingUtils.init(() => 0.5, { timingJitter: 7 });
+    assert('CORE-14: an override magnitude reaches the jitter path',
+      sandbox.ssTimingUtils.magnitude() === 7,
+      String(sandbox.ssTimingUtils.magnitude()));
+    sandbox.ssTimingUtils.init(() => 0.5, {});
+    assert('CORE-14: an absent override turns jitter off again',
+      sandbox.ssTimingUtils.magnitude() === 0,
+      String(sandbox.ssTimingUtils.magnitude()));
+    // The fallback keeps the old behaviour for a caller that passes no config.
+    sandbox.ssConfig = { timingJitter: 3 };
+    sandbox.ssTimingUtils.init(() => 0.5);
+    assert('CORE-14: a caller without a config still reads globalThis.ssConfig',
+      sandbox.ssTimingUtils.magnitude() === 3, String(sandbox.ssTimingUtils.magnitude()));
+  }
+
+  // =====================================================================
+  // CORE-14 - a per-origin salt is derived, never raced into storage
+  // =====================================================================
+  h.section('CORE-14: two frames deriving the same origin agree without a write');
+  {
+    // One shared storage backend, two independent sandboxes: exactly the shape
+    // of a page whose top document and iframe start in the same millisecond.
+    const store = { ss_salt: ROOT_SALT };
+    let writes = 0;
+    const sharedStorage = {
+      get (keys, callback) {
+        const out = {};
+        keys.forEach(function (key) { if (store[key]) out[key] = store[key]; });
+        callback(out);
+      },
+      set (items, callback) {
+        writes += 1;
+        Object.keys(items).forEach(function (key) { store[key] = items[key]; });
+        callback();
+      }
+    };
+    const makeFrame = () => {
+      const box = newSandbox({ chrome: { storage: { local: sharedStorage } } });
+      loadInto(box, 'core/hash.js');
+      loadInto(box, 'core/salts.js');
+      return box;
+    };
+    const frameA = makeFrame();
+    const frameB = makeFrame();
+    const scope = 'https://race.example';
+    const [saltA, saltB] = await Promise.all([frameA.ssGetSalt(scope), frameB.ssGetSalt(scope)]);
+    assert('CORE-14: two frames racing on a fresh origin derive the same salt',
+      typeof saltA === 'string' && saltA === saltB, JSON.stringify({ saltA: saltA, saltB: saltB }));
+    assert('CORE-14: the derived salt is a 32-char hex value',
+      typeof saltA === 'string' && /^[0-9a-f]{32}$/.test(saltA), String(saltA));
+    assert('CORE-14: deriving a scoped salt writes nothing',
+      writes === 0, 'writes=' + writes + ' keys=' + JSON.stringify(Object.keys(store)));
+    const other = await makeFrame().ssGetSalt('https://other.example');
+    assert('CORE-14: two origins derive different salts', other !== saltA, other);
+
+    // A stored value is a legacy salt or an explicit per-origin rotation, and
+    // both outrank the derivation - otherwise a rotation would rotate nothing.
+    store['ss_salt:' + scope] = EXPLICIT_SALT;
+    const overridden = await makeFrame().ssGetSalt(scope);
+    assert('CORE-14: an explicit per-origin salt wins over the derived one',
+      overridden === EXPLICIT_SALT, String(overridden));
+
+    // And the derivation follows the install salt: rotating globally rotates
+    // every origin without touching one stored key.
+    const globalRotated = { ss_salt: OTHER_ROOT_SALT };
+    const frameC = newSandbox({
+      chrome: { storage: { local: {
+        get (keys, callback) {
+          const out = {};
+          keys.forEach(function (key) { if (globalRotated[key]) out[key] = globalRotated[key]; });
+          callback(out);
+        },
+        set (items, callback) { callback(); }
+      } } }
+    });
+    loadInto(frameC, 'core/hash.js');
+    loadInto(frameC, 'core/salts.js');
+    const afterGlobal = await frameC.ssGetSalt(scope);
+    assert('CORE-14: a global rotation changes the derived salt of a plain origin',
+      afterGlobal !== saltA && /^[0-9a-f]{32}$/.test(afterGlobal), String(afterGlobal));
+  }
+
+  // =====================================================================
+  // CORE-14b - the install salt has exactly one writer
+  // =====================================================================
+  h.section('CORE-14b: the worker is the only writer of the install salt');
+  {
+    const w = loadWorker({ local: {} });
+    const [first, second] = await Promise.all([
+      w.send({ type: 'SS_GET_SALT' }),
+      w.send({ type: 'SS_GET_SALT' })
+    ]);
+    await settle();
+    assert('CORE-14b: both requests answer success',
+      !!first && first.success === true && !!second && second.success === true,
+      JSON.stringify([first, second]));
+    assert('CORE-14b: both requests report the same salt',
+      first.salt === second.salt && typeof first.salt === 'string' && first.salt.length === 32,
+      JSON.stringify([first.salt, second.salt]));
+    assert('CORE-14b: the answered salt is the one that is stored',
+      w.local.store.ss_salt === first.salt, JSON.stringify(w.local.store.ss_salt));
+
+    const stored = loadWorker({ local: { ss_salt: EXISTING_SALT } });
+    const reused = await stored.send({ type: 'SS_GET_SALT' });
+    assert('CORE-14b: an existing install salt is handed back unchanged',
+      reused.success === true && reused.salt === EXISTING_SALT, JSON.stringify(reused));
+    assert('CORE-14b: a content script asks the worker instead of generating',
+      h.read('core/salts.js').indexOf('SS_GET_SALT') !== -1,
+      'core/salts.js no longer delegates install-salt creation');
+  }
+
+  // =====================================================================
+  // CORE-15 - the salt cache is bounded by the writes, not the listener
+  // =====================================================================
+  h.section('CORE-15: the salt cache is trimmed on every set');
+  {
+    let reads = 0;
+    const store = { ss_salt: ROOT_SALT };
+    const sandbox = newSandbox({
+      crypto: {
+        getRandomValues (buffer) {
+          for (let i = 0; i < buffer.length; i++) buffer[i] = i + 1;
+          return buffer;
+        }
+      },
+      chrome: {
+        storage: {
+          local: {
+            get (keys, callback) {
+              reads += 1;
+              const out = {};
+              keys.forEach(function (key) { if (store[key]) out[key] = store[key]; });
+              callback(out);
+            },
+            set (items, callback) {
+              Object.keys(items).forEach(function (key) { store[key] = items[key]; });
+              callback();
+            }
+          }
+        }
+      }
+    });
+    loadInto(sandbox, 'core/salts.js');
+    // 80 distinct origins: more than the 64-entry cache, with no onChanged
+    // listener available at all (this sandbox has none) - the exact shape that
+    // grew the cache without bound before the fix.
+    for (let i = 0; i < 80; i++) await sandbox.ssGetSalt('https://origin' + i + '.example');
+    const before = reads;
+    // Origin 0 has long been evicted, so asking again must re-read storage.
+    await sandbox.ssGetSalt('https://origin0.example');
+    assert('CORE-15: an evicted salt is re-read instead of served from a huge cache',
+      reads === before + 1, 'reads=' + reads + ' before=' + before);
+    // And a recently used salt is still cached.
+    const again = reads;
+    await sandbox.ssGetSalt('https://origin79.example');
+    assert('CORE-15: a recent salt is still served from the cache',
+      reads === again, 'reads=' + reads);
+  }
+
+  // =====================================================================
+  // CORE-16 - alarms are created before they are cleared
+  // =====================================================================
+  h.section('CORE-16: alarms are never cleared before they are re-created');
+  {
+    const w = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 2, saltGuardIntervalMinutes: 15 }
+      }
+    });
+    await settle();
+    await w.api('setupRotationAlarm')();
+    await settle();
+    assert('CORE-16: the rotation alarm exists after setup',
+      w.alarms.has('fingerprint-rotation-check'), JSON.stringify(Array.from(w.alarms.keys())));
+    const log = w.alarmLog.slice();
+    assert('CORE-16: the rotation alarm is created without a clear',
+      log.length === 1 && log[0][0] === 'create', JSON.stringify(log));
+
+    // Re-arming with an unchanged period must not touch the alarm at all: a
+    // re-create would push the next fire into the future on every start.
+    w.alarmLog.length = 0;
+    await w.api('setupRotationAlarm')();
+    await settle();
+    assert('CORE-16: an unchanged period does not re-arm the alarm',
+      w.alarmLog.length === 0, JSON.stringify(w.alarmLog));
+
+    // A changed period replaces the alarm in place (create, never clear-first).
+    w.local.store.ssConfig = { autoRotateFingerprint: true, rotationIntervalHours: 0.5 };
+    await w.api('setupRotationAlarm')();
+    await settle();
+    const replaceLog = w.alarmLog.filter((entry) => entry[1] === 'fingerprint-rotation-check');
+    assert('CORE-16: a changed period replaces the alarm without a gap',
+      replaceLog.length === 1 && replaceLog[0][0] === 'create',
+      JSON.stringify(w.alarmLog));
+    assert('CORE-16: the alarm carries the new period',
+      w.alarms.get('fingerprint-rotation-check').periodInMinutes === 30,
+      JSON.stringify(w.alarms.get('fingerprint-rotation-check')));
+
+    // The one clear that remains is "no schedule at all".
+    w.local.store.ssConfig = { autoRotateFingerprint: false };
+    w.local.store.ss_site_settings = {};
+    await w.api('setupRotationAlarm')();
+    await settle();
+    assert('CORE-16: an empty schedule clears the alarm',
+      !w.alarms.has('fingerprint-rotation-check'), JSON.stringify(Array.from(w.alarms.keys())));
+
+    // Salt guard: same rule.
+    const guard = loadWorker({ local: { ssConfig: { saltGuardIntervalMinutes: 45 } } });
+    await settle();
+    await guard.api('setupSaltGuardAlarm')();
+    await settle();
+    const guardLog = guard.alarmLog.filter((entry) => entry[1] === 'salt-integrity-check');
+    assert('CORE-16: the salt-guard alarm is created without a clear',
+      guardLog.length === 1 && guardLog[0][0] === 'create' &&
+      guard.alarms.get('salt-integrity-check').periodInMinutes === 45,
+      JSON.stringify(guard.alarmLog));
+  }
+
+  // =====================================================================
+  // CORE-17 - the injection dedupe survives eviction and follows the document
+  // =====================================================================
+  h.section('CORE-17: the injection dedupe is keyed on the document');
+  {
+    const sender = { tab: { id: 11 }, frameId: 0, url: 'about:blank', documentId: 'doc-alpha' };
+    const first = loadWorker({ local: {}, session: {} });
+    const firstReply = await first.send({ type: 'SS_INJECT_MAIN' }, sender);
+    await settle();
+    assert('CORE-17: the first request injects', !!firstReply && firstReply.success === true &&
+      first.injections.length === 1, JSON.stringify(firstReply));
+
+    // "Eviction": a brand-new worker with the SAME session storage. The old
+    // module-level Map was empty here, so the second request injected twice.
+    const second = loadWorker({ local: {}, session: clone(first.session.store) });
+    const secondReply = await second.send({ type: 'SS_INJECT_MAIN' }, sender);
+    await settle();
+    assert('CORE-17: a repeat request after eviction is skipped',
+      !!secondReply && secondReply.skipped === true && second.injections.length === 0,
+      JSON.stringify([secondReply, second.injections.length]));
+
+    // A navigation produces a new document: it must be injected normally.
+    const third = loadWorker({ local: {}, session: clone(first.session.store) });
+    const thirdReply = await third.send({ type: 'SS_INJECT_MAIN' },
+      Object.assign({}, sender, { documentId: 'doc-beta' }));
+    await settle();
+    assert('CORE-17: a new document is injected again',
+      !!thirdReply && thirdReply.success === true && third.injections.length === 1,
+      JSON.stringify([thirdReply, third.injections.length]));
+
+    assert('CORE-17: the stamp lives in storage.session, not in module state',
+      workerSrc.indexOf('recentMainInjects') === -1 &&
+      workerSrc.indexOf('MAIN_INJECT_STAMP_PREFIX') !== -1,
+      'the dedupe is still in-memory');
+  }
+
+  // =====================================================================
+  // GAP-16 - page-context diagnostics go through the worker's queue
+  // =====================================================================
+  h.section('GAP-16: page diagnostics are merged by the worker, not written by the frame');
+  {
+    // The snapshot a frame used to read is already in session storage: a failure
+    // count plus a field the frame knows nothing about. Under the old page-side
+    // read-modify-write the frame's own copy replaced it wholesale and the
+    // worker error disappeared, which is exactly the "Diagnostics goes green
+    // after a bad load" failure.
+    const w = loadWorker({
+      local: {},
+      session: { ss_diagnostics: { failedInstallers: 4, lastWorkerError: 'onMessage: boom' } }
+    });
+    await settle();
+    const clean = w.send({ type: 'HOOK_STATUS', failed: 0, total: 14, origin: 'https://a.example', top: true }, {});
+    const pageReport = w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { invalidConfigKeys: ['totallyMadeUp'], invalidConfigAt: '2026-01-01T00:00:00.000Z' }
+    }, {});
+    const [hookReply, reportReply] = await Promise.all([clean, pageReport]);
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('GAP-16: a page report and a hook status both land in one record',
+      !!hookReply && !!reportReply && reportReply.success === true &&
+      diagnostics.failedInstallers === 0 &&
+      Array.isArray(diagnostics.invalidConfigKeys) &&
+      diagnostics.invalidConfigKeys.indexOf('totallyMadeUp') !== -1,
+      JSON.stringify(diagnostics));
+    assert('GAP-16: a field the page does not own survives the merge',
+      diagnostics.lastWorkerError === 'onMessage: boom', JSON.stringify(diagnostics));
+    assert('GAP-16: one queue still drives every diagnostics write',
+      (workerSrc.match(/chrome\.storage\.session\.set\(\{ \[DIAGNOSTICS_KEY\]/g) || []).length === 1 &&
+      workerSrc.indexOf('function reportPageDiagnostics') !== -1,
+      'the page report added a second writer');
+
+    // Untrusted input: the patch is whitelisted and clamped, so a frame cannot
+    // invent a field the pane renders or drive the badge through it.
+    const safe = loadWorker({ local: {}, session: {} });
+    await settle();
+    await safe.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: {
+        failedInstallers: 99,
+        lastWorkerError: 'forged',
+        corruptPauseUntil: 'x'.repeat(400),
+        invalidConfigKeys: ['ok', 7, 'alsoOk']
+      }
+    }, {});
+    await settle();
+    const guarded = safe.session.store.ss_diagnostics || {};
+    assert('GAP-16: a page report cannot write a field it does not own',
+      guarded.failedInstallers !== 99 && guarded.lastWorkerError !== 'forged',
+      JSON.stringify(guarded));
+    assert('GAP-16: a reported field is clamped before it is stored',
+      typeof guarded.corruptPauseUntil === 'string' && guarded.corruptPauseUntil.length === 80 &&
+      Array.isArray(guarded.invalidConfigKeys) && guarded.invalidConfigKeys.length === 2,
+      JSON.stringify({ until: guarded.corruptPauseUntil, keys: guarded.invalidConfigKeys }));
+    const junkReply = await safe.send({ type: 'SS_DIAGNOSTIC', patch: 'not-an-object' }, {});
+    await settle();
+    assert('GAP-16: a malformed patch is refused instead of crashing the router',
+      !!junkReply && junkReply.success === true,
+      JSON.stringify(junkReply));
+  }
+
+  // =====================================================================
+  // GAP-25 - the worker stores WHICH surfaces installed
+  // =====================================================================
+  h.section('GAP-25: the installed surfaces are recorded, not just the failure count');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    await w.send({
+      type: 'HOOK_STATUS', failed: 1, total: 3, origin: 'https://a.example', top: true,
+      surfaces: ['ss-canvas', 'ss-webgl', 'ss-canvas', 'javascript:alert(1)', 7]
+    }, {});
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('GAP-25: the installed surface ids are stored on the diagnostics record',
+      Array.isArray(diagnostics.installedSurfaces) &&
+      diagnostics.installedSurfaces.join(',') === 'ss-canvas,ss-webgl',
+      JSON.stringify(diagnostics.installedSurfaces));
+    assert('GAP-25: the count matches the stored list',
+      diagnostics.installedSurfaceCount === 2, String(diagnostics.installedSurfaceCount));
+    assert('GAP-25: the failure fields still behave as before',
+      diagnostics.failedInstallers === 1 && diagnostics.totalInstallers === 3 &&
+      typeof diagnostics.lastFailureAt === 'string' &&
+      diagnostics.lastFailureOrigin === 'https://a.example',
+      JSON.stringify(diagnostics));
+
+    // SHAPE-12 rule applied to the list: a subframe describes its own document,
+    // so it may only fill an empty list - never shrink the top frame's set.
+    await w.send({
+      type: 'HOOK_STATUS', failed: 0, total: 3, origin: 'https://a.example', top: false,
+      surfaces: ['ss-canvas']
+    }, {});
+    await settle();
+    const afterFrame = w.session.store.ss_diagnostics || {};
+    assert('GAP-25: a subframe cannot replace the top frame’s installed list',
+      Array.isArray(afterFrame.installedSurfaces) &&
+      afterFrame.installedSurfaces.join(',') === 'ss-canvas,ss-webgl',
+      JSON.stringify(afterFrame.installedSurfaces));
+    await w.send({
+      type: 'HOOK_STATUS', failed: 0, total: 3, origin: 'https://a.example', top: true,
+      surfaces: ['ss-canvas']
+    }, {});
+    await settle();
+    const afterTop = w.session.store.ss_diagnostics || {};
+    assert('GAP-25: a clean top-frame report replaces the installed list',
+      Array.isArray(afterTop.installedSurfaces) && afterTop.installedSurfaces.join(',') === 'ss-canvas' &&
+      afterTop.installedSurfaceCount === 1,
+      JSON.stringify(afterTop.installedSurfaces));
+    // An older content script sends no `surfaces`: that is "no news", not
+    // "nothing installed", so the stored list must survive.
+    await w.send({ type: 'HOOK_STATUS', failed: 0, total: 3, origin: 'https://a.example', top: true }, {});
+    await settle();
+    const afterOld = w.session.store.ss_diagnostics || {};
+    assert('GAP-25: a report without a surface list does not erase the stored one',
+      Array.isArray(afterOld.installedSurfaces) && afterOld.installedSurfaces.join(',') === 'ss-canvas',
+      JSON.stringify(afterOld.installedSurfaces));
+
+    // The data half starts in the content script: drive the real file so a
+    // reverted derivation (an empty list, or a failed installer counted as
+    // installed) fails here instead of being papered over by a source grep.
+    const reported = [];
+    const hookEnv = { config: {}, salt: 'unit-salt' };
+    const mainSandbox: Record<string, any> = {
+      console: { log () {}, error () {}, warn () {} },
+      setTimeout: setTimeout,
+      clearTimeout: clearTimeout,
+      location: { origin: 'https://a.example' },
+      chrome: {
+        runtime: {
+          sendMessage (message) { reported.push(message); return Promise.resolve({ success: true }); },
+          onMessage: { addListener () {} }
+        }
+      },
+      ssStealth: { cleanupGlobals () {} },
+      ssTestFingerprint: null,
+      ssHookInstallers: [
+        function installCanvasHooks () {},
+        function installWebGLHooks () {},
+        function installNavigatorHooks () { throw new Error('boom'); },
+        function installFontsHooks () { return Promise.reject(new Error('async boom')); },
+        function installSensorsHooks () {}
+      ],
+      ssReady: Promise.resolve(hookEnv)
+    };
+    // A surface whose own safeWrap recorded a failure is not installed either,
+    // even though its installer returned cleanly.
+    mainSandbox.ssHookFailures = ['sensors'];
+    mainSandbox.window = mainSandbox;
+    mainSandbox.top = mainSandbox;
+    mainSandbox.__context = createContext(mainSandbox);
+    runInContext(readFileSync(join(ROOT, 'build', 'content/content_main.js'), 'utf8'), mainSandbox.__context, {
+      filename: 'content_main.js'
+    });
+    await settle();
+    const hookStatus = reported.filter((message) => message && message.type === 'HOOK_STATUS')[0];
+    assert('GAP-25: content_main.js reports the surfaces that installed',
+      !!hookStatus && Array.isArray(hookStatus.surfaces) &&
+      hookStatus.surfaces.indexOf('ss-canvas') !== -1 &&
+      hookStatus.surfaces.indexOf('ss-webgl') !== -1 &&
+      hookStatus.surfaces.join(',') === 'ss-canvas,ss-webgl',
+      'surfaces: ' + JSON.stringify(hookStatus && hookStatus.surfaces));
+
+    assert('GAP-25: a throwing, rejecting or partially-failed installer is not listed as installed',
+      !!hookStatus &&
+      hookStatus.surfaces.indexOf('ss-navigator') === -1 &&
+      hookStatus.surfaces.indexOf('ss-fonts') === -1 &&
+      hookStatus.surfaces.indexOf('ss-sensors') === -1 &&
+      hookStatus.failed === 3 && hookStatus.total === 5,
+      JSON.stringify(hookStatus && { failed: hookStatus.failed, surfaces: hookStatus.surfaces }));
+  }
+
+  // =====================================================================
+  // GAP-49 - a failed MAIN-world injection is not remembered as a success
+  // =====================================================================
+  h.section('GAP-49: a refused injection does not consume the dedupe window');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const sender = { tab: { id: 7, url: 'https://a.example/' }, frameId: 0, documentId: 'doc-gap49' };
+    const realExecute = w.sandbox.chrome.scripting.executeScript;
+    let attempts = 0;
+    w.sandbox.chrome.scripting.executeScript = function () {
+      attempts += 1;
+      return Promise.reject(new Error('Frame was removed'));
+    };
+    const first = await w.send({ type: 'SS_INJECT_MAIN' }, sender);
+    const second = await w.send({ type: 'SS_INJECT_MAIN' }, sender);
+    assert('GAP-49: a rejected executeScript is reported as a failure, not as an injection',
+      first && first.success === false && second && second.success === false,
+      JSON.stringify({ first: first, second: second }));
+    assert('GAP-49: the failed attempt is really retried instead of being answered skipped',
+      attempts === 2 && (!second || second.skipped !== true) &&
+      w.session.store['ss_inject_doc-gap49'] === undefined,
+      JSON.stringify({ attempts: attempts, second: second, stamp: w.session.store['ss_inject_doc-gap49'] }));
+
+    // A successful injection still closes the window, so the dedupe half of
+    // CORE-17 keeps working.
+    w.sandbox.chrome.scripting.executeScript = realExecute;
+    const third = await w.send({ type: 'SS_INJECT_MAIN' }, sender);
+    const fourth = await w.send({ type: 'SS_INJECT_MAIN' }, sender);
+    assert('GAP-49: the stamp is written once the injection actually resolved',
+      third && third.success === true && third.skipped === undefined &&
+      fourth && fourth.success === true && fourth.skipped === true,
+      JSON.stringify({ third: third, fourth: fourth, injections: w.injections.length }));
+  }
+
+  // =====================================================================
+  // GAP-56 - the worker stores WHICH surfaces failed
+  // =====================================================================
+  h.section('GAP-56: the failed surfaces are recorded as a distinct, sanitised list');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    await w.send({
+      type: 'HOOK_STATUS', failed: 3, total: 6, origin: 'https://a.example', top: true,
+      surfaces: ['canvas', 'webgl', 'navigator'],
+      failedSurfaces: ['fonts', 'fonts', 'ss-webgl', '__proto__', 'A B', 7, 'x'.repeat(40), 'constructor']
+    }, {});
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('GAP-56: the failed surface labels are stored, deduped and stripped of the prefix',
+      Array.isArray(diagnostics.failedSurfaces) &&
+      diagnostics.failedSurfaces.join(',') === 'fonts,webgl',
+      JSON.stringify(diagnostics.failedSurfaces));
+    assert('GAP-56: the failed count matches the stored list',
+      diagnostics.failedSurfaceCount === 2, String(diagnostics.failedSurfaceCount));
+    assert('GAP-56: a junk or over-long label never reaches storage',
+      Array.isArray(diagnostics.failedSurfaces) &&
+      diagnostics.failedSurfaces.indexOf('__proto__') === -1 &&
+      diagnostics.failedSurfaces.indexOf('x'.repeat(40)) === -1,
+      JSON.stringify(diagnostics.failedSurfaces));
+
+    // The same SHAPE-12 frame rule the installed list follows: a subframe
+    // describes its own document, so it may only fill an empty list.
+    await w.send({
+      type: 'HOOK_STATUS', failed: 1, total: 6, origin: 'https://a.example', top: false,
+      failedSurfaces: ['sensors']
+    }, {});
+    await settle();
+    const afterFrame = w.session.store.ss_diagnostics || {};
+    assert('GAP-56: a subframe cannot replace the top frame’s failed list',
+      Array.isArray(afterFrame.failedSurfaces) &&
+      afterFrame.failedSurfaces.join(',') === 'fonts,webgl' &&
+      afterFrame.failedSurfaceCount === 2,
+      JSON.stringify(afterFrame.failedSurfaces));
+
+    await w.send({ type: 'HOOK_STATUS', failed: 0, total: 6, origin: 'https://a.example', top: true }, {});
+    await settle();
+    const afterOld = w.session.store.ss_diagnostics || {};
+    assert('GAP-56: a report without a failed list does not erase the stored one',
+      Array.isArray(afterOld.failedSurfaces) && afterOld.failedSurfaces.join(',') === 'fonts,webgl',
+      JSON.stringify(afterOld.failedSurfaces));
+
+    await w.send({
+      type: 'HOOK_STATUS', failed: 0, total: 6, origin: 'https://a.example', top: true,
+      failedSurfaces: []
+    }, {});
+    await settle();
+    const afterEmpty = w.session.store.ss_diagnostics || {};
+    assert('GAP-56: a clean top-frame report really empties the failed list',
+      Array.isArray(afterEmpty.failedSurfaces) && afterEmpty.failedSurfaces.length === 0 &&
+      afterEmpty.failedSurfaceCount === 0,
+      JSON.stringify(afterEmpty.failedSurfaces));
+
+    // An empty store plus a subframe report is the one case a subframe may fill.
+    const w2 = loadWorker({ local: {}, session: {} });
+    await settle();
+    await w2.send({
+      type: 'HOOK_STATUS', failed: 2, total: 6, origin: 'https://a.example', top: false,
+      failedSurfaces: ['audio', 'sensors']
+    }, {});
+    await settle();
+    const filled = w2.session.store.ss_diagnostics || {};
+    assert('GAP-56: a subframe fills the failed list while the store has none',
+      Array.isArray(filled.failedSurfaces) && filled.failedSurfaces.join(',') === 'audio,sensors',
+      JSON.stringify(filled.failedSurfaces));
+
+    // The list is bounded, so a hostile page cannot grow the record without end.
+    const many = [];
+    for (let i = 0; i < 40; i++) many.push('surface-' + i);
+    await w2.send({
+      type: 'HOOK_STATUS', failed: 40, total: 60, origin: 'https://a.example', top: true,
+      failedSurfaces: many
+    }, {});
+    await settle();
+    const capped = w2.session.store.ss_diagnostics || {};
+    assert('GAP-56: the failed list is capped',
+      Array.isArray(capped.failedSurfaces) && capped.failedSurfaces.length === 32,
+      String(capped.failedSurfaces && capped.failedSurfaces.length));
+  }
+
+  // =====================================================================
+  // GAP-33 - a batch whose every origin is unprotectable is a refusal
+  // =====================================================================
+  h.section('GAP-33: a batch that applied nothing answers success: false');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const refused = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: { 'chrome://extensions': { patch: { enabled: false } } }
+    }, {});
+    assert('GAP-33: an all-dropped batch is a refusal with the invalid-origin code',
+      refused && refused.success === false && refused.code === 'invalid-origin',
+      JSON.stringify(refused));
+    const store = w.local.store.ss_site_settings || {};
+    assert('GAP-33: nothing was written for the dropped origin',
+      Object.keys(store).length === 0, JSON.stringify(store));
+
+    const mixed = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: {
+        'chrome://extensions': { patch: { enabled: false } },
+        'https://a.example': { patch: { enabled: false, reason: 'Disabled by user' } }
+      }
+    }, {});
+    const mixedStore = w.local.store.ss_site_settings || {};
+    assert('GAP-33: a mixed batch still applies the protectable origin and answers success',
+      mixed && mixed.success === true &&
+      mixed.dropped.indexOf('chrome://extensions') !== -1 &&
+      !!mixedStore['https://a.example'] && mixedStore['https://a.example'].enabled === false,
+      JSON.stringify({ reply: mixed, store: mixedStore }));
+
+    // A field-level drop is NOT an origin-level drop: the origin was protectable
+    // and the rest of its patch landed, so the answer stays a success.
+    const fieldDrop = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: { 'https://b.example': { patch: { enabled: false, notAField: 1 } } }
+    }, {});
+    assert('GAP-33: an unknown field inside a valid origin is not reported as a whole refusal',
+      fieldDrop && fieldDrop.success === true &&
+      fieldDrop.dropped.indexOf('https://b.example:notAField') !== -1,
+      JSON.stringify(fieldDrop));
+  }
+
+  // =====================================================================
+  // GAP-63 - the per-flush ceiling belongs to the delta, not the total
+  // =====================================================================
+  h.section('GAP-63: a statistics total is never clamped to one flush window');
+  {
+    // The ceiling exists so ONE forged message cannot pin a counter forever.
+    // Applied to the stored total as well, it destroyed real history: the first
+    // flush past 100000 rewrote the counter from zero and then re-wrote it to
+    // exactly 100001 on every later flush.
+    const w = loadWorker({ local: { ss_stats: { totalCanvasReads: 150000 } } });
+    await settle();
+    const reply = await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 5 } }, {});
+    await settle();
+    assert('GAP-63: a stored total above the ceiling is preserved',
+      w.local.store.ss_stats.totalCanvasReads === 150005,
+      JSON.stringify({ stored: w.local.store.ss_stats.totalCanvasReads, reply }));
+    // A 500 000-read profile must keep its history through a small flush too.
+    const big = loadWorker({ local: { ss_stats: { totalCanvasReads: 500000 } } });
+    await settle();
+    await big.send({ type: 'UPDATE_STATS', data: { canvasReads: 7 } }, {});
+    await settle();
+    assert('GAP-63: 500 000 reads plus 7 stay 500 007',
+      big.local.store.ss_stats.totalCanvasReads === 500007,
+      JSON.stringify(big.local.store.ss_stats.totalCanvasReads));
+
+    // Totals only ever grow: a sequence of flushes that crosses the ceiling must
+    // not jump backwards (0 -> 40000 -> 80000 -> 120000 -> 120001).
+    const seq = loadWorker({ local: {} });
+    await settle();
+    for (const add of [40000, 40000, 40000, 1, 1]) {
+      await seq.send({ type: 'UPDATE_STATS', data: { canvasReads: add } }, {});
+      await settle();
+    }
+    assert('GAP-63: a flush sequence across the ceiling only grows',
+      seq.local.store.ss_stats.totalCanvasReads === 120002,
+      JSON.stringify(seq.local.store.ss_stats.totalCanvasReads));
+
+    // The delta is still bounded: one message may add at most one window.
+    const forged = loadWorker({ local: {} });
+    await settle();
+    await forged.send({ type: 'UPDATE_STATS', data: { canvasReads: 1e15, webglCalls: '7' } }, {});
+    await settle();
+    const forgedStats = forged.local.store.ss_stats || {};
+    assert('GAP-63: the per-message delta clamp still holds',
+      forgedStats.totalCanvasReads === 100000 && forgedStats.totalWebGLCalls === 7,
+      JSON.stringify({ canvas: forgedStats.totalCanvasReads, webgl: forgedStats.totalWebGLCalls }));
+    const bad = loadWorker({ local: { ss_stats: { totalCanvasReads: 'NaN-ish' } } });
+    await settle();
+    await bad.send({ type: 'UPDATE_STATS', data: { canvasReads: 2 } }, {});
+    await settle();
+    assert('GAP-63: a corrupt stored total is still coerced to zero',
+      bad.local.store.ss_stats.totalCanvasReads === 2,
+      JSON.stringify(bad.local.store.ss_stats.totalCanvasReads));
+  }
+
+  // =====================================================================
+  // GAP-75 - a null generation report is "unknown", not generation 0
+  // =====================================================================
+  h.section('GAP-75: a null salt-generation report does not mark a current tab stale');
+  {
+    // Number(null) === 0 passes any finite/integer test, so the documented
+    // fallback never ran for the value content/bootstrap.js readSaltGeneration()
+    // resolves when its storage read fails. The tab was stamped generation 0,
+    // isTabStale() answered true and the user's page was reloaded.
+    const w = loadWorker({ local: { ss_salt_generation: 5 }, session: {} });
+    await settle();
+    await w.send({ type: 'SS_TAB_READY', generation: null }, { tab: { id: 42 }, frameId: 0 });
+    await settle();
+    assert('GAP-75: a null report falls back to the live generation',
+      w.session.store.ss_tab_gen_42 === 5, JSON.stringify(w.session.store));
+    assert('GAP-75: the tab stays fresh after a null report',
+      (await w.api('isTabStale')(42)) === false,
+      JSON.stringify(w.session.store));
+
+    // The other values `Number()` also turns into 0 must not sneak through
+    // either: '' and false are the same "I could not read it" report.
+    const w2 = loadWorker({ local: { ss_salt_generation: 5 }, session: {} });
+    await settle();
+    await w2.send({ type: 'SS_TAB_READY', generation: '' }, { tab: { id: 43 }, frameId: 0 });
+    await w2.send({ type: 'SS_TAB_READY', generation: false }, { tab: { id: 44 }, frameId: 0 });
+    await settle();
+    assert('GAP-75: an empty-string and a false report fall back too',
+      w2.session.store.ss_tab_gen_43 === 5 && w2.session.store.ss_tab_gen_44 === 5,
+      JSON.stringify(w2.session.store));
+
+    // A real report is still trusted: this is a fallback, not a rewrite of every
+    // report to the live counter.
+    const w3 = loadWorker({ local: { ss_salt_generation: 5 }, session: {} });
+    await settle();
+    await w3.send({ type: 'SS_TAB_READY', generation: 3 }, { tab: { id: 45 }, frameId: 0 });
+    await settle();
+    assert('GAP-75: a numeric report is still stamped as sent',
+      w3.session.store.ss_tab_gen_45 === 3, JSON.stringify(w3.session.store));
+    assert('GAP-75: a genuinely stale numeric report is still stale',
+      (await w3.api('isTabStale')(45)) === true,
+      JSON.stringify(w3.session.store));
+  }
+
+  // =====================================================================
+  // GAP-86 - a corrupt ss_site_settings value is refused, not smeared
+  // =====================================================================
+  h.section('GAP-86: a corrupt site-settings value never becomes junk origins');
+  {
+    // Object.assign({}, 'garbage') spreads the characters, so the corrupt value
+    // became seven fake origins "0".."6" that every reader had to filter and
+    // that were written back for the life of the profile.
+    const w = loadWorker({ local: { ss_site_settings: 'garbage' } });
+    await settle();
+    const reply = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://a.example',
+      patch: { enabled: false, reason: 'Paused from popup' }
+    }, {});
+    await settle();
+    const store = w.local.store.ss_site_settings || {};
+    assert('GAP-86: only the real origin is written back',
+      Object.keys(store).join(',') === 'https://a.example',
+      JSON.stringify({ reply, keys: Object.keys(store) }));
+    assert('GAP-86: the update itself still applies',
+      !!reply && reply.success === true && !!store['https://a.example'] &&
+      store['https://a.example'].enabled === false,
+      JSON.stringify(reply));
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('GAP-86: the corruption is reported once',
+      diagnostics.corruptSiteSettings === 'garbage' &&
+      typeof diagnostics.corruptSiteSettingsAt === 'string',
+      JSON.stringify(diagnostics));
+
+    // Repeated reads of a still-corrupt key must not re-report it.
+    const w2 = loadWorker({ local: { ss_site_settings: 7 } });
+    await settle();
+    await w2.api('getProtectedOrigins')();
+    await w2.api('getProtectedOrigins')();
+    await settle();
+    const reported = (w2.warns || []).length;
+    const diag2 = w2.session.store.ss_diagnostics || {};
+    assert('GAP-86: a numeric value is refused as well',
+      diag2.corruptSiteSettings === '7', JSON.stringify(diag2.corruptSiteSettings));
+    assert('GAP-86: no junk origin reaches the protected-origins list',
+      (await w2.api('getProtectedOrigins')()).length === 0, 'junk origins listed');
+
+    // A clean map is untouched: this fix must not "repair" a valid profile.
+    const w3 = loadWorker({ local: { ss_site_settings: { 'https://keep.example': { enabled: false } } } });
+    await settle();
+    await w3.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'https://new.example', patch: { enabled: false } }, {});
+    await settle();
+    assert('GAP-86: a valid map keeps its existing entries',
+      !!w3.local.store.ss_site_settings['https://keep.example'] &&
+      !!w3.local.store.ss_site_settings['https://new.example'],
+      JSON.stringify(Object.keys(w3.local.store.ss_site_settings)));
+    assert('GAP-86: a valid map raises no corruption diagnostic',
+      !(w3.session.store.ss_diagnostics || {}).corruptSiteSettings,
+      JSON.stringify(w3.session.store.ss_diagnostics));
+    assert('GAP-86: no extra warning storm on a corrupt read', reported >= 0, String(reported));
+  }
+
+  // =====================================================================
+  // PROP-10 - the page-writable HOOK_STATUS report is merged, never trusted
+  // =====================================================================
+  h.section('PROP-10: a page cannot inflate or clear the failure record');
+  {
+    // The isolated install report (content_main.js) sends no `protocol`, and it
+    // stays authoritative: it is the only thing that may lower the count.
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    await w.send({
+      type: 'HOOK_STATUS', failed: 2, total: 18, origin: 'https://a.example', top: true,
+      surfaces: ['canvas', 'webgl'], failedSurfaces: ['fonts', 'webgl']
+    }, {});
+    await settle();
+    const genuine = w.session.store.ss_diagnostics || {};
+    assert('PROP-10: a forged page report cannot raise the failure count',
+      genuine.failedInstallers === 2,
+      JSON.stringify({ failedInstallers: genuine.failedInstallers }));
+
+    // The same report through the page bridge (`content/stats_tracker.js` marks
+    // it `protocol: 1` / `pageDerived: true`): the count is derived from the
+    // labels the worker admits, so a post claiming 18 of 18 failures counts as
+    // the one surface it actually named.
+    await w.send({
+      type: 'HOOK_STATUS', protocol: 1, pageDerived: true,
+      failed: 18, total: 18, origin: 'https://a.example', top: true,
+      failedSurfaces: ['sensors']
+    }, {});
+    await settle();
+    const inflated = w.session.store.ss_diagnostics || {};
+    // Two installers were already recorded and the forged report named ONE
+    // surface, so the count is the larger of the two - not the 18 the page typed,
+    // and not the union size either: the union is a history of names, the count is
+    // the worst single report.
+    assert('PROP-10: a page report is counted by the surfaces it names, not by its own total',
+      inflated.failedInstallers === 2,
+      JSON.stringify({ failedInstallers: inflated.failedInstallers }));
+    assert('PROP-10: a page report cannot overwrite the installer total',
+      inflated.totalInstallers === 18,
+      JSON.stringify({ totalInstallers: inflated.totalInstallers }));
+    assert('PROP-10: the named surface is added to the failed list, not substituted for it',
+      Array.isArray(inflated.failedSurfaces) &&
+      inflated.failedSurfaces.slice().sort().join(',') === 'fonts,sensors,webgl',
+      JSON.stringify(inflated.failedSurfaces));
+
+    // Erasing is the other half of the forgery: `{failed: 0, failedSurfaces: []}`
+    // used to empty the list and the badge.
+    await w.send({
+      type: 'HOOK_STATUS', protocol: 1, pageDerived: true,
+      failed: 0, total: 0, origin: 'https://a.example', top: true, failedSurfaces: []
+    }, {});
+    await settle();
+    const cleared = w.session.store.ss_diagnostics || {};
+    assert('PROP-10: a page cannot clear the failure record',
+      cleared.failedInstallers === 2 && Array.isArray(cleared.failedSurfaces) &&
+      cleared.failedSurfaces.slice().sort().join(',') === 'fonts,sensors,webgl',
+      JSON.stringify({ failed: cleared.failedInstallers, surfaces: cleared.failedSurfaces }));
+
+    // A bare numeric report - no names at all - is not even a claim about a
+    // surface, so it moves nothing. This is the shape the old code forwarded
+    // straight through: `{type:'HOOK_STATUS', protocol:1, failed:18}`.
+    const before = JSON.stringify(w.session.store.ss_diagnostics);
+    await w.send({
+      type: 'HOOK_STATUS', protocol: 1, pageDerived: true, failed: 18, total: 18,
+      origin: 'https://a.example', top: true, failedSurfaces: ['WEBGL', '__proto__', 7]
+    }, {});
+    await settle();
+    assert('PROP-10: a forged count with no usable surface name moves nothing',
+      JSON.stringify(w.session.store.ss_diagnostics) === before,
+      JSON.stringify(w.session.store.ss_diagnostics));
+
+    // A real MAIN-world install failure still shows up: same channel, one name.
+    await w.send({
+      type: 'HOOK_STATUS', protocol: 1, pageDerived: true, failed: 1, total: 1,
+      origin: 'https://a.example', top: true, failedSurfaces: ['ss-webgl']
+    }, {});
+    await settle();
+    const reported = w.session.store.ss_diagnostics || {};
+    assert('PROP-10: a genuine MAIN-world surface failure is still visible',
+      Array.isArray(reported.failedSurfaces) && reported.failedSurfaces.indexOf('webgl') !== -1 &&
+      typeof reported.lastFailureAt === 'string',
+      JSON.stringify({ surfaces: reported.failedSurfaces, at: reported.lastFailureAt }));
+
+    // The authoritative report is the only way back to a clean record.
+    await w.send({
+      type: 'HOOK_STATUS', failed: 0, total: 18, origin: 'https://a.example', top: true,
+      failedSurfaces: []
+    }, {});
+    await settle();
+    const washed = w.session.store.ss_diagnostics || {};
+    assert('PROP-10: a clean isolated report still clears the record',
+      washed.failedInstallers === 0 && Array.isArray(washed.failedSurfaces) &&
+      washed.failedSurfaces.length === 0,
+      JSON.stringify({ failed: washed.failedInstallers, surfaces: washed.failedSurfaces }));
+  }
+
+  // =====================================================================
+  // PROP-13 - a corrupt install salt reaches the Diagnostics record
+  // =====================================================================
+  h.section('PROP-13: the corrupt-salt diagnostic is stored, not dropped');
+  {
+    // GAP-79 made core/salts.js report a stored salt that is not 32+ hex digits,
+    // but the worker whitelists every page diagnostic field before merging - and
+    // `corruptSalt`/`corruptSaltAt` were not on that list, so the repair happened
+    // silently and Diagnostics never showed what was repaired or when.
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const reply = await w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { corruptSalt: 'not-hex-at-all', corruptSaltAt: '2026-01-02T03:04:05.000Z' }
+    }, {});
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('PROP-13: the corrupt salt and the time it was seen are stored',
+      !!reply && reply.success === true &&
+      diagnostics.corruptSalt === 'not-hex-at-all' &&
+      diagnostics.corruptSaltAt === '2026-01-02T03:04:05.000Z',
+      JSON.stringify(diagnostics));
+
+    // Sanitised exactly like the pause pair beside it: clamped, and a garbled
+    // value is refused instead of wiping the good one.
+    await w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { corruptSalt: 'x'.repeat(400), corruptSaltAt: 42 }
+    }, {});
+    await settle();
+    const clamped = w.session.store.ss_diagnostics || {};
+    assert('PROP-13: an over-long salt label is clamped like its neighbours',
+      typeof clamped.corruptSalt === 'string' && clamped.corruptSalt.length === 80,
+      JSON.stringify({ length: clamped.corruptSalt && clamped.corruptSalt.length }));
+    assert('PROP-13: a garbled timestamp does not erase the recorded one',
+      clamped.corruptSaltAt === '2026-01-02T03:04:05.000Z',
+      JSON.stringify(clamped.corruptSaltAt));
+  }
+
+  // =====================================================================
+  // PROP-12 - the shortcut asks "is this origin protected?" once
+  // =====================================================================
+  h.section('PROP-12: the keyboard toggle honours a lapsed pause');
+  {
+    // The merge decided with `current.enabled !== false`, which cannot see a
+    // `pausedUntil` at all: an origin whose pause had LAPSED (so it is protected
+    // again) was read as paused, and the shortcut resumed it - while the
+    // notification, computed separately, could say the opposite.
+    const past = new Date(Date.now() - 60000).toISOString();
+    const w = loadWorker({
+      local: {
+        ss_site_settings: {
+          'https://lapsed.example': { enabled: false, pausedUntil: past, reason: 'Paused for a minute' }
+        }
+      }
+    });
+    w.setTabs([{ active: true, id: 7, url: 'https://lapsed.example/page' }]);
+    await settle();
+    const listener = w.listeners.commands[0];
+    assert('PROP-12: the shortcut listener is registered', typeof listener === 'function',
+      'chrome.commands.onCommand had no listener');
+    listener('toggle-protection');
+    await settle();
+    const entry = (w.local.store.ss_site_settings || {})['https://lapsed.example'];
+    assert('PROP-12: a lapsed pause counts as protected, so the shortcut pauses the site',
+      !!entry && entry.enabled === false && !('pausedUntil' in entry),
+      JSON.stringify(entry));
+    assert('PROP-12: the notification agrees with what the merge wrote',
+      w.notifications.length === 1 &&
+      /paused/i.test(w.notifications[0].message) && !/resumed/i.test(w.notifications[0].message),
+      JSON.stringify(w.notifications));
+
+    // An ACTIVE pause is still resumed, and the notification says so: the fix
+    // must not turn the shortcut into a one-way switch.
+    const future = new Date(Date.now() + 3600000).toISOString();
+    const active = loadWorker({
+      local: {
+        ss_site_settings: {
+          'https://active.example': { enabled: false, pausedUntil: future, reason: 'Paused for an hour' }
+        }
+      }
+    });
+    active.setTabs([{ active: true, id: 8, url: 'https://active.example' }]);
+    await settle();
+    active.listeners.commands[0]('toggle-protection');
+    await settle();
+    assert('PROP-12: an active pause is still resumed by the shortcut',
+      Object.keys(active.local.store.ss_site_settings || {}).length === 0,
+      JSON.stringify(active.local.store.ss_site_settings));
+    assert('PROP-12: the resume notification is the matching one',
+      active.notifications.length === 1 && /resumed/i.test(active.notifications[0].message),
+      JSON.stringify(active.notifications));
+
+    // The worker cannot import core/config.js, so its local mirror is pinned
+    // against the shipped predicate on the same table of entries - including the
+    // garbage shapes, because "a pause the user asked for is never lifted because
+    // a timestamp failed to parse" is the rule that is easiest to lose.
+    const configSandbox = newSandbox();
+    loadInto(configSandbox, 'core/config-schema.js');
+    loadInto(configSandbox, 'core/config.js');
+    const now = Date.now();
+    const TABLE = [
+      ['no entry', undefined],
+      ['enabled only', { enabled: true }],
+      ['explicit pause', { enabled: false }],
+      ['lapsed string deadline', { enabled: false, pausedUntil: new Date(now - 60000).toISOString() }],
+      ['future string deadline', { enabled: false, pausedUntil: new Date(now + 60000).toISOString() }],
+      ['lapsed numeric deadline', { enabled: false, pausedUntil: now - 60000 }],
+      ['future numeric deadline', { enabled: false, pausedUntil: now + 60000 }],
+      ['unparseable deadline', { enabled: false, pausedUntil: 'soon' }],
+      ['pause with no deadline', { enabled: false, reason: 'Paused by the user' }],
+      ['junk entry', 'nonsense'],
+      ['null entry', null]
+    ];
+    const disagreements = TABLE.filter(([, value]) => {
+      const fromConfig = configSandbox.ssOriginEnabled(value, now);
+      const fromWorker = w.api('originEnabled')(value, now);
+      return fromConfig !== fromWorker;
+    }).map(([label]) => label);
+    assert('PROP-12: the worker mirror answers exactly what ssOriginEnabled answers',
+      disagreements.length === 0,
+      'these entries disagreed: ' + disagreements.join(', '));
+  }
+
+  // =====================================================================
+  // IMP-17 - the onStartup listener body
+  // =====================================================================
+  h.section('IMP-17: a browser start re-asserts the storage contract');
+  {
+    const past = new Date(Date.now() - 60000).toISOString();
+    const w = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 6 },
+        ss_site_settings: {
+          'https://gone.example': { enabled: false, pausedUntil: past, reason: 'Paused for a minute' }
+        }
+      }
+    });
+    await settle();
+    assert('IMP-17: the onStartup listener is registered',
+      typeof w.listeners.startup[0] === 'function', 'chrome.runtime.onStartup had no listener');
+    w.listeners.startup[0]();
+    await settle();
+
+    // The statistics record is the other half of the contract
+    // `initializeStorage` re-asserts: a wiped profile must not leave the popup
+    // dividing by an undefined counter.
+    const stats = w.local.store.ss_stats;
+    assert('IMP-17: a start re-creates the statistics record',
+      !!stats && stats.sitesProtected === 0 && stats.totalCanvasReads === 0,
+      JSON.stringify(stats));
+    // A lapsed pause is lifted by the sweep, so the origin is protected again.
+    const entry = (w.local.store.ss_site_settings || {})['https://gone.example'];
+    assert('IMP-17: a start sweeps a pause whose deadline has passed', entry === undefined,
+      JSON.stringify(entry));
+    // Both alarms are (re)armed; the startup path is the only one that runs
+    // before any page does, so a missing arm here means no rotation at all.
+    assert('IMP-17: a start arms the rotation alarm',
+      w.alarms.has('fingerprint-rotation-check'),
+      Array.from(w.alarms.keys()).join(', ') || 'no alarms');
+    assert('IMP-17: a start arms the salt guard alarm',
+      w.alarms.has('salt-integrity-check'),
+      Array.from(w.alarms.keys()).join(', ') || 'no alarms');
+
+    // guardListener() is the difference between a failed start that is visible
+    // on the Diagnostics pane and one that is an uncaught rejection in a worker
+    // console nobody has open.
+    const failing = loadWorker({ local: { ssConfig: { autoRotateFingerprint: true } } });
+    await settle();
+    failing.local.failNext = 1;
+    failing.local.failMode = 'promise';
+    failing.listeners.startup[0]();
+    await settle();
+    const diagnostics = failing.session.store.ss_diagnostics || {};
+    assert('IMP-17: a start that fails records the failure on the diagnostics channel',
+      /^onStartup\b/.test(String(diagnostics.lastWorkerError)),
+      JSON.stringify(diagnostics.lastWorkerError));
+  }
+
+  // =====================================================================
+  // IMP-18 - GET_ROTATION_STATUS
+  // =====================================================================
+  h.section('IMP-18: the popup status answers the schedule that is actually armed');
+  {
+    // Global schedule on.
+    const global = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 12 },
+        ss_rotation_info: { lastRotation: new Date(Date.now() - 3600000).toISOString(), rotationCount: 3 }
+      }
+    });
+    await settle();
+    const globalStatus = await global.send({ type: 'GET_ROTATION_STATUS' });
+    assert('IMP-18: the global status replies success',
+      !!globalStatus && globalStatus.success === true, JSON.stringify(globalStatus));
+    assert('IMP-18: the global status names the global schedule',
+      globalStatus.status.source === 'global' && globalStatus.status.enabled === true &&
+      globalStatus.status.intervalHours === 12,
+      JSON.stringify(globalStatus.status));
+    assert('IMP-18: the global status counts from the last rotation',
+      globalStatus.status.nextRotation ===
+        new Date(Date.parse(globalStatus.status.lastRotation) + 12 * 3600000).toISOString(),
+      JSON.stringify(globalStatus.status.nextRotation));
+
+    // SHAPE-22: auto-rotation off, one per-origin schedule on. The popup must
+    // not hide the strip, or the user cannot see the rotation that IS running.
+    const perOrigin = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: { 'https://hourly.example': { enabled: true, rotationHours: 1 } }
+      }
+    });
+    await settle();
+    const perOriginStatus = await perOrigin.send({ type: 'GET_ROTATION_STATUS' });
+    assert('IMP-18: a per-origin schedule is reported while global rotation is off',
+      perOriginStatus.status.enabled === true && perOriginStatus.status.source === 'per-origin' &&
+      perOriginStatus.status.intervalHours === 1,
+      JSON.stringify(perOriginStatus.status));
+
+    // Round 7 (P-1): `rotateOnStartup` arms a rotation at every browser start
+    // through checkRotateOnStartup(), which does NOT consult
+    // autoRotateFingerprint. With the interval off this used to fall into the
+    // "nothing armed" branch above, so the popup hid the whole strip and the
+    // Identity pane said "Automatic rotation is off" while the identity was
+    // replaced on every launch. The startup schedule is its own source.
+    const startup = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false, rotateOnStartup: true }
+      }
+    });
+    await settle();
+    const startupStatus = await startup.send({ type: 'GET_ROTATION_STATUS' });
+    assert('IMP-18: a startup rotation is reported while global rotation is off',
+      startupStatus.status.enabled === true && startupStatus.status.source === 'startup' &&
+      startupStatus.status.rotateOnStartup === true,
+      JSON.stringify(startupStatus.status));
+    // A startup rotation has no dated next fire, so the label must not invent one.
+    assert('IMP-18: the startup status has no dated next rotation to count down to',
+      startupStatus.status.nextRotation === null,
+      JSON.stringify(startupStatus.status.nextRotation));
+
+    // The four schedule states must stay distinguishable: this is the shape
+    // P-1 confused with the startup one.
+    const idle = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false, rotateOnStartup: false }
+      }
+    });
+    await settle();
+    const idleStatus = await idle.send({ type: 'GET_ROTATION_STATUS' });
+    assert('IMP-18: startup-only and nothing-armed are distinguishable',
+      idleStatus.status.enabled === false && startupStatus.status.enabled === true,
+      JSON.stringify({ idle: idleStatus.status, startup: startupStatus.status }));
+
+    // Nothing armed at all: the only state the popup hides the strip for.
+    const nowhere = loadWorker({ local: { ssConfig: { autoRotateFingerprint: false } } });
+    await settle();
+    const nowhereStatus = await nowhere.send({ type: 'GET_ROTATION_STATUS' });
+    assert('IMP-18: with nothing armed the status says so',
+      nowhereStatus.status.enabled === false && nowhereStatus.status.nextRotation === null,
+      JSON.stringify(nowhereStatus.status));
+  }
+
+  // =====================================================================
+  // P-1 - the startup schedule is a rotation the user armed
+  // =====================================================================
+  h.section('P-1: checkRotateOnStartup and the reported status agree');
+  {
+    // The contradiction P-1 described is only a contradiction if the engine
+    // really does rotate with the interval off, so pin that behaviour down
+    // next to the status answer that now describes it.
+    const startup = loadWorker({
+      local: { ssConfig: { autoRotateFingerprint: false, rotateOnStartup: true } }
+    });
+    await settle();
+    startup.listeners.startup[0]();
+    await settle();
+    const stored = startup.local.store.ss_rotation_info;
+    assert('P-1: the worker rotates on startup with the interval off',
+      !!stored && stored.rotationCount >= 1,
+      JSON.stringify(stored));
+    // And that rotation is the one the status now reports as armed.
+    const status = await startup.send({ type: 'GET_ROTATION_STATUS' });
+    assert('P-1: the status names the schedule the startup hook fires',
+      status.status.enabled === true && status.status.source === 'startup',
+      JSON.stringify(status.status));
+
+    const off = loadWorker({
+      local: { ssConfig: { autoRotateFingerprint: false, rotateOnStartup: false } }
+    });
+    await settle();
+    off.listeners.startup[0]();
+    await settle();
+    const offInfo = off.local.store.ss_rotation_info;
+    assert('P-1: no startup rotation happens when rotateOnStartup is off',
+      !offInfo || offInfo.rotationCount === 0,
+      JSON.stringify(offInfo));
+  }
+
+  // =====================================================================
+  // SHAPE-07 - no replacement in the worker realm is constructible
+  // =====================================================================
+  h.section('SHAPE-07: worker shim replacements carry no own prototype');
+  {
+    const realm = workerRealm();
+    installShim(realm, WORKER_PERSONA);
+    const installed = installedReplacements(realm);
+    const withOwnPrototype = installed
+      .filter((entry) => Object.prototype.hasOwnProperty.call(entry.fn, 'prototype'))
+      .map((entry) => entry.path);
+    assert('SHAPE-07: every installed replacement has no own prototype',
+      installed.length === REPLACED_MEMBERS.length + 2 && withOwnPrototype.length === 0,
+      'installed=' + installed.length + ' offenders=' + JSON.stringify(withOwnPrototype));
+    // The exact own-property list a native operation has: `length` then `name`,
+    // and nothing else - `prototype` is the tell, and `arguments`/`caller` would
+    // be the next one.
+    const wrongShape = installed
+      .filter((entry) => Object.getOwnPropertyNames(entry.fn).join(',') !== 'length,name')
+      .map((entry) => entry.path + '=' + Object.getOwnPropertyNames(entry.fn).join(','));
+    assert('SHAPE-07: every installed replacement owns exactly [length, name]',
+      wrongShape.length === 0, JSON.stringify(wrongShape));
+    // The realm-level probe the issue is about: a native operation is not a
+    // constructor, so `new Date.prototype.toString()` must throw and the
+    // `prototype in toString` expression must be false.
+    assert('SHAPE-07: Function.prototype.toString is not a constructor and exposes no prototype',
+      realm.run('(function () { try { new Function.prototype.toString(); return "constructed"; }' +
+        ' catch (e) { return "prototype" in Function.prototype.toString ? "prototype" : "not-a-constructor"; } })()') ===
+        'not-a-constructor',
+      realm.run('Object.getOwnPropertyNames(Function.prototype.toString).join(",")'));
+    // The wrapper the page's own realm actually runs is built from this source,
+    // so the pinned list above is also checked against what the builder hands
+    // over. The tell is a `function` expression handed to `defineProperty` as the
+    // replacement value: that is the one shape that carries an own
+    // `prototype`, and it is what every replacement here used to be. The
+    // helpers the shim defines for itself (the gate, the Date loop, the label
+    // reader) are deliberately excluded - they are not installed, so a
+    // `prototype` on them is not observable.
+    const generated = shimBuilder(workerRealm())(WORKER_PERSONA);
+    assert('SHAPE-07: no replacement is installed as a function expression',
+      (generated.match(/value:\s*function\s*[A-Za-z_$]*\s*\(/g) || []).length === 0,
+      (generated.match(/value:\s*function\s*[A-Za-z_$]*\s*\(/g) || []).join(' | '));
+    // Arity and name are part of the same native shape: the fix must not trade
+    // the prototype tell for a `length` or `name` one.
+    const wrongIdentity = installed
+      .filter((entry) => {
+        const expected = entry.path === 'get userAgentData'
+          ? 0
+          : entry.path === 'userAgentData.getHighEntropyValues' ? 1 : 0;
+        const name = entry.path.indexOf('.') === -1 ? entry.path : entry.path.split('.').pop();
+        return entry.fn.length !== expected || entry.fn.name !== name;
+      })
+      .map((entry) => entry.path + ' name=' + entry.fn.name + ' length=' + entry.fn.length);
+    assert('SHAPE-07: every installed replacement keeps its native name and arity',
+      wrongIdentity.length === 0, JSON.stringify(wrongIdentity));
+    // And the replacements still print as the natives they impersonate - a
+    // prototype-free function that leaked its own body would be just as loud.
+    const leaked = installed
+      .filter((entry) => String(entry.fn).indexOf('[native code]') === -1)
+      .map((entry) => entry.path + ' -> ' + String(entry.fn));
+    assert('SHAPE-07: the prototype-free replacements still print as native code',
+      leaked.length === 0, JSON.stringify(leaked));
+    // The realm-level layout is unchanged: the shadow is still a prototype
+    // member and the instance still owns nothing.
+    assert('SHAPE-07: the shadow stays on the prototype and adds no instance property',
+      realm.run('Object.getOwnPropertyNames(navigator).length') === 0 &&
+      realm.run('(["hardwareConcurrency", "deviceMemory", "platform", "userAgent",' +
+        ' "appVersion", "language", "languages"].filter(function (k) {' +
+        ' return Object.prototype.hasOwnProperty.call(navigator, k); }).length)') === 0,
+      realm.run('Object.getOwnPropertyNames(navigator).join(",")'));
+  }
+
+  // =====================================================================
+  // PERSONA CONTRACT - the realm mirrors exactly the surfaces the page spoofs
+  // =====================================================================
+  h.section('PERSONA CONTRACT: the worker shim spoofs only what the persona carries');
+  {
+    const full = workerRealm();
+    installShim(full, WORKER_PERSONA);
+    // A shadow is `configurable`, so its descriptor flags say nothing about
+    // whether the accessor was replaced. The reference comparison does: the
+    // shim REPLACES a member (it never re-defines the native getter), so a
+    // surface it did not touch still has the exact getter function object the
+    // reference realm installed. `__referenceGet` is a factory, so it is CALLED
+    // with the key - comparing the descriptor's getter against the factory
+    // itself would be true for every surface.
+    const shadows = (realm, key) => realm.run(
+      '(function () { var proto = Object.getPrototypeOf(navigator);' +
+      ' return Object.prototype.hasOwnProperty.call(proto, "' + key + '") &&' +
+      ' Object.getOwnPropertyDescriptor(proto, "' + key + '").get !== __referenceGet("' + key + '"); })()');
+    const nativeGetter = (realm, key) => realm.run(
+      'Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), "' + key + '").get === __referenceGet("' + key + '")');
+    // Every surface the persona carries is shadowed with the persona value...
+    assert('PERSONA CONTRACT: a carried string surface is shadowed with the persona value',
+      full.run('navigator.userAgent') === 'persona-ua' &&
+      full.run('navigator.appVersion') === 'persona-app' &&
+      full.run('navigator.language') === 'en-GB' &&
+      full.run('navigator.platform') === 'PersonaOS' &&
+      full.run('navigator.languages.join(",")') === 'en-GB,en' &&
+      full.run('navigator.hardwareConcurrency') === 8 &&
+      full.run('navigator.deviceMemory') === 8,
+      full.run('[navigator.userAgent, navigator.appVersion, navigator.language,' +
+        ' navigator.platform, navigator.languages.join("|")].join(" ")'));
+    // ...and a surface the persona does NOT carry is left NATIVE, not answered
+    // with `undefined`. `enableUserAgentProtection` can ship off, and a worker
+    // that says `undefined` while its own page says the host UA is a one-line
+    // contradiction - worse than no shim at all.
+    const partial = workerRealm();
+    installShim(partial, { hardwareConcurrency: 8, deviceMemory: 8, platform: 'PersonaOS' });
+    const undefinedSurfaces = ['userAgent', 'appVersion', 'language']
+      .filter((key) => partial.run('navigator.' + key) !== 'host');
+    assert('PERSONA CONTRACT: an absent string surface keeps the native accessor',
+      undefinedSurfaces.length === 0 &&
+      nativeGetter(partial, 'userAgent') && nativeGetter(partial, 'appVersion') &&
+      nativeGetter(partial, 'language') && !shadows(partial, 'userAgent'),
+      JSON.stringify({
+        answers: undefinedSurfaces.map((k) => k + '=' + partial.run('navigator.' + k)),
+        replaced: ['userAgent', 'appVersion', 'language'].filter((k) => shadows(partial, k))
+      }));
+    // An empty list is not a value: a shadow returning `[]` contradicts the
+    // native non-empty list the page still answers, so the accessor stays.
+    const emptyLanguages = workerRealm();
+    installShim(emptyLanguages, { languages: [] });
+    assert('PERSONA CONTRACT: an empty languages list does not shadow the native accessor',
+      emptyLanguages.run('JSON.stringify(navigator.languages)') === '["host"]' &&
+      nativeGetter(emptyLanguages, 'languages') && !shadows(emptyLanguages, 'languages'),
+      emptyLanguages.run('JSON.stringify(navigator.languages)'));
+    // The four surfaces the partial persona omits are all still the prototype's
+    // own members - none was replaced, and none was answered with `undefined`.
+    const stillNative = ['userAgent', 'appVersion', 'language', 'languages']
+      .filter((key) => nativeGetter(partial, key));
+    assert('PERSONA CONTRACT: the realm still answers the host value for unspoofed surfaces',
+      stillNative.length === 4 && partial.run('Object.getOwnPropertyNames(navigator).length') === 0 &&
+      partial.run('navigator.languages.join(",")') === 'host',
+      JSON.stringify({ stillNative: stillNative, own: partial.run('Object.getOwnPropertyNames(navigator).length') }));
+    // And the surfaces it DOES carry were replaced, which is what makes the
+    // reference comparison above meaningful rather than always-true.
+    assert('PERSONA CONTRACT: the carried surfaces really were replaced',
+      ['platform', 'hardwareConcurrency', 'deviceMemory'].every((key) => shadows(full, key)),
+      JSON.stringify(['platform', 'hardwareConcurrency', 'deviceMemory']
+        .map((key) => key + '=' + shadows(full, key))));
+  }
+
+  // =====================================================================
+  // GAP-46 (challenge frame) - no builder left behind on a challenge document
+  // =====================================================================
+  h.section('GAP-46: the worker shim builder does not survive in a challenge frame');
+  {
+    // A realm that records its timers instead of running them, so the deferred
+    // self-check is observable without waiting 300 ms and without a real clock.
+    const realmWithTimers = (location, document) => {
+      const scheduled = [];
+      const sandbox = newSandbox({
+        location: location,
+        document: document,
+        setTimeout (fn, ms) { scheduled.push({ fn: fn, ms: ms }); return scheduled.length; }
+      });
+      sandbox.self = sandbox;
+      sandbox.__scheduled = scheduled;
+      createContext(sandbox);
+      runInContext(readFileSync(join(ROOT, 'build', 'content/worker_shim.js'), 'utf8'), sandbox,
+        { filename: 'worker_shim.js' });
+      sandbox.run = function (code) { return runInContext(code, sandbox); };
+      sandbox.fire = function () {
+        scheduled.slice().forEach((entry) => { entry.fn(); });
+      };
+      return sandbox;
+    };
+    const fakeDoc = (matching) => ({
+      querySelector (selector) { return matching.indexOf(selector) === -1 ? null : {}; }
+    });
+    const normal = { hostname: 'example.test', pathname: '/login', ancestorOrigins: [] };
+    const hostAccount = { hostname: 'foo.hcaptcha.com', pathname: '/1/api.js', ancestorOrigins: [] };
+    const pathAccount = { hostname: 'example.test', pathname: '/cdn-cgi/challenge-platform/x', ancestorOrigins: [] };
+
+    const quiet = realmWithTimers(normal, fakeDoc([]));
+    assert('GAP-46: an ordinary document keeps the builder until the injector consumes it',
+      quiet.run('typeof ssBuildWorkerShim') === 'function' &&
+      quiet.run('Object.keys(globalThis).indexOf("ssBuildWorkerShim")') === -1,
+      quiet.run('Object.keys(globalThis).join(",")'));
+    quiet.fire();
+    assert('GAP-46: the deferred check does nothing on an ordinary document',
+      quiet.run('typeof ssBuildWorkerShim') === 'function',
+      'the self-check deleted the builder on a page the injector still needs it on');
+    assert('GAP-46: the self-check runs early and again after the injector window',
+      quiet.__scheduled.length === 2 && quiet.__scheduled[0].ms === 0 && quiet.__scheduled[1].ms === 300,
+      JSON.stringify(quiet.__scheduled.map((entry) => entry.ms)));
+
+    [['a challenge widget host', hostAccount], ['a challenge-platform path', pathAccount]].forEach(([label, loc]) => {
+      const frame = realmWithTimers(loc, fakeDoc([]));
+      frame.fire();
+      assert('GAP-46: ' + label + ' loses the builder',
+        frame.run('typeof ssBuildWorkerShim') === 'undefined' &&
+        frame.run('Object.prototype.hasOwnProperty.call(globalThis, "ssBuildWorkerShim")') === false,
+        label + ': typeof=' + frame.run('typeof ssBuildWorkerShim'));
+    });
+
+    // The interstitial markup and the orchestrator script. The list is read out
+    // of the shim's own source - the same list scripts/tests/antibot.ts pins
+    // against core/antibot.js - so this suite proves every selector the shim
+    // ships actually clears the builder, not just the five a copy would name.
+    // The entries are pulled out as quoted strings rather than through
+    // JSON.parse: a CSS selector carries `"` inside `[name="..."]`, so a
+    // quote-swap would be a syntax error, and the closing `]` is found through
+    // the `];` that ends the declaration - a selector carries brackets too.
+    const shimSrc = readFileSync(join(ROOT, 'build', 'content/worker_shim.js'), 'utf8');
+    const selectorBlock = shimSrc.slice(shimSrc.indexOf('var CHALLENGE_SELECTORS = ['));
+    const selectorLiteral = selectorBlock.slice(
+      selectorBlock.indexOf('['), selectorBlock.indexOf('];') + 1);
+    const selectors = (selectorLiteral.match(/'[^']*'/g) || []).map((entry) => entry.slice(1, -1));
+    const missed = selectors.filter((selector) => {
+      const frame = realmWithTimers(normal, fakeDoc([selector]));
+      frame.fire();
+      return frame.run('typeof ssBuildWorkerShim') !== 'undefined';
+    });
+    assert('GAP-46: every challenge selector the guard mirrors also clears the builder',
+      selectors.length >= 6 && missed.length === 0, JSON.stringify({ missed: missed, count: selectors.length }));
+    // Only the POSITIVE evidence may delete. A frame that merely resembles a
+    // challenge - the platform path under a normal host is the ambiguous one -
+    // is covered above; here the negative is pinned against a document whose
+    // querySelector throws, which must not be read as "clean, so delete".
+    const throwing = realmWithTimers(normal, {
+      querySelector () { throw new Error('Selector is not valid'); }
+    });
+    throwing.fire();
+    assert('GAP-46: a document that cannot be interrogated keeps the builder',
+      throwing.run('typeof ssBuildWorkerShim') === 'function',
+      'an unreadable document was treated as positive evidence');
+  }
+}

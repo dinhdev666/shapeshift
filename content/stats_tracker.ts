@@ -1,0 +1,317 @@
+// Statistics tracker for content scripts
+// Batches statistics updates and sends them to the background script
+
+(function () {
+  'use strict';
+
+  // Local counters (batched before sending)
+  const localStats = {
+    canvasReads: 0,
+    webglCalls: 0,
+    audioCalls: 0,
+    navigatorReads: 0,
+    webrtcCalls: 0,
+    screenReads: 0,
+    fontReads: 0,
+    timezoneReads: 0,
+    sensorReads: 0,
+    mediaCodecReads: 0,
+    drmReads: 0,
+    geolocationReads: 0,
+    touchReads: 0
+  };
+
+  let flushTimeout = null;
+  // GAP-45: `pagehide` and `beforeunload` both fire on a normal teardown and each
+  // one called flushStats(), so a pending batch was posted twice and every
+  // counter the popup shows read exactly 2x. The guard is the batch IDENTITY, not
+  // a "busy" flag: `mutationSeq` moves every time a counter changes, and a flush
+  // only skips when nothing has changed since the batch it already posted
+  // (`pendingSeq`). That way a second teardown event re-posts nothing, while a
+  // real read that lands while the first send is still in flight is still
+  // delivered. `pendingSeq` is cleared when the send settles (success OR
+  // failure), so a rejected send is retried by the next flush unchanged.
+  let mutationSeq = 0;
+  let pendingSeq = -1;
+  // P2: 2 s per tab meant 20 open tabs sent 10 messages/s, each waking the
+  // service worker for a storage read-modify-write. 15 s keeps the counters
+  // useful while cutting the wakeups by ~7x; beforeunload still flushes.
+  const FLUSH_INTERVAL = 15000;
+
+  // A6: upper bound on the counts one SS_STAT window message may add to one
+  // category. The message channel is page-writable (any page script can post the
+  // same shape), so without a cap one message could pin a counter at 1e15 and the
+  // popup would display it forever. A legitimate flush covers 500 ms of reads,
+  // which for the fastest hook (a canvas read) stays orders of magnitude below
+  // this ceiling.
+  const MAX_COUNTS_PER_MESSAGE = 10000;
+
+  // SHAPE-16: the cap above is per MESSAGE, and nothing bounded the number of
+  // messages - the comment claimed a "per-flush" maximum that the code never
+  // applied. `window.postMessage({type:'SS_STAT', counts:{canvasReads:10000}})`
+  // in a loop still fabricated millions of reads per flush window. Spend the
+  // budget per window instead: every category may add at most
+  // MAX_COUNTS_PER_MESSAGE between two flushes, whatever the message rate.
+  // A real 500 ms MAIN batch is three orders of magnitude below it.
+  const windowSpent = Object.create(null);
+
+  function clampToWindowBudget (category, n) {
+    const spent = windowSpent[category] || 0;
+    const remaining = Math.max(0, MAX_COUNTS_PER_MESSAGE - spent);
+    const grant = Math.min(n, remaining);
+    windowSpent[category] = spent + grant;
+    return grant;
+  }
+
+  // PROP-10: the label shape the worker's own sanitiser accepts
+  // (SURFACE_LABEL_RE in background/service-worker.js), applied on this side
+  // first so an arbitrary string a page typed into a forged HOOK_STATUS payload
+  // never crosses the message boundary at all.
+  const HOOK_LABEL_RE = /^(?:ss-)?[a-z][a-z0-9-]{0,23}$/;
+  const MAX_HOOK_LABELS = 32;
+  // Same blocklist the worker keeps (SURFACE_LABEL_BLOCKED): these fit the label
+  // pattern, and the worker refuses them by name rather than trusting them to be
+  // inert once joined into a string the Options page renders. Refusing them here
+  // as well means a forged report never even leaves this world.
+  const HOOK_LABEL_BLOCKED = ['__proto__', 'constructor', 'prototype', 'hasownproperty'];
+
+  function sanitizeHookLabels (value) {
+    if (!Array.isArray(value)) return [];
+    const labels = [];
+    for (let i = 0; i < value.length && labels.length < MAX_HOOK_LABELS; i++) {
+      const raw = value[i];
+      if (typeof raw !== 'string' || !HOOK_LABEL_RE.test(raw)) continue;
+      const label = raw.replace(/^ss-/, '');
+      if (HOOK_LABEL_BLOCKED.indexOf(label) !== -1) continue;
+      if (labels.indexOf(label) !== -1) continue;
+      labels.push(label);
+    }
+    return labels;
+  }
+
+  // Increment a statistic counter.
+  // P1: `localStats.hasOwnProperty(...)` breaks when the object has no
+  // prototype (or when a page shadows the method); the call form is the one
+  // that is safe on every object.
+  function increment(category) {
+    if (Object.prototype.hasOwnProperty.call(localStats, category)) {
+      localStats[category]++;
+      // GAP-45: new data - a flush that already posted the previous batch must
+      // not skip this one.
+      mutationSeq++;
+      scheduleFlush();
+    }
+  }
+
+  // Schedule a flush of statistics to background
+  function scheduleFlush() {
+    if (flushTimeout) return; // Already scheduled
+
+    flushTimeout = setTimeout(() => {
+      flushStats();
+      flushTimeout = null;
+    }, FLUSH_INTERVAL);
+  }
+
+  // Flush statistics to background script
+  function flushStats() {
+    // P2: a pending timer used to survive the flush, so a page that flushed
+    // on pagehide/unload still left a 15 s timeout scheduled against a dead
+    // context. Cancel it here - this is the single place a flush happens.
+    if (flushTimeout) {
+      clearTimeout(flushTimeout);
+      flushTimeout = null;
+    }
+
+    // SHAPE-16: a flush opens a new budget window. Reset even when there is
+    // nothing to send - an idle window must not carry a spend into the next one.
+    for (const key in windowSpent) delete windowSpent[key];
+
+    // Check if there are any updates to send
+    const hasUpdates = Object.values(localStats).some(count => count > 0);
+    if (!hasUpdates) return;
+
+    // GAP-45: the batch already in flight IS this batch - the second teardown
+    // event has nothing new to add. Re-posting it is what doubled every counter.
+    if (pendingSeq === mutationSeq) return;
+
+    // Create a copy of current stats. The counters are NOT zeroed yet: the old
+    // order reset them before sendMessage, so a rejected send (service worker
+    // restarting, extension reloading) silently discarded the whole batch.
+    const statsToSend = { ...localStats };
+    // PROP-09: a read that lands while this batch is in flight bumps the
+    // counter, so `localStats[key] === statsToSend[key]` was FALSE and the
+    // already-delivered count survived into the next batch: 4 -> flush(4) ->
+    // one read (5) -> flush(5) counted 9 for 5 reads, and the inflation grew
+    // with how busy the page was. Subtract what was delivered instead of
+    // testing equality - that is idempotent with respect to the counters (the
+    // overlapping read stays in `localStats` and is posted exactly once) and it
+    // keeps the retry-on-reject path intact, because nothing is subtracted
+    // unless the send actually settled.
+    const clearCounters = () => {
+      Object.keys(statsToSend).forEach(key => {
+        localStats[key] = Math.max(0, localStats[key] - statsToSend[key]);
+      });
+    };
+    // The send settled (delivered, rejected or threw): the next flush may post
+    // this same batch again. Cleared on the failure paths too, so a dead channel
+    // retries on the next flush instead of dropping the counters.
+    const releaseBatch = () => {
+      pendingSeq = -1;
+    };
+
+    // Send to background
+    pendingSeq = mutationSeq;
+    try {
+      const sent = chrome.runtime.sendMessage({
+        type: 'UPDATE_STATS',
+        data: statsToSend
+      });
+      if (sent && typeof sent.then === 'function') {
+        sent.then(() => { clearCounters(); releaseBatch(); }).catch(error => {
+          // Keep the counters so the next flush retries them.
+          releaseBatch();
+          if (globalThis.ssConfig?.debug) {
+            console.warn('[shapeshift][stats] Failed to send stats:', error);
+          }
+        });
+      } else {
+        // Callback-style API with no promise: assume delivery.
+        clearCounters();
+        releaseBatch();
+      }
+    } catch (error) {
+      // Keep the counters; the extension context may just be reloading.
+      releaseBatch();
+      if (globalThis.ssConfig?.debug) {
+        console.warn('[shapeshift][stats] Failed to send stats:', error);
+      }
+    }
+  }
+
+  // Flush on page unload. P2: `beforeunload` is unreliable on mobile and is
+  // skipped entirely in the back/forward cache path, so the last batch of
+  // counters was routinely dropped. `pagehide` fires in every teardown path
+  // (including bfcache) and is the event spec recommends for exactly this.
+  window.addEventListener('beforeunload', () => {
+    flushStats();
+  });
+  window.addEventListener('pagehide', () => {
+    flushStats();
+  });
+
+  // P2 (§7.1): the MAIN world cannot call ssStatsTracker directly - it is a
+  // different world with its own global object - so page_world_injector.js
+  // reports its reads as SS_STAT window messages. Fold them into the same
+  // counters the ISOLATED hooks use, so a canvas read performed by a page
+  // script that only ever touches the MAIN-world patched prototype is still
+  // counted. Only the fixed category label crosses the boundary, and it is
+  // validated against localStats before it is applied.
+  window.addEventListener('message', function (event) {
+    if (event.source !== window) return;
+    if (event.origin !== location.origin) return;
+    const data = event.data;
+    // GAP-89: a frozen prototype silently disables a whole surface in the MAIN
+    // world while the popup still reports the site as protected. The MAIN world
+    // has no chrome.runtime of its own, so it reports through the same window
+    // bridge the SS_STAT channel uses, and the worker's reportHookStatus
+    // already merges the `failedSurfaces` list. This is a different message
+    // type on purpose: SS_STAT carries counters, HOOK_STATUS carries a report,
+    // and conflating them would make a counter look like an install report.
+    if (data && data.type === 'HOOK_STATUS' && data.protocol === 1) {
+      // GAP-89: a frozen prototype silently disables a whole surface in the MAIN
+      // world while the popup still reports the site as protected. The MAIN world
+      // has no chrome.runtime of its own, so the report crosses the same window
+      // bridge the SS_STAT channel uses and is forwarded here to the worker,
+      // whose reportHookStatus merges the `failedSurfaces` list.
+      //
+      // PROP-10: the comment that used to sit here claimed "a page cannot
+      // inflate the failure count" - false. Both guards above (`event.source ===
+      // window`, `event.origin === location.origin`) are satisfied by page
+      // script, and the old forward passed the page's own `failed`/`total`
+      // straight through, so `postMessage({type:'HOOK_STATUS', protocol:1,
+      // failed:18, total:18})` raised the badge and `{failed:0}` erased a
+      // genuine MAIN-world failure. Nothing here can authenticate a same-origin
+      // post, so the payload is no longer forwarded as a report at all: only the
+      // surface NAMES cross, sanitised and deduped, and the worker merges them
+      // as an ADDITIVE union whose count it derives from the names it admits.
+      // The page can therefore never clear or numerically inflate a count; it
+      // can at worst claim a named surface failed, which the worker records as
+      // one more visible failure and never as a wash.
+      const labels = sanitizeHookLabels(data.failedSurfaces);
+      if (labels.length === 0) return;
+      try {
+        chrome.runtime.sendMessage({
+          type: 'HOOK_STATUS',
+          protocol: 1,
+          // The worker's discriminator: `protocol: 1` means the payload came
+          // through this page-writable bridge (the ISOLATED install report in
+          // content_main.js sends no protocol and stays authoritative).
+          pageDerived: true,
+          failedSurfaces: labels,
+          top: window === window.top,
+          origin: location.origin
+        });
+      } catch (error) {
+        if (globalThis.ssConfig?.debug) {
+          console.warn('[shapeshift][stats] Failed to forward HOOK_STATUS:', error);
+        }
+      }
+      return;
+    }
+    if (!data || data.type !== 'SS_STAT' || data.protocol !== 1) return;
+    if (data.counts) {
+      // Batched format from the MAIN world: page_world_injector.js accumulates
+      // counts in a Map and flushes them every 500 ms. Fold each category in
+      // directly to avoid N increment() calls on a hot path.
+      Object.keys(data.counts).forEach(function (category) {
+        if (Object.prototype.hasOwnProperty.call(localStats, category)) {
+          const n = Number(data.counts[category]);
+          // A6: both guards above (`event.source === window` and
+          // `event.origin === location.origin`) are satisfied by page script, so
+          // this channel is not a security boundary. Unbounded values let any
+          // page post { canvasReads: 1e15 } and permanently inflate the counters
+          // the popup and the About pane display. Clamp every message to a
+          // plausible per-flush maximum instead.
+          // SHAPE-16: one message is capped at MAX_COUNTS_PER_MESSAGE, but the
+          // window is capped too - a page that posts the same batch 50 times
+          // used to add 50x the ceiling.
+          if (Number.isFinite(n) && n > 0) {
+            localStats[category] += clampToWindowBudget(category, n);
+            // GAP-45: the folded batch is new data for the next flush.
+            mutationSeq++;
+          }
+        }
+      });
+      scheduleFlush();
+    } else if (typeof data.category === 'string') {
+      // GAP-10: the single-category shape was the same launderable channel
+      // without even the per-message clamp - `postMessage({type:'SS_STAT',
+      // protocol:1, category:'canvasReads'})` in a loop inflated a number the
+      // popup and the About pane display, and no producer in the tree emits the
+      // shape (page_world_injector.js always posts `counts`). Route it through
+      // the same window budget instead of the unbounded increment().
+      if (Object.prototype.hasOwnProperty.call(localStats, data.category)) {
+        // One message grants at most one read, and only while the window budget
+        // lasts - then the normal increment path applies it.
+        if (clampToWindowBudget(data.category, 1) > 0) increment(data.category);
+      }
+    }
+  });
+
+  // Export to global scope
+  globalThis.ssStatsTracker = {
+    increment,
+    batchIncrement: function (counts) {
+      if (!counts || typeof counts !== 'object') return;
+      Object.keys(counts).forEach(function (category) {
+        if (Object.prototype.hasOwnProperty.call(localStats, category)) {
+          const n = Number(counts[category]);
+          if (Number.isFinite(n) && n > 0) localStats[category] += n;
+        }
+      });
+      scheduleFlush();
+    },
+    flush: flushStats
+  } as typeof globalThis.ssStatsTracker;
+})();

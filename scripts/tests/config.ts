@@ -1,0 +1,802 @@
+// WS-B suite: config schema, config validation and the shared "is this origin
+// protected?" predicate.
+//
+// Everything here EXECUTES the real core/ modules through h.loadCore instead of
+// grepping their source, because that is the only kind of assertion that fails
+// when the logic breaks. The two source-level checks that remain are structural
+// (the canvas debug gate and the MAIN-world enum whitelist), and both exist
+// because the behaviour they guard lives in a file this suite cannot evaluate:
+// content/hooks_canvas.js installs patches against live DOM prototypes and
+// content/page_world_injector.js is a MAIN-world script.
+//
+// `h.loadCore(relPath, sandbox)` evaluates a file as an IIFE with globalThis and
+// `chrome` parameters; chrome is undefined here, so only files that guard every
+// chrome touch with `typeof chrome !== 'undefined'` can be loaded this way.
+// core/config-schema.js and core/config.js both do (config.js:298, :341, :370).
+export const name = 'config + validation (WS-B)';
+
+/**
+ * Run the WS-B assertions.
+ * @param {{assert: Function, section: Function, read: Function, loadCore: Function}} h
+ *   Host harness: assert(label, cond, detail), section(name), read(relPath),
+ *   loadCore(relPath, sandbox).
+ * @returns {Promise<void>} Resolves when the suite finishes.
+ */
+export async function run (h) {
+  h.section(name);
+
+  // A sandbox of this suite's own. The inline suite loads the same two files
+  // into its own sandbox, and loadCore returns that object, so reusing it would
+  // let a mutation in one suite leak into the other.
+  const sandbox: any = h.loadCore('core/config-schema.js');
+  h.loadCore('core/config.js', sandbox);
+
+  h.assert('core/config-schema.js and core/config.js load without a chrome stub',
+    !!sandbox.ssConfigSchema && typeof sandbox.ssValidateConfig === 'function' &&
+    typeof sandbox.ssNormalizeConfig === 'function' && typeof sandbox.ssOriginEnabled === 'function',
+    'one of them touched chrome outside a typeof guard, so this suite cannot execute it');
+
+  // -------------------------------------------------------------------------
+  // BUG-13: globalThis.ssOriginEnabled - the single definition of
+  // "is this origin protected?". `now` is always injected so the assertions do
+  // not change meaning on a machine with a different clock.
+  // -------------------------------------------------------------------------
+  const NOW = Date.parse('2026-01-01T00:00:00.000Z');
+  const PAST = new Date(NOW - 60 * 1000).toISOString();
+  const FUTURE = new Date(NOW + 60 * 1000).toISOString();
+  const isOn = (entry) => sandbox.ssOriginEnabled(entry, NOW);
+
+  h.assert('ssOriginEnabled: no entry means protected',
+    isOn(undefined) === true && isOn(null) === true && isOn({}) === true,
+    'an origin with no stored entry must be protected (AGENTS.md §6)');
+
+  h.assert('ssOriginEnabled: an explicit pause is off',
+    isOn({ enabled: false }) === false,
+    'an indefinite pause read as protected');
+
+  h.assert('ssOriginEnabled: a live timed pause is off',
+    isOn({ enabled: false, pausedUntil: FUTURE }) === false,
+    'a pause that has not lapsed yet read as protected');
+
+  h.assert('ssOriginEnabled: a lapsed timed pause is protected again',
+    isOn({ enabled: false, pausedUntil: PAST }) === true,
+    'a lapsed timed pause stayed paused - the popup then says "paused" while the engine spoofs');
+
+  h.assert('ssOriginEnabled: an unparseable pausedUntil keeps the pause',
+    isOn({ enabled: false, pausedUntil: 'garbage' }) === false,
+    'a corrupt timestamp silently lifted a pause the user asked for');
+
+  h.assert('ssOriginEnabled: enabled true is protected even with a stale pausedUntil',
+    isOn({ enabled: true, pausedUntil: PAST }) === true &&
+    isOn({ enabled: true, pausedUntil: FUTURE }) === true,
+    'a stale pausedUntil overrode an explicit enabled:true');
+
+  h.assert('ssOriginEnabled: an entry without an enabled flag is protected',
+    isOn({ persona: 'mac', rotationHours: 6 }) === true,
+    'a per-site persona/rotation override was mistaken for a pause');
+
+  h.assert('ssOriginEnabled: the deadline is inclusive at the boundary instant',
+    isOn({ enabled: false, pausedUntil: new Date(NOW).toISOString() }) === true,
+    'an entry expiring exactly now still read as paused');
+
+  // A corrupt pausedUntil keeps the pause (conservative), so the only way the
+  // user can learn WHY a site never comes back is ss_diagnostics. loadCore
+  // passes chrome as undefined, so this one case is evaluated here with a
+  // storage stub of our own - the same evaluation the runtime performs, plus a
+  // place for the diagnostic to land.
+  //
+  // GAP-16: the page no longer writes ss_diagnostics itself. It reports the
+  // fields to the worker, which is the only writer of the key, so the stub
+  // records messages AND session writes - the second must stay empty.
+  const diagnosticReports = [];
+  const sessionWrites = [];
+  const chromeStub = {
+    storage: {
+      session: {
+        get: (keys, cb) => { cb({}); },
+        set: (items, cb) => { sessionWrites.push(items.ss_diagnostics); if (typeof cb === 'function') cb(); }
+      },
+      local: { get: (keys, cb) => { cb({}); } },
+      sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (typeof cb === 'function') cb(); } },
+      onChanged: { addListener: () => {} }
+    },
+    runtime: { sendMessage: (message) => { diagnosticReports.push(message); return Promise.resolve({ success: true }); } }
+  };
+  const stubbedSandbox: any = {};
+  new Function('globalThis', 'chrome', h.read('core/config-schema.js'))(stubbedSandbox, chromeStub);
+  new Function('globalThis', 'chrome', h.read('core/config.js'))(stubbedSandbox, chromeStub);
+  const corruptOff = stubbedSandbox.ssOriginEnabled({ enabled: false, pausedUntil: 'garbage' }, NOW);
+  h.assert('a corrupt pause stays paused with a chrome stub present too',
+    corruptOff === false,
+    'the chrome stub changed the pause decision');
+  const corruptReport = diagnosticReports[0];
+  h.assert('a corrupt pause is reported to the worker, not written by the page',
+    diagnosticReports.length === 1 && !!corruptReport &&
+    corruptReport.type === 'SS_DIAGNOSTIC' &&
+    corruptReport.patch.corruptPauseUntil === 'garbage' &&
+    typeof corruptReport.patch.corruptPauseAt === 'string' &&
+    sessionWrites.length === 0,
+    'messages: ' + JSON.stringify(diagnosticReports) + ' session writes: ' + String(sessionWrites.length));
+  stubbedSandbox.ssOriginEnabled({ enabled: false, pausedUntil: 'garbage' }, NOW);
+  h.assert('the same corrupt pause is reported once per page context, not per call',
+    diagnosticReports.length === 1,
+    'reports: ' + String(diagnosticReports.length));
+  stubbedSandbox.ssOriginEnabled({ enabled: false }, NOW);
+  stubbedSandbox.ssOriginEnabled({ enabled: false, pausedUntil: PAST }, NOW);
+  h.assert('an indefinite pause and a lapsed pause are not reported as corrupt',
+    diagnosticReports.length === 1,
+    'reports: ' + String(diagnosticReports.length));
+
+  // GAP-16: the dropped-key report takes the same route. A page context that
+  // merged the key itself could write a stale copy over a field the worker had
+  // recorded in between, so the fix is that config.js never touches the key at
+  // all - pinned on the source as well, because a future edit could reintroduce
+  // a second writer without changing anything this sandbox observes.
+  const beforeDropped = diagnosticReports.length;
+  stubbedSandbox.ssValidateConfig({ totallyMadeUp: 1, canvasNoiseStrength: 3 });
+  const droppedReport = diagnosticReports[beforeDropped];
+  h.assert('dropped config keys are reported to the worker with a whitelisted patch',
+    !!droppedReport && droppedReport.type === 'SS_DIAGNOSTIC' &&
+    Array.isArray(droppedReport.patch.invalidConfigKeys) &&
+    droppedReport.patch.invalidConfigKeys.indexOf('totallyMadeUp') !== -1 &&
+    typeof droppedReport.patch.invalidConfigAt === 'string' &&
+    sessionWrites.length === 0,
+    'messages: ' + JSON.stringify(diagnosticReports.slice(beforeDropped)) +
+    ' session writes: ' + String(sessionWrites.length));
+  h.assert('GAP-16: core/config.js never writes ss_diagnostics itself',
+    !/chrome\.storage\.session\.(?:set|get)/.test(h.read('core/config.js')),
+    'a page-side read-modify-write of ss_diagnostics is back, outside the worker queue');
+
+  // PROP-19: ssValidateConfig runs once per document in EVERY frame and again on
+  // every navigation, against the same stored config - so one permanently
+  // invalid key cost one SS_DIAGNOSTIC message and one worker session write per
+  // frame per navigation, forever. It mirrors reportCorruptPause now: the report
+  // is skipped when its signature is the one this context already sent, and the
+  // list it carries is capped. The `dropped` list handed BACK to the caller
+  // stays complete, because that is the contract Options renders.
+  const beforeRepeats = diagnosticReports.length;
+  for (let i = 0; i < 40; i++) stubbedSandbox.ssValidateConfig({ permanentlyBadKey: 1 });
+  h.assert('PROP-19: one permanently invalid key is reported once per page context',
+    diagnosticReports.length - beforeRepeats === 1,
+    'reports: ' + String(diagnosticReports.length - beforeRepeats));
+
+  stubbedSandbox.ssValidateConfig({ aDifferentBadKey: 1 });
+  h.assert('PROP-19: a different invalid key still reports, so a second corruption is not swallowed',
+    diagnosticReports.length - beforeRepeats === 2,
+    'reports: ' + JSON.stringify(diagnosticReports.slice(beforeRepeats)
+      .map((message) => message.patch.invalidConfigKeys)));
+
+  const manyBad = {};
+  for (let i = 0; i < 40; i++) manyBad['strayKey' + i] = i;
+  const manyBadResult = stubbedSandbox.ssValidateConfig(manyBad);
+  const manyBadReport = diagnosticReports[diagnosticReports.length - 1];
+  h.assert('PROP-19: the reported key list is capped while the returned `dropped` list stays whole',
+    manyBadResult.dropped.length === 40 && !!manyBadReport &&
+    manyBadReport.patch.invalidConfigKeys.length > 0 &&
+    manyBadReport.patch.invalidConfigKeys.length <= 12,
+    'returned ' + String(manyBadResult.dropped.length) + ' keys, reported ' +
+    JSON.stringify(manyBadReport && manyBadReport.patch.invalidConfigKeys));
+
+  // CORE-04 spirit: a report that never reaches the worker must not vanish
+  // silently, and the same dead channel must not be logged on every page load.
+  const deadWarns = [];
+  const deadChrome = {
+    storage: {
+      local: { get: (k, cb) => { cb({}); } },
+      sync: { get: (k, cb) => { cb({}); }, set: (v, cb) => { if (cb) cb(); } },
+      onChanged: { addListener: () => {} }
+    },
+    runtime: { sendMessage: () => Promise.reject(new Error('Could not establish connection')) }
+  };
+  const deadBox: any = {};
+  const deadConsole = { log () {}, error () {}, warn (line) { deadWarns.push(String(line)); } };
+  new Function('globalThis', 'chrome', 'console', h.read('core/config-schema.js'))(deadBox, deadChrome, deadConsole);
+  new Function('globalThis', 'chrome', 'console', h.read('core/config.js'))(deadBox, deadChrome, deadConsole);
+  deadBox.ssOriginEnabled({ enabled: false, pausedUntil: 'garbage' }, NOW);
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  const deadAfterFirst = deadWarns.filter((line) => line.indexOf('diagnostic') !== -1).length;
+  deadBox.ssValidateConfig({ alsoMadeUp: true });
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  h.assert('GAP-16: a dead diagnostics channel is logged once instead of vanishing',
+    deadAfterFirst === 1 && deadWarns.filter((line) => line.indexOf('diagnostic') !== -1).length === 1,
+    'a dropped report is invisible, or the same dead channel is logged on every page load: ' +
+    JSON.stringify(deadWarns));
+
+  // -------------------------------------------------------------------------
+  // GAP-15: the ssConfig -> chrome.storage.sync mirror runs in ONE privileged
+  // place, not in every frame of every tab. manifest.json loads this file through
+  // content_scripts[0] with `all_frames: true`, so the old unconditional mirror
+  // spent one storage.sync write per frame per save against a documented quota.
+  // The two sandboxes below share one fake `chrome`, exactly like two frames of
+  // one tab share one extension instance.
+  // -------------------------------------------------------------------------
+  /**
+   * Build a chrome stub that records what a frame writes and hands back the
+   * registered onChanged listener through `log.listeners`.
+   * @param {{sync: object[], localWrites: object[], localReads: number,
+   *   listeners: Function[], syncSeed: object|null, localSeed: object|null}} log
+   *   Recorder plus the seeds the sync/local reads answer with.
+   * @returns {{chrome: object}} The stub `chrome` namespace.
+   */
+  const syncChrome = (log) => {
+    const chrome = {
+      runtime: { lastError: undefined },
+      storage: {
+        local: {
+          get (keys, cb) {
+            log.localReads += 1;
+            const seed = log.localSeed || {};
+            const out = {};
+            (Array.isArray(keys) ? keys : [keys]).forEach((k) => { if (k in seed) out[k] = seed[k]; });
+            cb(out);
+          },
+          set (items, cb) { log.localWrites.push(items); if (cb) cb(); }
+        },
+        sync: {
+          get (keys, cb) { cb(log.syncSeed ? { ssConfig: log.syncSeed } : {}); },
+          set (items, cb) { log.sync.push(items); if (cb) cb(); }
+        },
+        session: { get (k, cb) { cb({}); }, set (v, cb) { if (cb) cb(); } },
+        onChanged: { addListener (fn) { log.listeners.push(fn); } }
+      }
+    };
+    return { chrome };
+  };
+  /**
+   * Evaluate core/config.js in a sandbox with a given `location`.
+   * @param {object} log - Recorder shared by both frames.
+   * @param {{protocol: string}|null} loc - Frame location, or null for the worker realm.
+   * @returns {object} The populated sandbox.
+   */
+  const frameSandbox = (log, loc) => {
+    const stub = syncChrome(log);
+    const box: any = {};
+    if (loc) box.location = loc;
+    new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, stub.chrome, loc);
+    new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, stub.chrome, loc);
+    return box;
+  };
+
+  const mirrorLog = {
+    sync: [], localWrites: [], localReads: 0, listeners: [], syncSeed: null, localSeed: null
+  };
+  frameSandbox(mirrorLog, { protocol: 'https:' });
+  frameSandbox(mirrorLog, { protocol: 'chrome-extension:' });
+  const frameListener = mirrorLog.listeners[0];
+  const pageListener = mirrorLog.listeners[1];
+  const change = {
+    ssConfig: { oldValue: { syncConfig: true }, newValue: { syncConfig: true, profile: 'light' } }
+  };
+  const frameReadsBefore = mirrorLog.localReads;
+  frameListener(change, 'local');
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  h.assert('GAP-15: a content-script frame never mirrors the config into storage.sync',
+    mirrorLog.sync.length === 0,
+    'a page frame wrote the config to the synced store: ' + JSON.stringify(mirrorLog.sync));
+  h.assert('GAP-15: a content-script frame still reloads its live config on a change',
+    mirrorLog.localReads > frameReadsBefore,
+    'the P2 live-reload path was gated away together with the mirror');
+  pageListener(change, 'local');
+  h.assert('GAP-15: the extension page is the one writer of the synced config',
+    mirrorLog.sync.length === 1 && mirrorLog.sync[0].ssConfig.profile === 'light',
+    'sync writes: ' + JSON.stringify(mirrorLog.sync));
+
+  // GAP-24: and only while the user asked for it. `syncConfig` defaults to
+  // false, so with the key absent (an older store, or the default schema) the
+  // mirror must stay silent - that is what makes "nothing leaves your device"
+  // true by default.
+  const quietLog = {
+    sync: [], localWrites: [], localReads: 0, listeners: [], syncSeed: null, localSeed: null
+  };
+  frameSandbox(quietLog, { protocol: 'chrome-extension:' });
+  const quietListener = quietLog.listeners[0];
+  quietListener({ ssConfig: { newValue: { profile: 'maximum' } } }, 'local');
+  h.assert('GAP-24: nothing is mirrored while syncConfig is absent (undefined is off)',
+    quietLog.sync.length === 0,
+    'a config without the switch still left the device: ' + JSON.stringify(quietLog.sync));
+  quietListener({ ssConfig: { newValue: { syncConfig: false, profile: 'maximum' } } }, 'local');
+  h.assert('GAP-24: syncConfig false keeps the config on this device',
+    quietLog.sync.length === 0, JSON.stringify(quietLog.sync));
+  quietListener({ ssConfig: { newValue: { syncConfig: true, profile: 'light' } } }, 'local');
+  h.assert('GAP-24: syncConfig true turns the mirror back on',
+    quietLog.sync.length === 1 && quietLog.sync[0].ssConfig.syncConfig === true,
+    JSON.stringify(quietLog.sync));
+  h.assert('GAP-24: the schema keeps cross-device sync off by default',
+    sandbox.ssConfigSchema.defaults.syncConfig === false &&
+    sandbox.ssConfig.syncConfig === false,
+    'defaults.syncConfig=' + JSON.stringify(sandbox.ssConfigSchema.defaults.syncConfig) +
+    ' live ssConfig.syncConfig=' + JSON.stringify(sandbox.ssConfig.syncConfig));
+  h.assert('GAP-24: a stored syncConfig that is not a boolean normalises to off',
+    sandbox.ssValidateConfig({ syncConfig: 'true' }).valid.syncConfig === false &&
+    sandbox.ssValidateConfig({ syncConfig: 1 }).valid.syncConfig === false &&
+    sandbox.ssValidateConfig({ syncConfig: true }).valid.syncConfig === true &&
+    sandbox.ssValidateConfig({ syncConfig: 'true' }).dropped.length === 0,
+    'a hand-edited value either enabled sync or was reported as an invalid key');
+
+  // Header consistency: the two header-dependent surfaces ship OFF, and the reason is
+  // the same for both - an MV3 content script cannot change the request headers,
+  // so a JavaScript-only User-Agent or locale lies to a check that reads
+  // `User-Agent` / `Sec-CH-UA*` / `Accept-Language` and the JavaScript on the
+  // same request. Cloudflare names User-Agent-rewriting extensions as
+  // unsupported, so the default-on behaviour was a "Just a moment..." loop. The
+  // toggles keep working when a user opts in; only the default changed, so pin
+  // the default here rather than in the UI copy alone.
+  h.assert('Header consistency: the User-Agent surface is off by default',
+    sandbox.ssConfigSchema.defaults.enableUserAgentProtection === false &&
+    sandbox.ssFlatDefaults.enableUserAgentProtection === false,
+    'defaults.enableUserAgentProtection=' +
+    JSON.stringify(sandbox.ssConfigSchema.defaults.enableUserAgentProtection) +
+    ' flat defaults=' + JSON.stringify(sandbox.ssFlatDefaults.enableUserAgentProtection));
+  h.assert('Header consistency: language shuffling is off by default',
+    sandbox.ssConfigSchema.defaults.navigator.shuffleLanguages === false &&
+    sandbox.ssFlatDefaults.shuffleLanguages === false,
+    'defaults.navigator.shuffleLanguages=' +
+    JSON.stringify(sandbox.ssConfigSchema.defaults.navigator.shuffleLanguages) +
+    ' flat defaults=' + JSON.stringify(sandbox.ssFlatDefaults.shuffleLanguages));
+  // The opt-in half has to survive the save path, or the toggles would be dead.
+  const uaValidated = sandbox.ssValidateConfig({ enableUserAgentProtection: true });
+  h.assert('Header consistency: turning the User-Agent surface back on survives validation',
+    uaValidated.valid.enableUserAgentProtection === true &&
+    uaValidated.dropped.indexOf('enableUserAgentProtection') === -1,
+    JSON.stringify(uaValidated));
+  const langValidated = sandbox.ssValidateConfig({ navigator: { shuffleLanguages: true } });
+  h.assert('Header consistency: turning language shuffling back on survives validation',
+    langValidated.valid.navigator.shuffleLanguages === true &&
+    langValidated.dropped.indexOf('navigator.shuffleLanguages') === -1,
+    JSON.stringify(langValidated));
+
+  // The adopt half: a fresh machine with no local config may take the replica -
+  // but only when the replica itself says the user opted in.
+  const adoptLog = {
+    sync: [], localWrites: [], localReads: 0, listeners: [],
+    syncSeed: { profile: 'maximum' }, localSeed: null
+  };
+  frameSandbox(adoptLog, { protocol: 'chrome-extension:' });
+  h.assert('GAP-24: nothing is adopted from storage.sync when the replica does not opt in',
+    adoptLog.localWrites.length === 0,
+    'an unrequested replica replaced the local config: ' + JSON.stringify(adoptLog.localWrites));
+  const optedLog = {
+    sync: [], localWrites: [], localReads: 0, listeners: [],
+    syncSeed: { syncConfig: true, profile: 'maximum' }, localSeed: null
+  };
+  frameSandbox(optedLog, { protocol: 'chrome-extension:' });
+  const adoptedWrite = optedLog.localWrites[0];
+  h.assert('GAP-24: an opted-in replica is still adopted on a machine with no local config',
+    !!adoptedWrite && !!adoptedWrite.ssConfig && adoptedWrite.ssConfig.profile === 'maximum' &&
+    adoptedWrite.ssConfig.ssConfigVersion === sandbox.ssConfig.ssConfigVersion,
+    'adopted writes: ' + JSON.stringify(optedLog.localWrites));
+  h.assert('GAP-15: a content-script frame does not even read the synced store',
+    (() => {
+      const frameOnly = {
+        sync: [], localWrites: [], localReads: 0, listeners: [],
+        syncSeed: { syncConfig: true, profile: 'maximum' }, localSeed: null
+      };
+      let syncReads = 0;
+      const stub = syncChrome(frameOnly);
+      stub.chrome.storage.sync.get = function (keys, cb) { syncReads += 1; cb({ ssConfig: { syncConfig: true } }); };
+      const box = { location: { protocol: 'https:' } };
+      new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, stub.chrome, box.location);
+      new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, stub.chrome, box.location);
+      return syncReads === 0 && frameOnly.localWrites.length === 0;
+    })(),
+    'every frame of every tab still pays a chrome.storage.sync read per load');
+
+  // -------------------------------------------------------------------------
+  // IMP-06: closed string sets. The schema is the source of truth; config.js
+  // derives its validator from it. Each declared member must survive and any
+  // other string must be dropped, for top-level keys AND for the dotted
+  // nested-group key (webrtc.mode), which goes through a different branch of
+  // ssValidateConfig.
+  // -------------------------------------------------------------------------
+  const enums = sandbox.ssConfigSchema.stringEnums || {};
+  const enumKeys = Object.keys(enums);
+  h.assert('the schema declares the four string enum sets',
+    enumKeys.length === 4 &&
+    enumKeys.indexOf('persona') !== -1 && enumKeys.indexOf('profile') !== -1 &&
+    enumKeys.indexOf('rotationReloadScope') !== -1 && enumKeys.indexOf('webrtc.mode') !== -1,
+    'declared: ' + enumKeys.join(', '));
+
+  /**
+   * Wrap one enum value in the config shape ssValidateConfig expects.
+   * @param {string} key - Flat key, or dotted `group.sub` for a nested value.
+   * @param {string} value - Candidate value.
+   * @returns {Record<string, unknown>} Minimal config object.
+   */
+  const wrap = (key, value) => {
+    const parts = key.split('.');
+    if (parts.length === 1) return { [key]: value };
+    return { [parts[0]]: { [parts[1]]: value } };
+  };
+
+  /**
+   * Read a validated value back out of the config shape `wrap` built.
+   * @param {Record<string, unknown>} valid - Value returned by ssValidateConfig.
+   * @param {string} key - Flat key, or dotted `group.sub`.
+   * @returns {*} The validated value, or undefined when it was dropped.
+   */
+  const unwrap = (valid, key) => {
+    const parts = key.split('.');
+    if (parts.length === 1) return valid[key];
+    const group = valid[parts[0]];
+    return group && typeof group === 'object' ? group[parts[1]] : undefined;
+  };
+
+  const acceptedFailures = [];
+  const droppedFailures = [];
+  enumKeys.forEach((key) => {
+    (enums[key] || []).forEach((value) => {
+      const result = sandbox.ssValidateConfig(wrap(key, value));
+      if (unwrap(result.valid, key) !== value || result.dropped.length !== 0) {
+        acceptedFailures.push(key + '=' + value);
+      }
+    });
+    const bogus = sandbox.ssValidateConfig(wrap(key, 'definitely-not-a-mode'));
+    if (bogus.dropped.indexOf(key) === -1 || unwrap(bogus.valid, key) !== undefined) {
+      droppedFailures.push(key);
+    }
+  });
+  h.assert('ssValidateConfig keeps every declared enum value',
+    acceptedFailures.length === 0,
+    'dropped a valid value for: ' + acceptedFailures.join(', '));
+  h.assert('ssValidateConfig drops an unknown value for every enum key and records it',
+    droppedFailures.length === 0,
+    'accepted a bogus value for: ' + droppedFailures.join(', '));
+
+  const bogusProfile = sandbox.ssValidateConfig({ profile: 'bogus' });
+  h.assert('a bogus profile is dropped and named in `dropped`',
+    bogusProfile.dropped.indexOf('profile') !== -1 && bogusProfile.valid.profile === undefined,
+    'dropped: ' + JSON.stringify(bogusProfile.dropped) + ' valid: ' + JSON.stringify(bogusProfile.valid));
+
+  const bogusMode = sandbox.ssValidateConfig({ webrtc: { mode: 'nope' } });
+  h.assert('a bogus webrtc.mode is dropped and named as a dotted key',
+    bogusMode.dropped.indexOf('webrtc.mode') !== -1 &&
+    !(bogusMode.valid.webrtc && bogusMode.valid.webrtc.mode === 'nope'),
+    'dropped: ' + JSON.stringify(bogusMode.dropped));
+
+  const bogusScope = sandbox.ssValidateConfig({ rotationReloadScope: 'some' });
+  h.assert('a bogus rotationReloadScope is dropped',
+    bogusScope.dropped.indexOf('rotationReloadScope') !== -1 &&
+    bogusScope.valid.rotationReloadScope === undefined,
+    'dropped: ' + JSON.stringify(bogusScope.dropped));
+
+  // Guard against over-validation: widening the enum table must not start
+  // rejecting values the schema itself ships.
+  const fullDefaults = JSON.parse(JSON.stringify(sandbox.ssConfigSchema.defaults));
+  const fullResult = sandbox.ssValidateConfig(fullDefaults);
+  h.assert('a config built from the schema defaults is accepted unchanged',
+    fullResult.dropped.length === 0 &&
+    JSON.stringify(fullResult.valid) === JSON.stringify(fullDefaults),
+    'dropped: ' + fullResult.dropped.join(', '));
+
+  h.assert('core/config.js derives its enum table from the schema instead of hard-coding one',
+    /const CONFIG_STRING_ENUM_KEYS = schema\.stringEnums \|\| \{\};/.test(h.read('core/config.js')),
+    'config.js still carries its own enum list, which can drift from the schema');
+
+  // -------------------------------------------------------------------------
+  // Upgrade path: a stored config from an older build keeps working.
+  // -------------------------------------------------------------------------
+  const migrated = sandbox.ssNormalizeConfig({ ssConfigVersion: 0, webrtcMode: 'relay-only' });
+  h.assert('a v0 config migrates to the current schema version',
+    migrated.ssConfigVersion === 1,
+    'ssConfigVersion: ' + String(migrated.ssConfigVersion));
+  h.assert('migration folds the flat webrtcMode into webrtc.mode',
+    !!migrated.webrtc && migrated.webrtc.mode === 'relay-only',
+    'webrtc.mode: ' + JSON.stringify(migrated.webrtc && migrated.webrtc.mode));
+  h.assert('the migrated config passes validation without losing the folded value',
+    (() => {
+      const result = sandbox.ssValidateConfig(migrated);
+      return result.dropped.indexOf('webrtc.mode') === -1 &&
+        !!result.valid.webrtc && result.valid.webrtc.mode === 'relay-only';
+    })(),
+    'the migrated mode was rejected by the validator the same release added');
+
+  // -------------------------------------------------------------------------
+  // SHAPE-25: a migration step may RETURN a replacement object. The contract in
+  // ssMigrateConfig is `stored = step(stored)`, but ssNormalizeConfig called it
+  // as a bare statement, so a step written that way was silently discarded -
+  // including its version stamp, which meant the next save re-stamped the
+  // current version and the migration could never run again.
+  // -------------------------------------------------------------------------
+  // The schema owns the migration table, so a step can be installed on a fresh
+  // copy of it and the real one is left alone for the other assertions.
+  const raisingSandbox = sandbox.ssConfigSchema;
+  const realMigration = raisingSandbox.migrations[0];
+  raisingSandbox.migrations[0] = function (stored) {
+    // The shape a step uses when it has to rewrite keys: build a new object
+    // instead of mutating the one it was handed.
+    return Object.assign({}, stored, { ssConfigVersion: 1, debug: true, canvasNoiseStrength: 7 });
+  };
+  const returned = sandbox.ssNormalizeConfig({ ssConfigVersion: 0, canvasNoiseStrength: 1 });
+  raisingSandbox.migrations[0] = realMigration;
+  h.assert('a migration that returns a new object is not discarded',
+    returned.debug === true && returned.canvasNoiseStrength === 7 &&
+    returned.ssConfigVersion === 1,
+    'the normalizer threw the returned object away: ' + JSON.stringify(returned));
+
+  // -------------------------------------------------------------------------
+  // SHAPE-26: an out-of-range number is CLAMPED to the schema bound, not reset
+  // to the default. The per-origin override path already clamped against these
+  // same bounds, so one stored 12 became 2 on the global path and 10 on the
+  // override path - two answers for one number.
+  // -------------------------------------------------------------------------
+  const clampedScalar = sandbox.ssNormalizeConfig({ canvasNoiseStrength: 12, timingJitter: -1 });
+  h.assert('an out-of-range scalar is clamped to the nearest legal value',
+    clampedScalar.canvasNoiseStrength === 10 && clampedScalar.timingJitter === 0,
+    'canvasNoiseStrength=' + String(clampedScalar.canvasNoiseStrength) +
+    ' timingJitter=' + String(clampedScalar.timingJitter) +
+    ' (defaults are 2 and 2 - a clamp must not look like a reset)');
+  const clampedGroup = sandbox.ssNormalizeConfig({ geolocation: { noiseLevel: 1e9 } });
+  h.assert('an out-of-range group scalar is clamped too',
+    !!clampedGroup.geolocation && clampedGroup.geolocation.noiseLevel === 1,
+    'geolocation.noiseLevel=' + JSON.stringify(clampedGroup.geolocation && clampedGroup.geolocation.noiseLevel));
+  h.assert('a non-number is left to the validator instead of being coerced',
+    sandbox.ssNormalizeConfig({ canvasNoiseStrength: 'lots' }).canvasNoiseStrength === 'lots' &&
+    sandbox.ssValidateConfig({ canvasNoiseStrength: 'lots' }).dropped.indexOf('canvasNoiseStrength') !== -1,
+    'normalize coerced a non-number; clamping must only touch numbers');
+  h.assert('the validate contract still rejects rather than clamps',
+    sandbox.ssValidateConfig({ canvasNoiseStrength: 1e9 }).dropped.indexOf('canvasNoiseStrength') !== -1,
+    'ssValidateConfig started clamping, which breaks its documented contract');
+
+  // -------------------------------------------------------------------------
+  // P-10: `kdfIterations` is stored as a whole number, because that is what the
+  // KDF uses. clampIterations in core/hash.js truncates the count it is handed,
+  // so a stored 1000.7 passed validation and normalisation untouched while the
+  // derivation ran 1000 rounds - Options showed one number and the engine used
+  // another.
+  // -------------------------------------------------------------------------
+  const fractionalKdf = sandbox.ssNormalizeConfig({ kdfIterations: 1000.7 });
+  const fractionalValidated = sandbox.ssValidateConfig(fractionalKdf);
+  h.assert('P-10 a fractional kdfIterations is normalised to an integer',
+    Number.isInteger(fractionalKdf.kdfIterations) && fractionalKdf.kdfIterations === 1000 &&
+    fractionalValidated.dropped.length === 0,
+    'kdfIterations=' + String(fractionalKdf.kdfIterations) +
+    ' dropped: ' + JSON.stringify(fractionalValidated.dropped));
+  const fractionalCeiling = sandbox.ssNormalizeConfig({ kdfIterations: 200000.4 });
+  h.assert('P-10 the truncation happens inside the bounds, so a fraction cannot escape them',
+    fractionalCeiling.kdfIterations === 200000 &&
+    sandbox.ssNormalizeConfig({ kdfIterations: 0.6 }).kdfIterations === 1,
+    'kdfIterations=' + String(fractionalCeiling.kdfIterations));
+  h.assert('P-10 the other bounded scalars keep their fraction',
+    sandbox.ssNormalizeConfig({ rotationIntervalHours: 0.5 }).rotationIntervalHours === 0.5 &&
+    sandbox.ssNormalizeConfig({ timingJitter: 2.5 }).timingJitter === 2.5 &&
+    sandbox.ssNormalizeConfig({ geolocation: { noiseLevel: 0.25 } }).geolocation.noiseLevel === 0.25,
+    'the rounding is applied to keys that are fractional by contract');
+
+  // The point of the fix: what is stored is what the derivation runs. The KDF
+  // reads its count from the resolved config, so the seed derived from the STORED
+  // value has to equal the seed derived from the raw fractional one - the raw one
+  // is what the engine truncated, and the stored one now says so out loud.
+  const hashBox = h.loadCore('core/hash.js', {});
+  const kdfStored = sandbox.ssValidateConfig(sandbox.ssNormalizeConfig({ kdfIterations: 1000.7 }))
+    .valid.kdfIterations;
+  const seedFrom = (iterations) => hashBox.ssDeriveSeed('round-7-salt', 'https://kdf.example', {
+    useStrongKDF: true, kdfIterations: iterations
+  });
+  const storedSeed = seedFrom(kdfStored);
+  const rawSeed = seedFrom(1000.7);
+  h.assert('P-10 the stored kdfIterations round-trips to what the KDF uses',
+    kdfStored === 1000 && storedSeed === rawSeed,
+    'stored=' + String(kdfStored) + ' storedSeed=' + String(storedSeed) + ' rawSeed=' + String(rawSeed));
+  // Without this the assertion above would hold for any two counts that happen to
+  // collide, so pin that the neighbouring count really derives a different seed.
+  h.assert('P-10 one round apart derives a different seed, so the check above is not vacuous',
+    rawSeed !== seedFrom(999),
+    '999 and 1000 derive the same seed, so the assertion above proves nothing');
+
+  // -------------------------------------------------------------------------
+  // PROP-07: a stored NESTED group outranks every flat alias that targets it.
+  // The fold ran legacy aliases LAST, so `{ webrtc: { mode: 'relay-only' },
+  // mode: 'off' }` - an import from a newer build, a hand edit, a sync replica
+  // merged beside a local store - silently turned a relay-only policy into
+  // `off` and the IP the user asked to hide leaked. The `mode` key was consumed
+  // by the fold before the validator saw it, so `dropped` was empty and nothing
+  // anywhere said the value had been replaced.
+  // -------------------------------------------------------------------------
+  const shadowedMode = sandbox.ssValidateConfig(
+    sandbox.ssNormalizeConfig({ mode: 'off', webrtc: { mode: 'relay-only' } }));
+  h.assert('PROP-07: a stored nested webrtc.mode wins over a flat `mode` alias',
+    !!shadowedMode.valid.webrtc && shadowedMode.valid.webrtc.mode === 'relay-only',
+    'the flat alias overwrote the stored policy: webrtc.mode=' +
+    JSON.stringify(shadowedMode.valid.webrtc && shadowedMode.valid.webrtc.mode));
+  h.assert('PROP-07: the shadowed alias is named in `dropped` instead of vanishing',
+    shadowedMode.dropped.indexOf('mode') !== -1,
+    'dropped: ' + JSON.stringify(shadowedMode.dropped));
+
+  const shadowedRealKey = sandbox.ssValidateConfig(
+    sandbox.ssNormalizeConfig({ webrtcMode: 'off', webrtc: { mode: 'relay-only' } }));
+  h.assert('PROP-07: the rule covers every alias targeting the group, not just `mode`',
+    !!shadowedRealKey.valid.webrtc && shadowedRealKey.valid.webrtc.mode === 'relay-only' &&
+    shadowedRealKey.dropped.indexOf('webrtcMode') !== -1,
+    'webrtcMode=' + JSON.stringify(shadowedRealKey.valid.webrtc &&
+      shadowedRealKey.valid.webrtc.mode) + ' dropped: ' + JSON.stringify(shadowedRealKey.dropped));
+
+  const agreeingAlias = sandbox.ssValidateConfig(
+    sandbox.ssNormalizeConfig({ mode: 'relay-only', webrtc: { mode: 'relay-only' } }));
+  h.assert('PROP-07: an alias that repeats the stored value is dropped without a report',
+    !!agreeingAlias.valid.webrtc && agreeingAlias.valid.webrtc.mode === 'relay-only' &&
+    agreeingAlias.dropped.length === 0,
+    'an ordinary save would toast "Dropped invalid keys": ' + JSON.stringify(agreeingAlias.dropped));
+
+  const legacyFlatOnly = sandbox.ssValidateConfig(sandbox.ssNormalizeConfig({ webrtcMode: 'relay-only' }));
+  h.assert('PROP-07: a legacy flat-only store still folds, reported as nothing',
+    !!legacyFlatOnly.valid.webrtc && legacyFlatOnly.valid.webrtc.mode === 'relay-only' &&
+    legacyFlatOnly.dropped.length === 0,
+    'the fold itself was lost: ' + JSON.stringify(legacyFlatOnly.dropped));
+
+  // -------------------------------------------------------------------------
+  // PROP-20: the unsafe-name guard is silent by construction - which meant a
+  // stored `constructor`/`__proto__` was cleaned before ssValidateConfig could
+  // name it, so Diagnostics showed a healthy config while the value the user
+  // thought was stored was gone. The names the normaliser refuses now ride with
+  // the normalised object into the ONE dropped-key report.
+  // -------------------------------------------------------------------------
+  const unsafeTopLevel = sandbox.ssValidateConfig(
+    sandbox.ssNormalizeConfig({ constructor: { x: 1 }, debug: true }));
+  h.assert('PROP-20: an unsafe top-level key refused by normalisation is reported, not silent',
+    unsafeTopLevel.dropped.indexOf('constructor') !== -1 && unsafeTopLevel.valid.debug === true,
+    'dropped: ' + JSON.stringify(unsafeTopLevel.dropped) +
+    ' debug=' + JSON.stringify(unsafeTopLevel.valid.debug));
+
+  const unsafeNested = sandbox.ssValidateConfig(sandbox.ssNormalizeConfig(
+    JSON.parse('{"webrtcMode":"relay-only","webrtc":{"constructor":1}}')));
+  h.assert('PROP-20: an unsafe nested group key is reported as a dotted key',
+    unsafeNested.dropped.indexOf('webrtc.constructor') !== -1 &&
+    !!unsafeNested.valid.webrtc && unsafeNested.valid.webrtc.mode === 'relay-only',
+    'dropped: ' + JSON.stringify(unsafeNested.dropped));
+  h.assert('PROP-20: a safe config carries no report at all',
+    sandbox.ssValidateConfig(sandbox.ssNormalizeConfig({ debug: true })).dropped.length === 0,
+    'the carrier leaks a refusal into an unrelated config');
+
+  // -------------------------------------------------------------------------
+  // PROP-21: `timingJitter: true` is the boolean core/timing.js has always
+  // accepted (`true` -> 5 ms) and ssValidateConfig only accepts a number - so
+  // the documented affordance was repaired into a value the validator then
+  // dropped. Normalised to the slider's own scale in the repair step, with the
+  // numeric path untouched.
+  // -------------------------------------------------------------------------
+  const jitterTrue = sandbox.ssValidateConfig(sandbox.ssNormalizeConfig({ timingJitter: true }));
+  const jitterFalse = sandbox.ssValidateConfig(sandbox.ssNormalizeConfig({ timingJitter: false }));
+  h.assert('PROP-21: timingJitter true/false normalise to 5/0 and survive validation',
+    jitterTrue.valid.timingJitter === 5 && jitterTrue.dropped.length === 0 &&
+    jitterFalse.valid.timingJitter === 0 && jitterFalse.dropped.length === 0,
+    'true=' + JSON.stringify(jitterTrue.valid.timingJitter) + ' dropped ' + JSON.stringify(jitterTrue.dropped) +
+    ' false=' + JSON.stringify(jitterFalse.valid.timingJitter) + ' dropped ' + JSON.stringify(jitterFalse.dropped));
+  h.assert('PROP-21: the numeric slider path is intact and still clamped',
+    sandbox.ssNormalizeConfig({ timingJitter: 7 }).timingJitter === 7 &&
+    sandbox.ssNormalizeConfig({ timingJitter: 40 }).timingJitter === 20,
+    'a number stopped reaching the jitter path');
+
+  // End to end: the normalised magnitude is what core/timing.js reports for the
+  // config the frame resolved, so a boolean store turns jitter ON rather than
+  // quietly leaving it off.
+  const timingBox = h.loadCore('core/timing.js', {});
+  timingBox.ssTimingUtils.init(() => 0.5, { timingJitter: jitterTrue.valid.timingJitter });
+  h.assert('PROP-21: a normalised `true` really enables jitter in core/timing.js',
+    timingBox.ssTimingUtils.magnitude() === 5,
+    'magnitude=' + String(timingBox.ssTimingUtils.magnitude()));
+
+  // -------------------------------------------------------------------------
+  // IMP-17(b): the dead top-level noiseOverrides key is gone, and a stored
+  // value under it is discarded WITHOUT taking the rest of the config with it.
+  // -------------------------------------------------------------------------
+  h.assert('the dead top-level noiseOverrides key is gone from the schema',
+    !('noiseOverrides' in sandbox.ssConfigSchema.defaults) &&
+    !('noiseOverrides' in sandbox.ssFlatDefaults),
+    'a key no hook reads is still advertised as a default');
+
+  const withDeadKey = sandbox.ssValidateConfig({ noiseOverrides: { canvasNoiseStrength: 9 }, canvasNoiseStrength: 3 });
+  h.assert('a stored top-level noiseOverrides is dropped and the other settings survive',
+    withDeadKey.dropped.indexOf('noiseOverrides') !== -1 &&
+    withDeadKey.valid.canvasNoiseStrength === 3,
+    'dropped: ' + JSON.stringify(withDeadKey.dropped) +
+    ' canvasNoiseStrength: ' + String(withDeadKey.valid.canvasNoiseStrength));
+
+  // -------------------------------------------------------------------------
+  // SHAPE-14: the per-origin override merge is one function in core/config.js.
+  // The inline copy it replaced replaced whole groups, so overriding one
+  // sub-key reset its siblings - and because the hooks read `flag !== false`,
+  // a surface switched off globally came back on for that one origin while
+  // Options still showed it off.
+  // -------------------------------------------------------------------------
+  const merge = sandbox.ssMergeOriginOverrides;
+  h.assert('ssMergeOriginOverrides is exported for bootstrap.js and for a test',
+    typeof merge === 'function',
+    'bootstrap.js still carries the inline merge, which cannot be exercised');
+
+  const baseConfig = {
+    navigator: { fuzzHardwareConcurrency: false, fuzzDeviceMemory: true, shuffleLanguages: true },
+    webrtc: { mode: 'off', blockIPLeak: true, forceRelay: false },
+    canvasNoiseStrength: 2
+  };
+  const partial = merge(baseConfig, { navigator: { fuzzDeviceMemory: false } });
+  h.assert('a partial group override keeps its siblings',
+    partial.config.navigator.fuzzDeviceMemory === false &&
+    partial.config.navigator.fuzzHardwareConcurrency === false &&
+    partial.config.navigator.shuffleLanguages === true,
+    'siblings were reset (or the user\'s global off was undone): ' +
+    JSON.stringify(partial.config.navigator));
+  h.assert('the merge clones instead of mutating the caller’s config',
+    baseConfig.navigator.fuzzDeviceMemory === true,
+    'the effective config was mutated in place, so a second origin inherits it');
+  h.assert('an unknown enum value for a group sub-key is refused',
+    merge(baseConfig, { webrtc: { mode: 'nope' } }).dropped.indexOf('webrtc.mode') !== -1 &&
+    merge(baseConfig, { webrtc: { mode: 'nope' } }).config.webrtc.mode === 'off',
+    'webrtc.mode accepted a value the schema never allows');
+  h.assert('a legal enum value for a group sub-key is applied',
+    merge(baseConfig, { webrtc: { mode: 'relay-only' } }).config.webrtc.mode === 'relay-only',
+    'a legal webrtc.mode was refused');
+  h.assert('an undeclared group sub-key is refused instead of passed through',
+    merge(baseConfig, { navigator: { totallyUnknown: 1 } }).dropped.indexOf('navigator.totallyUnknown') !== -1 &&
+    merge(baseConfig, { navigator: { totallyUnknown: 1 } }).config.navigator.totallyUnknown === undefined,
+    'an undeclared sub-key reached the hooks unvalidated');
+  const clampedOverride = merge(baseConfig, { canvasNoiseStrength: 1e9 }).config.canvasNoiseStrength;
+  h.assert('a numeric override is clamped against the schema bounds',
+    clampedOverride === sandbox.ssConfigNumericBounds.canvasNoiseStrength[1],
+    'an out-of-range override escaped the clamp: ' + String(clampedOverride));
+  h.assert('an unknown top-level override key is dropped',
+    merge(baseConfig, { totallyMadeUp: true }).dropped.indexOf('totallyMadeUp') !== -1,
+    'an unknown top-level key survived the merge');
+  h.assert('a non-object override is ignored without throwing',
+    merge(baseConfig, null).config.canvasNoiseStrength === 2 &&
+    merge(baseConfig, 'nonsense').config.canvasNoiseStrength === 2,
+    'a corrupt stored override broke the merge');
+
+  // -------------------------------------------------------------------------
+  // BUG-14: content/hooks_canvas.js must not log outside the config.debug gate.
+  // -------------------------------------------------------------------------
+  const canvasSrc = h.read('content/hooks_canvas.js');
+  const consoleLines = canvasSrc.split('\n')
+    .filter((line) => /console\.(?:log|info|warn|debug|trace|error)\s*\(/.test(line));
+  const ungated = consoleLines.filter((line) => !/if\s*\(\s*debug\s*\)/.test(line));
+  h.assert('every console.* in hooks_canvas.js sits behind the debug gate',
+    ungated.length === 0,
+    'ungated: ' + ungated.join(' | '));
+  h.assert('the OffscreenCanvas install log still exists, now gated',
+    /if\s*\(\s*debug\s*\)\s*console\.log\('\[shapeshift\]\[canvas\] OffscreenCanvasRenderingContext2D/.test(canvasSrc),
+    'the log was deleted instead of gated, or the gate variable is missing');
+
+  // -------------------------------------------------------------------------
+  // IMP-06 (second half): the MAIN world keeps its own whitelist because
+  // core/config-schema.js is not loaded there. Compare it with the schema so
+  // the two copies cannot drift into a mode the validator accepts and the
+  // injector then ignores.
+  // -------------------------------------------------------------------------
+  const injectorSrc = h.read('content/page_world_injector.js');
+  /**
+   * Parse a string-array constant out of a source file.
+   * @param {string} constName - Identifier to look for.
+   * @param {string} src - File contents.
+   * @returns {string[]|null} Parsed members, or null when the constant is absent.
+   */
+  const parseStringArray = (constName, src) => {
+    const match = src.match(new RegExp('const\\s+' + constName + '\\s*=\\s*\\[([^\\]]*)\\]'));
+    if (!match) return null;
+    const members = match[1].split(',')
+      .map((part) => part.trim().replace(/^'/, '').replace(/'$/, ''))
+      .filter((part) => part.length > 0);
+    return members.length > 0 ? members : null;
+  };
+  const mainModes = parseStringArray('WEBRTC_MODES', injectorSrc);
+  const schemaModes = (enums['webrtc.mode'] || []).slice().sort();
+  h.assert('page_world_injector.js still declares a WEBRTC_MODES whitelist',
+    Array.isArray(mainModes),
+    'the MAIN-world whitelist was renamed or removed, so this comparison is blind');
+  h.assert('the WebRTC mode list agrees between config-schema.js and page_world_injector.js',
+    Array.isArray(mainModes) && mainModes.slice().sort().join('|') === schemaModes.join('|'),
+    'schema: ' + schemaModes.join(',') + ' / MAIN: ' + (mainModes || []).join(','));
+
+  // PERSONA_MODES is the same kind of hand-maintained copy.
+  // GATE-16: it used to be tolerated as missing (`!mainPersonas || ...`), which
+  // made the comparison vacuous exactly when it mattered: renaming the constant
+  // in page_world_injector.js left the assertion green and the MAIN-world
+  // whitelist unchecked. It now has the same presence guard as WEBRTC_MODES
+  // above, so a rename fails with "the comparison is blind" instead of passing.
+  const mainPersonas = parseStringArray('PERSONA_MODES', injectorSrc);
+  h.assert('page_world_injector.js still declares a PERSONA_MODES whitelist',
+    Array.isArray(mainPersonas),
+    'the MAIN-world persona whitelist was renamed or removed, so this comparison is blind');
+  h.assert('the persona list agrees between config-schema.js and page_world_injector.js',
+    Array.isArray(mainPersonas) && Array.isArray(enums.persona) &&
+      mainPersonas.slice().sort().join('|') === enums.persona.slice().sort().join('|'),
+    'schema: ' + (enums.persona || []).join(',') + ' / MAIN: ' + (mainPersonas || []).join(','));
+}

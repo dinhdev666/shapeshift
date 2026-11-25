@@ -1,0 +1,2232 @@
+// Background service worker for ShapeShift
+// Handles statistics tracking, aggregation, and automatic fingerprint rotation
+
+// CORE-08: an async listener body used to reject unhandled. The rotation path
+// rethrows by design (A2: a swallowed error made ROTATE_NOW answer success for a
+// rotation that never happened), so a storage failure inside onInstalled,
+// onStartup or the alarm surfaced as "Uncaught (in promise)" in the worker
+// console and neither ss_diagnostics nor the toolbar badge moved. Every listener
+// body runs through guardListener(), which logs the failure and records it on the
+// same diagnostics channel the Diagnostics pane already renders. Registration
+// itself stays synchronous at module top level (MV3 requirement).
+function guardListener (where: string, task: () => unknown): void {
+  Promise.resolve().then(task).catch(function (error) {
+    console.error('[ShapeShift] ' + where + ' failed:', error);
+    reportWorkerError(where, error).catch(function () { /* the reporter itself failed */ });
+  });
+}
+
+// P-4: chrome.storage.session used to be opened to untrusted contexts here.
+// CORE-04 needed that because core/config.js wrote the page half of the
+// diagnostics record (invalidConfigKeys, corruptPauseUntil) straight from a
+// content script, and session is TRUSTED_CONTEXTS-only by default. That consumer
+// is gone - config.js now sends SS_DIAGNOSTIC and this worker does the write -
+// so the widening protects nothing and only hands every content-script context
+// a direct line to ss_tab_gen_*, ss_salt_generation, ss_inject_* and
+// ss_diagnostics, past the queues that GAP-16 and CORE-10 centralised exactly
+// to keep writes off that path. storage.session is closed again: the worker and
+// the extension pages are the only remaining users, and both are already
+// trusted. Re-open it only with a consumer that genuinely needs it.
+
+// Initialize on install or startup
+chrome.runtime.onInstalled.addListener(() => {
+  guardListener('onInstalled', async () => {
+    await initializeStorage();
+    await sweepExpiredPauses();
+    await checkAndRotateFingerprint();
+    await setupRotationAlarm();
+    await setupSaltGuardAlarm();
+  });
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  // Re-assert the storage contract on every browser start: a cleared profile,
+  // a partial sync, or a manual wipe must not leave the UI with undefined keys.
+  guardListener('onStartup', async () => {
+    await initializeStorage();
+    await sweepExpiredPauses();
+    await checkRotateOnStartup();
+    await setupRotationAlarm();
+    await setupSaltGuardAlarm();
+  });
+});
+
+// Initialize statistics storage
+//
+// CORE-09: this used to read and write ss_stats outside statsQueue, so a boot
+// that ran while an UPDATE_STATS was in flight could observe "no ss_stats yet"
+// and overwrite the counters that update had just written (or vice versa). It
+// runs inside the same queue as every other statistics write now, so the seed
+// only ever happens against a settled value.
+async function initializeStorage() {
+  return enqueueStats(initializeStorageInner);
+}
+
+// The zeroed counter record `ss_stats` starts from: written on first run and
+// again by every "Reset statistics". Both paths need the same key set, so the
+// literal lives here once instead of being copied into each of them.
+function emptyStats() {
+  return {
+    sitesProtectedArray: [],
+    sitesProtected: 0,
+    totalCanvasReads: 0,
+    totalWebGLCalls: 0,
+    totalAudioCalls: 0,
+    totalNavigatorReads: 0,
+    totalWebRTCCalls: 0,
+    totalScreenReads: 0,
+    totalFontReads: 0,
+    totalTimezoneReads: 0,
+    totalSensorReads: 0,
+    totalMediaCodecReads: 0,
+    totalDrmReads: 0,
+    totalGeolocationReads: 0,
+    totalTouchReads: 0,
+    lastReset: new Date().toISOString()
+  };
+}
+
+async function initializeStorageInner() {
+  const result = await chrome.storage.local.get(['ss_stats', 'ss_rotation_info']);
+
+  if (!result.ss_stats) {
+    await chrome.storage.local.set({
+      ss_stats: emptyStats()
+    });
+  }
+
+  if (!result.ss_rotation_info) {
+    await chrome.storage.local.set({
+      ss_rotation_info: {
+        lastRotation: new Date().toISOString(),
+        rotationCount: 0
+      }
+    });
+  }
+}
+
+// Listen for statistics updates from content scripts
+//
+// CORE-08: the body is wrapped so a synchronous throw in one branch can never
+// escape as an unhandled rejection and leave the caller's sendResponse pending
+// forever (the UI then hangs on a promise that never settles).
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  try {
+    return handleMessage(message, sender, sendResponse);
+  } catch (error) {
+    console.error('[ShapeShift] message handler threw:', error);
+    reportWorkerError('onMessage', error).catch(function () { /* reporter failed */ });
+    try { sendResponse({ success: false, error: error && error.message ? error.message : String(error) }); } catch (e) { /* channel already closed */ }
+    return false;
+  }
+});
+
+function handleMessage (message, sender, sendResponse) {
+  if (!message || typeof message.type !== 'string') return false;
+
+  if (message.type === 'UPDATE_STATS') {
+    updateStatistics(message.data, sender.tab?.url, sender.url).then(() => {
+      sendResponse({ success: true });
+    }).catch(error => {
+      console.error('Failed to update statistics:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true; // Keep channel open for async response
+  }
+
+  if (message.type === 'GET_STATS') {
+    getStatistics().then(stats => {
+      sendResponse({ success: true, stats });
+    }).catch(error => {
+      console.error('Failed to get statistics:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  if (message.type === 'RESET_STATS') {
+    resetStatistics().then(() => {
+      sendResponse({ success: true });
+    }).catch(error => {
+      console.error('Failed to reset statistics:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  if (message.type === 'HOOK_STATUS') {
+    // PROP-10: a report that arrives through the page-writable window bridge
+    // marks itself (`protocol: 1`, set by content/stats_tracker.js). The
+    // ISOLATED install report from content_main.js carries no protocol and is
+    // the only report that may describe what was installed or clear a failure.
+    reportHookStatus(message.failed, message.total, message.origin, message.top, message.surfaces, message.failedSurfaces, message.pageDerived === true || message.protocol === 1).then(diagnostics => {
+      sendResponse({ success: true, diagnostics });
+    }).catch(error => {
+      console.error('Failed to record hook status:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  // GAP-16: core/config.js runs in every frame, and its two page-side reports
+  // (dropped config keys, a corrupt pause) used to read-modify-write the
+  // diagnostics key themselves - outside the queue that exists to stop exactly
+  // that. They now arrive here as a patch, so this worker stays the only writer
+  // and the merge happens under its critical section.
+  if (message.type === 'SS_DIAGNOSTIC') {
+    reportPageDiagnostics(message.patch).then(diagnostics => {
+      sendResponse({ success: true, diagnostics });
+    }).catch(error => {
+      console.error('Failed to record a page diagnostic:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  if (message.type === 'GET_DIAGNOSTICS') {
+    getDiagnostics().then(diagnostics => {
+      sendResponse({ success: true, diagnostics });
+    }).catch(error => {
+      console.error('Failed to read diagnostics:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  // IMP-18: content/bootstrap.js failed to build an environment (unresolved salt
+  // scope, missing crypto, unreadable config). Before this message the failure
+  // was indistinguishable from a user pause: bootstrap returned null, the
+  // content script returned silently, and the popup still said "protected".
+  // Record it so Diagnostics and the popup reflect the page's real state.
+  if (message.type === 'SS_BOOTSTRAP_FAILED') {
+    reportBootstrapFailure(message.reason, reportedOrigin(message.origin, sender)).then(diagnostics => {
+      sendResponse({ success: true, diagnostics });
+    }).catch(error => {
+      console.error('Failed to record bootstrap failure:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  // BUG-11: the bootstrap reports the salt generation it actually derived under.
+  // Stamping from that value (instead of sampling storage at `complete`) is what
+  // makes a rotation that lands mid-load detectable - the tab keeps the
+  // pre-rotation identity and the bfcache guard has to reload it. Bootstrap
+  // sends this fire-and-forget, so answer nothing and close the channel.
+  //
+  // CORE-07: the manifest runs the content script in every frame (all_frames),
+  // so a subframe reported too. A subframe that finished loading AFTER a
+  // rotation stamped the tab at the new generation, which un-staled the stale
+  // main document and meant the guard never reloaded it. Only the top frame
+  // describes the tab's own document; `frameId` is 0 for it and absent when the
+  // sender predates this message (a real extension page, not a web frame).
+  if (message.type === 'SS_TAB_READY') {
+    const fromTopFrame = !sender || typeof sender.frameId !== 'number' || sender.frameId === 0;
+    if (fromTopFrame) {
+      handleTabReady(sender && sender.tab ? sender.tab.id : undefined, message.generation).catch(() => {});
+    }
+    return false;
+  }
+
+  // BUG-16: Chromium never injects a `world: "MAIN"` content script into a
+  // frame whose document has an opaque origin, so an `about:blank`/`srcdoc`
+  // iframe kept the real device. The ISOLATED bootstrap in those frames (which
+  // does run) asks for the injector here, and `chrome.scripting` can reach them
+  // where declarative injection cannot. Both files are passed in manifest order:
+  // the injector calls `globalThis.ssBuildWorkerShim`, which worker_shim.js
+  // defines. Scoped to the sender's own frame so a page cannot ask for a patch
+  // of anything but itself, and ignored when the sender is gone.
+  if (message.type === 'SS_INJECT_MAIN') {
+    injectMainWorld(sender).then((result) => {
+      sendResponse(result);
+    }).catch((error) => {
+      sendResponse({ success: false, error: error && error.message ? error.message : String(error) });
+    });
+    return true;
+  }
+
+  // CORE-14b: the install-wide salt has ONE writer. A content script that does
+  // not find `ss_salt` asks here instead of generating its own, so the first
+  // load of a fresh install cannot end up with two frames deriving from two
+  // different roots. Serialised through the same rotation queue: reading and
+  // creating the salt is the same critical section a rotation touches.
+  if (message.type === 'SS_GET_SALT') {
+    enqueueRotation(async function () {
+      const stored = await chrome.storage.local.get(['ss_salt']);
+      // CORE-14b (round 6): this used to hand back any truthy string, and
+      // core/salts.js rejects an answer that is not 32+ hex digits and falls
+      // back to createSalt() - a page-context write. A corrupt or legacy salt
+      // (a hand-edited store, a partially restored profile, the one-shot
+      // migrate) therefore became one salt PER FRAME: the top document and its
+      // iframes derived from different roots inside a single page, which is the
+      // parent/child contradiction the single-writer rule above exists to
+      // prevent. Validate here, regenerate here, and record the corruption so a
+      // silently replaced identity is visible instead of looking like a
+      // first-run install.
+      if (isValidSaltHex(stored && stored.ss_salt)) {
+        return { success: true, salt: stored.ss_salt };
+      }
+      const corrupt = stored ? stored.ss_salt : undefined;
+      const salt = randomSaltHex('');
+      await chrome.storage.local.set({ ss_salt: salt });
+      if (corrupt !== undefined && corrupt !== null) {
+        const label = typeof corrupt === 'string' ? corrupt.slice(0, 80) : typeof corrupt;
+        await updateDiagnostics(function (current) {
+          if (!current.corruptSalt) {
+            current.corruptSalt = label;
+            current.corruptSaltAt = new Date().toISOString();
+          }
+          return current;
+        });
+      }
+      return { success: true, salt: salt };
+    }).then((result) => {
+      sendResponse(result);
+    }).catch((error) => {
+      sendResponse({ success: false, error: error && error.message ? error.message : String(error), code: 'salt-unavailable' });
+    });
+    return true;
+  }
+
+  if (message.type === 'GET_ROTATION_STATUS') {
+    getRotationStatus().then(status => {
+      sendResponse({ success: true, status });
+    }).catch(error => {
+      console.error('Failed to get rotation status:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  if (message.type === 'ROTATE_NOW') {
+    rotateFingerprintNow().then(() => {
+      sendResponse({ success: true });
+    }).catch(error => {
+      console.error('Failed to rotate fingerprint:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  if (message.type === 'UPDATE_ROTATION_CONFIG') {
+    Promise.all([setupRotationAlarm(), setupSaltGuardAlarm()]).then(() => {
+      sendResponse({ success: true });
+    }).catch(error => {
+      console.error('Failed to update rotation config:', error);
+      sendResponse({ success: false, error: error.message });
+    });
+    return true;
+  }
+
+  // CORE-02: the ONE write path for ss_site_settings.
+  //
+  // The popup, the Options page and this worker each read the whole map, mutated
+  // one origin and wrote the whole map back. A save based on a snapshot taken
+  // before the await (the popup's pause) silently reverted a concurrent save
+  // (a persona or rotationHours edit from Options) because the last writer's
+  // snapshot knew nothing about it. Every writer now sends the *change* instead
+  // of a snapshot and this handler merges it, origin by origin, inside one
+  // serialised read-modify-write.
+  //
+  // Contract (documented in the report for the UI workstream):
+  //   request  { type: 'SS_UPDATE_SITE_SETTING', origin, patch?, unset?, clear? }
+  //            or { type: 'SS_UPDATE_SITE_SETTING', updates: { [origin]: {...} } }
+  //   response { success: true, entry, applied, dropped }
+  //            { success: false, error, code }
+  if (message.type === 'SS_UPDATE_SITE_SETTING') {
+    handleSiteSettingUpdate(message).then((result) => {
+      sendResponse(result);
+    }).catch((error) => {
+      console.error('Failed to update site settings:', error);
+      sendResponse({ success: false, error: error && error.message ? error.message : String(error), code: 'write-failed' });
+    });
+    return true;
+  }
+
+  // P2 IMP-4: per-origin identity rotation - remove only the salt for the
+  // specific origin so the page-visible fingerprint changes on the next load
+  // while every other site keeps its existing identity.
+  if (message.type === 'ROTATE_ORIGIN') {
+    const parsedOrigin = normalizeOrigin(message.origin);
+    if (!parsedOrigin) {
+      sendResponse({ success: false, error: 'invalid origin', code: 'invalid-origin' });
+      return true;
+    }
+    rotateOriginSalt(parsedOrigin).then(async () => {
+      // Record the rotation time on the site settings entry so the next
+      // scheduled per-origin check measures from now, not from a stale
+      // timestamp (P0-2). This goes through the same serialised merge as every
+      // other site-settings write (CORE-02), so it cannot revert a concurrent
+      // popup/Options edit.
+      let entry = null;
+      try {
+        entry = await mutateSiteSetting(parsedOrigin, function (current) {
+          // SHAPE-20: this used to insert `{ lastRotation }` for an origin with
+          // no entry, so rotating an undisturbed site added a full row reading
+          // "Protection on" to Options -> Sites and blurred the map's meaning as
+          // pause/override state (AGENTS.md section 6). `null` means "no change".
+          return current ? Object.assign({}, current, { lastRotation: new Date().toISOString() }) : null;
+        });
+      } catch (e) {
+        console.error('Failed to record origin rotation time:', e);
+      }
+      sendResponse({ success: true, origin: parsedOrigin, entry });
+    }).catch(error => {
+      console.error('Failed to rotate origin salt:', error);
+      // CORE-06: pass the machine-readable reason through so the UI can say
+      // "use Generate new identity" instead of "rotation failed".
+      sendResponse({
+        success: false,
+        error: error && error.message ? error.message : String(error),
+        code: (error && error.code) || 'rotation-failed'
+      });
+    });
+    return true;
+  }
+
+  return false;
+}
+
+// Keyboard shortcuts (Feature 5.8): toggle protection or generate a new
+// identity from the keyboard. Declared in manifest.json -> commands.
+chrome.commands.onCommand.addListener((command) => {
+  guardListener('onCommand', async () => {
+    if (command === 'generate-identity') {
+      try {
+        await rotateFingerprintNow();
+      } catch (e) {
+        console.error('[ShapeShift Commands] rotate failed:', e);
+      }
+      return;
+    }
+
+    if (command === 'toggle-protection') {
+      try {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        const tab = tabs[0];
+        if (!tab || !tab.url) return;
+        let origin;
+        try { origin = new URL(tab.url).origin; } catch (e) { return; }
+
+        // CORE-02: the toggle is a merge inside the site-settings queue, so it
+        // cannot revert a popup/Options save that lands at the same moment.
+        await mutateSiteSetting(origin, function (current) {
+          // PROP-12: `current.enabled !== false` ignored `pausedUntil`, so a
+          // pause whose deadline had lapsed was still read as "paused" and the
+          // shortcut RESUMED a site the user had asked to pause. The single
+          // definition of the question ("is this origin protected?") is
+          // ssOriginEnabled in core/config.js; the worker cannot load that file,
+          // so originEnabled() below mirrors it and both the decision and the
+          // notification now read the same answer.
+          const currentlyEnabled = originEnabled(current);
+          const nextEnabled = !currentlyEnabled;
+          // A4: this used to replace the whole entry (`store[origin] =
+          // {enabled:false, reason}`), so toggling protection with the keyboard
+          // silently dropped that origin's persona, rotationHours,
+          // noiseOverrides and lastRotation. Mutate only the pause fields.
+          if (nextEnabled) {
+            if (!current) return null;
+            const resumed = Object.assign({}, current, { enabled: true });
+            delete resumed.pausedUntil;
+            delete resumed.reason;
+            // Absence of an entry means "protection on"; keep it that way unless
+            // a per-origin override still needs the entry to exist.
+            const remaining = Object.keys(resumed).filter(function (k) { return k !== 'enabled'; });
+            return remaining.length === 0 ? null : resumed;
+          }
+          const paused = Object.assign({}, current || {}, {
+            enabled: false,
+            reason: 'Toggled off via shortcut'
+          });
+          delete paused.pausedUntil;
+          return paused;
+        });
+        // PROP-12: same predicate as the decision above - the notification used
+        // to answer `enabled === false` on its own and tell the user the
+        // opposite of what the merge had just written.
+        const nextEnabled = await isOriginEnabled(origin);
+
+        try {
+          await chrome.notifications.create({
+            type: 'basic',
+            iconUrl: 'images/icon48.png',
+            title: 'ShapeShift',
+            message: nextEnabled ? 'Protection resumed for this site' : 'Protection paused for this site',
+            priority: 0
+          });
+        } catch (e) { /* notifications are best-effort */ }
+
+        if (typeof tab.id === 'number') {
+          try { chrome.tabs.reload(tab.id); } catch (e) { }
+        }
+      } catch (e) {
+        console.error('[ShapeShift Commands] toggle failed:', e);
+      }
+    }
+  });
+});
+
+// PROP-12: the worker is a standalone file - it cannot import core/config.js,
+// which only ever runs in a page context - so it carries a local copy of
+// `ssOriginEnabled`. The rules are the same ones AGENTS.md section 6 states:
+// absence of an entry means protected, a pause is explicit (`enabled: false`),
+// and a pause whose `pausedUntil` has lapsed counts as resumed. A garbage
+// deadline (unparseable, or a pause that carries none) stays paused: a pause the
+// user asked for is never lifted because a timestamp failed to parse. Keep this
+// in step with core/config.js; scripts/tests/worker-state.ts pins both halves
+// against the same table of entries.
+function originEnabled (entry: any, now?: number): boolean {
+  if (!entry || typeof entry !== 'object') return true;
+  if (entry.enabled !== false) return true;
+  const until = entry.pausedUntil;
+  let untilMs = null;
+  if (typeof until === 'number' && Number.isFinite(until)) {
+    untilMs = until;
+  } else if (typeof until === 'string' && until !== '') {
+    const parsed = Date.parse(until);
+    if (Number.isFinite(parsed)) untilMs = parsed;
+  }
+  if (untilMs === null) return false;
+  const reference = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  return untilMs <= reference;
+}
+
+// Read-side helper for the notification copy above: the entry that survived the
+// merge is the source of truth for what the user now has.
+async function isOriginEnabled (origin: string): Promise<boolean> {
+  // GAP-86: validated read, so a corrupt map never answers from a character.
+  const store = await readSiteSettingsMap();
+  return originEnabled(store[origin]);
+}
+
+// Diagnostics (P2): which hook installers failed on the most recent page load,
+// and when. Lives in storage.session so it is per-browser-session state, never
+// synced and never written to disk; the badge is the user-visible part.
+const DIAGNOSTICS_KEY = 'ss_diagnostics';
+
+// CORE-10: three worker paths (hook status, bootstrap failure, worker error)
+// merged into this one session key with their own read-modify-write, so two
+// reports that overlapped lost whichever field the later write did not know
+// about - a bootstrapFailureReason could vanish microseconds after it was
+// recorded, and a concurrent failedInstaller count could be replaced by a clean
+// load. One queue, one merge helper: the read, the merge and the write happen
+// inside one critical section.
+let diagnosticsQueue = Promise.resolve();
+
+function enqueueDiagnostics (task) {
+  const run = diagnosticsQueue.then(task, task);
+  diagnosticsQueue = run.catch(function () { /* keep the chain alive */ });
+  return run;
+}
+
+// The session write that carries a diagnostic. CORE-04 asked for the failure to
+// stop being invisible: the promise form of chrome.storage resolves on success
+// and REJECTS with the storage error, which is the same information `lastError`
+// carries in the callback form and works in every context that has the API. A
+// dropped diagnostic is logged and then rethrown; updateDiagnostics() decides
+// whether that matters.
+function writeSessionDiagnostics (diagnostics) {
+  return (async function () {
+    try {
+      const pending = chrome.storage.session.set({ [DIAGNOSTICS_KEY]: diagnostics });
+      // Promise form. A stub (or an older build) that returns nothing is fine:
+      // the write is already queued by the API at that point.
+      if (pending && typeof pending.then === 'function') await pending;
+      return diagnostics;
+    } catch (e) {
+      console.warn('[ShapeShift] Could not record diagnostics:', e && e.message ? e.message : e);
+      throw e;
+    }
+  })();
+}
+
+// Merge a patch into the current diagnostics object under the queue. `mutator`
+// receives a copy of the current value and returns the next one, so no caller
+// can rewrite a field it does not own. A failed write is LOGGED and then
+// swallowed: a diagnostic is best-effort, and it must never turn the message
+// that produced it into a failure.
+function updateDiagnostics (mutator) {
+  return enqueueDiagnostics(async function () {
+    const current = await getDiagnostics();
+    const next = mutator(Object.assign({}, current));
+    const written = Object.assign({}, current, next);
+    try {
+      return await writeSessionDiagnostics(written);
+    } catch (e) {
+      return written;
+    }
+  });
+}
+
+async function getDiagnostics() {
+  const result = await chrome.storage.session.get([DIAGNOSTICS_KEY]);
+  return result[DIAGNOSTICS_KEY] || {
+    failedInstallers: 0,
+    totalInstallers: 0,
+    lastFailureAt: null,
+    lastFailureOrigin: null,
+    // GAP-25: the ids of the surfaces the last report installed, so Diagnostics
+    // can list what is actually patched instead of only counting what failed.
+    installedSurfaces: [],
+    installedSurfaceCount: 0,
+    // GAP-56: the surfaces that did NOT install, by the label the hook file
+    // pushed onto ssHookFailures ('fonts', 'sensors', ...), so Diagnostics can
+    // name the broken surface instead of only counting failures.
+    failedSurfaces: []
+  };
+}
+
+// GAP-25/GAP-56: `surfaces` and `failedSurfaces` arrive from a content script,
+// so they are untrusted input on their way into a UI list: only lowercase
+// entries matching the field's own pattern are kept, duplicates collapse, and
+// the list is capped. `null` means "this frame said nothing about its surfaces"
+// (an older content script), which must not erase what the worker already knows
+// - an empty array is a real report ("nothing installed") and is stored as such.
+const SURFACE_ID_RE = /^ss-[a-z0-9][a-z0-9-]{0,23}$/;
+// The failure channel is keyed by the hook file's own label, which has no `ss-`
+// prefix: hooks_fonts.js pushes 'fonts', hooks_detection.js pushes 'detection'.
+// The same string with the namespace prefix on it names the same surface, so the
+// pattern accepts both and the stored list strips the prefix - otherwise
+// 'fonts' and 'ss-fonts' would be counted as two distinct broken surfaces.
+const SURFACE_LABEL_RE = /^(?:ss-)?[a-z][a-z0-9-]{0,23}$/;
+const SURFACE_LABEL_PREFIX = /^ss-/;
+// A label is a hook file's name and nothing else. The prototype names fit the
+// pattern, so they are refused by name rather than trusted to be inert once they
+// are joined into a string the Options page renders.
+const SURFACE_LABEL_BLOCKED = ['__proto__', 'constructor', 'prototype', 'hasownproperty'];
+const MAX_SURFACE_IDS = 32;
+function sanitizeSurfaceList (value: unknown, pattern: RegExp, stripPrefix?: boolean): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const ids = [];
+  for (let i = 0; i < value.length && ids.length < MAX_SURFACE_IDS; i++) {
+    const raw = value[i];
+    if (typeof raw !== 'string' || !pattern.test(raw)) continue;
+    if (stripPrefix && SURFACE_LABEL_BLOCKED.indexOf(raw.toLowerCase().replace(SURFACE_LABEL_PREFIX, '')) !== -1) continue;
+    const id = stripPrefix ? raw.replace(SURFACE_LABEL_PREFIX, '') : raw;
+    if (ids.indexOf(id) !== -1) continue;
+    ids.push(id);
+  }
+  return ids;
+}
+function sanitizeSurfaceIds (value: unknown): string[] | null {
+  return sanitizeSurfaceList(value, SURFACE_ID_RE);
+}
+function sanitizeSurfaceLabels (value: unknown): string[] | null {
+  return sanitizeSurfaceList(value, SURFACE_LABEL_RE, true);
+}
+
+// GAP-16: the fields a page context may report, and how each is clamped before
+// it is merged. A whitelist rather than a spread of the incoming object: the
+// diagnostics shape is what the Options pane renders and what
+// `failedInstallers` drives the badge from, so a frame must not be able to write
+// a field it does not own.
+const PAGE_DIAGNOSTIC_FIELDS = {
+  invalidConfigKeys: function (value) {
+    if (!Array.isArray(value)) return null;
+    return value.filter(function (key) { return typeof key === 'string'; })
+      .slice(0, 50)
+      .map(function (key) { return key.slice(0, 60); });
+  },
+  invalidConfigAt: function (value) {
+    return typeof value === 'string' ? value.slice(0, 40) : null;
+  },
+  corruptPauseUntil: function (value) {
+    return typeof value === 'string' ? value.slice(0, 80) : null;
+  },
+  corruptPauseAt: function (value) {
+    return typeof value === 'string' ? value.slice(0, 40) : null;
+  },
+  // PROP-13: core/salts.js has been sending these two since GAP-79, but a patch
+  // field the whitelist does not name is dropped by the merge below - so a
+  // stored salt that is not 32+ hex digits was repaired silently and the
+  // "reported once" record never reached the UI. Same clamps as the pause pair:
+  // the salt label is page-derived text (the sender slices to 80) and the
+  // timestamp is an ISO string.
+  corruptSalt: function (value) {
+    return typeof value === 'string' ? value.slice(0, 80) : null;
+  },
+  corruptSaltAt: function (value) {
+    return typeof value === 'string' ? value.slice(0, 40) : null;
+  },
+  // GAP-86: `ss_site_settings` is read by every path that touches it, and a
+  // corrupt value (a string, a number, an array) used to be spread by
+  // `Object.assign({}, value)` into index-keyed junk origins ("0".."6" for a
+  // 7-character string) and written back, where it survived for the life of the
+  // profile. The map is now rebuilt from a plain object only, and the first
+  // corrupt read is recorded here so Diagnostics can show it instead of the
+  // seven fake sites.
+  corruptSiteSettings: function (value) {
+    return typeof value === 'string' ? value.slice(0, 120) : null;
+  },
+  corruptSiteSettingsAt: function (value) {
+    return typeof value === 'string' ? value.slice(0, 40) : null;
+  }
+};
+
+/**
+ * Merge a page-context diagnostics patch through the one diagnostics queue.
+ * @param {object} patch - Whitelisted fields reported by core/config.js.
+ * @returns {Promise<object>} The merged diagnostics record.
+ */
+async function reportPageDiagnostics (patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return getDiagnostics();
+  return updateDiagnostics(function (current) {
+    for (const field in PAGE_DIAGNOSTIC_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
+      const cleaned = PAGE_DIAGNOSTIC_FIELDS[field](patch[field]);
+      // `null` is "unusable value", not "clear the field": a diagnostic that
+      // arrives garbled must not wipe a good one recorded a moment earlier.
+      if (cleaned !== null) current[field] = cleaned;
+    }
+    return current;
+  });
+}
+
+// CORE-08: one place to turn an unexpected listener failure into a diagnostic.
+// The overflow message also lands in the worker console, because a failure that
+// only shows up in a Diagnostics pane the user never opens is still invisible.
+function reportWorkerError (where, error) {
+  const detail = error && error.message ? error.message : String(error);
+  return updateDiagnostics(function (current) {
+    current.lastWorkerError = String(where || 'worker') + ': ' + detail;
+    current.lastWorkerErrorAt = new Date().toISOString();
+    return current;
+  });
+}
+
+async function updateFailureBadge (diagnostics) {
+  try {
+    if (diagnostics.failedInstallers > 0) {
+      await chrome.action.setBadgeBackgroundColor({ color: '#e5484d' });
+      await chrome.action.setBadgeText({ text: '!' });
+    } else {
+      await chrome.action.setBadgeText({ text: '' });
+    }
+  } catch (e) {
+    // Badge updates are best-effort (no window may be open).
+  }
+}
+
+/**
+ * Record how many installers failed on a page, and which surfaces installed.
+ * @param {number} failed - Failures the reporting frame counted.
+ * @param {number} total - Installers the reporting frame ran.
+ * @param {string} [origin] - Origin the frame resolved.
+ * @param {boolean} [isTop] - Whether the report came from the top frame.
+ * @param {string[]} [surfaces] - ss-prefixed ids of the surfaces that installed.
+ * @param {string[]} [failedSurfaces] - labels of the surfaces that did not.
+ * @param {boolean} [pageDerived] - The report came through the page-writable
+ *   window bridge (content/stats_tracker.js), so every number in it is
+ *   attacker-controlled. Such a report is additive only: it may name a surface
+ *   that failed, never clear or lower what the ISOLATED install path reported,
+ *   and never describe what was installed or how many installers ran.
+ * @returns {Promise<object>} The updated diagnostics record.
+ */
+async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSurfaces, pageDerived) {
+  const fromPageBridge = pageDerived === true;
+  // The origin reaches this record from a content script's message, and
+  // Diagnostics renders it, so it is reduced to a real http(s) origin here
+  // rather than stored as typed: `normalizeOrigin()` returns '' for anything
+  // else, and a row that says "null" is honest where a pasted URL with a path
+  // or a `chrome://` string is not. Misleading output only - the value is
+  // written with textContent, never as markup - but the pane is the one place a
+  // user is asked to trust what they read.
+  const originLabel = normalizeOrigin(origin) || null;
+  // PROP-10: a page-derived report contributes no count of its own - the count
+  // is derived below from the labels it actually carries, so a bare `failed: 18`
+  // moves nothing.
+  const failedCount = fromPageBridge ? 0 : (Number(failed) > 0 ? Number(failed) : 0);
+  const reportedTotal = fromPageBridge ? 0 : (Number(total) > 0 ? Number(total) : 0);
+  // PROP-10: and it has no say in the installed-surface list either (a MAIN
+  // report used to put its FAILURE labels into that field, so Diagnostics could
+  // list a broken surface as installed).
+  const installed = fromPageBridge ? null : sanitizeSurfaceIds(surfaces);
+  // GAP-56: the same sanitiser and the same frame rule for the failure list. A
+  // count cannot say WHICH surface is missing, so a page whose fonts hook threw
+  // and a page that lost WebGL read identically in Diagnostics.
+  const failedLabels = sanitizeSurfaceLabels(failedSurfaces);
+  // Spread the previous value first: core/config.js records invalidConfigKeys /
+  // invalidConfigAt in the same key, and rebuilding the object from scratch on
+  // every page load erased them milliseconds after they were written, so the
+  // Diagnostics pane could never show a config-validation problem.
+  const diagnostics = await updateDiagnostics(function (current) {
+    // PROP-10: a page-derived report is merged as an ADDITIVE UNION and then
+    // returns. It cannot clear, lower or replace any part of the record, and the
+    // count it contributes is the number of distinct names it actually carries -
+    // not a number it typed. `lastFailure*` still moves, because a failure the
+    // page named is a failure Diagnostics should be able to date.
+    if (fromPageBridge) {
+      // An empty list (or a list of junk) is not a claim about a surface, so it
+      // does not even move `lastFailureAt`: only a NAMED failure is recorded.
+      if (failedLabels && failedLabels.length > 0) {
+        const storedPageFailed = Array.isArray(current.failedSurfaces) ? current.failedSurfaces.slice() : [];
+        for (let i = 0; i < failedLabels.length; i++) {
+          if (storedPageFailed.indexOf(failedLabels[i]) === -1) storedPageFailed.push(failedLabels[i]);
+        }
+        // The union is bounded like every other list in this record: a stream of
+        // reports must not grow it without end.
+        if (storedPageFailed.length > MAX_SURFACE_IDS) storedPageFailed.length = MAX_SURFACE_IDS;
+        current.failedSurfaces = storedPageFailed;
+        current.failedSurfaceCount = storedPageFailed.length;
+        const previousPage = Number(current.failedInstallers) > 0 ? Number(current.failedInstallers) : 0;
+        // The count is the number of failures this report NAMED, never the number
+        // it typed, and it can only go up. The page's worst case is therefore one
+        // extra failure per surface it names - capped by the label budget - and
+        // every one of those names is a row Diagnostics shows the user. That is
+        // the floor the bridge can offer without a shared secret: a genuine MAIN
+        // failure arrives as a name too, so refusing every name would restore the
+        // silent failure GAP-89 exists to expose.
+        const namedFailures = Math.min(failedLabels.length, MAX_SURFACE_IDS);
+        current.failedInstallers = Math.max(previousPage, namedFailures);
+        current.lastFailureAt = new Date().toISOString();
+        current.lastFailureOrigin = originLabel;
+      }
+      return current;
+    }
+    // SHAPE-12: manifest.json loads the ISOLATED array with `all_frames: true`,
+    // so every iframe of a page reports its own count and last-writer-wins: a
+    // top frame that lost an installer reported 0 as soon as any subframe loaded
+    // cleanly, and Diagnostics/the badge described a state no frame had. A
+    // subframe may only RAISE the count; only a clean TOP-frame report clears it.
+    const previous = Number(current.failedInstallers) > 0 ? Number(current.failedInstallers) : 0;
+    const fromTop = isTop !== false; // an older content script sends no flag
+    if (fromTop) {
+      current.failedInstallers = failedCount;
+    } else {
+      current.failedInstallers = Math.max(previous, failedCount);
+    }
+    current.totalInstallers = reportedTotal > 0 ? reportedTotal : current.totalInstallers;
+    // GAP-25: the installed list follows the same frame rule as the count - the
+    // top frame describes the tab's own document, so it REPLACES the list; a
+    // subframe may only fill in when nothing is stored yet, because a clean
+    // iframe listing its own partial set would otherwise overwrite the real one.
+    if (installed) {
+      const stored = Array.isArray(current.installedSurfaces) ? current.installedSurfaces : [];
+      if (fromTop || stored.length === 0) {
+        current.installedSurfaces = installed;
+        current.installedSurfaceCount = installed.length;
+      }
+    }
+    // GAP-56: the failure list follows the same rule, for the same reason - a
+    // subframe's partial failure set must not erase the top frame's report.
+    if (failedLabels) {
+      const storedFailed = Array.isArray(current.failedSurfaces) ? current.failedSurfaces : [];
+      if (fromTop || storedFailed.length === 0) {
+        current.failedSurfaces = failedLabels;
+        current.failedSurfaceCount = failedLabels.length;
+      }
+    }
+    // Keep the last real failure around even after a clean load, so Diagnostics
+    // can say when the problem was last seen instead of going blank.
+    if (failedCount > 0) {
+      current.lastFailureAt = new Date().toISOString();
+      current.lastFailureOrigin = originLabel;
+    }
+    return current;
+  });
+  await updateFailureBadge(diagnostics);
+  return diagnostics;
+}
+
+// IMP-18: a bootstrap failure arrives as a reason label plus whatever origin the
+// frame could resolve. The frame may have an opaque origin ('null') or a
+// referrer that is not a URL, so every candidate is re-parsed and the first real
+// origin wins; a frame with no resolvable origin records no origin at all rather
+// than the string "null" in the diagnostics.
+function reportedOrigin(reported, sender) {
+  const candidates = [reported, sender && sender.url, sender && sender.tab && sender.tab.url];
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (typeof candidate !== 'string' || !candidate || candidate === 'null') continue;
+    try {
+      return new URL(candidate).origin;
+    } catch (e) {
+      // Not a URL: try the next candidate.
+    }
+  }
+  return null;
+}
+
+// IMP-18: reuse the same counters, timestamps and toolbar badge as
+// reportHookStatus(), then attach the classified reason. One storage key, one
+// diagnostic shape, so the Diagnostics pane and the popup's failed-installer
+// counter treat a dead bootstrap exactly like a dead hook installer.
+//
+// CORE-10: this used to call reportHookStatus() and then merge the reason in a
+// SECOND read-modify-write, so a hook-status report that landed between the two
+// erased one of the two halves. Both fields are now written in one merge.
+async function reportBootstrapFailure(reason, origin) {
+  const label = typeof reason === 'string' && reason ? reason : 'unknown';
+  // Same reduction as reportHookStatus: the caller passes `reportedOrigin()`,
+  // which already produces a URL origin or null, so this is a second belt rather
+  // than the only one - a future caller that hands over a raw message field
+  // still cannot put a path or a non-http scheme into the Diagnostics pane.
+  const originLabel = normalizeOrigin(origin) || null;
+  const diagnostics = await updateDiagnostics(function (current) {
+    // Round 6 (IMP-08): this wrote 1 unconditionally, for ANY frame (the
+    // scripts run all_frames). A subframe bootstrap failure therefore LOWERED a
+    // count the top frame had just reported: three failed surfaces plus one
+    // failed iframe read as one, while failedSurfaces still named three, and the
+    // toolbar badge carried the understated number. Same rule as
+    // reportHookStatus: a frame may only raise the count; only a clean
+    // top-frame report clears it.
+    const failedCount = Math.max(Number(current.failedInstallers) || 0, 1);
+    const now = new Date().toISOString();
+    current.failedInstallers = failedCount;
+    current.lastFailureAt = now;
+    current.lastFailureOrigin = originLabel;
+    current.bootstrapFailureReason = label;
+    current.bootstrapFailureAt = now;
+    return current;
+  });
+  await updateFailureBadge(diagnostics);
+  return diagnostics;
+}
+
+// BUG-16: install the MAIN-world injector into the frame that asked for it. The
+// `scripting` permission plus `<all_urls>` host access is what makes an opaque
+// origin reachable at all; the target is always the SENDER's frame, so this can
+// never be used to patch a frame the caller does not already run in.
+//
+// CORE-17: the dedupe used to be a module-level Map, so it died with the worker.
+// A frame that matches both `match_about_blank` and `match_origin_as_fallback`
+// runs the ISOLATED content script twice and asks twice; after an eviction
+// between the two requests the map was empty, both requests reached
+// `executeScript`, and only the injector's own realm latch stopped a second
+// patch. The stamp now lives in storage.session and is keyed on the DOCUMENT, so
+// it survives eviction, cannot leak across a navigation (a reloaded frame gets a
+// new documentId and is injected normally), and needs no in-memory state.
+const MAIN_INJECT_STAMP_PREFIX = 'ss_inject_';
+const MAIN_INJECT_WINDOW_MS = 5000;
+let mainInjectStampsWritten = 0;
+// GAP-98: the storage stamp alone is a read-then-write, and the two handshakes
+// that an `about:blank` frame produces arrive together - both read "no stamp",
+// both injected, and the second install derived its persona from the ALREADY
+// spoofed `navigator.hardwareConcurrency`, so the subframe reported a core count
+// one CORE_STEPS away from its parent. The injector's own realm latch used to
+// absorb this, but GAP-59 removed that page-readable record, which is what
+// exposed the race. Single-flight per document closes it inside one worker
+// lifetime; the storage stamp still covers an eviction between requests.
+const mainInjectInFlight = new Map();
+
+function collapseMainInject (key, run) {
+  const running = mainInjectInFlight.get(key);
+  if (running) return running;
+  const started = Promise.resolve().then(run);
+  mainInjectInFlight.set(key, started);
+  const settle = () => { mainInjectInFlight.delete(key); };
+  started.then(settle, settle);
+  return started;
+}
+
+function mainInjectStampKey (sender) {
+  const documentId = sender && typeof sender.documentId === 'string' ? sender.documentId : '';
+  if (documentId) return MAIN_INJECT_STAMP_PREFIX + documentId;
+  // Chrome before 106 does not report documentId. Fall back to the frame, which
+  // is the pre-existing granularity, rather than skipping the dedupe entirely.
+  if (!sender || !sender.tab || typeof sender.frameId !== 'number') return '';
+  return MAIN_INJECT_STAMP_PREFIX + sender.tab.id + ':' + sender.frameId;
+}
+
+async function mainInjectAlreadyRan (key) {
+  if (!key) return false;
+  try {
+    const stored = await chrome.storage.session.get([key]);
+    const at = stored ? stored[key] : undefined;
+    return typeof at === 'number' && (Date.now() - at) < MAIN_INJECT_WINDOW_MS;
+  } catch (e) {
+    // Best effort: an unreadable stamp must not stop a frame being protected.
+    return false;
+  }
+}
+
+async function recordMainInject (key) {
+  if (!key) return;
+  try {
+    await chrome.storage.session.set({ [key]: Date.now() });
+    mainInjectStampsWritten += 1;
+    // Stamps are per document, so they accumulate across a long session and a
+    // session area is not free. Drop the expired ones every so often instead of
+    // on every call (the read-all is the expensive half).
+    if (mainInjectStampsWritten % 32 === 0) await pruneMainInjectStamps();
+  } catch (e) {
+    // Best effort: a failed stamp only costs one dedupe round trip.
+  }
+}
+
+async function pruneMainInjectStamps () {
+  try {
+    const all = await chrome.storage.session.get(null);
+    const stale = [];
+    const now = Date.now();
+    for (const key in all || {}) {
+      if (key.indexOf(MAIN_INJECT_STAMP_PREFIX) !== 0) continue;
+      const at = all[key];
+      if (typeof at !== 'number' || (now - at) > MAIN_INJECT_WINDOW_MS) stale.push(key);
+    }
+    if (stale.length > 0) await chrome.storage.session.remove(stale);
+  } catch (e) {
+    // Best effort.
+  }
+}
+
+async function injectMainWorld(sender) {
+  if (!sender || !sender.tab || typeof sender.frameId !== 'number') {
+    return { success: false, error: 'no target frame' };
+  }
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+    return { success: false, error: 'scripting unavailable' };
+  }
+  // A frame that matches both `match_about_blank` and `match_origin_as_fallback`
+  // runs the ISOLATED content script twice, so it asks for the injector twice.
+  const stampKey = mainInjectStampKey(sender);
+  if (stampKey) return collapseMainInject(stampKey, () => runMainInject(sender, stampKey));
+  return runMainInject(sender, stampKey);
+}
+
+async function runMainInject(sender, stampKey) {
+  // The second request reads the stamp the first one wrote. Both handshakes of
+  // an `about:blank` frame arrive together, so this check alone used to let both
+  // through - see the single-flight note on `mainInjectInFlight`.
+  if (await mainInjectAlreadyRan(stampKey)) return { success: true, skipped: true };
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: sender.tab.id, frameIds: [sender.frameId] },
+      files: ['content/worker_shim.js', 'content/page_world_injector.js'],
+      world: 'MAIN'
+    });
+  } catch (e) {
+    // A frame that navigated away between the request and the call is normal;
+    // report it so Diagnostics can show a page that stayed unprotected.
+    return { success: false, error: e && e.message ? e.message : String(e) };
+  }
+  // GAP-49: the stamp is written only AFTER the injection resolved. It used to
+  // be written before the attempt, so a failed executeScript (a frame that
+  // navigated away, a CSP-refused target) was remembered as a success and every
+  // retry inside MAIN_INJECT_WINDOW_MS was answered `skipped: true` - the frame
+  // stayed unpatched for the rest of that window with the worker insisting it
+  // had been handled.
+  await recordMainInject(stampKey);
+  return { success: true };
+}
+
+// Serialize statistics read-modify-write. Content scripts flush on independent
+// timers, so two overlapping updateStatistics() calls could both read the same
+// snapshot and the later write silently discarded the earlier increments.
+// Chaining every update onto one promise makes the cycle atomic per worker.
+let statsQueue = Promise.resolve();
+
+// CORE-09: ONE entry point for every statistics write. RESET_STATS and
+// initializeStorage() used to write ss_stats directly, outside this queue, so a
+// reset that entered the queue earlier could be overwritten by an
+// applyStatistics() already in flight (and a boot that ran during an update
+// could re-seed the counters with zeros).
+function enqueueStats (task) {
+  const run = statsQueue.then(task, task);
+  // Keep the chain alive after a failure without unhandled rejections.
+  statsQueue = run.catch(() => {});
+  return run;
+}
+
+function updateStatistics(data, tabUrl, senderUrl) {
+  return enqueueStats(() => applyStatistics(data, tabUrl, senderUrl));
+}
+
+async function applyStatistics(data, tabUrl, senderUrl) {
+  try {
+    const result = await chrome.storage.local.get(['ss_stats']);
+    let stats: Record<string, any> = result.ss_stats || {};
+
+    // Convert Set to Array for storage, then back to Set
+    let sitesProtected = new Set(stats.sitesProtectedArray || []);
+
+    // Add current origin to sites protected.
+    // P2: sender.tab is undefined for messages from the popup/options pages, so
+    // a future UI-originated UPDATE_STATS would silently skip this. Fall back
+    // to sender.url, and only count http(s) origins: a chrome-extension:// URL
+    // is the extension talking to itself, not a protected site.
+    const sourceUrl = tabUrl || senderUrl;
+    if (sourceUrl) {
+      try {
+        const parsed = new URL(sourceUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          sitesProtected.add(parsed.origin);
+        }
+      } catch (e) {
+        // Invalid URL, skip
+      }
+    }
+
+    // P2 BUG-4: cap the visited-origins array so a power user does not bloat
+    // chrome.storage.local or the worker's in-memory Set. Keep the most recent
+    // MAX_PROTECTED_ORIGINS entries; the Set is rebuilt from the truncated array
+    // so older entries are evicted first when the cap is exceeded.
+    const MAX_PROTECTED_ORIGINS = 500;
+    let sitesArray = Array.from(sitesProtected);
+    if (sitesArray.length > MAX_PROTECTED_ORIGINS) {
+      sitesArray = sitesArray.slice(sitesArray.length - MAX_PROTECTED_ORIGINS);
+      sitesProtected = new Set(sitesArray);
+    }
+
+    // Update counters
+    // Coerce every incoming counter: a forged or corrupted payload must not
+    // poison the totals with NaN or a string, which would then be re-read as
+    // NaN on every subsequent update.
+    //
+    // A6: a content script is not a trustworthy counter source. Its message
+    // channel is page-writable (the MAIN-world injector posts the same SS_STAT
+    // shape, and both guards on that channel are satisfiable by page script), so
+    // one message carrying { canvasReads: 1e15 } would pin the total forever.
+    // Clamp each update to a plausible maximum for a single flush window.
+    //
+    // GAP-63: the ceiling belongs to the DELTA only. It used to be applied to
+    // the stored total as well, so the first flush that pushed a counter past
+    // 100000 rewrote it to 100000-from-zero and then pinned it at 100001 for the
+    // life of the profile (500 000 canvas reads fell to 100 007 after a 7-read
+    // flush). `delta()` bounds what one message may add; `total()` only rejects
+    // a corrupt stored value and never caps a real one.
+    const MAX_COUNTS_PER_UPDATE = 100000;
+    const delta = function (v) {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return Math.min(n, MAX_COUNTS_PER_UPDATE);
+    };
+    const total = function (v) {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    if (!data || typeof data !== 'object') data = {};
+    stats = {
+      sitesProtectedArray: sitesArray,
+      sitesProtected: sitesProtected.size,
+      totalCanvasReads: total(stats.totalCanvasReads) + delta(data.canvasReads),
+      totalWebGLCalls: total(stats.totalWebGLCalls) + delta(data.webglCalls),
+      totalAudioCalls: total(stats.totalAudioCalls) + delta(data.audioCalls),
+      totalNavigatorReads: total(stats.totalNavigatorReads) + delta(data.navigatorReads),
+      totalWebRTCCalls: total(stats.totalWebRTCCalls) + delta(data.webrtcCalls),
+      totalScreenReads: total(stats.totalScreenReads) + delta(data.screenReads),
+      totalFontReads: total(stats.totalFontReads) + delta(data.fontReads),
+      totalTimezoneReads: total(stats.totalTimezoneReads) + delta(data.timezoneReads),
+      totalSensorReads: total(stats.totalSensorReads) + delta(data.sensorReads),
+      totalMediaCodecReads: total(stats.totalMediaCodecReads) + delta(data.mediaCodecReads),
+      totalDrmReads: total(stats.totalDrmReads) + delta(data.drmReads),
+      totalGeolocationReads: total(stats.totalGeolocationReads) + delta(data.geolocationReads),
+      totalTouchReads: total(stats.totalTouchReads) + delta(data.touchReads),
+      lastUpdate: new Date().toISOString(),
+      lastReset: stats.lastReset || new Date().toISOString()
+    };
+
+    await chrome.storage.local.set({ ss_stats: stats });
+  } catch (error) {
+    console.error('Error updating statistics:', error);
+    throw error;
+  }
+}
+
+async function getStatistics() {
+  const result = await chrome.storage.local.get(['ss_stats']);
+  const stats: Record<string, any> = result.ss_stats || {};
+
+  // Ensure sitesProtected is a number
+  if (!stats.sitesProtected && stats.sitesProtectedArray) {
+    stats.sitesProtected = stats.sitesProtectedArray.length;
+  }
+
+  return stats;
+}
+
+async function resetStatistics() {
+  return enqueueStats(resetStatisticsInner);
+}
+
+async function resetStatisticsInner() {
+  await chrome.storage.local.set({
+    ss_stats: emptyStats()
+  });
+}
+
+// ============================================================================
+// SITE SETTINGS: ONE WRITE PATH (CORE-02)
+// ============================================================================
+//
+// ss_site_settings is a single key holding a whole map of origins, and it used to
+// be read-modify-written from the popup, the Options page and this worker (six
+// call sites). A writer that captured its snapshot *before* its await and wrote
+// the whole map back afterwards silently reverted any save that landed in
+// between - pausing a site from the popup discarded a persona or rotationHours
+// edit saved from Options a moment earlier.
+//
+// Two rules now hold for every writer:
+//   1. inside the worker, every read-modify-write runs inside enqueueSiteSettingsWrite();
+//   2. outside the worker, nobody writes the key at all: the UIs send
+//      SS_UPDATE_SITE_SETTING and this worker merges the change.
+//
+const SITE_SETTINGS_KEY = 'ss_site_settings';
+const SITE_SETTING_PERSONAS = ['auto', 'windows', 'mac', 'linux'];
+const SITE_SETTING_ROTATION_HOURS = [0.5, 8760];
+const SITE_SETTING_MAX_TEXT = 200;
+
+let siteSettingsQueue = Promise.resolve();
+
+function enqueueSiteSettingsWrite (task: () => Promise<any>): Promise<any> {
+  const run = siteSettingsQueue.then(task, task);
+  siteSettingsQueue = run.catch(function () { /* keep the chain alive */ });
+  return run;
+}
+
+// Normalize an origin-shaped string to its bare origin, or '' when it is not a
+// real http(s) origin. The runtime matches by page origin, so `example.com/` or
+// `chrome-extension://...` must never reach the map.
+function normalizeOrigin (value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch (e) {
+    return '';
+  }
+}
+
+function isPlainObject (value: unknown): boolean {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// GAP-86: every reader of `ss_site_settings` used to do
+// `chrome.storage.local.get(...).then(r => r[SITE_SETTINGS_KEY] || {})` and then
+// `Object.assign({}, value)`, which spreads a string into its characters. The
+// corrupt value became seven fake origins ("0".."6") that every later reader
+// had to filter and that the worker then wrote back. This helper is the one
+// place the read is validated: anything that is not a plain object is replaced
+// by an empty map, and the first such read is recorded in diagnostics so the
+// user can see the key was broken instead of silently pretending the map is
+// empty. It is async because the corruption report has to go through the
+// diagnostics queue.
+// Reported once per worker lifetime: a corrupt key stays corrupt until a write
+// repairs it, and every read on the way there would otherwise raise the same
+// diagnostic again (the popup, Options and the rotation loop all read the map).
+let corruptSiteSettingsReported = false;
+async function readSiteSettingsMap (): Promise<Record<string, any>> {
+  const result = await chrome.storage.local.get([SITE_SETTINGS_KEY]);
+  const raw = result[SITE_SETTINGS_KEY];
+  if (isPlainObject(raw)) return Object.assign({}, raw);
+  if (!corruptSiteSettingsReported) {
+    corruptSiteSettingsReported = true;
+    // `reportPageDiagnostics` merges under the diagnostics queue and swallows a
+    // write failure, so a broken storage.session cannot stall this read.
+    try {
+      await reportPageDiagnostics({
+        corruptSiteSettings: String(raw === undefined || raw === null ? '' : raw).slice(0, 120),
+        corruptSiteSettingsAt: new Date().toISOString()
+      });
+    } catch (e) { /* best-effort */ }
+  }
+  return {};
+}
+
+// CORE-02: the merge is only as safe as the values that reach it, and this
+// message is accepted from any extension page. Validate every field the storage
+// contract in AGENTS.md §6 declares, drop anything else and report what was
+// dropped, exactly like ssValidateConfig does for ssConfig.
+function sanitizeSiteSettingUpdate (raw: any) {
+  const update: { patch: Record<string, any>; unset: string[]; clear: boolean; dropped: string[] } = { patch: {}, unset: [], clear: false, dropped: [] };
+  if (!isPlainObject(raw)) return update;
+  if (raw.clear === true) update.clear = true;
+
+  const patch = isPlainObject(raw.patch) ? raw.patch : {};
+  for (const key in patch) {
+    const value = patch[key];
+    if (key === 'enabled') {
+      if (typeof value === 'boolean') update.patch.enabled = value;
+      else update.dropped.push(key);
+    } else if (key === 'reason') {
+      if (typeof value === 'string') update.patch.reason = value.slice(0, SITE_SETTING_MAX_TEXT);
+      else update.dropped.push(key);
+    } else if (key === 'pausedUntil' || key === 'lastRotation') {
+      if (typeof value === 'string' && Number.isFinite(Date.parse(value))) update.patch[key] = value;
+      else update.dropped.push(key);
+    } else if (key === 'persona') {
+      if (SITE_SETTING_PERSONAS.indexOf(value) !== -1) update.patch.persona = value;
+      else update.dropped.push(key);
+    } else if (key === 'rotationHours') {
+      const hours = Number(value);
+      if (Number.isFinite(hours) && hours >= SITE_SETTING_ROTATION_HOURS[0] && hours <= SITE_SETTING_ROTATION_HOURS[1]) {
+        update.patch.rotationHours = hours;
+      } else {
+        update.dropped.push(key);
+      }
+    } else if (key === 'noiseOverrides') {
+      if (!isPlainObject(value)) { update.dropped.push(key); continue; }
+      const cleaned: Record<string, any> = {};
+      for (const noiseKey in value) {
+        const noiseValue = value[noiseKey];
+        if (typeof noiseValue === 'number' && Number.isFinite(noiseValue)) cleaned[noiseKey] = noiseValue;
+        else if (typeof noiseValue === 'boolean') cleaned[noiseKey] = noiseValue;
+        else if (isPlainObject(noiseValue)) cleaned[noiseKey] = Object.assign({}, noiseValue);
+        else update.dropped.push(key + '.' + noiseKey);
+      }
+      update.patch.noiseOverrides = cleaned;
+    } else {
+      update.dropped.push(key);
+    }
+  }
+
+  if (Array.isArray(raw.unset)) {
+    raw.unset.forEach(function (key) {
+      if (typeof key === 'string' && key && key.indexOf('.') === -1) update.unset.push(key);
+      else update.dropped.push(String(key));
+    });
+  }
+  return update;
+}
+
+// Apply one origin's change to the map. `null` deletes the entry: absence means
+// "protected", so an entry that only ever said enabled:true is not stored.
+function mergeSiteSetting (store: Record<string, any>, origin: string, update: any) {
+  if (update.clear) {
+    delete store[origin];
+    return null;
+  }
+  const entry = Object.assign({}, store[origin] || {}, update.patch || {});
+  (update.unset || []).forEach(function (key) { delete entry[key]; });
+  const carriesState = Object.keys(entry).some(function (key) {
+    return key !== 'enabled' || entry.enabled === false;
+  });
+  if (!carriesState) {
+    delete store[origin];
+    return null;
+  }
+  store[origin] = entry;
+  return entry;
+}
+
+// CORE-02: the batch form the UIs use. Every origin in `updates` is merged into
+// one fresh read, so a pause in one context and a persona save in another both
+// survive regardless of which arrives first.
+async function applySiteSettingUpdates (updates: Record<string, any>): Promise<{ applied: Record<string, any>; dropped: string[] }> {
+  const normalized: Record<string, any> = {};
+  const dropped: string[] = [];
+  for (const rawOrigin in updates || {}) {
+    const origin = normalizeOrigin(rawOrigin);
+    if (!origin) {
+      dropped.push(String(rawOrigin));
+      continue;
+    }
+    const clean = sanitizeSiteSettingUpdate(updates[rawOrigin]);
+    clean.dropped.forEach(function (key) { dropped.push(origin + ':' + key); });
+    normalized[origin] = clean;
+  }
+
+  return enqueueSiteSettingsWrite(async function () {
+    // GAP-86: validated read. A corrupt value used to be spread into junk
+    // origins by Object.assign({}, 'garbage') and written back.
+    const store = await readSiteSettingsMap();
+    const applied: Record<string, any> = {};
+    for (const origin in normalized) {
+      applied[origin] = mergeSiteSetting(store, origin, normalized[origin]);
+    }
+    await chrome.storage.local.set({ [SITE_SETTINGS_KEY]: store });
+    return { applied, dropped };
+  });
+}
+
+// The single-origin form used by the worker's own paths (rotation timestamps,
+// the shortcut toggle). The mutator receives the freshly-read entry and returns
+// the next one, or null to delete it.
+function mutateSiteSetting (origin: string, mutator: (current: any, store: Record<string, any>) => any) {
+  return enqueueSiteSettingsWrite(async function () {
+    const store = await readSiteSettingsMap();
+    const next = mutator(store[origin], store);
+    if (next === null || typeof next === 'undefined') delete store[origin];
+    else store[origin] = next;
+    await chrome.storage.local.set({ [SITE_SETTINGS_KEY]: store });
+    return store[origin] || null;
+  });
+}
+
+async function handleSiteSettingUpdate (message: any) {
+  const batch = isPlainObject(message.updates);
+  const updates: Record<string, any> = {};
+  if (batch) {
+    for (const origin in message.updates) updates[origin] = message.updates[origin];
+  } else {
+    const origin = normalizeOrigin(message.origin);
+    if (!origin) return { success: false, error: 'invalid origin', code: 'invalid-origin' };
+    updates[origin] = { patch: message.patch, unset: message.unset, clear: message.clear === true };
+  }
+  if (Object.keys(updates).length === 0) return { success: false, error: 'no update supplied', code: 'no-update' };
+
+  const result = await applySiteSettingUpdates(updates);
+  // GAP-33: the batch form used to answer `success: true` for a request whose
+  // every origin was dropped, so the popup resolved its write as saved, left the
+  // switch off and toasted "Protection paused" for a store it never touched
+  // (ss_site_settings stayed empty). A batch that applied nothing is a refusal,
+  // and it says so with the same code the single-origin form uses.
+  const requested = Object.keys(updates);
+  if (requested.length > 0 && requested.every((origin) => result.dropped.indexOf(origin) !== -1)) {
+    return { success: false, error: 'no protectable origin', code: 'invalid-origin', dropped: result.dropped };
+  }
+  const response: Record<string, any> = { success: true, dropped: result.dropped, applied: result.applied };
+  if (!batch) {
+    const origin = normalizeOrigin(message.origin);
+    response.origin = origin;
+    response.entry = result.applied[origin] || null;
+  }
+  return response;
+}
+
+// FEAT-1: the enforcement lives in content/bootstrap.js, which treats a lapsed
+// pausedUntil as "not paused". This sweep only tidies storage so a lapsed pause
+// does not linger as enabled:false forever and confuse the Sites pane. It is
+// deliberately opportunistic (install, startup, salt-guard alarm) rather than a
+// dedicated one-minute alarm: a pause must never be enforced by a timer.
+async function sweepExpiredPauses() {
+  // GAP-86: a corrupt map is read as empty here - iterating a string would give
+  // it seven fake index-keyed origins to consider (and, on the write half below,
+  // to write back).
+  const store = await readSiteSettingsMap();
+  const now = Date.now();
+  // Collect first, write later: BUG-10. The old version mutated the snapshot it
+  // had just read and wrote the whole map back, so a popup toggle, a persona
+  // edit or a rotation that landed during the sweep was silently reverted.
+  const expired = [];
+  Object.keys(store).forEach(function (origin) {
+    const entry = store[origin];
+    if (!entry || entry.enabled !== false || typeof entry.pausedUntil !== 'string') return;
+    const until = Date.parse(entry.pausedUntil);
+    if (!Number.isFinite(until) || until > now) return;
+    expired.push(origin);
+  });
+  if (expired.length === 0) return false;
+
+  // CORE-02: the write half runs inside the shared site-settings queue. The scan
+  // above is only a pre-filter; the authoritative re-check happens against a map
+  // read inside the critical section, so the sweep cannot interleave with a
+  // UI-driven merge or a rotation timestamp write either.
+  return enqueueSiteSettingsWrite(async function () {
+    const latest = await readSiteSettingsMap();
+    let changed = false;
+    expired.forEach(function (origin) {
+      const entry = latest[origin];
+      // Re-check against the fresh value: the user may have resumed the site or
+      // set a new deadline while this sweep was awaiting storage.
+      if (!entry || entry.enabled !== false || typeof entry.pausedUntil !== 'string') return;
+      const until = Date.parse(entry.pausedUntil);
+      if (!Number.isFinite(until) || until > Date.now()) return;
+      // Build a new object rather than deleting in place, so nothing else that
+      // holds a reference to the old entry observes a half-swept pause.
+      const next = Object.assign({}, entry);
+      delete next.pausedUntil;
+      delete next.enabled;
+      delete next.reason;
+      if (Object.keys(next).length === 0) delete latest[origin];
+      else latest[origin] = next;
+      changed = true;
+    });
+    if (changed) await chrome.storage.local.set({ ss_site_settings: latest });
+    return changed;
+  });
+}
+
+// ============================================================================
+// AUTOMATIC FINGERPRINT ROTATION
+// ============================================================================
+
+// Check if fingerprint should be rotated on startup
+async function checkRotateOnStartup(): Promise<void> {
+  const result = await chrome.storage.local.get(['ssConfig']);
+  const config: Record<string, any> = result.ssConfig || {};
+
+  if (config.rotateOnStartup === true) {
+    console.log('[ShapeShift Rotation] Rotating fingerprint on startup');
+    await rotateFingerprintNow();
+  }
+}
+
+// Check if scheduled rotation is needed
+async function checkAndRotateFingerprint(): Promise<void> {
+  const result = await chrome.storage.local.get(['ssConfig', 'ss_rotation_info']);
+  const config: Record<string, any> = result.ssConfig || {};
+  const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+
+  // Global scheduled rotation only. Per-origin rotation is independent and
+  // must still run when global auto-rotation is off, so it is not gated by
+  // this return.
+  if (config.autoRotateFingerprint) {
+    // Same clamp as setupRotationAlarm(): a 0.5 h setting must mean 30 minutes
+    // here too, or the alarm fires while this check still thinks 24 h remain.
+    const intervalHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
+    const intervalMs = intervalHours * 60 * 60 * 1000;
+    const lastRotation: any = rotationInfo.lastRotation ? new Date(rotationInfo.lastRotation) : new Date(0);
+    const now: any = new Date();
+    const timeSinceRotation = now - lastRotation;
+
+    if (timeSinceRotation >= intervalMs) {
+      console.log(`[ShapeShift Rotation] Time for scheduled rotation (${intervalHours}h interval)`);
+      await rotateFingerprintNow();
+    } else {
+      const nextRotation: any = new Date(lastRotation.getTime() + intervalMs);
+      const timeUntil = nextRotation - now;
+      console.log(`[ShapeShift Rotation] Next rotation in ${Math.round(timeUntil / 1000 / 60)} minutes`);
+    }
+  }
+
+  // FEAT-3: per-origin rotation scheduling. Each origin in ss_site_settings can
+  // override the global intervalHours. Origins that haven't been rotated long
+  // enough are skipped; those that have get rotateOriginSalt() (their salt is
+  // removed, the tab generation is bumped, and the bfcache guard reloads the
+  // tab on next activation). This is independent of the global rotation above.
+  const siteSettings = await readSiteSettingsMap();
+  const origins = Object.keys(siteSettings);
+  const nowMs = Date.now();
+  for (let i = 0; i < origins.length; i++) {
+    const origin = origins[i];
+    // Round 6 (IMP-15): this re-read the whole site-settings map on every
+    // iteration, on the worker's single thread and serially awaited - 2N full
+    // reads of a map that can hold 500 origins, on an alarm that can fire every
+    // minute. The decision can use the snapshot taken above: the WRITE below
+    // still re-reads inside the critical section, which is what keeps a
+    // concurrent popup/Options edit from being reverted (BUG-10).
+    const entry = siteSettings[origin];
+    if (!entry || entry.rotationHours == null) continue;
+
+    const originIntervalHours = Math.max(0.5, Number(entry.rotationHours));
+    const originIntervalMs = originIntervalHours * 60 * 60 * 1000;
+    // Round 6 (M): a missing timestamp used to parse as 1970, so a brand-new
+    // `rotationHours` override - which the Options page writes without a
+    // lastRotation - counted as ~56 years overdue and rotated the site on the
+    // very next check instead of waiting the interval the user chose.
+    const parsedLastRotation = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
+    const originLastRotation = Number.isFinite(parsedLastRotation) ? parsedLastRotation : nowMs;
+    const originTimeSince = nowMs - originLastRotation;
+
+    if (originTimeSince < originIntervalMs) continue;
+
+    console.log(`[ShapeShift Rotation] Per-origin rotation due for ${origin} (${originIntervalHours}h interval)`);
+    let rotationError = null;
+    try {
+      await rotateOriginSalt(origin);
+      // CORE-02: the timestamp write happens inside the site-settings queue, so
+      // it cannot interleave with a UI-driven merge (and vice versa).
+      // BUG-10: `entry` was captured before the awaited rotation, so merging it
+      // back reverted every popup/Options edit (toggle, persona, rotationHours)
+      // that landed while the rotation ran. The merge rebuilds from the entry
+      // read inside the critical section and sets only the field this loop owns.
+      await enqueueSiteSettingsWrite(async function () {
+        const latestSettings = await readSiteSettingsMap();
+        const latestEntry = latestSettings[origin];
+        // PROP-16: this merged into `latestSettings[origin] || {}`, so an origin
+        // whose FIRST AND ONLY entry was cleared while the rotation was queued
+        // got a phantom `{ lastRotation }` entry created for it - an origin the
+        // user had just removed from the map reappeared, paused/never-paused
+        // state unclear, with a timestamp nobody asked for. Same rule the
+        // SHAPE-20 stale-entry guard applies: no entry, no merge.
+        if (!latestEntry || typeof latestEntry !== 'object') return;
+        const updated = Object.assign({}, latestEntry, { lastRotation: new Date().toISOString() });
+        await chrome.storage.local.set({ ss_site_settings: Object.assign({}, latestSettings, { [origin]: updated }) });
+      });
+    } catch (e) {
+      rotationError = e;
+    }
+    if (rotationError) {
+      console.error('[ShapeShift Rotation] Per-origin rotation failed for', origin, rotationError);
+      // SHAPE-24: this used to be console-only, so a site whose scheduled
+      // rotation never happens showed an interval and an armed alarm while
+      // Diagnostics stayed green. A scheduled failure is a worker failure.
+      await reportWorkerError('per-origin rotation ' + origin, rotationError);
+      // With per-origin fingerprints off, rotateOriginSaltInner refuses EVERY
+      // call with this code, so continuing would report one identical failure
+      // per origin on every tick. One report is the whole story.
+      if (rotationError.code === 'per-origin-disabled') break;
+    }
+  }
+}
+
+// Setup alarm to periodically check for rotation
+async function setupRotationAlarm(): Promise<void> {
+  const result = await chrome.storage.local.get(['ssConfig']);
+  const config: Record<string, any> = result.ssConfig || {};
+  // GAP-86: a corrupt map reads as empty rather than seven junk origins.
+  const siteSettings = await readSiteSettingsMap();
+  const alarmName = 'fingerprint-rotation-check';
+
+  // Round 6 (L): the alarm used to be created only inside
+  // `if (config.autoRotateFingerprint)`, while checkAndRotateFingerprint()
+  // documents that per-origin rotation "is independent and must still run when
+  // global auto-rotation is off" - and auto-rotation defaults to off. The
+  // per-site "rotate this site every N hours" override written by the Options
+  // page therefore never fired at all. Arm the check whenever either schedule
+  // has work, at the shortest interval either of them needs.
+  let shortestHours = Infinity;
+  if (config.autoRotateFingerprint) {
+    shortestHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
+  }
+  const origins = Object.keys(siteSettings);
+  for (let i = 0; i < origins.length; i++) {
+    const entry = siteSettings[origins[i]];
+    if (!entry || entry.rotationHours == null) continue;
+    const hours = Math.max(0.5, Number(entry.rotationHours));
+    if (Number.isFinite(hours) && hours < shortestHours) shortestHours = hours;
+  }
+
+  if (!Number.isFinite(shortestHours)) {
+    console.log('[ShapeShift Rotation] No rotation schedule is enabled');
+    // CORE-16: the ONLY case that clears. An alarm for a schedule that no longer
+    // exists must not survive, but a live schedule must never be dropped.
+    await chrome.alarms.clear(alarmName);
+    return;
+  }
+
+  // Track the configured interval instead of a hard-coded hour, so a sub-hour
+  // rotation setting is honoured rather than delayed by up to 60 min.
+  const periodInMinutes = Math.max(1, Math.round(shortestHours * 60));
+
+  // CORE-16: this used to be clear-then-create. An eviction between the two
+  // calls left the profile with NO rotation alarm at all, and nothing re-arms it
+  // until the next install or browser start - auto-rotation silently stopped for
+  // good. `alarms.create` with an existing name replaces it in place, so the
+  // create is atomic from the caller's point of view and no clear is needed. The
+  // period is compared first so an unchanged schedule is not re-armed (which
+  // would push the next fire into the future on every startup).
+  const existing = typeof chrome.alarms.get === 'function' ? await chrome.alarms.get(alarmName) : null;
+  if (existing && existing.periodInMinutes === periodInMinutes) return;
+  await chrome.alarms.create(alarmName, { periodInMinutes });
+  console.log(`[ShapeShift Rotation] Rotation alarm set (checks every ${periodInMinutes} minutes)`);
+}
+
+// Listen for alarm
+chrome.alarms.onAlarm.addListener((alarm) => {
+  guardListener('onAlarm', async () => {
+    if (alarm.name === 'fingerprint-rotation-check') {
+      await checkAndRotateFingerprint();
+    } else if (alarm.name === SALT_GUARD_ALARM) {
+      await sweepExpiredPauses();
+      await reloadStaleTabs();
+    }
+  });
+});
+
+// A1: the http(s) origins the extension actually protects. Used to scope
+// chrome.browsingData.remove (a call with no `origins` filter wipes the entire
+// profile) and to keep a per-origin wipe from touching anything else. Only
+// web origins are returned: an entry can be a bare origin string written by the
+// UI, so each candidate is re-parsed and normalized.
+async function getProtectedOrigins(): Promise<string[]> {
+  const result = await chrome.storage.local.get(['ss_stats']);
+  const stats: Record<string, any> = result.ss_stats || {};
+  // GAP-86: `Object.keys('garbage')` answers '0'..'6'; the validated read makes
+  // a corrupt map contribute nothing instead of seven unparseable candidates.
+  const siteSettings = await readSiteSettingsMap();
+  const candidates: Set<string> = new Set();
+  const fromStats = Array.isArray(stats.sitesProtectedArray) ? stats.sitesProtectedArray : [];
+  fromStats.forEach(function (o) { if (typeof o === 'string') candidates.add(o); });
+  Object.keys(siteSettings).forEach(function (o) { candidates.add(o); });
+  const origins: string[] = [];
+  candidates.forEach(function (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origins.push(parsed.origin);
+    } catch (e) {
+      // Not a parseable URL: never hand it to browsingData.
+    }
+  });
+  return origins;
+}
+
+// Round 6 (N): rotateFingerprintNow() and rotateOriginSalt() both do a
+// read-modify-write of ss_rotation_info / ss_rotation_history, and both can run
+// from two triggers at once (the alarm plus "Generate new identity", or two
+// origins in one sweep). Two concurrent read-modify-writes lose a rotationCount
+// increment and drop a history row, so the whole rotation runs through one
+// promise chain - the same pattern bumpSaltGeneration() already uses.
+let rotationQueue = Promise.resolve();
+function enqueueRotation(task: () => Promise<any>): Promise<any> {
+  const run = rotationQueue.then(task, task);
+  rotationQueue = run.catch(() => {});
+  return run;
+}
+
+// Perform fingerprint rotation
+async function rotateFingerprintNow() {
+  return enqueueRotation(rotateFingerprintNowInner);
+}
+
+async function rotateFingerprintNowInner() {
+  try {
+    // Generate new salt (removes the old ones, forcing regeneration). Salts are
+    // stored per origin ("ss_salt:<origin>"), so every salt key must go:
+    // removing only the legacy "ss_salt" would rotate nothing at all.
+    const allSalts = await chrome.storage.local.get(null);
+    const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
+    if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
+
+    // Feature 5.4: advance the generation so every already-stamped tab counts
+    // as stale and is reloaded once it is next activated (see the salt guard
+    // below). The stamp is what makes a bfcache restore detectable at all.
+    await bumpSaltGeneration();
+
+    // Update rotation info
+    const result = await chrome.storage.local.get(['ss_rotation_info']);
+    const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+
+    await chrome.storage.local.set({
+      ss_rotation_info: {
+        lastRotation: new Date().toISOString(),
+        rotationCount: (rotationInfo.rotationCount || 0) + 1
+      }
+    });
+
+    console.log('[ShapeShift Rotation] Fingerprint rotated successfully');
+    await recordRotationHistory('global', 'full-rotation');
+
+    // Both side effects are opt-in (Security 3): a background rotation used to
+    // reload every open tab and raise an OS notification unconditionally, which
+    // is invasive and impossible to decline. Read the switches here rather than
+    // at the call sites so every rotation path honours them.
+    const cfgResult = await chrome.storage.local.get(['ssConfig']);
+    const cfg: Record<string, any> = cfgResult.ssConfig || {};
+
+    // Session coherence: a rotation that changes every
+    // fingerprint surface but leaves the site's cookies and storage in place
+    // presents a brand-new device on an unchanged session - the classic
+    // session-hijacking pattern Cloudflare challenges. When the user opts in
+    // (clearSiteDataOnRotation), wipe the browsable data for the origins we
+    // protect so the new identity also gets a new session. This logs the user
+    // out of those sites, which is why it is off by default and warned about
+    // in the Options copy.
+    if (cfg.clearSiteDataOnRotation === true) {
+      try {
+        // A1: this call used to pass only `originTypes: { unprotectedWeb: true }`,
+        // which means "every site in the profile". One opt-in rotation therefore
+        // signed the user out of every service and dropped the whole HTTP cache,
+        // while the Options copy promises a wipe scoped to the pages ShapeShift
+        // protects. Build the explicit origin list instead and never include
+        // `cache` - the shared HTTP cache is not a per-origin resource.
+        const protectedOrigins = await getProtectedOrigins();
+        if (protectedOrigins.length > 0) {
+          await chrome.browsingData.remove({
+            // `since: 0` clears everything, not just recent history: a
+            // cf_clearance cookie from months ago is exactly the token we need
+            // gone.
+            since: 0,
+            origins: protectedOrigins as [string, ...string[]]
+          }, {
+            cookies: true,
+            localStorage: true,
+            indexedDB: true,
+            cacheStorage: true,
+            serviceWorkers: true
+          });
+        }
+      } catch (e) {
+        // browsingData can be unavailable on some builds; a failed wipe must
+        // not abort the rest of the rotation.
+        console.warn('[ShapeShift Rotation] Site-data wipe failed:', e);
+      }
+    }
+
+    // Reload open http(s) tabs so they pick up the new identity. Only the pages
+    // the extension actually protects are touched; chrome:// and other
+    // privileged surfaces are left alone.
+    //
+    // Session coherence: the default scope is 'active' - only the focused tab of
+    // each window. Reloading every tab made a single rotation look like a
+    // hundred simultaneous device changes to every site the user had open, and
+    // the salt guard would have reloaded them again on next activation. Users
+    // who want the old behaviour can set rotationReloadScope to 'all'.
+    if (cfg.reloadTabsOnRotation === true) {
+      const reloadScope = cfg.rotationReloadScope === 'all' ? 'all' : 'active';
+      const tabs = reloadScope === 'all'
+        ? await chrome.tabs.query({})
+        : await chrome.tabs.query({ active: true });
+      for (const tab of tabs) {
+        if (tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
+          try {
+            await chrome.tabs.reload(tab.id);
+          } catch (e) {
+            // Tab might not be reloadable, skip
+          }
+        }
+      }
+    }
+
+    // Send notification
+    if (cfg.notifyOnRotation !== false) {
+      try {
+        await chrome.notifications.create({
+          type: 'basic',
+          iconUrl: chrome.runtime.getURL('images/icon128.png'),
+          title: 'Fingerprint Rotated',
+          message: 'Your browser fingerprint has been automatically rotated.',
+          priority: 1
+        });
+      } catch (e) {
+        // Notifications might not be available
+      }
+    }
+  } catch (error) {
+    console.error('[ShapeShift Rotation] Failed to rotate fingerprint:', error);
+    // A2: the catch used to swallow the error, so the promise always resolved,
+    // ROTATE_NOW always answered { success: true }, and the popup/Options local
+    // fallback (keyed on `!rotated`) could never run. A failed salt removal then
+    // looked exactly like a successful rotation. Rethrow so the message router
+    // reports the truth.
+    throw error;
+  }
+}
+
+// P2 IMP-4: per-origin identity rotation. Remove only the salt for the given
+// origin so the page-visible fingerprint changes on the next load while every
+// other site keeps its existing identity. The per-tab generation stamp is also
+// bumped so the bfcache staleness guard reloads the tab. This reuses the same
+// salt-key naming convention as salts.js ("ss_salt:<origin>") and the same
+// bumpSaltGeneration() guard as the full rotation path, but skips the global
+// salt wipe, the browsing-data clear, and the bulk tab reload.
+async function rotateOriginSalt(origin) {
+  if (!origin) throw new Error('No origin provided for rotation');
+  // N (round 6): serialised through the same chain as the global rotation, so
+  // the two can never interleave their read-modify-writes.
+  return enqueueRotation(function () { return rotateOriginSaltInner(origin); });
+}
+
+async function rotateOriginSaltInner(origin: string): Promise<void> {
+
+  // CORE-06: the salt key depends on the live config. With per-origin
+  // fingerprints OFF the whole profile shares ONE salt under `ss_salt`, so
+  // removing `ss_salt:<origin>` changed nothing at all while the handler bumped
+  // the generation, reloaded tabs and answered { success: true }. There is no
+  // honest per-origin rotation in that mode (rotating this site means rotating
+  // every site), so fail explicitly with a code the UI can explain instead of
+  // reporting a rotation that never happened.
+  const configResult = await chrome.storage.local.get(['ssConfig']);
+  const storedConfig: Record<string, any> = configResult.ssConfig || {};
+  if (storedConfig.perOriginFingerprint === false) {
+    const error = new Error('Per-origin rotation needs per-origin fingerprints - use "Generate new identity" instead') as Error & { code: string };
+    error.code = 'per-origin-disabled';
+    throw error;
+  }
+
+  // A3: the generation counter is global, so bumping it makes EVERY stamped tab
+  // stale - the guard would then reload the whole browser (and every unrelated
+  // tab on its next activation) although only one origin changed identity. Stamp
+  // every tab that is NOT at this origin up to the new generation straight away,
+  // which leaves exactly the rotated origin's tabs behind: they are the only
+  // ones that still hold a seed derived from the removed salt.
+  //
+  // CORE-01: "every tab not at this origin" was the bug. A global rotation made
+  // every tab stale but left it un-reloaded (reloadTabsOnRotation defaults to
+  // false), and the next per-origin rotation then blanket-stamped all of them at
+  // the NEW generation - permanently cancelling the earlier rotation for every
+  // tab at another origin, which kept the pre-rotation persona forever. A tab is
+  // only re-stamped when its stamp is still current (>= the generation before
+  // this bump); one that was already stale stays stale.
+  const previousGen = await getSaltGeneration();
+  const saltKey = 'ss_salt:' + origin;
+  // CORE-14: a per-origin salt is now DERIVED from the install salt, so removing
+  // the key would regenerate exactly the same value and rotate nothing. A
+  // rotation writes an explicit override instead; core/salts.js prefers a
+  // stored salt over the derivation, so this origin - and only this origin -
+  // moves to a new identity on its next load.
+  const priorSalt = (await chrome.storage.local.get([saltKey]))[saltKey];
+  await chrome.storage.local.set({ [saltKey]: randomSaltHex(priorSalt) });
+  const nextGen = await bumpSaltGeneration();
+  const allTabs = await chrome.tabs.query({});
+  const stampKeys = allTabs
+    .filter(function (t) { return typeof t.id === 'number'; })
+    .map(function (t) { return TAB_STAMP_PREFIX + t.id; });
+  const existingStamps = stampKeys.length > 0 ? await chrome.storage.session.get(stampKeys) : {};
+  const tabStamps = {};
+  let rotatedTabs = 0;
+  let preservedStale = 0;
+  allTabs.forEach(function (t) {
+    if (typeof t.id !== 'number') return;
+    let tabOrigin = '';
+    try { tabOrigin = t.url ? new URL(t.url).origin : ''; } catch (e) { tabOrigin = ''; }
+    if (tabOrigin === origin) { rotatedTabs++; return; }
+    const stamp = existingStamps ? existingStamps[TAB_STAMP_PREFIX + t.id] : undefined;
+    // Already stale from an earlier rotation: re-stamping it at the new
+    // generation would silently declare a document current that never picked up
+    // the earlier identity.
+    if (typeof stamp === 'number' && stamp < previousGen) { preservedStale++; return; }
+    tabStamps[TAB_STAMP_PREFIX + t.id] = t.id;
+  });
+  // PROP-11: these stamps used to go out as one bare
+  // `chrome.storage.session.set(tabStamps)` - outside the per-tab queueTabStamp
+  // chain that exists (BUG-11) to stop a stale write landing after a newer one.
+  // A tab whose SS_TAB_READY write was already in flight kept its OLD stamp when
+  // the report landed last, so `isTabStale()` fired for an unrelated tab on its
+  // next activation and the user's page was reloaded for a rotation that never
+  // touched it. Each stamp now goes through that tab's own chain, and the value
+  // it writes is re-read inside the critical section so a report that queued
+  // AHEAD of this write is honoured instead of overwritten.
+  const stampWrites = [];
+  Object.keys(tabStamps).forEach(function (key) {
+    const tabId = tabStamps[key];
+    stampWrites.push(queueTabStamp(tabId, async function () {
+      const fresh = await chrome.storage.session.get([key]);
+      const stamp = fresh ? fresh[key] : undefined;
+      // PROP-11 (same rule as the snapshot above): a tab that is already stale
+      // from an earlier rotation must stay stale - stamping it here would
+      // cancel the identity change it never picked up.
+      if (typeof stamp === 'number' && stamp < previousGen) return;
+      await chrome.storage.session.set({ [key]: nextGen });
+    }));
+  });
+  if (stampWrites.length > 0) {
+    await Promise.all(stampWrites);
+  }
+  console.log('[ShapeShift Rotation] Per-origin rotation stamped', rotatedTabs, 'stale tab(s) at', origin,
+    '- left', preservedStale, 'tab(s) stale from an earlier rotation');
+
+  await recordRotationHistory(origin, 'origin-rotation');
+  console.log('[ShapeShift Rotation] Per-origin salt rotated for:', origin);
+}
+
+// Get rotation status (for UI)
+async function getRotationStatus(): Promise<Record<string, any>> {
+  const result = await chrome.storage.local.get(['ssConfig', 'ss_rotation_info']);
+  const config: Record<string, any> = result.ssConfig || {};
+  const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+  // GAP-86: validated read, so a corrupt key cannot list junk origins here.
+  const siteSettings = await readSiteSettingsMap();
+
+  // SHAPE-22: setupRotationAlarm() arms the check when EITHER schedule has work
+  // and checkAndRotateFingerprint() rotates per-origin schedules with global
+  // auto-rotation off, but this answered `enabled: false` in that case - so the
+  // popup hid the whole section while the engine was still replacing identities
+  // underneath the user. Report the shortest per-origin schedule instead, with
+  // the same clamp setupRotationAlarm() applies.
+  let perOriginHours = Infinity;
+  let perOriginNext: Date | null = null;
+  const origins = Object.keys(siteSettings);
+  for (let i = 0; i < origins.length; i++) {
+    const entry = siteSettings[origins[i]];
+    if (!entry || entry.rotationHours == null) continue;
+    const hours = Math.max(0.5, Number(entry.rotationHours));
+    if (!Number.isFinite(hours) || hours >= perOriginHours) continue;
+    perOriginHours = hours;
+    // A missing timestamp is "due now", the same rule the checker uses.
+    const parsedLast = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
+    const lastMs = Number.isFinite(parsedLast) ? parsedLast : Date.now();
+    perOriginNext = new Date(lastMs + hours * 60 * 60 * 1000);
+  }
+
+  if (!config.autoRotateFingerprint) {
+    if (!Number.isFinite(perOriginHours)) {
+      // Round 7 (P-1): `rotateOnStartup` is a THIRD way this engine replaces
+      // identities - checkRotateOnStartup() calls rotateFingerprintNow() on
+      // every browser start when it is true - and it used to fall through to
+      // the "nothing is armed" answer. The popup then hid the whole schedule
+      // strip and the Identity pane printed "Automatic rotation is off" while
+      // the identity was replaced on every launch, so the UI actively lied
+      // about the one mode the user had enabled.
+      //
+      // A startup rotation has no next-fire time (the next one is the next
+      // browser start, which the worker cannot date), so it is reported with
+      // `nextRotation: null` and `source: 'startup'`. The countdown strip is
+      // rendered with "on next start" rather than a number, which is the
+      // honest answer.
+      if (config.rotateOnStartup === true) {
+        return {
+          enabled: true,
+          source: 'startup',
+          nextRotation: null,
+          lastRotation: rotationInfo.lastRotation || null,
+          rotationCount: rotationInfo.rotationCount || 0,
+          rotateOnStartup: true
+        };
+      }
+      return {
+        enabled: false,
+        nextRotation: null,
+        lastRotation: rotationInfo.lastRotation || null,
+        rotationCount: rotationInfo.rotationCount || 0
+      };
+    }
+    return {
+      enabled: true,
+      source: 'per-origin',
+      intervalHours: perOriginHours,
+      nextRotation: perOriginNext ? perOriginNext.toISOString() : null,
+      lastRotation: rotationInfo.lastRotation || null,
+      rotationCount: rotationInfo.rotationCount || 0,
+      rotateOnStartup: config.rotateOnStartup || false
+    };
+  }
+
+  // Keep the status countdown consistent with the alarm that drives it.
+  const intervalHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
+  const intervalMs = intervalHours * 60 * 60 * 1000;
+  const lastRotation = rotationInfo.lastRotation ? new Date(rotationInfo.lastRotation) : new Date();
+  const nextRotation = new Date(lastRotation.getTime() + intervalMs);
+
+  return {
+    enabled: true,
+    source: 'global',
+    intervalHours,
+    nextRotation: nextRotation.toISOString(),
+    lastRotation: rotationInfo.lastRotation || null,
+    rotationCount: rotationInfo.rotationCount || 0,
+    rotateOnStartup: config.rotateOnStartup || false
+  };
+}
+
+// ============================================================================
+// SALT-CHANGE GUARD (Feature 5.4)
+//
+// A tab restored from the back/forward cache is NOT re-executed: its content
+// scripts keep the hooks and the seed they were given on the original load, so
+// after a rotation that tab still advertises the previous identity. Nothing
+// noticed, because no navigation event fires on a bfcache restore.
+//
+// The guard stamps every completed tab load with the salt generation that was
+// current at that moment (storage.session, per browser session) and compares it
+// again when the tab is activated and when the periodic alarm fires. A tab
+// whose stamp is older than the live generation is reloaded so it re-derives
+// the new identity.
+// ============================================================================
+// Mirrors HEX_SALT_RE in core/salts.js: 32+ hex digits. Kept as a function so
+// every reader of a stored salt can apply the same rule (round 6, IMP-02).
+const SALT_HEX_RE = /^[0-9a-f]{32,}$/i;
+function isValidSaltHex (value) {
+  return typeof value === 'string' && SALT_HEX_RE.test(value);
+}
+
+// 128 bits of hex from the platform CSPRNG. The same source core/salts.js uses
+// for a fresh install salt, called only from the per-origin rotation path.
+function randomSaltHex (previous) {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+    const arr = new Uint32Array(4);
+    webCrypto.getRandomValues(arr);
+    return Array.from(arr, (n) => n.toString(16).padStart(8, '0')).join('');
+  }
+  // A host without a CSPRNG is a unit harness, never Chrome. Deliberately no
+  // unseeded randomness: the lint gate that guards the seed chain cannot tell a
+  // rotation from a derivation, and a rotation only has to produce a value that
+  // differs from the previous one. Folding the old salt with the wall clock and
+  // a counter is enough, and it cannot repeat.
+  const seedText = String(previous || '') + ':' + Date.now() + ':' + (randomSaltCounter++);
+  let out = '';
+  let state = 0x811c9dc5;
+  for (let i = 0; i < seedText.length; i++) {
+    state = (state ^ seedText.charCodeAt(i)) >>> 0;
+    state = Math.imul(state, 0x01000193) >>> 0;
+  }
+  for (let i = 0; i < 4; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    out += state.toString(16).padStart(8, '0');
+  }
+  return out;
+}
+let randomSaltCounter = 0;
+
+const SALT_GENERATION_KEY = 'ss_salt_generation';
+const TAB_STAMP_PREFIX = 'ss_tab_gen_';
+const SALT_GUARD_ALARM = 'salt-integrity-check';
+
+// FEAT-2: a bounded rotation log. `ss_rotation_info` only carries the latest
+// timestamp and a count, so the Identity pane could say "rotated 7 times" but
+// never when, or whether a given rotation was global or per-origin. A short
+// history gives a bug report a timeline. Capped at 10 entries so it can never
+// grow into a meaningful storage footprint, and it holds no salt or seed -
+// only a timestamp, a scope and a fixed reason label.
+const ROTATION_HISTORY_KEY = 'ss_rotation_history';
+const ROTATION_HISTORY_LIMIT = 10;
+
+async function recordRotationHistory(scope, reason) {
+  try {
+    const result = await chrome.storage.local.get([ROTATION_HISTORY_KEY]);
+    const previous = Array.isArray(result[ROTATION_HISTORY_KEY]) ? result[ROTATION_HISTORY_KEY] : [];
+    const entry = { at: new Date().toISOString(), scope: String(scope), reason: String(reason) };
+    const next = previous.concat([entry]).slice(-ROTATION_HISTORY_LIMIT);
+    await chrome.storage.local.set({ [ROTATION_HISTORY_KEY]: next });
+    return next;
+  } catch (e) {
+    // A history write must never abort the rotation it describes.
+    console.warn('[ShapeShift Rotation] Could not record rotation history:', e);
+    return null;
+  }
+}
+
+async function getSaltGeneration() {
+  const result = await chrome.storage.local.get([SALT_GENERATION_KEY]);
+  return Number(result[SALT_GENERATION_KEY]) || 0;
+}
+
+// Bumped by rotateFingerprintNow(). A missing key means generation 0, which is
+// exactly the state of a profile that has never rotated.
+//
+// A7: the increment is a read-modify-write, so two overlapping rotations both
+// read N and both wrote N + 1. Tabs already stamped N + 1 were then treated as
+// fresh and kept the pre-rotation identity after a bfcache restore - the exact
+// staleness this guard exists to catch. Serialize it the same way the statistics
+// path already serializes its own read-modify-write cycle.
+let saltGenerationQueue: Promise<any> = Promise.resolve();
+
+function bumpSaltGeneration(): Promise<number> {
+  const run = saltGenerationQueue.then(() => incrementSaltGeneration(), () => incrementSaltGeneration());
+  saltGenerationQueue = run.catch(() => {});
+  return run;
+}
+
+async function incrementSaltGeneration() {
+  const next = (await getSaltGeneration()) + 1;
+  await chrome.storage.local.set({ [SALT_GENERATION_KEY]: next });
+  return next;
+}
+
+// BUG-11: stamp writes for one tab are serialised so a `loading` clear can never
+// land after the bootstrap report that replaced it - the two events are
+// milliseconds apart on a fast page, and a losing clear would leave the tab
+// unstamped (never reloaded) instead of stamped at the older generation.
+const tabStampQueues = new Map();
+
+function queueTabStamp(tabId, task) {
+  const previous = tabStampQueues.get(tabId) || Promise.resolve();
+  const run = previous.then(task, task).catch(() => {});
+  tabStampQueues.set(tabId, run);
+  // Forget the chain once it is the last one for this tab, so a long session
+  // does not grow the map for the worker's lifetime.
+  run.then(() => {
+    if (tabStampQueues.get(tabId) === run) tabStampQueues.delete(tabId);
+  });
+  return run;
+}
+
+function clearTabStamp(tabId) {
+  if (typeof tabId !== 'number') return Promise.resolve();
+  return queueTabStamp(tabId, () => chrome.storage.session.remove([TAB_STAMP_PREFIX + tabId]));
+}
+
+// BUG-11: stamp from the generation the page reported, not from the counter read
+// at `complete`. A rotation between document_start and complete used to stamp
+// the NEW generation onto the OLD identity, after which isTabStale() never fired
+// and the tab silently kept the pre-rotation fingerprint forever.
+//
+// An unknown or missing generation (a tab that predates this message, a
+// hand-edited payload) is not a reason to leave the tab unstamped: fall back to
+// the live counter, which is exactly the old behaviour.
+async function handleTabReady(tabId, generation) {
+  if (typeof tabId !== 'number') return;
+  // GAP-75: only a NUMBER is a report. `Number(null)`, `Number('')` and
+  // `Number(false)` are all 0 and all pass a finite/integer test, so the
+  // documented fallback never ran for exactly the value the sender produces when
+  // it could not read the counter: content/bootstrap.js `readSaltGeneration()`
+  // resolves null on a storage error and forwards it verbatim. The tab was then
+  // stamped generation 0, isTabStale() answered true for a current document and
+  // the activation/alarm paths reloaded a page the user did not ask to reload.
+  const reported = typeof generation === 'number' ? generation : NaN;
+  const valid = Number.isFinite(reported) && reported >= 0 && Math.floor(reported) === reported;
+  return queueTabStamp(tabId, async () => {
+    const value = valid ? reported : await getSaltGeneration();
+    await chrome.storage.session.set({ [TAB_STAMP_PREFIX + tabId]: value });
+  });
+}
+
+// Fallback for tabs whose report never arrived (paused page, bootstrap failure,
+// a tab loaded before this change): stamp at `complete`, but only when this
+// navigation produced no report. The `loading` listener below clears the stamp
+// at navigation start, so an existing stamp can only have come from the
+// bootstrap - keep it instead of overwriting the identity with a newer counter.
+async function stampTabIfUnreported(tabId) {
+  if (typeof tabId !== 'number') return;
+  return queueTabStamp(tabId, async () => {
+    const key = TAB_STAMP_PREFIX + tabId;
+    const existing = await chrome.storage.session.get([key]);
+    if (existing && Object.prototype.hasOwnProperty.call(existing, key)) return;
+    const generation = await getSaltGeneration();
+    await chrome.storage.session.set({ [key]: generation });
+  });
+}
+
+async function isTabStale(tabId) {
+  if (typeof tabId !== 'number') return false;
+  const key = TAB_STAMP_PREFIX + tabId;
+  const result = await chrome.storage.session.get([key]);
+  const stamped = result[key];
+  // A tab we never stamped (pre-existing session, extension just updated) is
+  // not reloaded: the guard must not start by closing the user's pages.
+  if (typeof stamped !== 'number') return false;
+  return stamped < (await getSaltGeneration());
+}
+
+function isReloadable(url) {
+  return !!url && !url.startsWith('chrome://') && !url.startsWith('chrome-extension://') &&
+    !url.startsWith('devtools://') && !url.startsWith('edge://') && !url.startsWith('about:');
+}
+
+// Reload every stamped-but-stale tab. Used by the periodic alarm; the activation
+// path only ever reloads the tab the user just brought to the foreground.
+async function reloadStaleTabs() {
+  const generation = await getSaltGeneration();
+  const tabs = (await chrome.tabs.query({})).filter(
+    (tab) => typeof tab.id === 'number' && isReloadable(tab.url)
+  );
+  if (!tabs.length) return 0;
+  // One batched read for every candidate tab. The per-tab await cost an IPC
+  // round-trip each, inside an alarm handler - the exact place Chrome may kill
+  // the worker mid-loop.
+  const keys = tabs.map((tab) => TAB_STAMP_PREFIX + tab.id);
+  const stamps = await chrome.storage.session.get(keys);
+  let reloaded = 0;
+  for (const tab of tabs) {
+    const stamped = stamps[TAB_STAMP_PREFIX + tab.id];
+    if (typeof stamped !== 'number' || stamped >= generation) continue;
+    try {
+      await chrome.tabs.reload(tab.id);
+      reloaded++;
+    } catch (e) {
+      // Tab disappeared mid-loop; skip it.
+    }
+  }
+  return reloaded;
+}
+
+async function setupSaltGuardAlarm(): Promise<void> {
+  // BG-4: the period used to be hard-coded to 30 minutes. Read it from the
+  // stored config (clamped to [1, 1440]) so the user can tune the bfcache
+  // staleness check, falling back to 30 when no config or an invalid value.
+  const result = await chrome.storage.local.get(['ssConfig']);
+  const config: Record<string, any> = result.ssConfig || {};
+  const period = Math.min(1440, Math.max(1, Number(config.saltGuardIntervalMinutes) || 30));
+  // CORE-16: create-or-replace first and never clear a live alarm. The old
+  // clear-then-create opened a window in which the profile had NO salt-guard
+  // alarm, and an eviction there stopped the bfcache staleness check until the
+  // next install or browser start.
+  const existing = typeof chrome.alarms.get === 'function' ? await chrome.alarms.get(SALT_GUARD_ALARM) : null;
+  if (existing && existing.periodInMinutes === period) return;
+  await chrome.alarms.create(SALT_GUARD_ALARM, { periodInMinutes: period });
+}
+
+// A completed load refreshes the stamp so only a bfcache restore can leave a tab
+// behind - but the stamp now comes from what the page reported (BUG-11), with
+// `complete` only filling the gap when no report arrived.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (typeof tabId !== 'number' || !changeInfo) return;
+  // A new main-frame navigation: the stamp describes a document that no longer
+  // exists. Dropping it here is what lets `complete` tell a reported navigation
+  // from an unreported one without persisting a per-tab flag.
+  if (changeInfo.status === 'loading') {
+    clearTabStamp(tabId).catch(() => {});
+    return;
+  }
+  if (changeInfo.status !== 'complete') return;
+  stampTabIfUnreported(tabId).catch(() => {});
+});
+
+// bfcache restores are invisible to onUpdated; activation is the hook we get.
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  guardListener('tabs.onActivated', async () => {
+    if (!(await isTabStale(activeInfo.tabId))) return;
+    const tab = await chrome.tabs.get(activeInfo.tabId);
+    if (!isReloadable(tab.url)) return;
+    await chrome.tabs.reload(activeInfo.tabId);
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove([TAB_STAMP_PREFIX + tabId]).catch(() => {});
+});
