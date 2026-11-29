@@ -275,7 +275,7 @@ a rotation occurred while it was in the cache. The tab generation is stamped at
 
 | Global | File | Purpose |
 |---|---|---|
-| `ssFlatDefaults`, `ssDefaultConfig`, `ssFlatToNested`, `ssConfigSchema`, `ssFlattenConfig` | `core/config-schema.js` | Single source of truth for config |
+| `ssFlatDefaults`, `ssFlatToNested`, `ssConfigSchema`, `ssFlattenConfig` | `core/config-schema.js` | Single source of truth for config |
 | `ssStatCategories`, `ssSumStats`, `ssRingCircumference` | `core/config-schema.js` | Shared counter list, its total, SVG ring length |
 | `ssLoadConfig`, `ssNormalizeConfig`, `ssMigrateConfig`, `ssValidateConfig` | `core/config.js` | Load, merge, repair and validate stored config |
 | `ssMergeOriginOverrides`, `ssOriginEnabled` | `core/config.js` | Per-origin override merge, "is this origin protected?" |

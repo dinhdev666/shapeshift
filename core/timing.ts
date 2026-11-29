@@ -46,15 +46,6 @@
     return jitterEnabled ? jitterMs : 0;
   }
 
-  // Add random micro-delay (0..jitterMs) to prevent timing measurements
-  async function randomDelay(): Promise<void> {
-    if (!prng || !jitterEnabled) return;
-    const delay = Math.floor(prng() * (jitterMs + 1));
-    if (delay > 0) {
-      await new Promise(resolve => setTimeout(resolve, delay));
-    }
-  }
-
   // Synchronous jitter for hot synchronous code paths.
   // Deliberately does NOT busy-wait on the clock: blocking the main thread for
   // up to 2 ms on every getter read is a larger timing signal (and a jank
@@ -81,33 +72,11 @@
     return dummy; // Return to prevent optimization
   }
 
-  // Wrap a function with timing resistance
-  function timingResistant(fn: (...args: unknown[]) => unknown, async: boolean = false): (...args: unknown[]) => unknown {
-    if (async) {
-      return async function (...args) {
-        await randomDelay();
-        executionJitter();
-        const result = await fn.apply(this, args);
-        await randomDelay();
-        return result;
-      };
-    } else {
-      return function (...args) {
-        randomDelaySync();
-        executionJitter();
-        const result = fn.apply(this, args);
-        return result;
-      };
-    }
-  }
-
   // Expose globally for hook modules
   globalThis.ssTimingUtils = {
     init: initTimingUtils,
     magnitude: jitterMagnitude,
-    randomDelay,
     randomDelaySync,
-    executionJitter,
-    timingResistant
+    executionJitter
   };
 })();

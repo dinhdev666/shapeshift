@@ -22,7 +22,6 @@ declare global {
     stringEnums: Record<string, string[]>;
     flattenConfig: (v: Record<string, unknown>) => Record<string, unknown>;
   };
-  var ssDefaultConfig: Record<string, unknown>;
   var ssFlatDefaults: Record<string, unknown>;
   var ssFlatToNested: Record<string, string[]>;
   var ssFlattenConfig: (v: Record<string, unknown>) => Record<string, unknown>;
@@ -102,18 +101,12 @@ declare global {
 
   var ssHookInstallers: Array<(env?: ssHookEnv) => void>;
   // SHAPE-36: `unpatchAll()` was declared and never implemented - core/stealth.js
-  // exposes isPatched/markPatched/cleanupGlobals/createProxy, so a consumer
+  // exposes isPatched/markPatched/cleanupGlobals, so a consumer
   // calling the declared entry point type-checked and threw.
   var ssStealth: {
     isPatched(target: object): boolean;
     markPatched(target: object): void;
     cleanupGlobals: () => void;
-    // GAP-78: the handler was missing from the declaration, so
-    // `ssStealth.createProxy(target)` type-checked - and at runtime
-    // `new Proxy(target, undefined)` threw into a catch that returned the raw
-    // target. The second argument is now required here and refused at runtime,
-    // so a caller cannot silently receive an unproxied object.
-    createProxy<T extends object>(target: T, handler: ProxyHandler<T>): T;
   };
   var ssStatsTracker: { increment(surface: string): void };
   var ssTestFingerprint: () => unknown;
@@ -124,10 +117,8 @@ declare global {
   var ssTimingUtils: {
     init: (prng: () => number, config?: Record<string, unknown>) => void;
     magnitude: () => number;
-    randomDelay: () => Promise<void>;
     randomDelaySync: () => number | undefined;
     executionJitter: () => number | undefined;
-    timingResistant: (fn: (...args: unknown[]) => unknown, async?: boolean) => (...args: unknown[]) => unknown;
   };
   var ssBuildWorkerShim: (persona: Record<string, unknown>) => string;
   var ssRingCircumference: number;
