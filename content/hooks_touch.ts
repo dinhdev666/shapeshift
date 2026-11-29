@@ -99,9 +99,7 @@
         Object.defineProperty(navProto, 'maxTouchPoints', {
           get: function() {
             // Track statistics
-            if (globalThis.ssStatsTracker) {
-              globalThis.ssStatsTracker.increment('touchReads');
-            }
+            globalThis.ssHookTrack('touchReads');
 
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();

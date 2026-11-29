@@ -11,7 +11,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
-import { clone, settle } from '../lib/worker-stub.ts';
+import { clone, makeArea, settle } from '../lib/worker-stub.ts';
 
 export const name = 'rotation + frames (WS-D)';
 
@@ -23,46 +23,6 @@ const ORIGIN_SALT = '00112233445566778899aabbccddeeff';
 // The two loaders below read the real runtime files, so they need it before the
 // per-item assertions begin.
 let ROOT = '';
-
-/**
- * Build one chrome.storage area backed by a plain object.
- * @param {object} [seed] - Initial contents.
- * @returns {object} Area stub with get/set/remove/clear plus a `store` view.
- */
-function makeArea (seed) {
-  const store = Object.create(null);
-  if (seed) Object.keys(seed).forEach(function (key) { store[key] = clone(seed[key]); });
-  const api = {
-    store: store,
-    // The test installs a hook here to simulate a concurrent write (a popup
-    // edit) landing at a precise point inside an awaited rotation.
-    onCall: null,
-    async get (keys) {
-      if (api.onCall) api.onCall('get', keys);
-      if (keys === null || keys === undefined) return clone(store);
-      const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys));
-      const out = {};
-      for (let i = 0; i < list.length; i++) {
-        if (Object.prototype.hasOwnProperty.call(store, list[i])) out[list[i]] = clone(store[list[i]]);
-      }
-      return out;
-    },
-    async set (items) {
-      const keys = Object.keys(items);
-      if (api.onCall) api.onCall('set', keys);
-      for (let i = 0; i < keys.length; i++) store[keys[i]] = clone(items[keys[i]]);
-    },
-    async remove (keys) {
-      const list = Array.isArray(keys) ? keys : [keys];
-      if (api.onCall) api.onCall('remove', list);
-      for (let i = 0; i < list.length; i++) delete store[list[i]];
-    },
-    async clear () {
-      Object.keys(store).forEach(function (key) { delete store[key]; });
-    }
-  };
-  return api;
-}
 
 /**
  * Evaluate background/service-worker.js against a stub chrome API.

@@ -18,15 +18,15 @@
 //     checks ("no instance assignment left anywhere"). Those run against the
 //     file text with comments stripped, which is the repo convention, so the
 //     prose explaining a removal cannot satisfy its own assertion.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS } from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { loadInjectorRealm } from '../lib/injector-realm.ts';
+import { defineNav } from '../lib/vm-realm.ts';
 import { stripJsComments } from '../lib/source-scan.ts';
 import { SEED } from '../lib/fixtures.ts';
 
-export const name = 'main world (WS-A)';
+export const name = 'main world';
 
 // GAP-01: the handshake payload must carry every top-level boolean the real
 // config has. `completeConfig` derives that list from the injector itself, so a
@@ -117,11 +117,6 @@ function buildRealm (origin) {
 
   // --- Navigator -----------------------------------------------------------
   function Navigator () {}
-  const defineNav = (prop, getter) => {
-    Object.defineProperty(Navigator.prototype, prop, {
-      get: getter, enumerable: true, configurable: true
-    });
-  };
 
   // --- Geolocation ---------------------------------------------------------
   // SHAPE-04: the real interfaces keep every field (and toJSON) on the
@@ -291,21 +286,21 @@ function buildRealm (origin) {
   });
 
   const navigator = Object.create(Navigator.prototype);
-  defineNav('hardwareConcurrency', () => 8);
-  defineNav('deviceMemory', () => 8);
-  defineNav('platform', () => 'Win32');
-  defineNav('userAgent', () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
-  defineNav('appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
-  defineNav('language', () => 'en-US');
-  defineNav('languages', () => ['en-US', 'en']);
-  defineNav('webdriver', () => false);
-  defineNav('maxTouchPoints', () => 0);
-  defineNav('plugins', () => []);
-  defineNav('mimeTypes', () => []);
-  defineNav('geolocation', () => new Geolocation());
-  defineNav('keyboard', () => new Keyboard());
-  defineNav('mediaCapabilities', () => new MediaCapabilities());
-  defineNav('webkitTemporaryStorage', () => new DeprecatedStorageQuota());
+  defineNav(Navigator.prototype, 'hardwareConcurrency', () => 8);
+  defineNav(Navigator.prototype, 'deviceMemory', () => 8);
+  defineNav(Navigator.prototype, 'platform', () => 'Win32');
+  defineNav(Navigator.prototype, 'userAgent', () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav(Navigator.prototype, 'appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav(Navigator.prototype, 'language', () => 'en-US');
+  defineNav(Navigator.prototype, 'languages', () => ['en-US', 'en']);
+  defineNav(Navigator.prototype, 'webdriver', () => false);
+  defineNav(Navigator.prototype, 'maxTouchPoints', () => 0);
+  defineNav(Navigator.prototype, 'plugins', () => []);
+  defineNav(Navigator.prototype, 'mimeTypes', () => []);
+  defineNav(Navigator.prototype, 'geolocation', () => new Geolocation());
+  defineNav(Navigator.prototype, 'keyboard', () => new Keyboard());
+  defineNav(Navigator.prototype, 'mediaCapabilities', () => new MediaCapabilities());
+  defineNav(Navigator.prototype, 'webkitTemporaryStorage', () => new DeprecatedStorageQuota());
   // SHAPE-04: MediaDeviceInfo keeps its four fields on the prototype, so the
   // masked copies must answer through the same placement. The backing store is a
   // WeakMap (a real implementation keeps internal slots), so the instance owns
@@ -337,10 +332,10 @@ function buildRealm (origin) {
   function MediaDevices () {}
   MediaDevices.prototype.enumerateDevices = () => Promise.resolve(mediaDeviceList());
   const mediaDevices = new MediaDevices();
-  defineNav('mediaDevices', () => mediaDevices);
-  defineNav('storage', () => ({ estimate: () => Promise.resolve({ quota: 0, usage: 0 }) }));
-  defineNav('permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
-  defineNav('connection', () => ({ effectiveType: '4g', downlink: 10 }));
+  defineNav(Navigator.prototype, 'mediaDevices', () => mediaDevices);
+  defineNav(Navigator.prototype, 'storage', () => ({ estimate: () => Promise.resolve({ quota: 0, usage: 0 }) }));
+  defineNav(Navigator.prototype, 'permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
+  defineNav(Navigator.prototype, 'connection', () => ({ effectiveType: '4g', downlink: 10 }));
 
   // --- Screen --------------------------------------------------------------
   function Screen () {}
@@ -684,28 +679,13 @@ function buildRealm (origin) {
 function installInjector (root, config?, origin?) {
   const realm = buildRealm(origin);
   const sandbox = realm.sandbox;
-  createContext(sandbox);
-  // content/worker_shim.js is injected before the injector in the manifest (it
-  // defines globalThis.ssBuildWorkerShim), and the worker block needs it: load
-  // the real file rather than a stand-in, so a broken template fails here.
-  runInContext(
-    readFileSync(join(root, 'build', 'content/worker_shim.js'), 'utf8'),
-    sandbox,
-    { filename: 'worker_shim.js' }
-  );
-  runInContext(
-    readFileSync(join(root, 'build', 'content/page_world_injector.js'), 'utf8'),
-    sandbox,
-    { filename: 'page_world_injector.js' }
-  );
   // The contextified inner global is NOT the outer sandbox object, and the
   // injector rejects any message whose `event.source` is not `window`.
-  const innerGlobal = runInContext('globalThis', sandbox);
   // `ontouchstart` lives on the window's PROTOTYPE CHAIN in a browser (the
   // WindowEventHandlers mixin), which is why `delete window.ontouchstart` is a
-  // no-op there. Put it on the contextified global's chain for the same reason -
-  // the vm global does not inherit the outer sandbox object's prototype.
-  Object.setPrototypeOf(innerGlobal, sandbox.__handlerProto);
+  // no-op there; the loader puts `sandbox.__handlerProto` on the inner global's
+  // chain for the same reason.
+  const { innerGlobal } = loadInjectorRealm(root, sandbox, sandbox.__handlerProto);
   // GAP-01: `dispatch()` posts the genuine handshake; `dispatch(payloadConfig)`
   // posts whatever payload the test wants, which is how the forged-message
   // cases are driven on a realm that has not latched yet.
@@ -2139,7 +2119,7 @@ export async function run (h) {
       uadSandbox);
     const keysBefore = runInContext(
       'Object.getOwnPropertyNames(Object.getPrototypeOf(navigator)).sort().join(",")', uadSandbox);
-    runInContext(readFileSync(join(h.ROOT, 'build', 'content/worker_shim.js'), 'utf8'), uadSandbox,
+    runInContext(h.read('content/worker_shim.js'), uadSandbox,
       { filename: 'worker_shim.js' });
     uadSandbox.__persona = {
       hardwareConcurrency: 8, deviceMemory: 8, platform: 'PersonaOS',

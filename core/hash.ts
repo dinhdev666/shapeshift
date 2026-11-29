@@ -166,14 +166,12 @@
   // installed hook on a seed derived from the OLD inputs. A monotonic epoch is
   // the obvious observation point for "the derivation inputs moved".
   //
-  // IMP-17(a): this comment used to claim hooks record the epoch and re-derive
-  // when it moves. They do not - nothing reads ssSeedEpoch today. The epoch is
-  // a SIGNAL only: core/config.js and core/salts.js bump it, and a page picks
-  // its new identity up on the next navigation (bootstrap re-derives the seed
-  // per document), not on an already-installed hook. Wiring the re-derive is a
+  // The epoch is a SIGNAL only: core/config.js and core/salts.js bump it, and a
+  // page picks its new identity up on the next navigation (bootstrap re-derives
+  // the seed per document), not on an already-installed hook. Nothing reads the
+  // counter itself, so only the bump is published - wiring the re-derive is a
   // hook-level change; until then, treat rotation as needing a reload.
   let seedEpoch: number = 1;
-  function getSeedEpoch (): number { return seedEpoch; }
   function bumpSeedEpoch (): number { seedEpoch += 1; return seedEpoch; }
 
   // Async KDF entry point. The call sites await it, so it stays a promise - but
@@ -201,7 +199,6 @@
   globalThis.ssDeriveStrongSeedAsync = deriveStrongSeedAsync;
   globalThis.ssDeriveSurfaceSeedAsync = deriveSurfaceSeedAsync;
 
-  globalThis.ssSeedEpoch = getSeedEpoch;
   globalThis.ssBumpSeedEpoch = bumpSeedEpoch;
   globalThis.ssHashString = hashString;
   globalThis.ssMixString = mixString;

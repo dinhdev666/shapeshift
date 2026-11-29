@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A refactor pass that removes duplication without touching behavior** — the
+  service worker's four identical serialised-promise queues (diagnostics,
+  statistics, site settings, rotation) and the eleven copies of the
+  async-response boilerplate in the message router are one factory and one
+  `respond()` helper now, each call site keeping the exact payload and error
+  expression it had; the eighteen copies of the statistics counter guard across
+  the hook files go through `globalThis.ssHookTrack` in
+  `content/hook_support.js`; the MAIN world's two byte-identical `matchMedia`
+  proxies share one factory and its two shadowed-accessor installers share one
+  pair, with the descriptor flags, the property order and the `registerNative`
+  labels unchanged; the Playwright and unit suites share the fixtures they had
+  copied (`makeArea`, the injector realm loader, the audio fake, `defineNav`,
+  the tab-query stub); `scripts/brand-spec.ts` moved to `scripts/lib/` next to
+  the other libraries. The write-only `ssSeedEpoch` global is gone — 3.0.0 kept
+  it as the signal a hook-level change was meant to consume, and nothing ever
+  read it; `ssBumpSeedEpoch` stays. No behavior, wire format, storage layout or
+  emitted fingerprint changes: `pnpm run verify`, the 1652 unit assertions,
+  ESLint, Prettier, `tsc` and the benchmark all pass, and the documentation
+  claims the audit found false (the loadable directory, the `ss_site_settings`
+  owner, the Advanced panel, the accepted-origin set, the salt's scope) are
+  corrected in the same pass.
+
 - **The Playwright suite is TypeScript now** — `tests/e2e/` was the last
   hand-written JavaScript in the repository: six `.js` files (1976 lines) that
   carried their types in JSDoc instead of in the language. They are `.ts` now,

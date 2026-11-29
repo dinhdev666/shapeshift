@@ -216,9 +216,7 @@
       const origGetChannelData = AudioBufferProto.getChannelData;
       AudioBufferProto.getChannelData = function (channel) {
         // Track statistics
-        if (globalThis.ssStatsTracker) {
-          globalThis.ssStatsTracker.increment('audioCalls');
-        }
+        globalThis.ssHookTrack('audioCalls');
 
         // Add timing resistance
         if (globalThis.ssTimingUtils) {

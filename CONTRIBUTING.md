@@ -42,7 +42,7 @@ cd shapeshift
 pnpm run verify
 
 # 3. Load it in Chrome
-#    chrome://extensions -> Developer mode -> Load unpacked -> select the repo root
+#    chrome://extensions -> Developer mode -> Load unpacked -> select build/
 ```
 
 There are no runtime dependencies. The runtime tree in this repository is what
@@ -100,7 +100,7 @@ _locales/en/                  Message catalog the manifest resolves __MSG_*__ ag
 
 ### JavaScript
 
-- Plain ES2020+, no build step for runtime files. `scripts/` may use ES modules.
+- TypeScript (ES2022 target), type-stripped into `build/` by `pnpm run compile`; no bundler and no runtime dependency. `scripts/` may use ES modules.
 - No `innerHTML` in `popup/` or `options/`. Build DOM with `document.createElement` and `textContent`. `pnpm run verify` enforces this.
 - Register hooks through `globalThis.ssHookInstallers`; guard with `ssStealth.isPatched()` / `markPatched()`.
 - Copy the descriptor flags off the member a patch replaces (`nativeEnumerable(obj, prop)` in `content/page_world_injector.ts`); a hard-coded `enumerable: false` on a shadowed native deletes its name from `Object.keys` and is a one-line tell. Reserve `enumerable: false` for a member that genuinely did not exist before.
@@ -121,7 +121,7 @@ The UI is opinionated: deep-space glass, aurora accents, Inter for text, JetBrai
 2. Add it to the ISOLATED `content_scripts[0].js` array in `manifest.json`, **before** `bootstrap.js`.
 3. If the page must observe the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. `web_accessible_resources` stays empty on purpose (`SECURITY.md`, Known limitations), so nothing is injected by URL.
 4. Add a toggle and default in `options/options.ts` and a chip in `popup/popup.ts` if it deserves one.
-5. Document it in `README.md` (feature list + Protected APIs table).
+5. Document it in `README.md` (feature list + Protected surfaces table).
 
 ---
 

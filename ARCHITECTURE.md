@@ -1,8 +1,8 @@
 # ShapeShift — Architecture
 
 *A visual + textual guide to how the extension's two-world model, salt/seed
-chain, and message routing fit together. Ground-truth references point to
-file names and line numbers in the repository.*
+chain, and message routing fit together. Ground-truth references name files and
+identifiers, never line numbers (§10).*
 
 ---
 
@@ -57,7 +57,7 @@ MAIN script array: content/worker_shim.js → content/page_world_injector.js
 
 ---
 
-## 2. The MAIN-world init handshake (Security §3)
+## 2. The MAIN-world init handshake (SECURITY.md, Known limitations)
 
 There is **no nonce**. A per-load secret cannot help here: the only channel
 between the worlds is `window.postMessage`, and page script can read every
@@ -90,9 +90,10 @@ message listener:
 ```
 
 **Key points:**
-- The accepted origin set is `[location.origin, ...location.ancestorOrigins]`, so
-  a frame whose own origin is opaque (a sandboxed or `srcdoc` document) still
-  accepts the bootstrap message from its ancestor. Every other origin is dropped.
+- The accepted origin set is `[location.origin]`, extended with
+  `location.ancestorOrigins` when the frame's own origin is opaque (a sandboxed
+  or `srcdoc` document), so such a frame still accepts the bootstrap message from
+  its ancestor. Every other origin is dropped.
 - The latch (`ssInitialized`) is flipped **after** validation, not before. A
   malformed first message used to latch and made the genuine bootstrap message
   a no-op, leaving every MAIN-world hook uninstalled.
@@ -283,8 +284,9 @@ a rotation occurred while it was in the cache. The tab generation is stamped at
 | `ssHashString`, `ssMixString`, `ssClampIterations`, `ssFnvInit`, `ssFnvUpdate` | `core/hash.js` | FNV-1a + KDF |
 | `ssDeriveSeed`, `ssDeriveStrongSeed`, `ssDeriveSeedSimple`, `ssDeriveSurfaceSeed` | `core/hash.js` | Seed derivation |
 | `ssDeriveStrongSeedAsync`, `ssDeriveSurfaceSeedAsync` | `core/hash.js` | Async wrappers that resolve to the synchronous value in every realm (no PBKDF2 branch) |
-| `ssSeedEpoch`, `ssBumpSeedEpoch` | `core/hash.js` | Cache key that advances when the salt rotates |
-| `ssCreatePRNG`, `ssPRNG`, `ssNoise` | `core/prng.js` | Xoshiro128** |
+| `ssBumpSeedEpoch` | `core/hash.js` | Cache key that advances when the salt rotates |
+| `ssCreatePRNG` | `core/prng.js` | Xoshiro128** |
+| `ssPRNG`, `ssNoise` | `content/bootstrap.js` | The seeded stream and noise function the hooks read |
 | `ssCreatePersona` | `core/persona.js` | The one persona table every surface derives from |
 | `ssGetSalt`, `ssIsValidSaltScope` | `core/salts.js` | Per-origin persistent salt, and the shared salt-scope predicate |
 | `ssTimingUtils` | `core/timing.js` | Timing jitter helpers |
@@ -398,18 +400,18 @@ shapeshift/
 │   ├── compile.ts                  Strip the TypeScript sources into build/
 │   ├── test.ts                     Inline assertions + the suite runner
 │   ├── tests/                       One *.ts suite per area
-│   ├── lib/                         Suite loader, emit, assets, fixtures
+│   ├── lib/                        Suite loader, emit, assets, fixtures, brand spec
 │   ├── build.ts                    Package the runtime tree into dist/
 │   ├── bench.ts                    Hot-path benchmark
 │   ├── bump-version.ts             Sync version across manifest + package
 │   ├── commit-msg.ts               Conventional Commits validator
 │   ├── generate-icons.ts           Regenerate toolbar icons
-│   ├── brand-spec.ts               Brand constants the icon script reads
+│   ├── lib/brand-spec.ts           Brand constants the icon script reads
 │   ├── regen-zones.ts              Rebuild the timezone alias table
 │   ├── rename-namespace.ts         One-shot fp* → ss* migration
 │   └── watch.ts                    Rebuild dist/ on change
 ├── tests/e2e/                       Playwright + axe specs against dist/
-├── images/                          Icon assets (16/32/48/128)
+├── images/                          Icon assets (16/32/48/128) + icon.png master + logo.svg
 ├── build/                           Compiled runtime tree Chrome loads (git-ignored)
 ├── _locales/en/                     Message catalog the manifest's __MSG_*__ tokens resolve against
 ├── dist/                            Built extension (git-ignored; freshness-checked)

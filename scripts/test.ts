@@ -13,6 +13,7 @@ import { createContext, runInContext } from 'node:vm';
 import { runSuites } from './lib/suites.ts';
 import { completeConfig } from './lib/handshake-fixture.ts';
 import { loadCore as loadCoreFrom } from './lib/load-core.ts';
+import { stripLineComments } from './lib/source-scan.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // The sources are TypeScript; the suites load the compiled `.js` from build/,
@@ -453,7 +454,7 @@ assert('the single-zone signatures are only the real single-zone regions',
   Array.from(SINGLE_ZONE_REGIONS).every((sig) => signatures[sig] && signatures[sig].size === 1),
   'the allowlist names a signature that actually has candidates');
 assert('the timezone hook keeps the real getTimezoneOffset',
-  !/getTimezoneOffset\s*=\s*function/.test(tzSrc) && !/getTimezoneOffset\s*=/.test(tzSrc.split(String.fromCharCode(10)).filter((l) => !l.trim().startsWith('//')).join(String.fromCharCode(10))),
+  !/getTimezoneOffset\s*=\s*function/.test(tzSrc) && !/getTimezoneOffset\s*=/.test(stripLineComments(tzSrc)),
   'hooks_timezone.js overrides getTimezoneOffset');
 assert('MAIN-world keeps the real getTimezoneOffset too',
   !/getTimezoneOffset\s*=/.test(injectorSrc.split(String.fromCharCode(10)).filter((l) => !l.trim().startsWith('//') && !l.includes('[shapeshift]')).join(String.fromCharCode(10))),
@@ -526,7 +527,7 @@ const webrtcSrc = readFileSync(rt('content/hooks_webrtc.js'), 'utf8');
 // hooks_sensors.js deliberately quotes the removed patterns in its own comments
 // ("returning a hard-coded [null, null, null, null] ...", "defineEmptyArrayLike()
 // was dead code"), so the negative pins must read executable code only.
-const sensorsCode = sensorsSrc.split(String.fromCharCode(10)).filter((l) => !l.trim().startsWith('//')).join(String.fromCharCode(10));
+const sensorsCode = stripLineComments(sensorsSrc);
 // Both worlds must key every derived WebGL value on (seed, param, value) with
 // the SAME surface tag, or the two worlds report different vendor strings and
 // numbers for the same context - which is itself a fingerprint.
@@ -1042,13 +1043,18 @@ assert('MAIN-world matchMedia routes listeners through the spoofing proxy',
 // CSS-profile block at `priorMatchMedia`. Both hand the page a proxy, and both
 // must route addEventListener through the same wrapper - the CSS copy is the
 // one a `prefers-color-scheme` listener reaches, so leaving it unwrapped would
-// keep the listener oracle open on exactly the query that matters most.
+// keep the listener oracle open on exactly the query that matters most. The two
+// blocks now share one factory, so the pin is that the CSS block calls it with
+// the precomputed `answer` and that the factory's get trap reads the `matches`
+// thunk alone.
 // B8: the `matches` value must come from the get trap alone. A defineProperty on
 // the proxy escaped to the REAL MediaQueryList (no defineProperty trap), so that
 // pin is asserted ABSENT rather than present.
 assert('MAIN-world CSS matchMedia also wraps its listeners',
   injectorSrc.includes('const priorMatchMedia = window.matchMedia') &&
-  injectorSrc.includes("if (prop === 'matches') return answer") &&
+  injectorSrc.includes('function makeSpoofedMediaQueryList (nativeList, matches)') &&
+  injectorSrc.includes("if (prop === 'matches') return matches()") &&
+  injectorSrc.includes('makeSpoofedMediaQueryList(result, () => answer)') &&
   injectorSrc.includes('target[prop](wrapListener(listener), rest)') &&
   !injectorCode.includes("Object.defineProperty(proxy, 'matches'"),
   'the CSS-profile matchMedia proxy leaks the real matches to listeners');

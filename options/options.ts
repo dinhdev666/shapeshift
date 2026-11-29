@@ -1777,6 +1777,49 @@ function formatDiffValue(value: unknown): string {
 }
 
 // --- statistics and diagnostics export (PROP-25) begin ---
+// PROP-25: the download itself - Blob, object URL, a synthetic <a download>,
+// click, remove, revoke - was written out three times, once per export, and the
+// three copies differed only in the file name. One helper owns the sequence so a
+// fix to it (a leak, a blocked download) lands once.
+function downloadJson (payload: unknown, filename: string): void {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+}
+
+// PROP-25: the ss_diagnostics session read is the same promise at both call
+// sites - the diagnostics file and the clipboard report - so it lives once.
+// It answers { diagnostics, error } and never throws: a failed session read is
+// reported to the caller, not skipped, and the error text is the one the read
+// itself produced (chrome.runtime.lastError inside the callback, or the throw).
+async function readSessionDiagnostics (): Promise<{
+  diagnostics: Record<string, unknown>;
+  error: string;
+}> {
+  let diagnostics: Record<string, unknown> = {};
+  let error = '';
+  try {
+    const stored = await new Promise<Record<string, any>>(function (resolve) {
+      chrome.storage.session.get(['ss_diagnostics'], function (value) {
+        // lastError must be read inside the callback, before anything else.
+        const message = storageErrorMessage();
+        if (message) error = message;
+        resolve(value || {});
+      });
+    });
+    diagnostics = (stored && stored.ss_diagnostics) || {};
+  } catch (e) {
+    error = (e && e.message) || String(e);
+  }
+  return { diagnostics: diagnostics, error: error };
+}
+
 // Feature 5.1 (statistics export): download ss_stats as a JSON file, mirroring
 // the config export pattern. Only counters travel — no raw salt or seed.
 //
@@ -1795,15 +1838,7 @@ async function exportStatsToFile() {
     exportedAt: new Date().toISOString(),
     stats: stats
   };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'shapeshift-stats.json';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  downloadJson(payload, 'shapeshift-stats.json');
   return { ok: true, payload: payload };
 }
 
@@ -1818,21 +1853,9 @@ async function exportStatsToFile() {
 // default install and the handler toasted success. It answers { ok: false, error }
 // like exportConfigToFile instead.
 async function exportDiagnosticsToFile() {
-  let diagnostics = {};
-  let sessionError = '';
-  try {
-    const stored = await new Promise<Record<string, any>>(function (resolve) {
-      chrome.storage.session.get(['ss_diagnostics'], function (value) {
-        // lastError must be read inside the callback, before anything else.
-        const message = storageErrorMessage();
-        if (message) sessionError = message;
-        resolve(value || {});
-      });
-    });
-    diagnostics = (stored && stored.ss_diagnostics) || {};
-  } catch (e) {
-    sessionError = (e && e.message) || String(e);
-  }
+  const session = await readSessionDiagnostics();
+  const diagnostics = session.diagnostics;
+  const sessionError = session.error;
   // reportReadFailure() reads lastReadError, so the session area's own message is
   // put there: the failure was not the config read and must not be reported as one.
   if (sessionError) {
@@ -1861,15 +1884,7 @@ async function exportDiagnosticsToFile() {
     // fingerprints onto the reporter's browser.
     config: validated.valid
   };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'shapeshift-diagnostics.json';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  downloadJson(payload, 'shapeshift-diagnostics.json');
   return { ok: true, payload: payload };
 }
 // --- statistics and diagnostics export (PROP-25) end ---
@@ -1881,20 +1896,9 @@ async function exportDiagnosticsToFile() {
 // persona, how many origins are paused or overridden). Clipboard only - the
 // extension makes no network calls, and this string never leaves the machine.
 async function readDiagnosticsForClipboard() {
-  let diagnostics = {};
-  let error = '';
-  try {
-    const stored = await new Promise<Record<string, any>>(function (resolve) {
-      chrome.storage.session.get(['ss_diagnostics'], function (value) {
-        const message = storageErrorMessage();
-        if (message) error = message;
-        resolve(value || {});
-      });
-    });
-    diagnostics = (stored && stored.ss_diagnostics) || {};
-  } catch (e) {
-    error = (e && e.message) || String(e);
-  }
+  const session = await readSessionDiagnostics();
+  const diagnostics = session.diagnostics;
+  const error = session.error;
   let version = 'unknown';
   try { version = chrome.runtime.getManifest().version; } catch (e) { /* no manifest */ }
   const payload = buildDiagnosticsPayload({

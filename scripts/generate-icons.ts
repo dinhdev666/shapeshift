@@ -1,7 +1,7 @@
 // ShapeShift - regenerate images/icon*.png and images/logo.svg.
 // Usage: node scripts/generate-icons.ts
 //
-// The canonical mark lives in scripts/brand-spec.ts. This script rasterises
+// The canonical mark lives in scripts/lib/brand-spec.ts. This script rasterises
 // that exact geometry and writes the SVG master from the same string, so the
 // toolbar icon, the popup, the control room and the README cannot drift apart.
 // PNG bytes come from node:zlib alone - no image dependency, nothing fetched.
@@ -9,7 +9,7 @@ import { deflateSync } from 'node:zlib';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MARK, AURORA, markSvg } from './brand-spec.ts';
+import { MARK, AURORA, markSvg } from './lib/brand-spec.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const OUT_DIR = join(ROOT, 'images');

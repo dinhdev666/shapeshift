@@ -20,7 +20,7 @@ adopted from it. A local copy always wins over a synced one when sync is on.
 
 | Key | Area | What it is |
 |---|---|---|
-| `ss_salt` | local | A random per-origin value (`ss_salt:<origin>`). It seeds the per-origin noise; removing the extension removes all salts. |
+| `ss_salt` | local | A random hex salt: install-wide, or `ss_salt:<origin>` per site when per-origin fingerprints are on. It seeds the derived noise; removing the extension removes all salts. |
 | `ssConfig` | local | The switches and strengths you chose in Settings, including `syncConfig` (the sync switch, default off). |
 | `ss_stats` | local | Counters of how many fingerprint reads were intercepted, and the list of origins they came from. |
 | `ss_site_settings` | local | Per-origin pauses and overrides (persona, rotation interval, noise strength). |

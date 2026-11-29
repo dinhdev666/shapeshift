@@ -8,10 +8,10 @@
 // Run with: npx playwright test --project=chromium-extension
 import { test, expect } from './fixtures.js';
 import {
-  FIXTURE_HTML,
   canvasFingerprint,
   openOrigin,
   reloadUnprotected,
+  serveFramePage,
   setSiteEnabled,
   updateConfig,
   waitForHooks,
@@ -461,16 +461,7 @@ test.describe('ShapeShift extension behavior', () => {
       '<iframe id="srcdoc" srcdoc="<p>srcdoc</p>"></iframe>',
       '</body></html>',
     ].join('');
-    const serve = (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'text/html',
-        body: route.request().url().endsWith('/frame.html')
-          ? FIXTURE_HTML
-          : parentHtml,
-      });
-    await page.route(`${origin}/**`, serve);
-    await page.route(`${otherOrigin}/**`, serve);
+    await serveFramePage(page, [origin, otherOrigin], parentHtml);
     await page.goto(`${origin}/index.html`);
     await waitForHooks(page);
 
@@ -493,7 +484,7 @@ test.describe('ShapeShift extension behavior', () => {
     // separately is what separates "hooks installed" from "hooks installed with
     // the parent's identity", which is the bug this test exists for.
     const sibling = await context.newPage();
-    await sibling.route(`${otherOrigin}/**`, serve);
+    await serveFramePage(sibling, [otherOrigin], parentHtml);
     await sibling.goto(`${otherOrigin}/index.html`);
     await waitForHooks(sibling);
     const otherTop = await sibling.evaluate(snapshot);
@@ -545,16 +536,7 @@ test.describe('ShapeShift extension behavior', () => {
       `<iframe id="child" src="${childOrigin}/frame.html"></iframe>`,
       '</body></html>',
     ].join('');
-    const serve = (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'text/html',
-        body: route.request().url().endsWith('/frame.html')
-          ? FIXTURE_HTML
-          : parentHtml,
-      });
-    await page.route(`${parentOrigin}/**`, serve);
-    await page.route(`${childOrigin}/**`, serve);
+    await serveFramePage(page, [parentOrigin, childOrigin], parentHtml);
 
     // `__ssHooksReady` is published by the MAIN world only while debug logging
     // is on, which tests/e2e/fixtures.ts sets from the service worker. It is the

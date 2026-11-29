@@ -73,9 +73,7 @@
       const origGetBattery = navigator.getBattery;
       const spoofedGetBattery = async function () {
         // Track statistics
-        if (globalThis.ssStatsTracker) {
-          globalThis.ssStatsTracker.increment('sensorReads');
-        }
+        globalThis.ssHookTrack('sensorReads');
 
         if (globalThis.ssTimingUtils) {
           globalThis.ssTimingUtils.randomDelaySync();
@@ -199,8 +197,9 @@
         // PROP-18: this was an unguarded `ssStatsTracker.increment()` inside a
         // function the page calls on demand, so with the tracker absent (an
         // early bootstrap return, a stripped test realm) the patched API threw
-        // a TypeError instead of returning a memory report.
-        if (globalThis.ssStatsTracker) globalThis.ssStatsTracker.increment('sensorReads');
+        // a TypeError instead of returning a memory report. ssHookTrack carries
+        // that guard now.
+        globalThis.ssHookTrack('sensorReads');
         return origMeasureMem.call(this).then(function (result) {
           if (!result || typeof result !== 'object') return result;
           const noiseHash = hashString ? hashString(sensorSeed + ':membytes:' + baseBytes) : 0;
@@ -347,19 +346,12 @@
 
     // Keyboard layout detection via KeyboardEvent
     //
-    // PROP-14: this used to replace `KeyboardEvent.prototype.getModifierState`
-    // with a jitter-only wrapper - in the ISOLATED world, where page script
-    // reads its own copy of the prototype and can never observe it. It then
-    // logged "hooked" and counted as an installed surface while protecting
-    // nothing, and `getModifierState` has nothing worth spoofing in the first
-    // place: the answer is `event`-derived and already correct. Same shape as
-    // content/hooks_geolocation.js - a no-op installer that keeps the label and
-    // the failure channel but does not pretend to shape a surface it cannot.
-    safeWrap(() => {
-      if (config.debug) {
-        console.log('[shapeshift][sensors] getModifierState left native; nothing here needs spoofing');
-      }
-    });
+    // PROP-14: `KeyboardEvent.prototype.getModifierState` is deliberately left
+    // native - in the ISOLATED world page script reads its own copy of the
+    // prototype and can never observe a wrapper, and the answer is
+    // `event`-derived and already correct, so there is nothing to spoof. Same
+    // shape as content/hooks_geolocation.js: the label and the failure channel
+    // stay, and no surface is pretended into shape.
 
     // Gamepad API protection
     safeWrap(() => {
