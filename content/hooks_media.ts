@@ -67,9 +67,7 @@
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(HTMLMediaElement.prototype.canPlayType)) {
         HTMLMediaElement.prototype.canPlayType = function(type) {
           // Track statistics
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('mediaCodecReads');
-          }
+          globalThis.ssHookTrack('mediaCodecReads');
 
           if (globalThis.ssTimingUtils) {
             globalThis.ssTimingUtils.randomDelaySync();
@@ -185,9 +183,7 @@
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.requestMediaKeySystemAccess)) {
         navigator.requestMediaKeySystemAccess = function(keySystem, supportedConfigurations) {
           // Track statistics
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('drmReads');
-          }
+          globalThis.ssHookTrack('drmReads');
 
           if (globalThis.ssTimingUtils) {
             globalThis.ssTimingUtils.randomDelaySync();

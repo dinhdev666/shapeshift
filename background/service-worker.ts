@@ -16,6 +16,56 @@ function guardListener (where: string, task: () => unknown): void {
   });
 }
 
+// One serialised promise chain, as a factory. Four paths in this file need the
+// same thing - tasks run in the order they arrive, and a task that rejects does
+// not poison the chain for the next one - and each had grown its own copy of the
+// same three lines (diagnostics, statistics, site settings, rotation). The copies
+// were identical apart from the queue's name, so the pattern lives here once and
+// every queue is a one-line declaration over it.
+function makeSerialQueue () {
+  // The chain and the task are `any` on purpose: a queue that returns a value
+  // (the salt generation) must hand that value back unchanged, and the file is
+  // compiled with `strict: false`.
+  let chain: Promise<any> = Promise.resolve();
+  // The task's own type is the queue's type: a queue that returns a generation
+  // number must stay `Promise<number>` to its caller.
+  return function (task: () => any): Promise<any> {
+    const run = chain.then(task, task);
+    // Keep the chain alive after a failure without unhandled rejections: the
+    // rejection stays visible to whoever holds `run`, and the next task still
+    // runs.
+    chain = run.catch(function () { /* keep the chain alive */ });
+    return run;
+  };
+}
+
+/**
+ * Answer one asynchronous branch of the message router. Every branch that does
+ * real work repeated the same three lines - `then` the success payload into
+ * `sendResponse`, `catch` the rejection into `{ success: false, error }` - and
+ * the copies had already drifted: ten of them read `error.message`, which is
+ * `undefined` for a thrown string, while the others used the defensive
+ * `error && error.message ? error.message : String(error)`. `ok` builds the
+ * success payload from the resolved value and `errorText` builds the message
+ * from the rejection, so each call site keeps the exact expression it had.
+ * @param {Promise<any>} promise - The branch's work.
+ * @param {Function} sendResponse - The channel's reply function.
+ * @param {string|null} label - Console prefix for a failure, or null for a
+ *   branch that has never logged one (SS_INJECT_MAIN answers with the
+ *   injector's own result).
+ * @param {Function} ok - Builds the success payload from the resolved value.
+ * @param {Function} errorText - Builds the error message from the rejection.
+ * @returns {undefined} The caller keeps its own `return true`.
+ */
+function respond (promise, sendResponse, label, ok, errorText) {
+  promise.then(function (value) {
+    sendResponse(ok(value));
+  }).catch(function (error) {
+    if (label) console.error(label, error);
+    sendResponse({ success: false, error: errorText(error) });
+  });
+}
+
 // P-4: chrome.storage.session used to be opened to untrusted contexts here.
 // CORE-04 needed that because core/config.js wrote the page half of the
 // diagnostics record (invalidConfigKeys, corruptPauseUntil) straight from a
@@ -125,32 +175,23 @@ function handleMessage (message, sender, sendResponse) {
   if (!message || typeof message.type !== 'string') return false;
 
   if (message.type === 'UPDATE_STATS') {
-    updateStatistics(message.data, sender.tab?.url, sender.url).then(() => {
-      sendResponse({ success: true });
-    }).catch(error => {
-      console.error('Failed to update statistics:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(updateStatistics(message.data, sender.tab?.url, sender.url), sendResponse,
+      'Failed to update statistics:', function () { return { success: true }; },
+      function (error) { return error.message; });
     return true; // Keep channel open for async response
   }
 
   if (message.type === 'GET_STATS') {
-    getStatistics().then(stats => {
-      sendResponse({ success: true, stats });
-    }).catch(error => {
-      console.error('Failed to get statistics:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(getStatistics(), sendResponse, 'Failed to get statistics:',
+      function (stats) { return { success: true, stats }; },
+      function (error) { return error.message; });
     return true;
   }
 
   if (message.type === 'RESET_STATS') {
-    resetStatistics().then(() => {
-      sendResponse({ success: true });
-    }).catch(error => {
-      console.error('Failed to reset statistics:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(resetStatistics(), sendResponse, 'Failed to reset statistics:',
+      function () { return { success: true }; },
+      function (error) { return error.message; });
     return true;
   }
 
@@ -159,12 +200,10 @@ function handleMessage (message, sender, sendResponse) {
     // marks itself (`protocol: 1`, set by content/stats_tracker.js). The
     // ISOLATED install report from content_main.js carries no protocol and is
     // the only report that may describe what was installed or clear a failure.
-    reportHookStatus(message.failed, message.total, message.origin, message.top, message.surfaces, message.failedSurfaces, message.pageDerived === true || message.protocol === 1).then(diagnostics => {
-      sendResponse({ success: true, diagnostics });
-    }).catch(error => {
-      console.error('Failed to record hook status:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(reportHookStatus(message.failed, message.total, message.origin, message.top, message.surfaces, message.failedSurfaces, message.pageDerived === true || message.protocol === 1), sendResponse,
+      'Failed to record hook status:',
+      function (diagnostics) { return { success: true, diagnostics }; },
+      function (error) { return error.message; });
     return true;
   }
 
@@ -174,22 +213,17 @@ function handleMessage (message, sender, sendResponse) {
   // that. They now arrive here as a patch, so this worker stays the only writer
   // and the merge happens under its critical section.
   if (message.type === 'SS_DIAGNOSTIC') {
-    reportPageDiagnostics(message.patch).then(diagnostics => {
-      sendResponse({ success: true, diagnostics });
-    }).catch(error => {
-      console.error('Failed to record a page diagnostic:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(reportPageDiagnostics(message.patch), sendResponse,
+      'Failed to record a page diagnostic:',
+      function (diagnostics) { return { success: true, diagnostics }; },
+      function (error) { return error.message; });
     return true;
   }
 
   if (message.type === 'GET_DIAGNOSTICS') {
-    getDiagnostics().then(diagnostics => {
-      sendResponse({ success: true, diagnostics });
-    }).catch(error => {
-      console.error('Failed to read diagnostics:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(getDiagnostics(), sendResponse, 'Failed to read diagnostics:',
+      function (diagnostics) { return { success: true, diagnostics }; },
+      function (error) { return error.message; });
     return true;
   }
 
@@ -199,12 +233,10 @@ function handleMessage (message, sender, sendResponse) {
   // content script returned silently, and the popup still said "protected".
   // Record it so Diagnostics and the popup reflect the page's real state.
   if (message.type === 'SS_BOOTSTRAP_FAILED') {
-    reportBootstrapFailure(message.reason, reportedOrigin(message.origin, sender)).then(diagnostics => {
-      sendResponse({ success: true, diagnostics });
-    }).catch(error => {
-      console.error('Failed to record bootstrap failure:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(reportBootstrapFailure(message.reason, reportedOrigin(message.origin, sender)), sendResponse,
+      'Failed to record bootstrap failure:',
+      function (diagnostics) { return { success: true, diagnostics }; },
+      function (error) { return error.message; });
     return true;
   }
 
@@ -237,11 +269,11 @@ function handleMessage (message, sender, sendResponse) {
   // defines. Scoped to the sender's own frame so a page cannot ask for a patch
   // of anything but itself, and ignored when the sender is gone.
   if (message.type === 'SS_INJECT_MAIN') {
-    injectMainWorld(sender).then((result) => {
-      sendResponse(result);
-    }).catch((error) => {
-      sendResponse({ success: false, error: error && error.message ? error.message : String(error) });
-    });
+    // No log label: this branch has always answered with the injector's own
+    // result and never written to the console.
+    respond(injectMainWorld(sender), sendResponse, null,
+      function (result) { return result; },
+      function (error) { return error && error.message ? error.message : String(error); });
     return true;
   }
 
@@ -289,32 +321,24 @@ function handleMessage (message, sender, sendResponse) {
   }
 
   if (message.type === 'GET_ROTATION_STATUS') {
-    getRotationStatus().then(status => {
-      sendResponse({ success: true, status });
-    }).catch(error => {
-      console.error('Failed to get rotation status:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(getRotationStatus(), sendResponse, 'Failed to get rotation status:',
+      function (status) { return { success: true, status }; },
+      function (error) { return error.message; });
     return true;
   }
 
   if (message.type === 'ROTATE_NOW') {
-    rotateFingerprintNow().then(() => {
-      sendResponse({ success: true });
-    }).catch(error => {
-      console.error('Failed to rotate fingerprint:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(rotateFingerprintNow(), sendResponse, 'Failed to rotate fingerprint:',
+      function () { return { success: true }; },
+      function (error) { return error.message; });
     return true;
   }
 
   if (message.type === 'UPDATE_ROTATION_CONFIG') {
-    Promise.all([setupRotationAlarm(), setupSaltGuardAlarm()]).then(() => {
-      sendResponse({ success: true });
-    }).catch(error => {
-      console.error('Failed to update rotation config:', error);
-      sendResponse({ success: false, error: error.message });
-    });
+    respond(Promise.all([setupRotationAlarm(), setupSaltGuardAlarm()]), sendResponse,
+      'Failed to update rotation config:',
+      function () { return { success: true }; },
+      function (error) { return error.message; });
     return true;
   }
 
@@ -511,12 +535,10 @@ const DIAGNOSTICS_KEY = 'ss_diagnostics';
 // recorded, and a concurrent failedInstaller count could be replaced by a clean
 // load. One queue, one merge helper: the read, the merge and the write happen
 // inside one critical section.
-let diagnosticsQueue = Promise.resolve();
+const diagnosticsQueue = makeSerialQueue();
 
 function enqueueDiagnostics (task) {
-  const run = diagnosticsQueue.then(task, task);
-  diagnosticsQueue = run.catch(function () { /* keep the chain alive */ });
-  return run;
+  return diagnosticsQueue(task);
 }
 
 // The session write that carries a diagnostic. CORE-04 asked for the failure to
@@ -1014,7 +1036,7 @@ async function runMainInject(sender, stampKey) {
 // timers, so two overlapping updateStatistics() calls could both read the same
 // snapshot and the later write silently discarded the earlier increments.
 // Chaining every update onto one promise makes the cycle atomic per worker.
-let statsQueue = Promise.resolve();
+const statsQueue = makeSerialQueue();
 
 // CORE-09: ONE entry point for every statistics write. RESET_STATS and
 // initializeStorage() used to write ss_stats directly, outside this queue, so a
@@ -1022,10 +1044,7 @@ let statsQueue = Promise.resolve();
 // applyStatistics() already in flight (and a boot that ran during an update
 // could re-seed the counters with zeros).
 function enqueueStats (task) {
-  const run = statsQueue.then(task, task);
-  // Keep the chain alive after a failure without unhandled rejections.
-  statsQueue = run.catch(() => {});
-  return run;
+  return statsQueue(task);
 }
 
 function updateStatistics(data, tabUrl, senderUrl) {
@@ -1166,12 +1185,10 @@ const SITE_SETTING_PERSONAS = ['auto', 'windows', 'mac', 'linux'];
 const SITE_SETTING_ROTATION_HOURS = [0.5, 8760];
 const SITE_SETTING_MAX_TEXT = 200;
 
-let siteSettingsQueue = Promise.resolve();
+const siteSettingsQueue = makeSerialQueue();
 
 function enqueueSiteSettingsWrite (task: () => Promise<any>): Promise<any> {
-  const run = siteSettingsQueue.then(task, task);
-  siteSettingsQueue = run.catch(function () { /* keep the chain alive */ });
-  return run;
+  return siteSettingsQueue(task);
 }
 
 // Normalize an origin-shaped string to its bare origin, or '' when it is not a
@@ -1440,7 +1457,6 @@ async function checkRotateOnStartup(): Promise<void> {
   const config: Record<string, any> = result.ssConfig || {};
 
   if (config.rotateOnStartup === true) {
-    console.log('[ShapeShift Rotation] Rotating fingerprint on startup');
     await rotateFingerprintNow();
   }
 }
@@ -1464,12 +1480,7 @@ async function checkAndRotateFingerprint(): Promise<void> {
     const timeSinceRotation = now - lastRotation;
 
     if (timeSinceRotation >= intervalMs) {
-      console.log(`[ShapeShift Rotation] Time for scheduled rotation (${intervalHours}h interval)`);
       await rotateFingerprintNow();
-    } else {
-      const nextRotation: any = new Date(lastRotation.getTime() + intervalMs);
-      const timeUntil = nextRotation - now;
-      console.log(`[ShapeShift Rotation] Next rotation in ${Math.round(timeUntil / 1000 / 60)} minutes`);
     }
   }
 
@@ -1504,7 +1515,6 @@ async function checkAndRotateFingerprint(): Promise<void> {
 
     if (originTimeSince < originIntervalMs) continue;
 
-    console.log(`[ShapeShift Rotation] Per-origin rotation due for ${origin} (${originIntervalHours}h interval)`);
     let rotationError = null;
     try {
       await rotateOriginSalt(origin);
@@ -1572,7 +1582,6 @@ async function setupRotationAlarm(): Promise<void> {
   }
 
   if (!Number.isFinite(shortestHours)) {
-    console.log('[ShapeShift Rotation] No rotation schedule is enabled');
     // CORE-16: the ONLY case that clears. An alarm for a schedule that no longer
     // exists must not survive, but a live schedule must never be dropped.
     await chrome.alarms.clear(alarmName);
@@ -1593,7 +1602,6 @@ async function setupRotationAlarm(): Promise<void> {
   const existing = typeof chrome.alarms.get === 'function' ? await chrome.alarms.get(alarmName) : null;
   if (existing && existing.periodInMinutes === periodInMinutes) return;
   await chrome.alarms.create(alarmName, { periodInMinutes });
-  console.log(`[ShapeShift Rotation] Rotation alarm set (checks every ${periodInMinutes} minutes)`);
 }
 
 // Listen for alarm
@@ -1641,11 +1649,10 @@ async function getProtectedOrigins(): Promise<string[]> {
 // origins in one sweep). Two concurrent read-modify-writes lose a rotationCount
 // increment and drop a history row, so the whole rotation runs through one
 // promise chain - the same pattern bumpSaltGeneration() already uses.
-let rotationQueue = Promise.resolve();
+const rotationQueue = makeSerialQueue();
+
 function enqueueRotation(task: () => Promise<any>): Promise<any> {
-  const run = rotationQueue.then(task, task);
-  rotationQueue = run.catch(() => {});
-  return run;
+  return rotationQueue(task);
 }
 
 // Perform fingerprint rotation
@@ -2064,12 +2071,10 @@ async function getSaltGeneration() {
 // fresh and kept the pre-rotation identity after a bfcache restore - the exact
 // staleness this guard exists to catch. Serialize it the same way the statistics
 // path already serializes its own read-modify-write cycle.
-let saltGenerationQueue: Promise<any> = Promise.resolve();
+const saltGenerationQueue = makeSerialQueue();
 
 function bumpSaltGeneration(): Promise<number> {
-  const run = saltGenerationQueue.then(() => incrementSaltGeneration(), () => incrementSaltGeneration());
-  saltGenerationQueue = run.catch(() => {});
-  return run;
+  return saltGenerationQueue(() => incrementSaltGeneration());
 }
 
 async function incrementSaltGeneration() {

@@ -5,7 +5,13 @@
 // wait for the MAIN-world hooks, a way to reach the extension's own storage from
 // the service worker, and a canvas probe. They live here so a change to the
 // readiness signal or the storage contract is a one-file edit.
-import type { BrowserContext, Frame, Page, Worker } from '@playwright/test';
+import type {
+  BrowserContext,
+  Frame,
+  Page,
+  Route,
+  Worker,
+} from '@playwright/test';
 
 export const FIXTURE_HTML =
   '<!doctype html><html><body><p>fixture</p></body></html>';
@@ -46,6 +52,34 @@ export async function openOrigin(page: Page, origin: string): Promise<void> {
 }
 
 /**
+ * Serve a parent page plus its `/frame.html` child on each of `origins`.
+ *
+ * The frame specs need the same split - the parent document is the markup the
+ * test built, every `/frame.html` under it is the plain fixture - on two or more
+ * fake origins at once, so the route handler is one helper rather than a copy per
+ * spec.
+ * @param page - Target page.
+ * @param origins - Fake origins to intercept, e.g. https://frames.test.
+ * @param parentHtml - Markup served for every other path.
+ * @returns Resolves once every route is registered.
+ */
+export async function serveFramePage(
+  page: Page,
+  origins: string[],
+  parentHtml: string
+): Promise<void> {
+  const serve = (route: Route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: route.request().url().endsWith('/frame.html')
+        ? FIXTURE_HTML
+        : parentHtml,
+    });
+  await Promise.all(origins.map((origin) => page.route(`${origin}/**`, serve)));
+}
+
+/**
  * Reload a page whose origin is PAUSED.
  *
  * There is no readiness flag to wait for here: a paused origin never installs
@@ -60,6 +94,44 @@ export async function reloadUnprotected(page: Page): Promise<void> {
   await page.reload();
   await page.waitForLoadState('load');
   await page.waitForTimeout(500);
+}
+
+/**
+ * Make `chrome.tabs.query({ active: true })` answer with one fixture tab.
+ *
+ * The popup asks chrome.tabs for the ACTIVE tab. A Playwright page cannot be
+ * an action popup, so the popup is opened as its own tab - which makes IT the
+ * active tab and would point the switch at chrome-extension://. The query is
+ * therefore stubbed; everything else in the popup (its storage read, the merge
+ * in the toggle handler, the write, the re-render and the toast) is the shipped
+ * code.
+ * @param page - The popup page to patch before it loads.
+ * @param urlFor - Maps the target origin to the URL the stubbed tab reports.
+ * @param target - Origin the popup should believe it is acting on.
+ * @returns Resolves once the init script is registered.
+ */
+export async function stubActiveTab(
+  page: Page,
+  urlFor: (target: string) => string,
+  target = ''
+): Promise<void> {
+  await page.addInitScript((url) => {
+    const realQuery = chrome.tabs.query.bind(chrome.tabs);
+    (chrome.tabs as unknown as { query: unknown }).query = (
+      query: chrome.tabs.QueryInfo,
+      callback: (tabs: unknown[]) => void
+    ) => {
+      if (query && query.active) {
+        const answer = [{ id: 1, url: url, active: true }];
+        if (typeof callback === 'function') {
+          callback(answer);
+          return undefined;
+        }
+        return Promise.resolve(answer);
+      }
+      return realQuery(query, callback);
+    };
+  }, urlFor(target));
 }
 
 /**

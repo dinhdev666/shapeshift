@@ -15,6 +15,12 @@
 //   const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'canvas');
 //
 // `debug` and `label` are optional: a surface that never logs omits the label.
+//
+// The read counter lives here for the same reason. Eighteen hook sites carried
+// their own copy of the `if (globalThis.ssStatsTracker)` guard, and the tracker
+// is installed by content/stats_tracker.js - after this file, and not at all on
+// an early bootstrap return or in a stripped test realm - so every copy had to
+// stay a guard rather than a bare call. One shared guard cannot drift.
 (function () {
   /**
    * Record one surface on the shared failure channel.
@@ -55,4 +61,19 @@
   // Not published: every new `ss*` name is a tell (AGENTS.md §3 rule 4), and
   // this one has no caller outside this file. The hooks reach it through
   // ssHookWrap, which is already part of the concealed namespace.
+
+  /**
+   * Count one intercepted read on the shared stats tracker.
+   *
+   * The tracker may not be installed yet (content/stats_tracker.js runs after
+   * this file, and an early bootstrap return or a stripped test realm leaves it
+   * absent), so the guard lives here once instead of in eighteen hook copies.
+   * @param {string} counter - Counter name, e.g. 'canvasReads'.
+   * @returns {void}
+   */
+  function hookTrack (counter: string): void {
+    const t = globalThis.ssStatsTracker;
+    if (t) t.increment(counter);
+  }
+  globalThis.ssHookTrack = hookTrack;
 })();

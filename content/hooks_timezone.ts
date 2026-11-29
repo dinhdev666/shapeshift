@@ -73,9 +73,7 @@
         const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;
         OrigDateTimeFormat.prototype.resolvedOptions = function () {
           // Track statistics
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('timezoneReads');
-          }
+          globalThis.ssHookTrack('timezoneReads');
 
           if (globalThis.ssTimingUtils) {
             globalThis.ssTimingUtils.randomDelaySync();

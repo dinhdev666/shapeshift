@@ -67,7 +67,7 @@ session:
 
 | Key | Area | Contents |
 |---|---|---|
-| `ss_salt` | local | Random per-origin salt (`ss_salt:<origin>`), the root of every derived seed |
+| `ss_salt` | local | Random hex salt — install-wide, or `ss_salt:<origin>` per site when per-origin fingerprints are on — and the root of every derived seed |
 | `ssConfig` | local | Your settings |
 | `ss_stats` | local | Local counters of intercepted reads |
 | `ss_site_settings` | local | Per-origin pauses and overrides (`enabled`, `reason`, `pausedUntil`, `persona`, `rotationHours`, `noiseOverrides`) |
@@ -138,7 +138,9 @@ Removing the extension removes all of it.
   read and post to, so a value echoed over it is not a secret. What the injector
   actually enforces (`page_world_injector.js`, message listener) is:
 
-  1. `event.source === window` and `event.origin === location.origin`;
+  1. `event.source === window` and `event.origin` is in the accepted set
+     (`location.origin`, plus `location.ancestorOrigins` for an opaque-origin
+     frame);
   2. `type === 'SS_INIT_PAGE_HOOKS'` **and** `protocol === 1`;
   3. `sanitizeConfig()` — a whitelist that drops unknown keys and clamps every
      known numeric field — plus a finite-number check on `seed`;

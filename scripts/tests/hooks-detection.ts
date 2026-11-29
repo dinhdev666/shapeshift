@@ -26,11 +26,14 @@ import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 
 import { completeConfig } from '../lib/handshake-fixture.ts';
+import { caught, makeAudioBufferCtor, makeAudioContextCtor } from '../lib/audio-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { loadInjectorRealm } from '../lib/injector-realm.ts';
+import { defineNav } from '../lib/vm-realm.ts';
 import { stripJsComments } from '../lib/source-scan.ts';
 import { SEED } from '../lib/fixtures.ts';
 
-export const name = 'detection surfaces (WS-B)';
+export const name = 'detection surfaces';
 
 // Fixed so the codec rolls in ORACLE-18 are reproducible: under this seed the
 // OLD code (independent ':canplay:' / ':mstype:' keys) answered
@@ -157,11 +160,6 @@ function extractBlock (src, startMarker, endMarker) {
 function buildRealm () {
   // --- Navigator -----------------------------------------------------------
   function Navigator () {}
-  const defineNav = (prop, getter) => {
-    Object.defineProperty(Navigator.prototype, prop, {
-      get: getter, enumerable: true, configurable: true
-    });
-  };
 
   // --- MediaDeviceInfo / MediaDevices --------------------------------------
   function MediaDeviceInfo (slots) { this.__slots = slots; }
@@ -378,37 +376,8 @@ function buildRealm () {
   };
 
   // --- AudioBuffer ---------------------------------------------------------
-  function AudioBuffer () {
-    this.__data = [AUDIO_SAMPLES.slice(), new Float32Array(AUDIO_SAMPLES.length)];
-  }
-  // GAP-08: the native arities are 1 / 2 / 2 and the natives VALIDATE:
-  // `getChannelData()` with no argument throws TypeError and so does a
-  // destination that is not a Float32Array. A stub that accepted both would
-  // make the hook's own error contract untestable.
-  AudioBuffer.prototype.getChannelData = function (channel) {
-    if (arguments.length === 0) throw new TypeError('getChannelData: 1 argument required');
-    return this.__data[channel || 0];
-  };
-  AudioBuffer.prototype.copyFromChannel = function (destination, channelNumber, startInChannel) {
-    if (arguments.length < 2) throw new TypeError('copyFromChannel: 2 arguments required');
-    if (!(destination instanceof Float32Array)) {
-      throw new TypeError('copyFromChannel: destination is not a Float32Array');
-    }
-    const source = this.__data[channelNumber || 0];
-    const start = startInChannel | 0;
-    const count = Math.min(destination.length, source.length - start);
-    for (let i = 0; i < count; i++) destination[i] = source[start + i];
-  };
-  AudioBuffer.prototype.copyToChannel = function (source, channelNumber, startInChannel) {
-    if (arguments.length < 2) throw new TypeError('copyToChannel: 2 arguments required');
-    this.__data[channelNumber || 0].set(source, startInChannel | 0);
-  };
-  function AudioContext () {}
-  AudioContext.prototype.createBuffer = function (channels, length) {
-    const buf = new AudioBuffer();
-    buf.__data = [new Float32Array(length), new Float32Array(length)];
-    return buf;
-  };
+  const AudioBuffer = makeAudioBufferCtor(AUDIO_SAMPLES);
+  const AudioContext = makeAudioContextCtor();
 
   // --- WebGL ---------------------------------------------------------------
   function WebGLShaderPrecisionFormat (rangeMin, rangeMax, precision) {
@@ -493,7 +462,7 @@ function buildRealm () {
     doNotTrack: null
   };
   for (const key of Object.keys(navValues)) {
-    defineNav(key, makeNavGetter(navValues[key]));
+    defineNav(Navigator.prototype, key, makeNavGetter(navValues[key]));
   }
   // Every one of these lives on Navigator.prototype, exactly like the native
   // IDL attributes. An own data property on the instance would silently shadow
@@ -504,14 +473,14 @@ function buildRealm () {
   const temporaryStorage = new DeprecatedStorageQuota();
   const userAgentData = new NavigatorUAData();
   const geolocation = new Geolocation();
-  defineNav('mediaDevices', makeNavGetter(mediaDevices));
-  defineNav('storage', makeNavGetter(storage));
-  defineNav('webkitTemporaryStorage', makeNavGetter(temporaryStorage));
-  defineNav('connection', makeNavGetter(connection));
-  defineNav('userAgentData', makeNavGetter(userAgentData));
-  defineNav('geolocation', makeNavGetter(geolocation));
-  defineNav('plugins', makeNavGetter(realPluginArray));
-  defineNav('mimeTypes', makeNavGetter(realMimeArray));
+  defineNav(Navigator.prototype, 'mediaDevices', makeNavGetter(mediaDevices));
+  defineNav(Navigator.prototype, 'storage', makeNavGetter(storage));
+  defineNav(Navigator.prototype, 'webkitTemporaryStorage', makeNavGetter(temporaryStorage));
+  defineNav(Navigator.prototype, 'connection', makeNavGetter(connection));
+  defineNav(Navigator.prototype, 'userAgentData', makeNavGetter(userAgentData));
+  defineNav(Navigator.prototype, 'geolocation', makeNavGetter(geolocation));
+  defineNav(Navigator.prototype, 'plugins', makeNavGetter(realPluginArray));
+  defineNav(Navigator.prototype, 'mimeTypes', makeNavGetter(realMimeArray));
 
   function Performance () {}
   Performance.prototype.now = function () { return 1; };
@@ -872,18 +841,7 @@ function failuresAfterInstall (root, file, sandbox, env) {
 
 function installInjector (root, config?, seed?) {
   const sandbox = buildRealm();
-  createContext(sandbox);
-  runInContext(
-    readFileSync(join(root, 'build', 'content/worker_shim.js'), 'utf8'),
-    sandbox,
-    { filename: 'worker_shim.js' }
-  );
-  runInContext(
-    readFileSync(join(root, 'build', 'content/page_world_injector.js'), 'utf8'),
-    sandbox,
-    { filename: 'page_world_injector.js' }
-  );
-  const innerGlobal = runInContext('globalThis', sandbox);
+  const { innerGlobal } = loadInjectorRealm(root, sandbox);
   const dispatch = () => {
     const event = {
       source: innerGlobal,
@@ -971,9 +929,6 @@ export async function run (h) {
       proto.copyToChannel.length === 2,
       'arities were ' + [proto.getChannelData.length, proto.copyFromChannel.length,
         proto.copyToChannel.length].join('/') + ' instead of 1/2/2');
-    const caught = (fn) => {
-      try { fn(); return null; } catch (e) { return e; }
-    };
     const noArgRead = caught(() => buffer.getChannelData());
     h.assert('GAP-08: getChannelData() without a channel throws like the native',
       !!noArgRead && noArgRead.name === 'TypeError',
@@ -1640,7 +1595,7 @@ export async function run (h) {
   ];
   cmSandbox.ssReady = Promise.resolve({ config: { debug: false }, seed: SEED });
   createContext(cmSandbox);
-  runInContext(readFileSync(join(h.ROOT, 'build', 'content/content_main.js'), 'utf8'), cmSandbox,
+  runInContext(h.read('content/content_main.js'), cmSandbox,
     { filename: 'content_main.js' });
   await new Promise((done) => setTimeout(done, 20));
   const hookStatus = statusMessages.filter((m) => m && m.type === 'HOOK_STATUS')[0];

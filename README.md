@@ -57,7 +57,7 @@ Built from the ground up with a premium control-room interface: deep-space glass
 
    - Open `chrome://extensions/`
    - Enable **Developer mode**
-   - Click **Load unpacked** and select the repository root
+   - Click **Load unpacked** and select `build/` (run `pnpm run compile` first)
 
 3. **Confirm it is running**
 
@@ -87,7 +87,7 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Network & media | WebRTC, media devices, geolocation |
 | Identity | Salt rotation, per-origin fingerprints, auto-rotation schedule |
 | Sites | Per-origin enable/pause list |
-| Advanced | Noise strength, KDF strength, debug logging |
+| Advanced | KDF strength, debug logging, hook health, live self-test, shortcuts, configuration backup |
 | About | Version, repository, license |
 
 ### When a site stops working
@@ -139,7 +139,7 @@ DevTools → Elements, the failing `<iframe>`'s `src` — and add it in
 origin you have paused and lets you resume one.
 
 The pause list is a single `chrome.storage.local` key. It is never sent anywhere,
-and it is included in the export from **Backup & restore**.
+and it is included in the export from **Configuration backup**.
 
 ### Keyboard shortcuts
 
@@ -162,7 +162,7 @@ whose deadline has already lapsed.
 - **Balanced** — everyday privacy, nothing breaks
 - **Maximum** — maximum divergence, some sites may misbehave
 
-### Backup & restore
+### Configuration backup
 
 The control room can export your full configuration (`ssConfig`) and per-origin
 site settings (`ss_site_settings`) to a JSON file, and import them back later.
@@ -210,9 +210,9 @@ Because the same inputs always produce the same outputs, a site sees a stable de
 | Key | Shape | Owner |
 |---|---|---|
 | `ssConfig` | flat config object, including `syncConfig` (boolean, default `false`) | options page |
-| `ss_salt` | hex string (`ss_salt:<origin>` per site) | `core/salts.ts` |
+| `ss_salt` | hex string (install-wide, or `ss_salt:<origin>` per site) | `core/salts.ts` |
 | `ss_stats` | counters such as `totalCanvasReads` | stats tracker / service worker |
-| `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: { geolocation?: { noiseLevel: number } } } }` | popup + options |
+| `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: { geolocation?: { noiseLevel: number } } } }` | `background/service-worker.ts` (sole writer, `SS_UPDATE_SITE_SETTING`); popup + options send a delta |
 | `ss_rotation_info` | `{ lastRotation, rotationCount }` | service worker |
 | `ss_rotation_history` | `Array<{ at: ISO, scope: "global" \| "<origin>", reason: string }>`, capped at 10 | service worker |
 | `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, bootstrapFailureReason?, bootstrapFailureAt? }` | `background/service-worker.ts` (sole writer; `core/config.ts` only sends `SS_DIAGNOSTIC`) (session) |
@@ -253,12 +253,14 @@ core/                         Pure engine, no DOM assumptions
   config-schema.ts              Defaults, group table and presets (shared source)
   config.ts                     Config load/merge/validate from chrome.storage
   hash.ts                       Deterministic seed derivation (KDF)
-  prng.ts                       Xoshiro128** + mulberry32 PRNGs
+  prng.ts                       Xoshiro128** PRNG (splitmix32 seeding)
   persona.ts                    One frozen persona record per (salt, origin)
   salts.ts                      Persistent per-install salt management
   timing.ts                     Timing/jitter helpers
   stealth.ts                    Patch tracking + global cleanup
   chrome-versions.ts            Chrome version table shared by UA and WebGL
+  antibot.ts                    Anti-bot challenge guard consulted before any install
+  global-types.d.ts             Ambient types for the globals core/ publishes
 content/                      Content scripts (ISOLATED world) + MAIN-world patches
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")

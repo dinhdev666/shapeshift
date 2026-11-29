@@ -143,7 +143,7 @@
   function writeSalt (key: string, salt: string): Promise<void> {
     return new Promise((resolve, reject) => {
       try {
-        if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) {
+        if (!hasStorage()) {
           resolve();
           return;
         }
@@ -201,7 +201,7 @@
   async function createSalt (key: string): Promise<string> {
     // Validate scope to avoid orphaned salt keys.
     const scope = key === STORAGE_KEY ? '' : key.slice(STORAGE_KEY.length + 1);
-    if (scope && !/^[a-z]+:\/\/[^\/]+$/.test(scope)) {
+    if (scope && !isValidSaltScope(scope)) {
       throw new Error('Invalid salt scope');
     }
     const newSalt = randomHex128();
@@ -300,7 +300,7 @@
   }
 
   function getSalt (scope?: string): Promise<string> {
-    if (scope && !/^[a-z]+:\/\/[^\/]+$/.test(scope)) {
+    if (scope && !isValidSaltScope(scope)) {
       return Promise.reject(new Error('Invalid salt scope'));
     }
     const key = saltKey(scope);

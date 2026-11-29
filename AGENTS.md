@@ -34,6 +34,7 @@ content/                      Content scripts (ISOLATED world unless noted)
   content_main.ts               Installs all registered hooks
   page_world_injector.ts        MAIN world: page-visible patches + bridge
   worker_shim.ts                MAIN world: worker-realm shim
+  content-globals.d.ts          Ambient types for the globals content/ publishes
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
 scripts/                      Node utilities (verify, compile, build, icons, migration)
@@ -71,7 +72,7 @@ never commit them.
 2. Add the file to the **ISOLATED** `content_scripts[0].js` array in `manifest.json`, before `bootstrap.js`. A core helper the surface needs goes in that same array with the other `core/` entries, ahead of the hooks (`core/antibot.ts` is the example).
 3. If the page must see the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. `web_accessible_resources` stays empty on purpose, so nothing is injected by URL.
 4. Add the default to `core/config-schema.ts`, a `GROUPS` entry (which renders the toggle) in `options/options.ts`, and a chip in the `popup/popup.ts` module list if it deserves one.
-5. Document it in `README.md` (feature list + Protected APIs table).
+5. Document it in `README.md` (feature list + Protected surfaces table).
 
 ## 5. UI conventions
 

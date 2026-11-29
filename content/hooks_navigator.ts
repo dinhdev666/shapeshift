@@ -35,9 +35,7 @@
         // Wrap getter with timing resistance
         resistantGetter = function() {
           // Track statistics
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('navigatorReads');
-          }
+          globalThis.ssHookTrack('navigatorReads');
 
           if (globalThis.ssTimingUtils) {
             globalThis.ssTimingUtils.randomDelaySync();

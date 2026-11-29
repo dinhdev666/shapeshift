@@ -103,9 +103,7 @@
 
       function noisedImageData (ctx, x, y, w, h) {
         // Track statistics
-        if (globalThis.ssStatsTracker) {
-          globalThis.ssStatsTracker.increment('canvasReads');
-        }
+        globalThis.ssHookTrack('canvasReads');
 
         // Add timing resistance
         if (globalThis.ssTimingUtils) {
@@ -173,9 +171,7 @@
           const offscreenProto = offscreenCtxProto;
           const origOffscreenGetImageData = offscreenProto.getImageData;
           offscreenProto.getImageData = function (x, y, w, h) {
-            if (globalThis.ssStatsTracker) {
-              globalThis.ssStatsTracker.increment('canvasReads');
-            }
+            globalThis.ssHookTrack('canvasReads');
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
               globalThis.ssTimingUtils.executionJitter();
@@ -245,9 +241,7 @@
             snapshot = null;
           }
           try {
-            if (globalThis.ssStatsTracker) {
-              globalThis.ssStatsTracker.increment('canvasReads');
-            }
+            globalThis.ssHookTrack('canvasReads');
             if (offscreenTwoD.has(this)) ctx = origOffscreenGetContext.call(this, '2d');
             if (ctx && rawOffscreenGetImageData) {
               const noised = noisedCopyOf(ctx, this.width, this.height, rawOffscreenGetImageData);
@@ -301,9 +295,7 @@
         let ctx = null;
         let snapshot = null;
         try {
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('canvasReads');
-          }
+          globalThis.ssHookTrack('canvasReads');
           // Only read back from a canvas that already has a 2d context; see
           // the twoDContexts note above. Passing willReadFrequently here would
           // also silently switch an existing canvas to software rendering.
@@ -350,9 +342,7 @@
           pendingSnapshot = null;
         }
         try {
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('canvasReads');
-          }
+          globalThis.ssHookTrack('canvasReads');
           const ctx = twoDContexts.has(this) ? origGetContext.call(this, '2d') : null;
           if (ctx && origGetImageData) {
             const snapshot = noisedCopyOf(ctx, this.width, this.height);

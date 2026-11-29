@@ -66,9 +66,7 @@
       // Proxy RTCPeerConnection constructor
       window.RTCPeerConnection = function RTCPeerConnection (configuration, constraints) {
         // Track statistics
-        if (globalThis.ssStatsTracker) {
-          globalThis.ssStatsTracker.increment('webrtcCalls');
-        }
+        globalThis.ssHookTrack('webrtcCalls');
 
         log('[shapeshift][webrtc] RTCPeerConnection created');
 

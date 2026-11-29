@@ -15,6 +15,7 @@ import {
   reloadUnprotected,
   serviceWorker,
   setSiteEnabled,
+  stubActiveTab,
   waitForHooks,
 } from './helpers.js';
 
@@ -27,30 +28,8 @@ test.describe('control-room write paths', () => {
     const origin = 'https://popup-toggle.test';
     await openOrigin(page, origin);
 
-    // The popup asks chrome.tabs for the ACTIVE tab. A Playwright page cannot be
-    // an action popup, so the popup is opened as its own tab - which makes IT the
-    // active tab and would point the switch at chrome-extension://. The tab query
-    // is therefore stubbed to answer with the fixture tab; everything else in the
-    // popup (its storage read, the merge in the toggle handler, the write, the
-    // re-render and the toast) is the shipped code.
     const popup = await context.newPage();
-    await popup.addInitScript((target) => {
-      const realQuery = chrome.tabs.query.bind(chrome.tabs);
-      (chrome.tabs as unknown as { query: unknown }).query = (
-        query: chrome.tabs.QueryInfo,
-        callback: (tabs: unknown[]) => void
-      ) => {
-        if (query && query.active) {
-          const answer = [{ id: 1, url: target + '/index.html', active: true }];
-          if (typeof callback === 'function') {
-            callback(answer);
-            return undefined;
-          }
-          return Promise.resolve(answer);
-        }
-        return realQuery(query, callback);
-      };
-    }, origin);
+    await stubActiveTab(popup, (target) => target + '/index.html', origin);
     await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
 
     // The header shows the host the popup believes it is acting on; if the stub
@@ -167,23 +146,7 @@ test.describe('control-room write paths', () => {
     extensionId,
   }) => {
     const popup = await context.newPage();
-    await popup.addInitScript((target) => {
-      const realQuery = chrome.tabs.query.bind(chrome.tabs);
-      (chrome.tabs as unknown as { query: unknown }).query = (
-        query: chrome.tabs.QueryInfo,
-        callback: (tabs: unknown[]) => void
-      ) => {
-        if (query && query.active) {
-          const answer = [{ id: 1, url: target, active: true }];
-          if (typeof callback === 'function') {
-            callback(answer);
-            return undefined;
-          }
-          return Promise.resolve(answer);
-        }
-        return realQuery(query, callback);
-      };
-    }, 'chrome://extensions/');
+    await stubActiveTab(popup, (target) => target, 'chrome://extensions/');
     await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
 
     await expect(
@@ -261,23 +224,11 @@ test.describe('control-room write paths', () => {
 
     const popup = await context.newPage();
     await popup.setViewportSize({ width: 380, height: 600 });
-    await popup.addInitScript((target) => {
-      const realQuery = chrome.tabs.query.bind(chrome.tabs);
-      (chrome.tabs as unknown as { query: unknown }).query = (
-        query: chrome.tabs.QueryInfo,
-        callback: (tabs: unknown[]) => void
-      ) => {
-        if (query && query.active) {
-          const answer = [{ id: 1, url: target + '/index.html', active: true }];
-          if (typeof callback === 'function') {
-            callback(answer);
-            return undefined;
-          }
-          return Promise.resolve(answer);
-        }
-        return realQuery(query, callback);
-      };
-    }, 'https://popup-layout.test');
+    await stubActiveTab(
+      popup,
+      (target) => target + '/index.html',
+      'https://popup-layout.test'
+    );
     await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
 
     await expect(popup.locator('#rotationSection')).toBeVisible();
@@ -332,30 +283,11 @@ test.describe('round 4 — honest state in the two write surfaces', () => {
     extensionId,
   }) => {
     const popup = await context.newPage();
+    const readFailUrl = 'https://popup-readfail.test/index.html';
+    await stubActiveTab(popup, () => readFailUrl);
+    // A locked profile or an I/O error: the callback path never runs and
+    // storageGet() records the thrown message in lastStorageError.
     await popup.addInitScript(() => {
-      const realQuery = chrome.tabs.query.bind(chrome.tabs);
-      (chrome.tabs as unknown as { query: unknown }).query = (
-        query: chrome.tabs.QueryInfo,
-        callback: (tabs: unknown[]) => void
-      ) => {
-        if (query && query.active) {
-          const answer = [
-            {
-              id: 1,
-              url: 'https://popup-readfail.test/index.html',
-              active: true,
-            },
-          ];
-          if (typeof callback === 'function') {
-            callback(answer);
-            return undefined;
-          }
-          return Promise.resolve(answer);
-        }
-        return realQuery(query, callback);
-      };
-      // A locked profile or an I/O error: the callback path never runs and
-      // storageGet() records the thrown message in lastStorageError.
       chrome.storage.local.get = () => {
         throw new Error('storage read failed');
       };

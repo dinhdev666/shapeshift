@@ -19,6 +19,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { loadPatchTracker } from '../lib/vm-realm.ts';
 import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'ISOLATED mirror hooks';
@@ -114,13 +115,8 @@ function loadInto (h, sandbox, files) {
   // content/hook_support.js is a manifest dependency of every hook file, so the
   // realm has to carry it before any hook is evaluated.
   loadHookSupport(sandbox);
-  // A real patch tracker: `isPatched`/`markPatched` are exactly what makes a
-  // second injection a no-op, so the stub has to remember its marks.
   runInContext('globalThis.ssHookInstallers = [];', sandbox);
-  runInContext('globalThis.ssStealth = { patched: [], ' +
-    'isPatched: function (fn) { return this.patched.indexOf(fn) !== -1; }, ' +
-    'markPatched: function (fn) { if (this.patched.indexOf(fn) === -1) this.patched.push(fn); } };',
-  sandbox);
+  loadPatchTracker(sandbox);
   runInContext('globalThis.ssStatsTracker = { increment: function () {} };', sandbox);
   for (const file of files) {
     runInContext(readFileSync(join(h.BUILD, file), 'utf8'), sandbox, { filename: file });

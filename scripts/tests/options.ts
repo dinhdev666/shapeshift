@@ -13,7 +13,7 @@
 //      selector, the storage area, the API call - never on a vague substring.
 //
 // Write scope: this file and options/* only.
-export const name = 'options page (WS-C)';
+export const name = 'options page';
 
 /**
  * Return the text between two markers, or '' when either is missing.
@@ -875,6 +875,22 @@ export async function run (h) {
     + ' lastReadError: function () { return lastReadError; } };');
 
   /**
+   * Build the `document` stub the export blocks run against.
+   * @param {Array<object>} created - Receives every element the block created.
+   * @returns {object} The stub document.
+   */
+  function makeDocumentStub (created) {
+    return {
+      createElement: function () {
+        const node = { click: function () {}, remove: function () {} };
+        created.push(node);
+        return node;
+      },
+      body: { appendChild: function () {} }
+    };
+  }
+
+  /**
    * Build one executing copy of the export path.
    * @param {object} chromeStub - Fake chrome from makeChrome().
    * @param {boolean} readFails - Make every storage read report lastError.
@@ -889,14 +905,7 @@ export async function run (h) {
       };
     }
     const created = [];
-    const documentStub = {
-      createElement: function () {
-        const node = { click: function () {}, remove: function () {} };
-        created.push(node);
-        return node;
-      },
-      body: { appendChild: function () {} }
-    };
+    const documentStub = makeDocumentStub(created);
     const api = exportFactory(
       chromeStub, function () {}, coreSandbox, coreSandbox.ssFlatDefaults || {},
       documentStub,
@@ -986,14 +995,7 @@ export async function run (h) {
         }
       }
     };
-    const documentStub = {
-      createElement: function () {
-        const node = { click: function () {}, remove: function () {} };
-        created.push(node);
-        return node;
-      },
-      body: { appendChild: function () {} }
-    };
+    const documentStub = makeDocumentStub(created);
     let api = null;
     try {
       api = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',

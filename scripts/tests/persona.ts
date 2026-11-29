@@ -17,16 +17,16 @@
 //
 // Host hints and wall-clock behaviour are injected rather than measured, so
 // these assertions do not depend on the machine or the season the suite runs in.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 
 import { completeConfig } from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { loadInjectorRealm } from '../lib/injector-realm.ts';
+import { defineNav } from '../lib/vm-realm.ts';
 import { stripJsComments } from '../lib/source-scan.ts';
 import { HOSTS, SEED } from '../lib/fixtures.ts';
 
-export const name = 'shared persona record (WS-A)';
+export const name = 'shared persona record';
 
 
 // A config that turns on exactly the surfaces this suite reads. Every other
@@ -174,25 +174,20 @@ function buildInjectorRealm (root, config, host?, seed?) {
   const logs = [];
   const posted = [];
   function Navigator () {}
-  const defineNav = (prop, getter) => {
-    Object.defineProperty(Navigator.prototype, prop, {
-      get: getter, enumerable: true, configurable: true
-    });
-  };
-  defineNav('hardwareConcurrency', () => cores);
-  defineNav('deviceMemory', () => 8);
-  defineNav('language', () => 'en-US');
-  defineNav('languages', () => ['en-US', 'en']);
-  defineNav('platform', () => 'Win32');
-  defineNav('userAgent', () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
-  defineNav('appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
-  defineNav('maxTouchPoints', () => 0);
-  defineNav('webdriver', () => false);
-  defineNav('plugins', () => []);
-  defineNav('mimeTypes', () => []);
-  defineNav('connection', () => ({ effectiveType: '4g', downlink: 10 }));
-  defineNav('storage', () => ({ estimate: () => Promise.resolve({ quota: 0, usage: 0 }) }));
-  defineNav('permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
+  defineNav(Navigator.prototype, 'hardwareConcurrency', () => cores);
+  defineNav(Navigator.prototype, 'deviceMemory', () => 8);
+  defineNav(Navigator.prototype, 'language', () => 'en-US');
+  defineNav(Navigator.prototype, 'languages', () => ['en-US', 'en']);
+  defineNav(Navigator.prototype, 'platform', () => 'Win32');
+  defineNav(Navigator.prototype, 'userAgent', () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav(Navigator.prototype, 'appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav(Navigator.prototype, 'maxTouchPoints', () => 0);
+  defineNav(Navigator.prototype, 'webdriver', () => false);
+  defineNav(Navigator.prototype, 'plugins', () => []);
+  defineNav(Navigator.prototype, 'mimeTypes', () => []);
+  defineNav(Navigator.prototype, 'connection', () => ({ effectiveType: '4g', downlink: 10 }));
+  defineNav(Navigator.prototype, 'storage', () => ({ estimate: () => Promise.resolve({ quota: 0, usage: 0 }) }));
+  defineNav(Navigator.prototype, 'permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
   const navigator = Object.create(Navigator.prototype);
 
   function Screen () {}
@@ -243,19 +238,7 @@ function buildInjectorRealm (root, config, host?, seed?) {
     __root: root
   };
   sandbox.window = sandbox;
-  createContext(sandbox);
-  runInContext(
-    readFileSync(join(root, 'build', 'content/worker_shim.js'), 'utf8'),
-    sandbox,
-    { filename: 'worker_shim.js' }
-  );
-  runInContext(
-    readFileSync(join(root, 'build', 'content/page_world_injector.js'), 'utf8'),
-    sandbox,
-    { filename: 'page_world_injector.js' }
-  );
-  const innerGlobal = runInContext('globalThis', sandbox);
-  Object.setPrototypeOf(innerGlobal, sandbox.__handlerProto);
+  const { innerGlobal } = loadInjectorRealm(root, sandbox, sandbox.__handlerProto);
   const dispatch = () => {
     if (typeof sandbox.__onmessage !== 'function') return;
     sandbox.__onmessage({
@@ -868,20 +851,15 @@ export function run (h) {
  */
 function runIsolatedMirror (h, seed, host, config) {
   function Navigator () {}
-  const defineNav = (prop, getter) => {
-    Object.defineProperty(Navigator.prototype, prop, {
-      get: getter, enumerable: true, configurable: true
-    });
-  };
-  defineNav('hardwareConcurrency', () => host.cores);
-  defineNav('deviceMemory', () => 8);
-  defineNav('language', () => 'de-DE');
-  defineNav('languages', () => ['de-DE', 'de']);
-  defineNav('maxTouchPoints', () => 5);
-  defineNav('platform', () => 'Win32');
-  defineNav('userAgent', () =>
+  defineNav(Navigator.prototype, 'hardwareConcurrency', () => host.cores);
+  defineNav(Navigator.prototype, 'deviceMemory', () => 8);
+  defineNav(Navigator.prototype, 'language', () => 'de-DE');
+  defineNav(Navigator.prototype, 'languages', () => ['de-DE', 'de']);
+  defineNav(Navigator.prototype, 'maxTouchPoints', () => 5);
+  defineNav(Navigator.prototype, 'platform', () => 'Win32');
+  defineNav(Navigator.prototype, 'userAgent', () =>
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36');
-  defineNav('appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
+  defineNav(Navigator.prototype, 'appVersion', () => '5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0');
   const navigator = Object.create(Navigator.prototype);
 
   function Screen () {}

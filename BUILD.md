@@ -53,6 +53,13 @@ runtime itself still has zero dependencies — `tsx`, `typescript-eslint` and
 | `pnpm run bump` | Bumps `manifest.json`, `package.json` and `CHANGELOG.md` together. |
 | `pnpm run typecheck` | `tsc --noEmit` over every runtime `.ts` source, then `tsconfig.scripts.json` (the Node tooling) and `tsconfig.e2e.json`. |
 | `pnpm run typecheck:scripts` | `tsc -p tsconfig.scripts.json` — the tooling under `scripts/` and the two root configs. |
+| `pnpm run typecheck:e2e` | `tsc -p tsconfig.e2e.json` — the Playwright suite under `tests/e2e` alone. |
+| `pnpm run lint:eslint` | ESLint alone, over the same scope as `pnpm run lint`. |
+| `pnpm run lint:prettier` | Prettier alone, over the checked set (the Playwright suite and the root JSON/YAML). |
+| `pnpm run lint:commits` | Conventional Commits check over every commit reachable from `HEAD`. |
+| `pnpm run format` | `prettier --write` over the checked set. |
+| `pnpm run regen:zones` | Rebuilds the timezone alias table from the host tz database (`--check` to diff). |
+| `pnpm run test:a11y` | The axe accessibility specs alone. |
 
 ## Packaging
 
