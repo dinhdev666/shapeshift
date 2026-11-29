@@ -27,6 +27,8 @@ import { createContext, runInContext } from 'node:vm';
 
 import { completeConfig } from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { stripJsComments } from '../lib/source-scan.ts';
+import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'detection surfaces (WS-B)';
 
@@ -35,7 +37,6 @@ export const name = 'detection surfaces (WS-B)';
 // canPlayType('video/mp4; codecs="vp9"') === 'maybe' while
 // MediaSource.isTypeSupported(<same>) === true - the contradiction the item is
 // about. A different seed would make the old code agree by luck.
-const SEED = 20260214;
 // A second identity, used only where an item is about the DERIVATION rather than
 // the value: these two seeds place the UA-CH grease brand in different slots.
 const ALT_SEED = 20260321;
@@ -96,27 +97,6 @@ const CODEC_MESSAGES = [
   'audio/mp4; codecs="opus"'
 ];
 
-/**
- * Strip `//` comments, so a proof-of-absence check cannot be satisfied by the
- * prose that documents a removal (same rule as scripts/verify.ts).
- * @param {string} src - JavaScript source.
- * @returns {string} Source with line comments removed.
- */
-function stripJsComments (src) {
-  return src
-    .split(String.fromCharCode(10))
-    .map((l) => {
-      // A whole-line comment is removed outright. Truncating at the `//` left
-      // the leading indentation and a stray slash behind, and that residue made
-      // the table comparisons below differ purely because one world documents
-      // its table in a longer comment.
-      if (l.trim().startsWith('//')) return '';
-      const idx = l.search(/(^|[^:])\/\//);
-      return idx === -1 ? l : l.slice(0, idx + 1);
-    })
-    .filter((l) => l.trim() !== '')
-    .join(String.fromCharCode(10));
-}
 
 /**
  * Run a call that may throw on the code under test, and report either way.

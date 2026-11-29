@@ -5,18 +5,21 @@
 // wait for the MAIN-world hooks, a way to reach the extension's own storage from
 // the service worker, and a canvas probe. They live here so a change to the
 // readiness signal or the storage contract is a one-file edit.
-import type { BrowserContext, Page, Worker } from '@playwright/test';
+import type { BrowserContext, Frame, Page, Worker } from '@playwright/test';
 
 export const FIXTURE_HTML =
   '<!doctype html><html><body><p>fixture</p></body></html>';
 
 /**
  * Wait until the MAIN world has installed its hooks.
- * @param page - Target page.
+ * @param page - Target page or frame.
  * @param timeout - Milliseconds before giving up.
  * @returns Resolves when the hooks are in place.
  */
-export async function waitForHooks(page: Page, timeout = 15000): Promise<void> {
+export async function waitForHooks(
+  page: Page | Frame,
+  timeout = 15000
+): Promise<void> {
   // The flag is published only while `ssConfig.debug` is on, which
   // tests/e2e/fixtures.ts sets from the service worker.
   await page.waitForFunction(() => window.__ssHooksReady === true, {

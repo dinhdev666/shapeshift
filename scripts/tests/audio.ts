@@ -13,10 +13,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'audio hook (ISOLATED)';
 
-const SEED = 20260214;
 const CHANNEL = [0.5, -0.25, 0.125, 0.75, -0.5, 0.375, 0.0625, -0.125];
 
 function buildRealm () {

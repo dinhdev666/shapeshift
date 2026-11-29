@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
 import { runSuites } from './lib/suites.ts';
 import { completeConfig } from './lib/handshake-fixture.ts';
+import { loadCore as loadCoreFrom } from './lib/load-core.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // The sources are TypeScript; the suites load the compiled `.js` from build/,
@@ -28,16 +29,10 @@ function assert (label: string, condition: unknown, detail?: string): void {
 }
 function section (name: string): void { console.log(''); console.log(name); }
 
-// Load a core file into an isolated sandbox object that plays the role of
-// globalThis. The files are plain IIFEs that publish onto globalThis. Pass an
-// existing sandbox to stack files that depend on each other (config-schema.js
-// must be loaded before core/config.js, exactly as manifest.json orders them).
-function loadCore (relPath: string, sandbox?: Record<string, any>): Record<string, any> {
-  const target = sandbox || {};
-  const code = readFileSync(rt(relPath), 'utf8');
-  new Function('globalThis', 'chrome', code)(target, undefined);
-  return target;
-}
+// The suite host exposes the same loader under the two-argument form the suites
+// call; the sandbox is always the compiled tree under build/.
+const loadCore = (relPath: string, sandbox?: Record<string, any>): Record<string, any> =>
+  loadCoreFrom(BUILD, relPath, sandbox);
 
 const hash = loadCore('core/hash.js');
 const prng = loadCore('core/prng.js');
