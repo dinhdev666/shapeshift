@@ -516,6 +516,73 @@
       }
     }
 
+    // Field-name tables shared by a patch site and the registration tail at the
+    // bottom of this install: the tail re-registers the same members with the
+    // toString guard, and each list used to be written out twice. The element
+    // order is the IDL order and is page-visible through the prototype's key
+    // lists, so both readers now share ONE array.
+    const MEDIA_DEVICE_FIELDS = ['deviceId', 'groupId', 'kind', 'label'];
+    const COORDS_FIELDS = [
+      'latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed'
+    ];
+    const POSITION_FIELDS = ['coords', 'timestamp'];
+    const VISUAL_VIEWPORT_FIELDS = [
+      'width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale'
+    ];
+    const SCREEN_ORIENTATION_FIELDS = ['type', 'angle'];
+
+    // SHAPE-04: the masked fields of a copied prototype object are answered by
+    // accessors installed on the REAL prototype, so the copies carry no own
+    // property at all - the native shape. `shadows` maps a copy to its masked
+    // values; the returned map names the keys whose accessor actually landed, so
+    // a key the engine refused can fall back to an own accessor on the copy
+    // (applyOwnFallback below) - an unobservable field would be worse than the
+    // leak this fixed. `enumerable` is copied from the live descriptor and
+    // `configurable` is true, so the replaced member keeps the flags a page can
+    // count.
+    function installShadowedGetters (proto, fields, shadows) {
+      const installed = {};
+      if (!proto) return installed;
+      for (let i = 0; i < fields.length; i++) {
+        const key = fields[i];
+        const nativeDesc = Object.getOwnPropertyDescriptor(proto, key);
+        if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
+        try {
+          Object.defineProperty(proto, key, {
+            get: function () {
+              const shadowed = shadows.get(this);
+              if (shadowed && Object.prototype.hasOwnProperty.call(shadowed, key)) {
+                return shadowed[key];
+              }
+              // Anything we did not produce (a live track's own info object, a
+              // real fix object, a future native path) keeps its real value.
+              return nativeDesc.get.call(this);
+            },
+            enumerable: nativeDesc.enumerable,
+            configurable: true
+          });
+          installed[key] = true;
+        } catch (e) { /* leave the native getter in place */ }
+      }
+      return installed;
+    }
+    // Last-resort path: when the prototype could not be patched (or the realm has
+    // no such interface, as in a stub environment), keep the shadow observable
+    // as an own accessor on the copy. This is the pre-SHAPE-04 behaviour and is
+    // only reached when the native shape is unavailable anyway.
+    function applyOwnFallback (target, shadowed, installed, fields) {
+      for (let i = 0; i < fields.length; i++) {
+        const key = fields[i];
+        if (installed[key]) continue;
+        try {
+          Object.defineProperty(target, key, {
+            get: () => shadowed[key],
+            enumerable: nativeEnumerable(target, key), configurable: true
+          });
+        } catch (e) { /* ignore */ }
+      }
+    }
+
     // GAP-60: assigning `Wrapped.prototype = Orig.prototype` is how a wrapper
     // keeps `instanceof`, the member lookup and the prototype identity of the
     // native it replaces - but it also re-points `constructor` at the ORIGINAL,
@@ -764,7 +831,7 @@
     // same identity reports the same zone on both sides of a DST boundary
     // (ORACLE-22).
     // ========================================================================
-                const PERSONA_LOCALE_ZONES = {
+    const PERSONA_LOCALE_ZONES = {
       'en-US': [
         'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
         'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak',
@@ -923,7 +990,8 @@
         return null;
       }
     }
-    function personaZoneKey(zone) {      if (!zone) return null;
+    function personaZoneKey(zone) {
+      if (!zone) return null;
       if (PERSONA_ZONE_LOCALES[zone]) return zone;
       const canonical = personaCanonicalName(zone);
       if (canonical && PERSONA_ZONE_LOCALES[canonical]) return canonical;
@@ -988,7 +1056,7 @@
     // the two records through the real handshake, so a one-sided edit fails
     // there). `personaZoneOffset` stays for the HOST's own two offsets, which
     // genuinely have to be measured.
-                const PERSONA_ZONE_SIGNATURES = {
+    const PERSONA_ZONE_SIGNATURES = {
       'Africa/Abidjan': [0, 0],
       'Africa/Accra': [0, 0],
       'Africa/Algiers': [60, 60],
@@ -1885,7 +1953,7 @@
         const orientation = window.screen && window.screen.orientation;
         const OrientationCtor = window.ScreenOrientation;
         if (orientation && OrientationCtor && OrientationCtor.prototype) {
-          for (const prop of ['type', 'angle']) {
+          for (const prop of SCREEN_ORIENTATION_FIELDS) {
             const desc = Object.getOwnPropertyDescriptor(OrientationCtor.prototype, prop);
             if (!desc || typeof desc.get !== 'function') continue;
             Object.defineProperty(OrientationCtor.prototype, prop, {
@@ -1932,18 +2000,6 @@
     let ssDateZoneLabels = {};
     if (config.enableNavigatorFuzz) {
       try {
-        const nav = navigator;
-        // GAP-26: the base captured by readPersonaHost (or by an earlier,
-        // half-finished attempt in this same copy) is reused instead of being
-        // re-read from a navigator this install may already have patched.
-        // (The persona read at the top of this handler is what actually derives
-        // the numbers; these two only re-read the closure-scoped base, and the
-        // memory class is not derived from them at all any more - see below.)
-        const realHardwareConcurrency =
-          (realNavBase && realNavBase.cores) || nav.hardwareConcurrency || 4;
-        const realDeviceMemory = (realNavBase && realNavBase.memory) || nav.deviceMemory || 8;
-        if (!realNavBase) realNavBase = { cores: realHardwareConcurrency, memory: realDeviceMemory };
-
         // FEAT-02/ORACLE-01: both values are read off the persona record, so
         // this world and hooks_navigator.js cannot derive two different
         // machines for one identity. The core count keeps its host-relative
@@ -3378,9 +3434,11 @@
           }
           return false;
         }
+        // One switch for both font entry points below (measureText and check):
+        // the two used to read the same expression twice.
+        const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
         if (CanvasProto.measureText) {
           const origMeasureText = CanvasProto.measureText;
-          const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
           // Round 6 (H): this used to return a fabricated TextMetrics with
           // twelve OWN properties, so `Object.getOwnPropertyNames(
           // ctx.measureText('x')).length === 0` - true natively - became an
@@ -3418,7 +3476,6 @@
 
         if (document.fonts && document.fonts.check) {
           const origCheck = document.fonts.check;
-          const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
           // Round 6 (D): same own-enumerable-property problem as navigator -
           // `Object.getOwnPropertyNames(document.fonts)` is [] natively.
           //
@@ -3968,48 +4025,12 @@
         // here and answered by the prototype accessors installed below, so the
         // copies carry no own property at all - the native shape.
         const deviceShadows = new WeakMap();
-        const MEDIA_DEVICE_FIELDS = ['deviceId', 'groupId', 'kind', 'label'];
         // Keys whose prototype accessor answers from the shadow map. A key the
         // engine refused falls back to an own accessor on the copy: an
         // unobservable field would be worse than the leak SHAPE-04 fixed.
-        const deviceFieldsInstalled = {};
-        (function installDeviceShadowAccessors () {
-          const proto = window.MediaDeviceInfo && window.MediaDeviceInfo.prototype;
-          if (!proto) return;
-          for (let i = 0; i < MEDIA_DEVICE_FIELDS.length; i++) {
-            const key = MEDIA_DEVICE_FIELDS[i];
-            const nativeDesc = Object.getOwnPropertyDescriptor(proto, key);
-            if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
-            try {
-              Object.defineProperty(proto, key, {
-                get: function () {
-                  const shadows = deviceShadows.get(this);
-                  if (shadows && Object.prototype.hasOwnProperty.call(shadows, key)) {
-                    return shadows[key];
-                  }
-                  // Anything we did not produce (a live track's own info object,
-                  // a future native path) keeps its real value.
-                  return nativeDesc.get.call(this);
-                },
-                enumerable: nativeDesc.enumerable,
-                configurable: true
-              });
-              deviceFieldsInstalled[key] = true;
-            } catch (e) { /* leave the native getter in place */ }
-          }
-        })();
-        function applyDeviceOwnFallback (target, shadows) {
-          for (let i = 0; i < MEDIA_DEVICE_FIELDS.length; i++) {
-            const key = MEDIA_DEVICE_FIELDS[i];
-            if (deviceFieldsInstalled[key]) continue;
-            try {
-              Object.defineProperty(target, key, {
-                get: () => shadows[key],
-                enumerable: nativeEnumerable(target, key), configurable: true
-              });
-            } catch (e) { /* ignore */ }
-          }
-        }
+        const deviceFieldsInstalled = installShadowedGetters(
+          window.MediaDeviceInfo && window.MediaDeviceInfo.prototype,
+          MEDIA_DEVICE_FIELDS, deviceShadows);
 
         defineProtoMethod(navigator.mediaDevices, 'enumerateDevices', function () {
           return origEnumerateDevices.call(this).then(function (devices) {
@@ -4052,7 +4073,7 @@
               try {
                 deviceShadows.set(out, shadowed);
               } catch (e) { /* ignore */ }
-              applyDeviceOwnFallback(out, shadowed);
+              applyOwnFallback(out, shadowed, deviceFieldsInstalled, MEDIA_DEVICE_FIELDS);
               return out;
             });
           });
@@ -4538,6 +4559,105 @@
       }
     }
 
+    // One spoofed MediaQueryList, shared by the touch block below and the CSS
+    // block further down. The two used to carry byte-identical copies of the
+    // listener wrapper, the four hoisted members, the registerNative calls and
+    // the get trap, and only the `matches` source differed - so the shape lives
+    // here once and `matches` is a thunk the caller owns (the touch block
+    // derives it from the persona, the CSS block from its precomputed answer).
+    // `nativeList` is the real list this proxy wraps; the caller keeps its own
+    // gate and its own `window.matchMedia` wrapper, so the CSS proxy still wraps
+    // the touch proxy.
+    function makeSpoofedMediaQueryList (nativeList, matches) {
+      // P2 4.4 (listener oracle): addEventListener used to be forwarded to
+      // the REAL MediaQueryList, so a handler fired with `event.target` and
+      // `this` equal to the real list - reading `e.target.matches` there
+      // returned the un-spoofed value and defeated the whole shim. Each
+      // callback is wrapped so the event it observes carries this proxy as
+      // target/currentTarget and the spoofed `matches`; removal is mapped
+      // back to the original reference so removeEventListener still works.
+      // This mirrors hooks_touch.js so both worlds answer identically.
+      const listenerMap = new WeakMap();
+      let proxy = null;
+
+      const wrapListener = (listener) => {
+        if (typeof listener !== 'function') return listener;
+        let wrapped = listenerMap.get(listener);
+        if (wrapped) return wrapped;
+        wrapped = function (event) {
+          let seen = event;
+          try {
+            seen = new Proxy(event, {
+              get (t, prop) {
+                if (prop === 'target' || prop === 'currentTarget') return proxy;
+                if (prop === 'matches') return matches();
+                const v = t[prop];
+                return typeof v === 'function' ? v.bind(t) : v;
+              }
+            });
+          } catch (err) { seen = event; }
+          return listener.call(proxy, seen);
+        };
+        listenerMap.set(listener, wrapped);
+        return wrapped;
+      };
+
+      // PROP-06: the get trap below used to answer a FRESH anonymous closure
+      // (or a fresh `.bind`) for every read, so
+      // `m.addEventListener === m.addEventListener` was false where a native
+      // MediaQueryList inherits one stable member, `.name` was '' and
+      // `String(m.addEventListener)` printed the shim - three probes, one
+      // read. The members are now built ONCE per proxied list, next to the
+      // object they belong to, named like the natives, and registered with
+      // the toString guard so `.name` and the source text agree as well.
+      // A member read therefore allocates nothing.
+      // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
+      // members, and the deprecated aliases take `(callback)` and report 1.
+      const listenerForward = (target, prop, listener, rest?: any) =>
+        target[prop](wrapListener(listener), rest);
+      const unlistenerForward = (target, prop, listener, rest?: any) =>
+        target[prop](listenerMap.get(listener) || listener, rest);
+      const addEventListener = function addEventListener (listener, rest) {
+        return listenerForward(nativeList, 'addEventListener', listener, rest);
+      };
+      const removeEventListener = function removeEventListener (listener, rest) {
+        return unlistenerForward(nativeList, 'removeEventListener', listener, rest);
+      };
+      const addListener = function addListener (listener) {
+        return listenerForward(nativeList, 'addListener', listener);
+      };
+      const removeListener = function removeListener (listener) {
+        return unlistenerForward(nativeList, 'removeListener', listener);
+      };
+      registerNative(null, 'addEventListener', addEventListener);
+      registerNative(null, 'removeEventListener', removeEventListener);
+      registerNative(null, 'addListener', addListener);
+      registerNative(null, 'removeListener', removeListener);
+
+      const handler = {
+        get (target, prop) {
+          if (prop === 'matches') return matches();
+          if (prop === 'addEventListener') return addEventListener;
+          if (prop === 'removeEventListener') return removeEventListener;
+          if (prop === 'addListener') return addListener;
+          if (prop === 'removeListener') return removeListener;
+          const v = target[prop];
+          return typeof v === 'function' ? v.bind(target) : v;
+        }
+      };
+
+      proxy = new Proxy(nativeList, handler);
+      // B8: no own `matches` here. This used to
+      // `Object.defineProperty(proxy, 'matches', …)` to give an
+      // immediately-firing listener a spoofed value, but the handler has no
+      // `defineProperty` trap, so that definition escaped the proxy and
+      // shadowed `matches` on the REAL MediaQueryList - any code still
+      // holding the unwrapped object then read a frozen value forever. The
+      // `get` trap already answers `matches` for both `proxy.matches` and the
+      // wrapped listener's event.target, so nothing is needed here.
+      return proxy;
+    }
+
     // ========================================================================
     // TOUCH HOOKS (MAIN world)
     // ========================================================================
@@ -4613,91 +4733,7 @@
               if (lower.includes('hover:') && lower.includes('hover')) return !shouldHaveTouch;
               return result.matches;
             }
-            // P2 4.4 (listener oracle): addEventListener used to be forwarded to
-            // the REAL MediaQueryList, so a handler fired with `event.target` and
-            // `this` equal to the real list - reading `e.target.matches` there
-            // returned the un-spoofed value and defeated the whole shim. Each
-            // callback is wrapped so the event it observes carries this proxy as
-            // target/currentTarget and the spoofed `matches`; removal is mapped
-            // back to the original reference so removeEventListener still works.
-            // This mirrors hooks_touch.js so both worlds answer identically.
-            const listenerMap = new WeakMap();
-            let proxy = null;
-
-            const wrapListener = (listener) => {
-              if (typeof listener !== 'function') return listener;
-              let wrapped = listenerMap.get(listener);
-              if (wrapped) return wrapped;
-              wrapped = function (event) {
-                let seen = event;
-                try {
-                  seen = new Proxy(event, {
-                    get (t, prop) {
-                      if (prop === 'target' || prop === 'currentTarget') return proxy;
-                      if (prop === 'matches') return spoofedMatches();
-                      const v = t[prop];
-                      return typeof v === 'function' ? v.bind(t) : v;
-                    }
-                  });
-                } catch (err) { seen = event; }
-                return listener.call(proxy, seen);
-              };
-              listenerMap.set(listener, wrapped);
-              return wrapped;
-            };
-
-            // PROP-06: the get trap below used to answer a FRESH anonymous closure
-            // (or a fresh `.bind`) for every read, so
-            // `m.addEventListener === m.addEventListener` was false where a native
-            // MediaQueryList inherits one stable member, `.name` was '' and
-            // `String(m.addEventListener)` printed the shim - three probes, one
-            // read. The members are now built ONCE per proxied list, next to the
-            // object they belong to, named like the natives, and registered with
-            // the toString guard so `.name` and the source text agree as well.
-            // A member read therefore allocates nothing.
-            // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
-            // members, and the deprecated aliases take `(callback)` and report 1.
-            const listenerForward = (target, prop, listener, rest?: any) =>
-              target[prop](wrapListener(listener), rest);
-            const unlistenerForward = (target, prop, listener, rest?: any) =>
-              target[prop](listenerMap.get(listener) || listener, rest);
-            const addEventListener = function addEventListener (listener, rest) {
-              return listenerForward(result, 'addEventListener', listener, rest);
-            };
-            const removeEventListener = function removeEventListener (listener, rest) {
-              return unlistenerForward(result, 'removeEventListener', listener, rest);
-            };
-            const addListener = function addListener (listener) {
-              return listenerForward(result, 'addListener', listener);
-            };
-            const removeListener = function removeListener (listener) {
-              return unlistenerForward(result, 'removeListener', listener);
-            };
-            registerNative(null, 'addEventListener', addEventListener);
-            registerNative(null, 'removeEventListener', removeEventListener);
-            registerNative(null, 'addListener', addListener);
-            registerNative(null, 'removeListener', removeListener);
-
-            const handler = {
-              get (target, prop) {
-                if (prop === 'matches') return spoofedMatches();
-                if (prop === 'addEventListener') return addEventListener;
-                if (prop === 'removeEventListener') return removeEventListener;
-                if (prop === 'addListener') return addListener;
-                if (prop === 'removeListener') return removeListener;
-                const v = target[prop];
-                return typeof v === 'function' ? v.bind(target) : v;
-              }
-            };
-
-            proxy = new Proxy(result, handler);
-            // B8: this used to `Object.defineProperty(proxy, 'matches', …)` to
-            // give an immediately-firing listener a spoofed value. The handler
-            // has no `defineProperty` trap, so that definition escaped the proxy
-            // and shadowed `matches` on the REAL MediaQueryList - any code still
-            // holding the unwrapped object then read a frozen value forever. The
-            // `get` trap already answers `matches`, so nothing is needed here.
-            return proxy;
+            return makeSpoofedMediaQueryList(result, spoofedMatches);
           }
           return result;
         };
@@ -5132,7 +5168,7 @@
         const viewport = window.visualViewport;
         const VisualViewportCtor = window.VisualViewport;
         if (viewport && VisualViewportCtor && VisualViewportCtor.prototype) {
-          for (const prop of ['width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale']) {
+          for (const prop of VISUAL_VIEWPORT_FIELDS) {
             const desc = Object.getOwnPropertyDescriptor(VisualViewportCtor.prototype, prop);
             if (!desc || typeof desc.get !== 'function') continue;
             Object.defineProperty(VisualViewportCtor.prototype, prop, {
@@ -5567,83 +5603,7 @@
           let answer = cssAnswer(query);
           if (answer === null) answer = panelAnswer(query);
           if (answer === null) return result;
-          // P2 4.4 (listener oracle): addEventListener was forwarded to the
-          // REAL MediaQueryList, so a handler fired with `event.target` and
-          // `this` equal to the real list - reading `e.target.matches` there
-          // returned the un-spoofed value and defeated the shim. Each callback
-          // is wrapped so the event it observes carries this proxy as
-          // target/currentTarget and the spoofed `matches`; removal is mapped
-          // back to the original reference so removeEventListener still works.
-          const listenerMap = new WeakMap();
-          let proxy = null;
-          const wrapListener = (listener) => {
-            if (typeof listener !== 'function') return listener;
-            let wrapped = listenerMap.get(listener);
-            if (wrapped) return wrapped;
-            wrapped = function (event) {
-              let seen = event;
-              try {
-                seen = new Proxy(event, {
-                  get (t, prop) {
-                    if (prop === 'target' || prop === 'currentTarget') return proxy;
-                    if (prop === 'matches') return answer;
-                    const v = t[prop];
-                    return typeof v === 'function' ? v.bind(t) : v;
-                  }
-                });
-              } catch (err) { seen = event; }
-              return listener.call(proxy, seen);
-            };
-            listenerMap.set(listener, wrapped);
-            return wrapped;
-          };
-          // PROP-06: the get trap below used to answer a FRESH anonymous closure
-          // per read - `m.addEventListener !== m.addEventListener`, `.name === ''`
-          // and `String(m.addEventListener)` was the shim, where a native
-          // MediaQueryList inherits one stable member. Build the members ONCE per
-          // proxied list, next to the object they belong to, name them like the
-          // natives and register them with the toString guard, so identity, `.name`
-          // and the source text all answer the native shape. A member read then
-          // allocates nothing at all.
-          // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
-          // members, and the deprecated aliases take `(callback)` and report 1.
-          const listenerForward = (target, prop, listener, rest?: any) =>
-            target[prop](wrapListener(listener), rest);
-          const unlistenerForward = (target, prop, listener, rest?: any) =>
-            target[prop](listenerMap.get(listener) || listener, rest);
-          const addEventListener = function addEventListener (listener, rest) {
-            return listenerForward(result, 'addEventListener', listener, rest);
-          };
-          const removeEventListener = function removeEventListener (listener, rest) {
-            return unlistenerForward(result, 'removeEventListener', listener, rest);
-          };
-          const addListener = function addListener (listener) {
-            return listenerForward(result, 'addListener', listener);
-          };
-          const removeListener = function removeListener (listener) {
-            return unlistenerForward(result, 'removeListener', listener);
-          };
-          registerNative(null, 'addEventListener', addEventListener);
-          registerNative(null, 'removeEventListener', removeEventListener);
-          registerNative(null, 'addListener', addListener);
-          registerNative(null, 'removeListener', removeListener);
-          proxy = new Proxy(result, {
-            get (target, prop) {
-              if (prop === 'matches') return answer;
-              if (prop === 'addEventListener') return addEventListener;
-              if (prop === 'removeEventListener') return removeEventListener;
-              if (prop === 'addListener') return addListener;
-              if (prop === 'removeListener') return removeListener;
-              const v = target[prop];
-              return typeof v === 'function' ? v.bind(target) : v;
-            }
-          });
-          // B8: no own `matches` here. The get trap above already answers it for
-          // both `proxy.matches` and the wrapped listener's event.target, and a
-          // defineProperty on a proxy whose handler has no `defineProperty` trap
-          // lands on the REAL MediaQueryList - freezing `matches` for every other
-          // holder of that object.
-          return proxy;
+          return makeSpoofedMediaQueryList(result, () => answer);
         };
         log('[shapeshift][page][css] Worker + CSS hooks installed');
       } catch (e) {
@@ -5869,55 +5829,6 @@
         // lists empty while preserving `instanceof` and the JSON shape.
         const coordsShadows = new WeakMap();
         const positionShadows = new WeakMap();
-        const COORDS_FIELDS = [
-          'latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed'
-        ];
-        // Returns the set of keys whose prototype accessor now answers from the
-        // shadow map. Any key the engine refused (a frozen prototype, a missing
-        // interface) is reported so the copy can fall back to an own accessor -
-        // an unobservable field would be worse than the leak it fixed.
-        function installShadowedGetters (proto, fields, shadows) {
-          const installed = {};
-          if (!proto) return installed;
-          for (let i = 0; i < fields.length; i++) {
-            const key = fields[i];
-            const nativeDesc = Object.getOwnPropertyDescriptor(proto, key);
-            if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
-            try {
-              Object.defineProperty(proto, key, {
-                get: function () {
-                  const shadowed = shadows.get(this);
-                  if (shadowed && Object.prototype.hasOwnProperty.call(shadowed, key)) {
-                    return shadowed[key];
-                  }
-                  // A real fix object (one we did not copy) keeps its values.
-                  return nativeDesc.get.call(this);
-                },
-                enumerable: nativeDesc.enumerable,
-                configurable: true
-              });
-              installed[key] = true;
-            } catch (e) { /* leave the native getter in place */ }
-          }
-          return installed;
-        }
-        // Last-resort path: when the prototype could not be patched (or the
-        // realm has no such interface, as in a stub environment), keep the
-        // shadow observable as an own non-enumerable accessor. This is the
-        // pre-SHAPE-04 behaviour and is only reached when the native shape is
-        // unavailable anyway.
-        function applyOwnFallback (target, shadowed, installed, fields) {
-          for (let i = 0; i < fields.length; i++) {
-            const key = fields[i];
-            if (installed[key]) continue;
-            try {
-              Object.defineProperty(target, key, {
-                get: () => shadowed[key],
-                enumerable: nativeEnumerable(target, key), configurable: true
-              });
-            } catch (e) { /* ignore */ }
-          }
-        }
         // A page only needs one `JSON.stringify(position)`, so the prototype
         // method has to answer through the same shadow map.
         function installShadowedToJson (proto, shadows) {
@@ -5941,7 +5852,6 @@
             });
           } catch (e) { /* a frozen prototype keeps the inherited method */ }
         }
-        const POSITION_FIELDS = ['coords', 'timestamp'];
         const coordsInstalled = installShadowedGetters(window.GeolocationCoordinates &&
           window.GeolocationCoordinates.prototype, COORDS_FIELDS, coordsShadows);
         const positionInstalled = installShadowedGetters(window.GeolocationPosition &&
@@ -6333,7 +6243,7 @@
       // ScreenOrientation.prototype, so those replacements are accessor shims
       // too and must answer the native `get type() { [native code] }` shape.
       registerAccessors(window.ScreenOrientation && window.ScreenOrientation.prototype,
-        ['type', 'angle']);
+        SCREEN_ORIENTATION_FIELDS);
       // BUG-07: the masked `candidate` getter now lives on
       // RTCPeerConnectionIceEvent.prototype instead of being an own data
       // property of each dispatched event, so it is an accessor shim like the
@@ -6351,12 +6261,11 @@
       // prototypes are patched functions too, so their descriptors must answer
       // the native getter text as well.
       registerAccessors(window.MediaDeviceInfo && window.MediaDeviceInfo.prototype,
-        ['deviceId', 'groupId', 'kind', 'label']);
+        MEDIA_DEVICE_FIELDS);
       registerAccessors(window.GeolocationCoordinates &&
-        window.GeolocationCoordinates.prototype,
-        ['latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed']);
+        window.GeolocationCoordinates.prototype, COORDS_FIELDS);
       registerAccessors(window.GeolocationPosition &&
-        window.GeolocationPosition.prototype, ['coords', 'timestamp']);
+        window.GeolocationPosition.prototype, POSITION_FIELDS);
       registerAccessors(performance.memory && Object.getPrototypeOf(performance.memory),
         ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize']);
       // SHAPE-05: `Atomics.wait` is a pure pass-through (B4), so its arity and
@@ -6367,9 +6276,8 @@
       registerNative(globalThis.Atomics, 'wait');
       registerNative(window.GeolocationCoordinates && window.GeolocationCoordinates.prototype, 'toJSON');
       registerNative(window.GeolocationPosition && window.GeolocationPosition.prototype, 'toJSON');
-      registerAccessors(window.VisualViewport && window.VisualViewport.prototype, [
-        'width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale'
-      ]);
+      registerAccessors(window.VisualViewport && window.VisualViewport.prototype,
+        VISUAL_VIEWPORT_FIELDS);
       registerAccessors(
         Object.getPrototypeOf(performance) || performance, ['memory']);
       registerAccessors(

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import { stripJsComments } from './lib/source-scan.ts';
+import { RUNTIME_DIRS } from './lib/emit.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const LINT = process.argv.includes('--lint');
@@ -41,8 +42,9 @@ const rtRel = (file) => (file.indexOf(BUILD + sep) === 0 ? file.slice(BUILD.leng
 // A source `.ts` path and the runtime `.js` path it compiles to.
 const toJs = (rel) => rel.replace(/\.ts$/, '.js');
 // Comments out of a source file, for the checks that read declarations rather
-// than prose. `stripLineComments` further down handles the same job for the
-// sections that run after it; this one is usable from the top of the file.
+// than prose. `stripLineComments` further down is the same job for the sections
+// that only need line comments gone; this one also drops block comments and is
+// usable from the top of the file.
 // It is a function declaration, not an arrow, so scripts/tests/meta.ts can lift
 // it out of this file together with the helpers that call it and exercise the
 // real implementation instead of a copy (GAP-19).
@@ -691,7 +693,7 @@ function undocumentedPermissionsIn (markdown, permissions) {
 // ambient types and are never emitted.
 function typecheckCandidates () {
   const out = [];
-  ['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
+  RUNTIME_DIRS.forEach((dir) => {
     const abs = join(ROOT, dir);
     if (!existsSync(abs)) return;
     readdirSync(abs).forEach((entry) => {
@@ -2413,7 +2415,7 @@ geoFailures.length === 0
 
 section('JavaScript syntax');
 const jsFiles = [];
-['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
+RUNTIME_DIRS.forEach((dir) => {
   // The compiled tree, not the sources: `node --check` has to parse the text
   // Chrome actually loads.
   const abs = rt(dir);
@@ -2573,16 +2575,11 @@ const legacyHits = [];
 // so scanning prose would make the rule unstateable. Comments inside code are
 // stripped for the same reason.
 // CRLF matters: with Windows line endings a trailing \r defeats the end-anchor
-// used below (there is no `m` flag), so normalize the endings first.
-const stripComments = (src) => src
-  .replace(/\r\n?/g, String.fromCharCode(10))
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .split(String.fromCharCode(10))
-  .map((l) => l.replace(/\/\/.*$/, ''))
-  .join(String.fromCharCode(10));
+// used below (there is no `m` flag), so normalize the endings first - which is
+// what dropComments above already does.
 jsFiles.concat([join(ROOT, 'manifest.json')]).forEach((file) => {
   if (!existsSync(file)) return;
-  stripComments(text(file)).split(String.fromCharCode(10)).forEach((line, i) => {
+  dropComments(text(file)).split(String.fromCharCode(10)).forEach((line, i) => {
     if (LEGACY_FP.test(line)) legacyHits.push(rtRel(file) + ':' + (i + 1));
   });
 });
@@ -3373,12 +3370,12 @@ if (existsSync(join(ROOT, 'README.md'))) {
 }
 
 section('brand unification');
-// The mark has exactly one definition: scripts/brand-spec.ts. The PNG icons
+// The mark has exactly one definition: scripts/lib/brand-spec.ts. The PNG icons
 // and images/logo.svg are regenerated from it, and the inline HTML copies must
 // carry the same geometry and the same aurora stops. This gate exists because
 // the popup once shipped #46e3d0/#7c8cff at the old coordinates while the
 // options page shipped the new ones, so the two headers visibly disagreed.
-const brand = await import('./brand-spec.ts');
+const brand = await import('./lib/brand-spec.ts');
 const parts = brand.markParts();
 const geometry = [
   parts.transform,
@@ -3494,14 +3491,13 @@ if (SKIP_DIST) {
     ? fail('dist/ matches the runtime sources', 'dist/ does not exist - run node scripts/build.ts (CI must never skip packaging)')
     : skip('dist/ freshness', 'dist/ not built - run node scripts/build.ts to check it');
 } else {
-  const distDirs = ['core', 'content', 'background', 'popup', 'options'];
   const drift = [];
   const compareDist = (rel) => {
     const distPath = join(ROOT, 'dist', rel);
     if (!existsSync(distPath)) { drift.push(rel + ' missing'); return; }
     if (text(rt(rel)) !== text(distPath)) drift.push(rel + ' stale');
   };
-  distDirs.forEach((dir) => {
+  RUNTIME_DIRS.forEach((dir) => {
     const abs = rt(dir);
     if (!existsSync(abs)) return;
     readdirSync(abs).forEach((entry) => {

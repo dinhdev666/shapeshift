@@ -10,10 +10,9 @@
 // GAP-07: `getGamepads()` answered `[]` here and a four-null array in the MAIN
 // world, while every shipping Chrome answers an array of N nulls (8 slots on
 // Chromium 156). The length is part of the contract the page reads.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { loadPatchTracker } from '../lib/vm-realm.ts';
 import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'sensor hooks (ISOLATED)';
@@ -115,25 +114,33 @@ function buildRealm () {
 export async function run (h) {
   h.section(name);
 
-  const sandbox = buildRealm();
-  createContext(sandbox);
-  runInContext('globalThis.ssHookInstallers = [];', sandbox);
-  // A real patch tracker: `isPatched`/`markPatched` are what makes a second
-  // injection a no-op (PROP-15), so the stub has to remember its marks.
-  runInContext('globalThis.ssStealth = { patched: [], ' +
-    'isPatched: function (fn) { return this.patched.indexOf(fn) !== -1; }, ' +
-    'markPatched: function (fn) { if (this.patched.indexOf(fn) === -1) this.patched.push(fn); } };',
-  sandbox);
-  runInContext('globalThis.ssSensorReads = 0;', sandbox);
-  runInContext('globalThis.ssStatsTracker = { increment: function (category) { ' +
-    'if (category === "sensorReads") globalThis.ssSensorReads++; } };', sandbox);
-  runInContext('globalThis.ssHashString = function (s) { var h = 2166136261; ' +
+  /**
+   * Build one sensor realm with the real hook file already evaluated.
+   * @param {string} hashString - Source of the `ssHashString` the realm gets.
+   * @returns {object} The contextified sandbox.
+   */
+  function buildSensorRealm (hashString) {
+    const sandbox = buildRealm();
+    createContext(sandbox);
+    runInContext('globalThis.ssHookInstallers = [];', sandbox);
+    loadPatchTracker(sandbox);
+    runInContext('globalThis.ssSensorReads = 0;', sandbox);
+    runInContext('globalThis.ssStatsTracker = { increment: function (category) { ' +
+      'if (category === "sensorReads") globalThis.ssSensorReads++; } };', sandbox);
+    runInContext('globalThis.ssHashString = ' + hashString + ';', sandbox);
+    loadHookSupport(sandbox);
+    runInContext(h.read('content/hooks_sensors.js'), sandbox, {
+      filename: 'hooks_sensors.js'
+    });
+    return sandbox;
+  }
+
+  // FNV-1a, identical to core/hash.js, so the per-surface noise is live rather
+  // than the `noise()` fallback.
+  const FNV = 'function (s) { var h = 2166136261; ' +
     'for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); ' +
-    'h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; };', sandbox);
-  loadHookSupport(sandbox);
-  runInContext(readFileSync(join(h.ROOT, 'build', 'content/hooks_sensors.js'), 'utf8'), sandbox, {
-    filename: 'hooks_sensors.js'
-  });
+    'h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }';
+  const sandbox = buildSensorRealm(FNV);
   // GAP-54: capture the navigator/navigator-prototype property lists BEFORE the
   // installer runs, so "the hooks change nothing they are not supposed to" can be
   // asserted as a real before/after difference. The old form of that assertion
@@ -290,21 +297,7 @@ export async function run (h) {
   // The guards tested (and marked) the CAPTURED native, so they could never hold:
   // the installed wrapper was unmarked, and every injection stacked one more
   // layer - two `sensorReads` per call, and one more layer per injection.
-  const twice = buildRealm();
-  createContext(twice);
-  runInContext('globalThis.ssHookInstallers = [];', twice);
-  runInContext('globalThis.ssStealth = { patched: [], ' +
-    'isPatched: function (fn) { return this.patched.indexOf(fn) !== -1; }, ' +
-    'markPatched: function (fn) { if (this.patched.indexOf(fn) === -1) this.patched.push(fn); } };',
-  twice);
-  runInContext('globalThis.ssSensorReads = 0;', twice);
-  runInContext('globalThis.ssStatsTracker = { increment: function (category) { ' +
-    'if (category === "sensorReads") globalThis.ssSensorReads++; } };', twice);
-  runInContext('globalThis.ssHashString = function () { return 1; };', twice);
-  loadHookSupport(twice);
-  runInContext(readFileSync(join(h.ROOT, 'build', 'content/hooks_sensors.js'), 'utf8'), twice, {
-    filename: 'hooks_sensors.js'
-  });
+  const twice = buildSensorRealm('function () { return 1; }');
   const installTwice = 'globalThis.ssHookInstallers[0]({ seed: ' + SEED + ', config: {' +
     ' debug: false, enableSensorProtection: true, sensors: { hideGamepads: true } } });';
   runInContext(installTwice, twice);

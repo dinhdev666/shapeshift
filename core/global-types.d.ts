@@ -38,11 +38,10 @@ declare global {
   var ssDeriveSurfaceSeed: (baseSalt: string, origin: string, surfaceId: string, iterations?: number) => number;
   // SHAPE-36: `ssDeriveSeedWithConfig` and `ssSaltGeneration` were declared here
   // and assigned nowhere in core/ - a typed consumer could import them and get
-  // `undefined` at runtime. The async derivations and the seed-epoch pair are the
+  // `undefined` at runtime. The async derivations and the seed-epoch bump are the
   // globals that actually exist.
   var ssDeriveStrongSeedAsync: (baseSalt: string, origin: string, iterations?: number) => Promise<number>;
   var ssDeriveSurfaceSeedAsync: (baseSalt: string, origin: string, surfaceId: string, iterations?: number) => Promise<number>;
-  var ssSeedEpoch: () => number;
   var ssBumpSeedEpoch: () => void;
   var ssFnvInit: () => number;
   var ssFnvUpdate: (hash: number, str: string) => number;

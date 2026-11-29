@@ -9,10 +9,9 @@
 //
 // The noise itself is pinned here too: two reads of one buffer must agree, and
 // copyFromChannel must answer exactly what getChannelData answers.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { caught, makeAudioBufferCtor, makeAudioContextCtor } from '../lib/audio-fixture.ts';
 import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'audio hook (ISOLATED)';
@@ -20,35 +19,8 @@ export const name = 'audio hook (ISOLATED)';
 const CHANNEL = [0.5, -0.25, 0.125, 0.75, -0.5, 0.375, 0.0625, -0.125];
 
 function buildRealm () {
-  function AudioBuffer () {
-    this.__data = [new Float32Array(CHANNEL), new Float32Array(CHANNEL)];
-  }
-  // Native arities and native validation: the hook has to preserve both, so the
-  // stubs have to model both.
-  AudioBuffer.prototype.getChannelData = function (channel) {
-    if (arguments.length === 0) throw new TypeError('getChannelData: 1 argument required');
-    return this.__data[channel || 0];
-  };
-  AudioBuffer.prototype.copyFromChannel = function (destination, channelNumber, startInChannel) {
-    if (arguments.length < 2) throw new TypeError('copyFromChannel: 2 arguments required');
-    if (!(destination instanceof Float32Array)) {
-      throw new TypeError('copyFromChannel: destination is not a Float32Array');
-    }
-    const source = this.__data[channelNumber || 0];
-    const start = startInChannel | 0;
-    const count = Math.min(destination.length, source.length - start);
-    for (let i = 0; i < count; i++) destination[i] = source[start + i];
-  };
-  AudioBuffer.prototype.copyToChannel = function (source, channelNumber, startInChannel) {
-    if (arguments.length < 2) throw new TypeError('copyToChannel: 2 arguments required');
-    this.__data[channelNumber || 0].set(source, startInChannel | 0);
-  };
-  const AudioContext = function () {};
-  AudioContext.prototype.createBuffer = function (channels, length) {
-    const buffer = new AudioBuffer();
-    buffer.__data = [new Float32Array(length), new Float32Array(length)];
-    return buffer;
-  };
+  const AudioBuffer = makeAudioBufferCtor(CHANNEL);
+  const AudioContext = makeAudioContextCtor();
 
   const sandbox: Record<string, any> = {
     AudioBuffer, AudioContext,
@@ -82,7 +54,7 @@ export function run (h) {
     'var str = String(key); for (var i = 0; i < str.length; i++) { s ^= str.charCodeAt(i); ' +
     's = Math.imul(s, 16777619) >>> 0; } return s >>> 0; };', sandbox);
   loadHookSupport(sandbox);
-  runInContext(readFileSync(join(h.ROOT, 'build', 'content/hooks_audio.js'), 'utf8'), sandbox, {
+  runInContext(h.read('content/hooks_audio.js'), sandbox, {
     filename: 'hooks_audio.js'
   });
   h.assert('GAP-08: hooks_audio registers exactly one installer',
@@ -107,9 +79,6 @@ export function run (h) {
     proto.copyToChannel.length === 2,
     'arities were ' + [proto.getChannelData.length, proto.copyFromChannel.length,
       proto.copyToChannel.length].join('/') + ' instead of 1/2/2');
-  const caught = (fn) => {
-    try { fn(); return null; } catch (e) { return e; }
-  };
   const buffer = makeBuffer();
   h.assert('GAP-08: getChannelData() without a channel throws like the native',
     (caught(() => buffer.getChannelData()) || {}).name === 'TypeError',

@@ -76,7 +76,7 @@ export const SCOPES = [
 // CONTRIBUTING.md section 5.4: the limit covers the whole first line.
 export const MAX_HEADER = 72;
 // Section 5.1 / 5.5: the body wraps at 72 columns. A warning, not an error.
-export const MAX_BODY_LINE = 72;
+const MAX_BODY_LINE = 72;
 
 const HEADER_RE = /^([a-z]+)(?:\(([^()]*)\))?(!)?: (.+)$/;
 // Shapes git itself writes, so a failure names the real problem ("this is a
@@ -332,7 +332,7 @@ export function validateMessage (raw) {
  * @returns {{ sha: string, short: string, merge: boolean, message: string }[]}
  * @throws {Error} When git cannot resolve the range at all.
  */
-export function readCommits (spec) {
+function readCommits (spec) {
   let out;
   try {
     out = execFileSync(

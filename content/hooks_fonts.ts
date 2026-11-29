@@ -127,9 +127,7 @@
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(CanvasProto.measureText)) {
         CanvasProto.measureText = function (text) {
           // Track statistics
-          if (globalThis.ssStatsTracker) {
-            globalThis.ssStatsTracker.increment('fontReads');
-          }
+          globalThis.ssHookTrack('fontReads');
 
           if (globalThis.ssTimingUtils) {
             globalThis.ssTimingUtils.randomDelaySync();

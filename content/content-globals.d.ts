@@ -37,6 +37,9 @@ declare global {
   // content/hook_support.js: run one install body, recording its surface if the
   // body throws. `debug` and `label` are optional.
   var ssHookWrap: (fn: () => void, surface: string, debug?: boolean, label?: string) => void;
+  // content/hook_support.js: count one intercepted read, tolerating a tracker
+  // that is not installed yet (the hooks run before content/stats_tracker.js).
+  var ssHookTrack: (counter: string) => void;
 
   // The DOM members the hooks patch that lib.dom.d.ts does not declare:
   // Chromium's non-standard navigator aliases and the prefixed constructors.

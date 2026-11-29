@@ -257,9 +257,7 @@
 
       proto.getParameter = function (p) {
         // Track statistics
-        if (globalThis.ssStatsTracker) {
-          globalThis.ssStatsTracker.increment('webglCalls');
-        }
+        globalThis.ssHookTrack('webglCalls');
 
         // Add timing resistance
         if (globalThis.ssTimingUtils) {

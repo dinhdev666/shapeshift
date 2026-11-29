@@ -1,7 +1,7 @@
 # ShapeShift brand
 
 One mark, one aurora, one set of numbers. This file is the human-readable twin of
-[`scripts/brand-spec.ts`](scripts/brand-spec.ts), which is the machine-readable source of truth.
+[`scripts/lib/brand-spec.ts`](scripts/lib/brand-spec.ts), which is the machine-readable source of truth.
 
 ## The mark
 
@@ -44,7 +44,7 @@ and the interface share one spectrum.
 ## Rules
 
 - Never hand-edit `images/icon*.png` or `images/logo.svg`; run `pnpm run icons`.
-- Change geometry in `scripts/brand-spec.ts`, then re-run `pnpm run icons`.
+- Change geometry in `scripts/lib/brand-spec.ts`, then re-run `pnpm run icons`.
 - Keep the inline HTML copies matching `markParts()`: `pnpm run verify` fails otherwise.
 - Do not introduce a second accent ramp. New UI colour goes through the CSS variables.
 - UI tiles keep the 32% corner ratio so the CSS chip and the toolbar icon read as one family.

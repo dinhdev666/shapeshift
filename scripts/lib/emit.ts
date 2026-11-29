@@ -49,7 +49,7 @@ export const RUNTIME_DIRS = ['core', 'content', 'background', 'popup', 'options'
  * @param {string} code - Stripped JavaScript.
  * @returns {string} The same code without annotation padding.
  */
-export function collapseAnnotationPadding (code) {
+function collapseAnnotationPadding (code) {
   const isRegexStart = (prev) => prev === '' || '(,=:[!&|?{};+-*%~^<>'.indexOf(prev) !== -1;
   let out = '';
   let i = 0;
@@ -155,7 +155,7 @@ export function collapseAnnotationPadding (code) {
  * @param {string} filename - Used in diagnostics only.
  * @returns {string} The `.js` the browser will load.
  */
-export function stripTypes (source, filename) {
+function stripTypes (source, filename) {
   // `mode: 'strip'` refuses the constructs that need code generation (enum,
   // namespace, parameter properties). That is deliberate: the runtime must stay
   // a set of plain scripts, and a construct the stripper cannot erase has to

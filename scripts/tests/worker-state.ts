@@ -17,9 +17,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
-import { clone, settle } from '../lib/worker-stub.ts';
+import { clone, makeArea, settle } from '../lib/worker-stub.ts';
 
-export const name = 'worker state + storage funnels (WS-C)';
+export const name = 'worker state + storage funnels';
 
 // GAP-79: a stored salt must be 32+ hex digits to be adopted - anything else is
 // treated as absent and repaired by the regeneration path. These fixtures stand
@@ -34,76 +34,6 @@ const PER_ORIGIN_SALT = '5f5e5d5c5b5a59585756555453525150';
 
 // Repository root, injected by the host harness (h.ROOT) at the start of run().
 let ROOT = '';
-
-/**
- * Build one chrome.storage area backed by a plain object.
- * @param {object} [seed] - Initial contents.
- * @param {object} runtime - The stub `chrome.runtime` of the same sandbox, so a
- *   callback-form failure can be reported through `lastError` like Chrome does.
- * @returns {object} Area stub with get/set/remove plus failure controls.
- */
-function makeArea (seed?, runtime?): any {
-  const store = Object.create(null);
-  if (seed) Object.keys(seed).forEach((key) => { store[key] = clone(seed[key]); });
-  const api = {
-    store: store,
-    // Number of upcoming calls that must fail: `failOn` picks the operation
-    // ('any' unless a test needs to fail only the write, because a failing read
-    // would abort the path before it ever reached the write under test).
-    failNext: 0,
-    failMode: 'promise',
-    failOn: 'any',
-    // Test hook: observe or interleave with a call at a precise point.
-    onCall: null,
-    async get (keys) {
-      if (api.onCall) api.onCall('get', keys);
-      if (api.failNext > 0 && api.failMode === 'promise' && (api.failOn === 'any' || api.failOn === 'get')) {
-        api.failNext -= 1;
-        throw new Error('stub storage failure');
-      }
-      if (keys === null || keys === undefined) return clone(store);
-      const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(keys));
-      const out = {};
-      for (let i = 0; i < list.length; i++) {
-        if (Object.prototype.hasOwnProperty.call(store, list[i])) out[list[i]] = clone(store[list[i]]);
-      }
-      return out;
-    },
-    set (items, callback) {
-      const keys = Object.keys(items);
-      if (api.onCall) api.onCall('set', keys, items);
-      if (api.failNext > 0 && (api.failOn === 'any' || api.failOn === 'set')) {
-        api.failNext -= 1;
-        if (typeof callback === 'function') {
-          // Callback form: Chrome reports the failure through runtime.lastError
-          // for the duration of the callback, which is exactly what the worker's
-          // P-4 checks look at.
-          runtime.lastError = { message: 'stub storage failure' };
-          callback();
-          runtime.lastError = undefined;
-          return undefined;
-        }
-        return Promise.reject(new Error('stub storage failure'));
-      }
-      for (let i = 0; i < keys.length; i++) store[keys[i]] = clone(items[keys[i]]);
-      if (typeof callback === 'function') { callback(); return undefined; }
-      return Promise.resolve();
-    },
-    async remove (keys) {
-      const list = Array.isArray(keys) ? keys : [keys];
-      if (api.onCall) api.onCall('remove', list);
-      if (api.failNext > 0 && api.failMode === 'promise') {
-        api.failNext -= 1;
-        throw new Error('stub storage failure');
-      }
-      for (let i = 0; i < list.length; i++) delete store[list[i]];
-    },
-    async clear () {
-      Object.keys(store).forEach((key) => { delete store[key]; });
-    }
-  };
-  return api;
-}
 
 /**
  * Evaluate background/service-worker.js against a stub `chrome`.
@@ -932,7 +862,7 @@ export async function run (h) {
       ' after the top frame reported clean');
     assert('SHAPE-12: the content script says which frame is reporting',
       /type: 'HOOK_STATUS',[\s\S]{0,600}top: window === window\.top/.test(
-        readFileSync(join(ROOT, 'build', 'content/content_main.js'), 'utf8')),
+        h.read('content/content_main.js')),
       'the report carries no top-frame flag');
 
     assert('CORE-10: one queue drives every diagnostics write',
@@ -1027,7 +957,7 @@ export async function run (h) {
       ])));
     const noTableDrift = workerSrc.indexOf('realChromeMajor') === -1;
     assert('CORE-12: the live-UA helper is gone from the picker',
-      readFileSync(join(ROOT, 'build', 'core/chrome-versions.js'), 'utf8').indexOf('realChromeMajor') === -1 &&
+      h.read('core/chrome-versions.js').indexOf('realChromeMajor') === -1 &&
       noTableDrift !== false, 'core/chrome-versions.js still reads the live UA');
     // The candidate window must stay a window, not the whole table: it keeps the
     // advertised build plausibly recent without consulting the browser.
@@ -1471,7 +1401,7 @@ export async function run (h) {
     mainSandbox.window = mainSandbox;
     mainSandbox.top = mainSandbox;
     mainSandbox.__context = createContext(mainSandbox);
-    runInContext(readFileSync(join(ROOT, 'build', 'content/content_main.js'), 'utf8'), mainSandbox.__context, {
+    runInContext(h.read('content/content_main.js'), mainSandbox.__context, {
       filename: 'content_main.js'
     });
     await settle();
@@ -2367,8 +2297,7 @@ export async function run (h) {
       sandbox.self = sandbox;
       sandbox.__scheduled = scheduled;
       createContext(sandbox);
-      runInContext(readFileSync(join(ROOT, 'build', 'content/worker_shim.js'), 'utf8'), sandbox,
-        { filename: 'worker_shim.js' });
+      shimBuilder(sandbox);
       sandbox.run = function (code) { return runInContext(code, sandbox); };
       sandbox.fire = function () {
         scheduled.slice().forEach((entry) => { entry.fn(); });
@@ -2412,7 +2341,7 @@ export async function run (h) {
     // JSON.parse: a CSS selector carries `"` inside `[name="..."]`, so a
     // quote-swap would be a syntax error, and the closing `]` is found through
     // the `];` that ends the declaration - a selector carries brackets too.
-    const shimSrc = readFileSync(join(ROOT, 'build', 'content/worker_shim.js'), 'utf8');
+    const shimSrc = h.read('content/worker_shim.js');
     const selectorBlock = shimSrc.slice(shimSrc.indexOf('var CHALLENGE_SELECTORS = ['));
     const selectorLiteral = selectorBlock.slice(
       selectorBlock.indexOf('['), selectorBlock.indexOf('];') + 1);

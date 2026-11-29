@@ -13,7 +13,7 @@
 // `chrome` parameters; chrome is undefined here, so only files that guard every
 // chrome touch with `typeof chrome !== 'undefined'` can be loaded this way.
 // core/config-schema.js and core/config.js both do (config.js:298, :341, :370).
-export const name = 'config + validation (WS-B)';
+export const name = 'config + validation';
 
 /**
  * Run the WS-B assertions.

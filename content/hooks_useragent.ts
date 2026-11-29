@@ -105,9 +105,7 @@
         Object.defineProperty(navTarget, 'platform', {
           get: function() {
             // Track statistics
-            if (globalThis.ssStatsTracker) {
-              globalThis.ssStatsTracker.increment('navigatorReads');
-            }
+            globalThis.ssHookTrack('navigatorReads');
 
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
@@ -183,9 +181,7 @@
         Object.defineProperty(navTarget, 'userAgent', {
           get: function() {
             // Track statistics
-            if (globalThis.ssStatsTracker) {
-              globalThis.ssStatsTracker.increment('navigatorReads');
-            }
+            globalThis.ssHookTrack('navigatorReads');
 
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
