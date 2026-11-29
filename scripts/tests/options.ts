@@ -22,7 +22,7 @@ export const name = 'options page (WS-C)';
  * @param {string} end - Marker the slice ends before.
  * @returns {string} The slice, or '' when a marker is absent.
  */
-function slice (source, start, end) {
+function sliceBetween (source, start, end) {
   const from = source.indexOf(start);
   if (from === -1) return '';
   const to = source.indexOf(end, from + start.length);
@@ -52,9 +52,9 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // BUG-02: the Overview score must count the keys the Surfaces pane renders.
   // -------------------------------------------------------------------------
-  const moduleBlock = slice(js, 'const MODULE_KEYS = [', '];');
+  const moduleBlock = sliceBetween(js, 'const MODULE_KEYS = [', '];');
   const optionKeys = (moduleBlock.match(/'([A-Za-z0-9_]+)'/g) || []).map((token) => token.slice(1, -1));
-  const popupBlock = slice(popup, 'const MODULES = [', '\n];');
+  const popupBlock = sliceBetween(popup, 'const MODULES = [', '\n];');
   const popupKeys = (popupBlock.match(/key: '([A-Za-z0-9_]+)'/g) || [])
     .map((token) => token.replace(/^key: '/, '').replace(/'$/, ''));
   h.assert('BUG-02 the Overview score is computed from a non-empty key list',
@@ -88,10 +88,10 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // IMP-08 + BUG-01: execute the real storage helpers and the reset path.
   // -------------------------------------------------------------------------
-  const helpersBlock = slice(js, '// --- storage helpers (IMP-08) begin ---', '// --- storage helpers (IMP-08) end ---');
-  const perOriginBlock = slice(js, '// --- per-origin state (BUG-13, IMP-09) begin ---', '// --- per-origin state (BUG-13, IMP-09) end ---');
-  const writeBlock = slice(js, '// --- config write path (IMP-08, FEAT-03) begin ---', '// --- config write path (IMP-08, FEAT-03) end ---');
-  const resetBlock = slice(js, '// --- reset (BUG-01) begin ---', '// --- reset (BUG-01) end ---');
+  const helpersBlock = sliceBetween(js, '// --- storage helpers (IMP-08) begin ---', '// --- storage helpers (IMP-08) end ---');
+  const perOriginBlock = sliceBetween(js, '// --- per-origin state (BUG-13, IMP-09) begin ---', '// --- per-origin state (BUG-13, IMP-09) end ---');
+  const writeBlock = sliceBetween(js, '// --- config write path (IMP-08, FEAT-03) begin ---', '// --- config write path (IMP-08, FEAT-03) end ---');
+  const resetBlock = sliceBetween(js, '// --- reset (BUG-01) begin ---', '// --- reset (BUG-01) end ---');
   h.assert('IMP-08 the storage helpers are executable outside the browser',
     helpersBlock.length > 0 && perOriginBlock.length > 0 && writeBlock.length > 0 && resetBlock.length > 0,
     'the marked blocks are missing, so nothing below can run');
@@ -211,7 +211,7 @@ export async function run (h) {
   const siteWriteCalls = (js.match(/set\(\{ ss_site_settings/g) || []).length;
   h.assert('IMP-09 exactly one ss_site_settings write exists, inside the shared helper',
     siteWriteCalls === 1, 'raw writes: ' + siteWriteCalls);
-  const siteHelperBody = slice(js, 'async function writeSiteSettings', '\n}\n');
+  const siteHelperBody = sliceBetween(js, 'async function writeSiteSettings', '\n}\n');
   h.assert('IMP-09 the site-settings helper re-arms the rotation alarm',
     siteHelperBody.indexOf('notifyRotationConfigChanged()') !== -1,
     'a rotation schedule saved here never arms its alarm');
@@ -221,7 +221,7 @@ export async function run (h) {
   const helperCallSites = (js.match(/writeSiteSettings\(/g) || []).length;
   h.assert('IMP-09 every site-settings write path goes through that helper',
     helperCallSites >= 6, 'call sites: ' + helperCallSites);
-  const notifyBody = slice(js, 'async function notifyRotationConfigChanged', '\n}\n');
+  const notifyBody = sliceBetween(js, 'async function notifyRotationConfigChanged', '\n}\n');
   h.assert('IMP-09 a missing worker listener is swallowed rather than thrown',
     notifyBody.indexOf('catch (e)') !== -1 && notifyBody.indexOf('return false;') !== -1,
     'a sleeping service worker would surface as an error');
@@ -242,7 +242,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // BUG-13: a new indefinite pause must not inherit an old expiry.
   // -------------------------------------------------------------------------
-  const pauseBody = slice(js, 'function pauseEntry', '\n}\n');
+  const pauseBody = sliceBetween(js, 'function pauseEntry', '\n}\n');
   h.assert('BUG-13 an indefinite pause drops any inherited pausedUntil',
     pauseBody.indexOf('delete next.pausedUntil') !== -1,
     'a new pause would auto-resume when the old timestamp lapses');
@@ -282,7 +282,7 @@ export async function run (h) {
   // BUG-12 + FEAT-04: the envelope is required and nothing is written before a
   // confirm. Both parsers are executed here.
   // -------------------------------------------------------------------------
-  const importBlock = slice(js, '// --- import envelope (BUG-12) begin ---', '// --- import envelope (BUG-12) end ---');
+  const importBlock = sliceBetween(js, '// --- import envelope (BUG-12) begin ---', '// --- import envelope (BUG-12) end ---');
   h.assert('BUG-12 the import envelope parser is executable outside the browser',
     importBlock.length > 0, 'the marked block is missing');
   const importApi = new Function(importBlock
@@ -322,13 +322,13 @@ export async function run (h) {
   h.assert('FEAT-04 the review diff lists only the keys that would change',
     reviewDiff.length === 1 && reviewDiff[0].key === 'noiseLevel' && reviewDiff[0].to === 0.5,
     JSON.stringify(reviewDiff));
-  const reviewBody = slice(js, 'function renderImportReview', '\n}\n');
+  const reviewBody = sliceBetween(js, 'function renderImportReview', '\n}\n');
   h.assert('FEAT-04 an import waits for an explicit confirm',
     reviewBody.indexOf("'Apply import'") !== -1 &&
     reviewBody.indexOf("'Cancel'") !== -1 &&
     reviewBody.indexOf('applyPendingImport(pending)') !== -1,
     'the review card applies without asking');
-  const parseBody = slice(js, 'async function importConfigFromFile', '\n}\n');
+  const parseBody = sliceBetween(js, 'async function importConfigFromFile', '\n}\n');
   h.assert('FEAT-04 parsing an import writes nothing',
     parseBody.indexOf('set({ ssConfig') === -1 && parseBody.indexOf('writeSiteSettings(') === -1,
     'the parse step still persists the file');
@@ -391,7 +391,7 @@ export async function run (h) {
   // are read now: the fallback table is evaluated out of options.js and compared
   // with manifest.commands[*].suggested_key.
   const fallbackTable = new Function(
-    'const COMMAND_FALLBACKS = [' + slice(js, 'const COMMAND_FALLBACKS = [', '\n];') + '\n];' +
+    'const COMMAND_FALLBACKS = [' + sliceBetween(js, 'const COMMAND_FALLBACKS = [', '\n];') + '\n];' +
     '\nreturn COMMAND_FALLBACKS;')();
   const manifestCommands = JSON.parse(h.read('manifest.json')).commands || {};
   /**
@@ -437,9 +437,9 @@ export async function run (h) {
   // FEAT-03: per-group reset. Executed against the real GROUPS table and the
   // real defaults.
   // -------------------------------------------------------------------------
-  const groupsSrc = 'const GROUPS = {' + slice(js, 'const GROUPS = {', '\n};') + '\n};';
+  const groupsSrc = 'const GROUPS = {' + sliceBetween(js, 'const GROUPS = {', '\n};') + '\n};';
   const GROUPS = new Function(groupsSrc + '\nreturn GROUPS;')();
-  const restoreBlock = slice(js, '// --- group reset (FEAT-03) begin ---', '// --- group reset (FEAT-03) end ---');
+  const restoreBlock = sliceBetween(js, '// --- group reset (FEAT-03) begin ---', '// --- group reset (FEAT-03) end ---');
   const defaults = schema.ssFlatDefaults || {};
   const restoreGroupKeys = new Function('GROUPS', 'globalThis', restoreBlock
     + '\nreturn restoreGroupKeys;')(GROUPS, { ssFlatDefaults: defaults });
@@ -518,7 +518,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   const workerSrc = h.read('background/service-worker.js');
   const configSrc = h.read('core/config.js');
-  const diagnosticsPane = slice(js, '// --- hook health wording (GAP-83) begin ---', 'const clearBtn = document.createElement');
+  const diagnosticsPane = sliceBetween(js, '// --- hook health wording (GAP-83) begin ---', 'const clearBtn = document.createElement');
   const writtenKeys = new Set();
   // The worker writes through the `current` parameter of an updateDiagnostics
   // mutator; core/config.js writes through its own `d` diagnostics object. Both
@@ -642,7 +642,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // GAP-12: the Options rotation fallback advances the generation and logs it.
   // -------------------------------------------------------------------------
-  const rotationBlock = slice(js,
+  const rotationBlock = sliceBetween(js,
     '// --- rotation fallback (GAP-12) begin ---',
     '// --- rotation fallback (GAP-12) end ---');
   h.assert('GAP-12 the fallback rotation recorder is a marked, executable block',
@@ -687,7 +687,7 @@ export async function run (h) {
     freshRotationChrome.state.local.ss_salt_generation === 1 &&
     freshRotationChrome.state.local.ss_rotation_history.length === 1,
     JSON.stringify(freshRotationChrome.state.local.ss_rotation_history));
-  const rotateHandler = slice(js, "if ($('rotateNowBtn'))", "if ($('addOverrideBtn'))");
+  const rotateHandler = sliceBetween(js, "if ($('rotateNowBtn'))", "if ($('addOverrideBtn'))");
   h.assert('GAP-12 the rotate button goes through the recorder, not its own stamp',
     rotateHandler.indexOf('await recordFallbackRotation()') !== -1 &&
     rotateHandler.indexOf('ss_salt_generation') === -1,
@@ -699,7 +699,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // GAP-17: the numeric clamp resolves the bounds key a value really has.
   // -------------------------------------------------------------------------
-  const clampBlock = slice(js,
+  const clampBlock = sliceBetween(js,
     '// --- numeric clamp (GAP-17) begin ---', '// --- numeric clamp (GAP-17) end ---');
   h.assert('GAP-17 the clamp is a marked, executable block',
     clampBlock.length > 0 && clampBlock.indexOf('function boundsKeyFor') !== -1,
@@ -790,7 +790,7 @@ export async function run (h) {
     typeof unknownField.stored === 'number' && !Number.isFinite(unknownField.stored) &&
     unknownField.shown === '3',
     JSON.stringify(unknownField));
-  const controlRowSrc = slice(js, 'function controlRow(item, config) {', '// GAP-96:');
+  const controlRowSrc = sliceBetween(js, 'function controlRow(item, config) {', '// GAP-96:');
   h.assert('PROP-29 the number branch sets min, max and step from the bounds table',
     controlRowSrc.indexOf('const bounds = numberBounds(item.key);') !== -1 &&
     controlRowSrc.indexOf('input.min = bounds.min;') !== -1 &&
@@ -837,7 +837,7 @@ export async function run (h) {
     debugGroupKeys.join(', '));
   // P1 again, for this key: a toggle whose default the page does not know
   // renders ON, which for syncConfig means quietly claiming cross-device sync.
-  const switchValueBlock = slice(js,
+  const switchValueBlock = sliceBetween(js,
     '// --- switch state (P1, GAP-24) begin ---',
     '// --- switch state (P1, GAP-24) end ---');
   h.assert('GAP-24 the switch state helper is a marked, executable block',
@@ -862,7 +862,7 @@ export async function run (h) {
   // `config: stored.ssConfig || {}` exported `{}` on a fresh install and only the
   // keys the user happened to touch afterwards, so this page rejected its own
   // export ("this file has no settings in it") - a backup restored nothing.
-  const exportBlock = slice(js, '// --- export payload (GAP-51) begin ---', '// --- export payload (GAP-51) end ---');
+  const exportBlock = sliceBetween(js, '// --- export payload (GAP-51) begin ---', '// --- export payload (GAP-51) end ---');
   h.assert('GAP-51 the export payload builder is a marked, executable block',
     exportBlock.indexOf('function buildExportPayload') !== -1 &&
     exportBlock.indexOf('async function exportConfigToFile') !== -1,
@@ -949,7 +949,7 @@ export async function run (h) {
   // the one a bug report is written from, so that default-install description is
   // actively misleading. The session read ignored chrome.runtime.lastError
   // outright, while the clipboard path beside it always read it.
-  const reportExportBlock = slice(js,
+  const reportExportBlock = sliceBetween(js,
     '// --- statistics and diagnostics export (PROP-25) begin ---',
     '// --- statistics and diagnostics export (PROP-25) end ---');
   h.assert('PROP-25 the statistics and diagnostics exporters are a marked, executable block',
@@ -1070,7 +1070,7 @@ export async function run (h) {
   // rows with unfiltered ones - so the box still read "webgl" while every row was
   // visible, and re-typing the same term fired no event. The rows the renderers
   // create while a term is active were never filtered either.
-  const filterBlock = slice(js,
+  const filterBlock = sliceBetween(js,
     '// --- settings filter (UI-12, PROP-26) begin ---',
     '// --- settings filter (UI-12, PROP-26) end ---');
   h.assert('PROP-26 the filter is a marked, executable block',
@@ -1202,9 +1202,9 @@ export async function run (h) {
     rebuiltRows.every(function (row) { return row.hidden === false; }),
     'a cleared filter still leaves rows hidden or a note behind');
 
-  const renderGroupsSrc = slice(js, 'function renderGroups(config) {', '// --- numeric clamp (GAP-17) begin ---');
-  const renderSitesSrc = slice(js, 'async function renderSites() {', '// --- clear overrides (GAP-52) begin ---');
-  const renderOverridesSrc = slice(js, 'async function renderOverrides() {', '// FEAT-2: the rotation log');
+  const renderGroupsSrc = sliceBetween(js, 'function renderGroups(config) {', '// --- numeric clamp (GAP-17) begin ---');
+  const renderSitesSrc = sliceBetween(js, 'async function renderSites() {', '// --- clear overrides (GAP-52) begin ---');
+  const renderOverridesSrc = sliceBetween(js, 'async function renderOverrides() {', '// FEAT-2: the rotation log');
   h.assert('PROP-26 every renderer re-applies the term it left on screen',
     renderGroupsSrc.indexOf('reapplySettingsFilter()') !== -1 &&
     renderSitesSrc.indexOf('reapplySettingsFilter()') !== -1 &&
@@ -1222,7 +1222,7 @@ export async function run (h) {
   // Nothing captured or restored document.activeElement, so the focused node was
   // destroyed and the next Tab restarted at the sidebar. A key per control (not an
   // index, and not tabindex ordering) is what has to survive the rebuild.
-  const focusBlock = slice(js,
+  const focusBlock = sliceBetween(js,
     '// --- pane focus restoration (PROP-27) begin ---',
     '// --- pane focus restoration (PROP-27) end ---');
   h.assert('PROP-27 the focus helpers are a marked, executable block',
@@ -1359,8 +1359,8 @@ export async function run (h) {
       overrideList: focusApi.focusIsInsidePane('overrideList')
     }));
 
-  const renderDiagnosticsSrc = slice(js, 'async function renderDiagnostics() {', '// Feature 7.3 (self-test');
-  const refreshSrc = slice(js, 'function refreshSitePanes() {', 'function applyExternalConfig(');
+  const renderDiagnosticsSrc = sliceBetween(js, 'async function renderDiagnostics() {', '// Feature 7.3 (self-test');
+  const refreshSrc = sliceBetween(js, 'function refreshSitePanes() {', 'function applyExternalConfig(');
   h.assert('PROP-27 every pane that rebuilds from its own control captures and restores focus',
     renderSitesSrc.indexOf("paneFocusKey('siteList')") !== -1 &&
     renderSitesSrc.indexOf("restorePaneFocus('siteList', focusKey)") !== -1 &&
@@ -1388,7 +1388,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // GAP-52: clearing a site's overrides asks first.
   // -------------------------------------------------------------------------
-  const clearBlock = slice(js, '// --- clear overrides (GAP-52) begin ---', '// --- clear overrides (GAP-52) end ---');
+  const clearBlock = sliceBetween(js, '// --- clear overrides (GAP-52) begin ---', '// --- clear overrides (GAP-52) end ---');
   h.assert('GAP-52 the clear-overrides helpers are a marked, executable block',
     clearBlock.indexOf('function withoutOverrides') !== -1 &&
     clearBlock.indexOf('function confirmClearOverrides') !== -1,
@@ -1412,7 +1412,7 @@ export async function run (h) {
     /persona/i.test(confirmCalls[0]) &&
     /noise overrides/i.test(confirmCalls[0]),
     confirmCalls[0] || 'no prompt at all');
-  const clearHandler = slice(js, '// GAP-52: one click used to delete', "toast('Overrides cleared for '");
+  const clearHandler = sliceBetween(js, '// GAP-52: one click used to delete', "toast('Overrides cleared for '");
   h.assert('GAP-52 the click handler asks before it reads or writes storage',
     clearHandler.indexOf('if (!confirmClearOverrides(origin)) return;') !== -1 &&
     clearHandler.indexOf('if (!confirmClearOverrides(origin)) return;') <
@@ -1490,7 +1490,7 @@ export async function run (h) {
 
   // The page's own default view is sliced out of options.js and executed against
   // the real schema, so a revert of the alias fails here instead of in a browser.
-  const defaultsBlock = slice(js, 'const DEFAULTS = (function () {', '})();');
+  const defaultsBlock = sliceBetween(js, 'const DEFAULTS = (function () {', '})();');
   h.assert('GAP-66 the page default view is a marked, executable block',
     defaultsBlock.indexOf('globalThis.ssFlatDefaults') !== -1 && defaultsBlock.indexOf('webrtcMode') !== -1,
     'the DEFAULTS builder was renamed, so the assertion below would test nothing');
@@ -1505,7 +1505,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // GAP-83: an empty hook-health record is "no page has reported", not a success.
   // -------------------------------------------------------------------------
-  const loadLabelBlock = slice(js, '// --- hook health wording (GAP-83) begin ---', '// --- hook health wording (GAP-83) end ---');
+  const loadLabelBlock = sliceBetween(js, '// --- hook health wording (GAP-83) begin ---', '// --- hook health wording (GAP-83) end ---');
   h.assert('GAP-83 the hook-health wording is a marked, executable block',
     loadLabelBlock.indexOf('function diagnosticLoadLabel') !== -1,
     'a marker moved, so the wording assertions below would test nothing');

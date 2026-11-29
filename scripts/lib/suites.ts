@@ -1,6 +1,6 @@
 // ShapeShift - modular unit-test suite loader.
 //
-// scripts/test.ts is a single 1400-line script. It is also the only place new
+// scripts/test.ts used to be one large script. It was also the only place new
 // assertions could be added, which meant two people editing the same file for
 // two unrelated workstreams. This loader lets a suite live in its own file under
 // scripts/tests/ and still share the exact harness (assert / section / summary)
@@ -10,8 +10,8 @@
 //   export const name = 'human readable section title';
 //   export function run (h: SuiteHost) { h.section(name); h.assert(label, cond, detail); }
 //
-// `SuiteHost` is the `h` the loader passes: { ok, fail, assert, section, ROOT,
-// BUILD, loadCore, read }. Suites are loaded in filename order so the output is
+// `SuiteHost` is the `h` the loader passes: { assert, section, ROOT, BUILD,
+// loadCore, read }. Suites are loaded in filename order so the output is
 // stable across runs.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -29,8 +29,6 @@ const SUITE_DIR = join(HERE, '..', 'tests');
  * string.
  */
 export interface SuiteHost {
-  ok: (label: string) => void;
-  fail: (label: string, detail?: string) => void;
   assert: (label: string, condition: unknown, detail?: string) => void;
   section: (name: string) => void;
   ROOT: string;
@@ -79,8 +77,6 @@ export async function runSuites (parent): Promise<{ suites: number, names: strin
 
   const failed: string[] = [];
   const h: SuiteHost = {
-    ok: parent.ok,
-    fail: parent.fail,
     assert: parent.assert,
     section: parent.section,
     ROOT: parent.ROOT,
@@ -129,7 +125,7 @@ export async function runSuites (parent): Promise<{ suites: number, names: strin
     // The suite prints its own heading via h.section(name) — the documented
     // contract — so the loader must not print it as well.
     try {
-      await run(h, { titled: true });
+      await run(h);
     } catch (e) {
       failed.push(file);
       parent.fail('suite ' + file + ' threw', e && e.message ? e.message : String(e));

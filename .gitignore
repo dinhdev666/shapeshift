@@ -25,8 +25,7 @@ build/
 # Playwright / test artifacts
 playwright-report/
 test-results/
-blob-local/
-blob-trace/
+blob-report/
 
 # IDE
 .vscode/

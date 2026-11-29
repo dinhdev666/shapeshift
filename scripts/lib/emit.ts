@@ -172,13 +172,12 @@ export function stripTypes (source, filename) {
  * Compile every runtime `.ts` file into `outDir`, mirroring the source layout.
  * A stale output tree is removed first, so a deleted source cannot leave a
  * `.js` behind that the manifest still loads.
- * @param {{ root?: string, outDir?: string, quiet?: boolean }} [options]
+ * @param {{ root?: string, outDir?: string }} [options]
  * @returns {{ files: number, outDir: string }}
  */
 export function compileRuntime (options) {
   const root = (options && options.root) || ROOT;
   const outDir = (options && options.outDir) || join(root, 'build');
-  const quiet = Boolean(options && options.quiet);
 
   if (existsSync(outDir)) rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
@@ -201,8 +200,6 @@ export function compileRuntime (options) {
     }
   };
   for (const dir of RUNTIME_DIRS) walk(dir);
-  if (!quiet) {
-    console.log('Compiled ' + files + ' TypeScript file' + (files === 1 ? '' : 's') + ' -> ' + outDir);
-  }
+  console.log('Compiled ' + files + ' TypeScript file' + (files === 1 ? '' : 's') + ' -> ' + outDir);
   return { files, outDir };
 }

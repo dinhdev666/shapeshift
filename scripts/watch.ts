@@ -34,23 +34,14 @@ if (watchPaths.length === 0) {
   process.exit(1);
 }
 
-let pending = false;
 let timer = null;
 
 function rebuild() {
-  if (pending) {
-    // Debounce: another change is already queued.
-    clearTimeout(timer);
-    timer = setTimeout(doRebuild, 300);
-    return;
-  }
-  pending = true;
   clearTimeout(timer);
   timer = setTimeout(doRebuild, 300);
 }
 
 function doRebuild() {
-  pending = false;
   const child = spawn(process.execPath, ['--import', 'tsx', 'scripts/build.ts'], {
     cwd: ROOT,
     stdio: 'inherit',
@@ -85,14 +76,14 @@ doRebuild();
 
 watchPaths.forEach((dir) => {
   try {
-    watch(dir, { recursive: true }, (event, filename) => {
+    watch(dir, { recursive: true }, (_event, filename) => {
       if (!isRuntimePath(filename || dir)) return;
       rebuild();
     });
   } catch (e) {
     // On some Node versions recursive watching of a directory with subdirectories
     // throws; fall back to non-recursive.
-    watch(dir, (event, filename) => {
+    watch(dir, (_event, filename) => {
       if (!isRuntimePath(filename || dir)) return;
       rebuild();
     });

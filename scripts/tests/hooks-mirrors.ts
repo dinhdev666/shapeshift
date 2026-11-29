@@ -19,10 +19,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'ISOLATED mirror hooks';
 
-const SEED = 20260214;
 
 /**
  * Build one ISOLATED-shaped realm with the natives these three hooks replace.

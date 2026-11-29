@@ -302,16 +302,6 @@
   // Export to global scope
   globalThis.ssStatsTracker = {
     increment,
-    batchIncrement: function (counts) {
-      if (!counts || typeof counts !== 'object') return;
-      Object.keys(counts).forEach(function (category) {
-        if (Object.prototype.hasOwnProperty.call(localStats, category)) {
-          const n = Number(counts[category]);
-          if (Number.isFinite(n) && n > 0) localStats[category] += n;
-        }
-      });
-      scheduleFlush();
-    },
     flush: flushStats
   } as typeof globalThis.ssStatsTracker;
 })();

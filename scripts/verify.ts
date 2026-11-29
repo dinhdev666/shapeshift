@@ -5,6 +5,7 @@ import { join, extname, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
+import { stripJsComments } from './lib/source-scan.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const LINT = process.argv.includes('--lint');
@@ -1683,17 +1684,6 @@ section('MAIN-world init handshake');
 // real design, so documentation and code fail together.
 const injectorSrc = text(rt('content/page_world_injector.js'));
 
-// Strip comments so proof-of-absence checks do not flag the prose that explains
-// a removal.
-const stripJsComments = (src) => src
-  .split(String.fromCharCode(10))
-  .map((l) => {
-    // Drop a trailing `//` comment while keeping `https://` URLs intact.
-    const idx = l.search(/(^|[^:])\/\//);
-    return idx === -1 ? l : l.slice(0, idx + 1);
-  })
-  .filter((l) => !l.trim().startsWith('//'))
-  .join(String.fromCharCode(10));
 const injectorCode = stripJsComments(injectorSrc);
 
 ([['injector', injectorCode], ['bootstrap', stripJsComments(bootstrapSrc)]].every(

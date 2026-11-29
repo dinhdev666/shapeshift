@@ -20,7 +20,7 @@ export const name = 'UI contract (options + popup)';
  * @param {string} end - Closing marker line.
  * @returns {string} The block, or '' when either marker is missing.
  */
-function slice (source, begin, end) {
+function sliceFrom (source, begin, end) {
   const start = source.indexOf(begin);
   if (start === -1) return '';
   const stop = source.indexOf(end, start);
@@ -132,12 +132,12 @@ export async function run (h) {
   const popupCss = h.read('popup/popup.css');
   const manifest = JSON.parse(h.read('manifest.json'));
 
-  const helpersBlock = slice(optionsJs, '// --- storage helpers (IMP-08) begin ---', '// --- storage helpers (IMP-08) end ---');
-  const perOriginBlock = slice(optionsJs, '// --- per-origin state (BUG-13, IMP-09) begin ---', '// --- per-origin state (BUG-13, IMP-09) end ---');
-  const dirtyBlock = slice(optionsJs, '// --- dirty tracking (UI-01, UI-02, UI-03) begin ---', '// --- dirty tracking end ---');
-  const formattersBlock = slice(optionsJs, '// --- copy formatters (UI-13) begin ---', '// --- copy formatters end ---');
-  const personaBlock = slice(optionsJs, '// --- site persona (FEAT-04) begin ---', '// --- site persona end ---');
-  const payloadBlock = slice(optionsJs, '// --- diagnostics payload (FEAT-03) begin ---', '// --- diagnostics payload end ---');
+  const helpersBlock = sliceFrom(optionsJs, '// --- storage helpers (IMP-08) begin ---', '// --- storage helpers (IMP-08) end ---');
+  const perOriginBlock = sliceFrom(optionsJs, '// --- per-origin state (BUG-13, IMP-09) begin ---', '// --- per-origin state (BUG-13, IMP-09) end ---');
+  const dirtyBlock = sliceFrom(optionsJs, '// --- dirty tracking (UI-01, UI-02, UI-03) begin ---', '// --- dirty tracking end ---');
+  const formattersBlock = sliceFrom(optionsJs, '// --- copy formatters (UI-13) begin ---', '// --- copy formatters end ---');
+  const personaBlock = sliceFrom(optionsJs, '// --- site persona (FEAT-04) begin ---', '// --- site persona end ---');
+  const payloadBlock = sliceFrom(optionsJs, '// --- diagnostics payload (FEAT-03) begin ---', '// --- diagnostics payload end ---');
 
   h.assert('UI-01 every executable block is present and marked',
     [helpersBlock, perOriginBlock, dirtyBlock, formattersBlock, personaBlock, payloadBlock]
@@ -300,10 +300,10 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // SHAPE-18: the popup's local rotation fallback follows the same contract.
   // -------------------------------------------------------------------------
-  const popupFallback = slice(popupJs,
+  const popupFallback = sliceFrom(popupJs,
     '// --- rotation fallback (SHAPE-18) begin ---',
     '// --- rotation fallback (SHAPE-18) end ---');
-  const resetHandler = slice(popupJs, "const reset = $('resetBtn');", '// IMP-6: Retry failed hooks');
+  const resetHandler = sliceFrom(popupJs, "const reset = $('resetBtn');", '// IMP-6: Retry failed hooks');
   h.assert('SHAPE-18 the popup fallback is a marked, shared helper',
     popupFallback.length > 0 && popupFallback.indexOf('async function runFallbackRotation') !== -1,
     'the fallback still lives inline in the reset handler');
@@ -326,7 +326,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // SHAPE-21: the persona tile shows the persona this origin is shaped as.
   // -------------------------------------------------------------------------
-  const setPersonaSrc = slice(popupJs, 'function setPersona (config', 'async function loadStats');
+  const setPersonaSrc = sliceFrom(popupJs, 'function setPersona (config', 'async function loadStats');
   const personaApi = new Function('document',
     'const $ = function (id) { return document.getElementById(id); };\n'
     + setPersonaSrc + '\nreturn setPersona;');
@@ -361,12 +361,12 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // UI-08: a destructive action asks first.
   // -------------------------------------------------------------------------
-  const optionsRotate = slice(optionsJs, "if ($('rotateNowBtn'))", 'if ($(\'addOverrideBtn\'))');
+  const optionsRotate = sliceFrom(optionsJs, "if ($('rotateNowBtn'))", 'if ($(\'addOverrideBtn\'))');
   h.assert('UI-08 the options rotation confirms before it destroys every identity',
     optionsRotate.indexOf('window.confirm(') !== -1 &&
     optionsRotate.indexOf('window.confirm(') < optionsRotate.indexOf('ROTATE_NOW'),
     'one click replaces every identity with no way back');
-  const popupReset = slice(popupJs, "const reset = $('resetBtn');", "// IMP-6: Retry failed hooks");
+  const popupReset = sliceFrom(popupJs, "const reset = $('resetBtn');", "// IMP-6: Retry failed hooks");
   h.assert('UI-08 the popup reset confirms too',
     popupReset.indexOf('window.confirm(') !== -1 &&
     popupReset.indexOf('window.confirm(') < popupReset.indexOf('ROTATE_NOW'),
@@ -742,7 +742,7 @@ export async function run (h) {
     pure.rotationRefusalMessage('rotation-failed', 'https://a.example').indexOf('Rotation failed') !== -1,
     pure.rotationRefusalMessage('rotation-failed', 'https://a.example'));
 
-  const optionsRotateOrigin = slice(optionsJs, "rotBtn.addEventListener('click'", "    // FEAT-1: a pause that expires on its own.");
+  const optionsRotateOrigin = sliceFrom(optionsJs, "rotBtn.addEventListener('click'", "    // FEAT-1: a pause that expires on its own.");
   h.assert('CORE-06 the Sites pane checks response.success before it reports a rotation',
     optionsRotateOrigin.indexOf('if (!response || response.success !== true)') !== -1 &&
     optionsRotateOrigin.indexOf('if (!response || response.success !== true)') < optionsRotateOrigin.indexOf("toast('Salt rotated for '"),
@@ -757,12 +757,12 @@ export async function run (h) {
   // GAP-35: the retry control belongs to the diagnostics card HEAD, so it is
   // reachable the moment the strip appears instead of only after the tail of a
   // long popup is scrolled to.
-  const diagnosticsHead = slice(
+  const diagnosticsHead = sliceFrom(
     popupHtml,
     '<div class="panel-head"><h2>Hook diagnostics</h2>',
     '</div>'
   );
-  const diagnosticsSection = slice(
+  const diagnosticsSection = sliceFrom(
     popupHtml,
     '<section class="panel diagnostics-panel" id="failedHooksSection"',
     '</section>'
@@ -773,7 +773,7 @@ export async function run (h) {
       diagnosticsSection.indexOf('class="diagnostics-row"'),
     'the retry button is still the last element of a popup that can be 705px tall');
 
-  const popupRotateOrigin = slice(popupJs, "const rotateOrigin = $('rotateOriginBtn');", 'if (document.readyState');
+  const popupRotateOrigin = sliceFrom(popupJs, "const rotateOrigin = $('rotateOriginBtn');", 'if (document.readyState');
   h.assert('CORE-06 the popup checks res.success too',
     popupRotateOrigin.indexOf('if (!res || res.success !== true)') !== -1 &&
     popupRotateOrigin.indexOf('if (!res || res.success !== true)') < popupRotateOrigin.indexOf("toast('Identity reset for '"),
@@ -877,7 +877,7 @@ export async function run (h) {
   // Options (or the worker's rotation stamp) added meanwhile was erased. The
   // store below holds an origin this popup never saw - the delta path has to
   // keep it, and the snapshot path cannot.
-  const popupStorageBlock = slice(popupJs, 'let lastStorageError = null;', '// BUG-13: the hero');
+  const popupStorageBlock = sliceFrom(popupJs, 'let lastStorageError = null;', '// BUG-13: the hero');
   h.assert('GAP-14 the popup storage and delta helpers are a marked, executable block',
     popupStorageBlock.indexOf('async function writeSiteSettings (') !== -1 &&
     popupStorageBlock.indexOf('applySiteSettingDeltas') !== -1,
@@ -924,7 +924,7 @@ export async function run (h) {
   // "chrome://extensions", the hero claimed "13 of 13 modules shaping this
   // origin" on a document no content script can enter, and the toggle toasted a
   // pause the worker had dropped.
-  const protectBlock = slice(popupJs,
+  const protectBlock = sliceFrom(popupJs,
     '// --- protectable origin (GAP-33) begin ---', '// --- protectable origin (GAP-33) end ---');
   h.assert('GAP-33 the protectable-origin helpers are a marked, executable block',
     protectBlock.indexOf('function originOf (') !== -1 &&
@@ -971,7 +971,7 @@ export async function run (h) {
     JSON.stringify(controlNodes));
 
   h.assert('GAP-33 the hero renders an explicit unsupported state',
-    slice(popupJs, 'function setHero ', 'function setSiteState').indexOf('This page cannot be protected') !== -1,
+    sliceFrom(popupJs, 'function setHero ', 'function setSiteState').indexOf('This page cannot be protected') !== -1,
     'a chrome:// page still reads "Fingerprint is being shaped"');
   h.assert('GAP-33 main() feeds the protectable flag to the hero and the controls',
     /setProtectableControls\(protectable\);/.test(popupJs) &&
@@ -999,9 +999,9 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // GAP-50: the fallback rotation writes one honest toast.
   // -------------------------------------------------------------------------
-  const resetBlock = slice(popupJs, "  const reset = $('resetBtn');", '  // IMP-6: Retry failed hooks');
-  const reloadTabBlock = slice(popupJs, 'async function reloadTab (', '// --- rotation fallback (SHAPE-18) begin ---');
-  const fallbackBlock = slice(popupJs,
+  const resetBlock = sliceFrom(popupJs, "  const reset = $('resetBtn');", '  // IMP-6: Retry failed hooks');
+  const reloadTabBlock = sliceFrom(popupJs, 'async function reloadTab (', '// --- rotation fallback (SHAPE-18) begin ---');
+  const fallbackBlock = sliceFrom(popupJs,
     '// --- rotation fallback (SHAPE-18) begin ---', '// --- rotation fallback (SHAPE-18) end ---');
   h.assert('GAP-50 the reset handler and the rotation fallback are executable',
     resetBlock.indexOf('runFallbackRotation(config)') !== -1 &&
@@ -1093,7 +1093,7 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // GAP-53: the two copies of the user-facing copy agree, character for character.
   // -------------------------------------------------------------------------
-  const popupFormatters = slice(popupJs,
+  const popupFormatters = sliceFrom(popupJs,
     '// --- copy formatters (GAP-53) begin ---', '// --- copy formatters (GAP-53) end ---');
   h.assert('GAP-53 the popup copy block is marked and executable',
     popupFormatters.indexOf('function rotationRefusalMessage (') !== -1 &&
@@ -1169,7 +1169,7 @@ export async function run (h) {
   // UIs treated `autoRotateFingerprint === false` as "nothing is armed": the
   // popup hid the whole strip and the identity card printed "Automatic
   // rotation is off". Both are pure blocks, so the answer is executed here.
-  const rotationCopyBlock = slice(optionsJs,
+  const rotationCopyBlock = sliceFrom(optionsJs,
     '// --- rotation status copy (P-1) begin ---', '// --- rotation status copy (P-1) end ---');
   h.assert('P-1 the rotation copy is a marked, executable block',
     rotationCopyBlock.length > 0 && rotationCopyBlock.indexOf('function describeNextRotation') !== -1,
@@ -1186,7 +1186,7 @@ export async function run (h) {
   h.assert('P-1 a genuinely idle rotation is still reported as off',
     idleCopy === 'Automatic rotation is off', 'describeNextRotation() = ' + idleCopy);
 
-  const rotationStripBlock = slice(popupJs,
+  const rotationStripBlock = sliceFrom(popupJs,
     '// --- rotation strip rendering (P-1) begin ---', '// --- rotation strip rendering (P-1) end ---');
   h.assert('P-1 the rotation strip is a marked, executable block',
     rotationStripBlock.length > 0 && rotationStripBlock.indexOf('function renderRotation') !== -1,

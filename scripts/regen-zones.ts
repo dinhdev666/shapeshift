@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Regenerate `ZONE_SIGNATURES` in core/persona.js from the running tz database,
-// and mirror both persona tables into content/page_world_injector.js.
+// Regenerate `ZONE_SIGNATURES` in core/persona.ts from the running tz database,
+// and mirror both persona tables into content/page_world_injector.ts.
 //
 // The table is committed ON PURPOSE: it is what makes the persona independent of
 // the tzdb a browser happens to ship, and it removes 156 Intl.DateTimeFormat
@@ -14,33 +14,33 @@
 //   node scripts/regen-zones.ts          # rewrite both copies in place
 //   node scripts/regen-zones.ts --check  # print the diff and exit non-zero
 //
-// The MAIN world cannot import core/persona.js, so the injector carries a copy
+// The MAIN world cannot import core/persona.ts, so the injector carries a copy
 // of LOCALE_ZONES and ZONE_SIGNATURES. Keeping that copy correct by hand is what
 // let the two drift (75 locales against 53); both copies are written here, from
 // this one source, so a locale or zone edit cannot land on one side only.
 //
 // The output is the only thing this script writes, and it is deterministic: the
-// two sample instants come from core/persona.js itself.
+// two sample instants come from core/persona.ts itself.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const PERSONA = join(ROOT, 'core/persona.js');
-const INJECTOR = join(ROOT, 'content/page_world_injector.js');
+const PERSONA = join(ROOT, 'core/persona.ts');
+const INJECTOR = join(ROOT, 'content/page_world_injector.ts');
 const CHECK = process.argv.includes('--check');
 
 const source = readFileSync(PERSONA, 'utf8');
 
 /**
- * Evaluate one source block of core/persona.js in isolation.
+ * Evaluate one source block of core/persona.ts in isolation.
  * @param {string} header - The declaration prefix to find.
  * @param {string} suffix - Trailing expression to append.
  * @returns {*} The value the block evaluates to.
  */
 function evaluate (header, suffix) {
   const start = source.indexOf(header);
-  if (start === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in core/persona.js');
+  if (start === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in core/persona.ts');
   const body = source.slice(start, source.indexOf('};', start) + 1);
   return new Function(body + '\n' + suffix)();
 }
@@ -49,7 +49,7 @@ const zones = evaluate('const LOCALE_ZONES = {', 'return LOCALE_ZONES;');
 // The sample instants are written as `Date.UTC(...)` expressions, so they are
 // evaluated rather than parsed: one declaration, one meaning.
 const instants = source.match(/const SAMPLE_A_MS = ([^;]+);[\s\S]*?const SAMPLE_B_MS = ([^;]+);/);
-if (!instants) throw new Error('could not find SAMPLE_A_MS / SAMPLE_B_MS in core/persona.js');
+if (!instants) throw new Error('could not find SAMPLE_A_MS / SAMPLE_B_MS in core/persona.ts');
 
 /**
  * The offset, in minutes, the tz database gives `zone` at `ms`.
@@ -107,7 +107,7 @@ const start = source.indexOf('const ZONE_SIGNATURES = {');
 const end = source.indexOf('};', start) + 2;
 const nextPersona = source.slice(0, start) + block + source.slice(end);
 writeFileSync(PERSONA, nextPersona);
-console.log('Rewrote ' + Object.keys(next).length + ' zone signatures in core/persona.js');
+console.log('Rewrote ' + Object.keys(next).length + ' zone signatures in core/persona.ts');
 
 // --- the MAIN-world mirror -------------------------------------------------
 // Same two tables, re-indented for the injector's deeper nesting and renamed.
@@ -116,26 +116,32 @@ console.log('Rewrote ' + Object.keys(next).length + ' zone signatures in core/pe
 
 /**
  * Re-indent one source block by two spaces for the injector's nesting.
+ *
+ * The header line keeps the indentation the injector already uses for it: the
+ * two tables sit at different depths in that file, and re-emitting a fixed
+ * indent made the mirror non-idempotent - every run rewrote the header and the
+ * next run rewrote it back.
  * @param {string} text - The block, starting at `const NAME = {`.
  * @param {string} name - The binding name in the injector.
+ * @param {string} headerIndent - Leading whitespace of the injector's own header.
  * @returns {string} The block as the injector should spell it.
  */
-function mirror (text, name) {
+function mirror (text, name, headerIndent) {
   const body = text.slice(text.indexOf('{'));
   const lines = body.split('\n');
-  const out = ['    const ' + name + ' = {'];
+  const out = [headerIndent + 'const ' + name + ' = {'];
   for (const line of lines.slice(1)) out.push(line.trim() ? '  ' + line : line);
   return out.join('\n');
 }
 
 /**
- * Take the block that starts at `header` in core/persona.js.
+ * Take the block that starts at `header` in core/persona.ts.
  * @param {string} header - The declaration prefix to find.
  * @returns {string} The block, through its closing brace.
  */
 function personaBlock (header) {
   const from = nextPersona.indexOf(header);
-  if (from === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in core/persona.js');
+  if (from === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in core/persona.ts');
   const to = nextPersona.indexOf('\n  };', from) + '\n  };'.length;
   return nextPersona.slice(from, to);
 }
@@ -150,9 +156,13 @@ const injector = readFileSync(INJECTOR, 'utf8');
  * @returns {string} The injector source with that block replaced.
  */
 function replaceInjectorBlock (text, header, replacement) {
-  const from = text.indexOf(header);
-  if (from === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in the injector');
-  const to = text.indexOf('\n    };', from) + '\n    };'.length;
+  const at = text.indexOf(header);
+  if (at === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in the injector');
+  // Replace from the start of the line, not from the declaration: the mirrored
+  // block carries its own indentation, and slicing at the declaration left the
+  // original indent in place and doubled it.
+  const from = text.lastIndexOf('\n', at) + 1;
+  const to = text.indexOf('\n    };', at) + '\n    };'.length;
   return text.slice(0, from) + replacement + text.slice(to);
 }
 
@@ -161,11 +171,16 @@ for (const [header, name, injectorHeader] of [
   ['const LOCALE_ZONES = {', 'PERSONA_LOCALE_ZONES', 'const PERSONA_LOCALE_ZONES = {'],
   ['const ZONE_SIGNATURES = {', 'PERSONA_ZONE_SIGNATURES', 'const PERSONA_ZONE_SIGNATURES = {']
 ]) {
-  nextInjector = replaceInjectorBlock(nextInjector, injectorHeader, mirror(personaBlock(header), name));
+  const at = nextInjector.indexOf(injectorHeader);
+  if (at === -1) throw new Error('could not find ' + JSON.stringify(injectorHeader) + ' in the injector');
+  const headerIndent = nextInjector.slice(nextInjector.lastIndexOf('\n', at) + 1, at);
+  nextInjector = replaceInjectorBlock(
+    nextInjector, injectorHeader, mirror(personaBlock(header), name, headerIndent)
+  );
 }
 if (nextInjector !== injector) {
   writeFileSync(INJECTOR, nextInjector);
-  console.log('Mirrored both persona tables into content/page_world_injector.js');
+  console.log('Mirrored both persona tables into content/page_world_injector.ts');
 } else {
-  console.log('content/page_world_injector.js already mirrors core/persona.js');
+  console.log('content/page_world_injector.ts already mirrors core/persona.ts');
 }

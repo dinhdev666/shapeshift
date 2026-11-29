@@ -161,9 +161,7 @@ _locales/en/                  Message catalog the manifest resolves __MSG_*__ ag
 `pnpm run typecheck` (`tsc --noEmit`) type-checks every runtime source file —
 the `.ts` files under `core/`, `content/`, `background/`, `popup/` and
 `options/` — against `@types/chrome` and the ambient declarations in
-`core/global-types.d.ts`, `content/content-globals.d.ts`,
-`background/background-globals.d.ts`, `popup/popup-globals.d.ts` and
-`options/options-globals.d.ts`.
+`core/global-types.d.ts` and `content/content-globals.d.ts`.
 
 The include list is a set of directory globs (`core/**/*.ts`, `content/**/*.ts`,
 …) rather than one entry per file, so a new source cannot escape the checker by

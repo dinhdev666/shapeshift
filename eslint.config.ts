@@ -6,7 +6,7 @@
 // scripts/verify.ts, which enforce project-specific invariants like no
 // Math.random in seed paths and no network calls.
 //
-// Two trees, two parsers:
+// Three trees, two parsers:
 //   build/**/*.js     the COMPILED runtime - the exact text Chrome loads - which
 //                     is plain ES2022 script and keeps the browser global set
 //                     declared below. `pnpm run lint` compiles first, so the
@@ -15,6 +15,11 @@
 //                     by `pnpm run typecheck:scripts` (tsc -p
 //                     tsconfig.scripts.json). ESLint here only adds the rules
 //                     tsc cannot express.
+//   tests/**/*.ts     the Playwright suite, type-checked by
+//                     `pnpm run typecheck:e2e` (tsc -p tsconfig.e2e.json) and
+//                     linted by the same block as the tooling. It used to match
+//                     no block at all, so `eslint .` skipped it in silence while
+//                     tsc still checked it.
 //
 // The runtime `.ts` sources stay out of ESLint on purpose: tsc --noEmit owns
 // them, and the shipped style (a space before every parameter list) is pinned by
@@ -170,7 +175,12 @@ export default [
     },
   },
   {
-    files: ['scripts/**/*.ts', 'eslint.config.ts', 'playwright.config.ts'],
+    files: [
+      'scripts/**/*.ts',
+      'tests/**/*.ts',
+      'eslint.config.ts',
+      'playwright.config.ts',
+    ],
     languageOptions: {
       // The tooling is ESM TypeScript; the parser is the only thing that can
       // read the annotations. Type-aware rules are deliberately NOT enabled:

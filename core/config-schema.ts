@@ -328,7 +328,6 @@
 
   // Convenience aliases so popup.js / options.js can render defaults without
   // keeping their own copy.
-  globalThis.ssDefaultConfig = defaults;
   globalThis.ssFlatDefaults = flatDefaults;
   globalThis.ssFlatToNested = flatToNested;
 

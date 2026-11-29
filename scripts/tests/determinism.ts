@@ -25,6 +25,7 @@
 // enum has exactly one definition (GAP-40).
 import { createContext, runInContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { HOSTS } from '../lib/fixtures.ts';
 
 export const name = 'determinism contract (GAP-27/28/36/37/38/39/40/55)';
 
@@ -144,13 +145,6 @@ function sorted (list) {
 // side effect. Generated from the post-GAP-27/GAP-28 code; if a vector moves
 // without a matching reason in the commit message, that is the bug.
 // ===========================================================================
-const HOSTS = {
-  berlin: { cores: 4, dpr: 2, screenW: 1920, screenH: 1080, zone: 'Europe/Berlin', offsetA: 60, offsetB: 120 },
-  newYork: { cores: 12, dpr: 2, screenW: 2560, screenH: 1440, zone: 'America/New_York', offsetA: -300, offsetB: -240 },
-  utc: { cores: 8, dpr: 1, screenW: 1920, screenH: 1080, zone: 'UTC', offsetA: 0, offsetB: 0 },
-  kolkata: { cores: 8, dpr: 1, screenW: 1366, screenH: 768, zone: 'Asia/Kolkata', offsetA: 330, offsetB: 330 },
-  sydney: { cores: 6, dpr: 2, screenW: 1512, screenH: 982, zone: 'Australia/Sydney', offsetA: 660, offsetB: 600 }
-};
 
 const VECTORS = [
   {

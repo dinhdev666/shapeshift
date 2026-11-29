@@ -50,12 +50,12 @@
     // config/salt loaders.
     // P2: the list is now the *complete* set of ss* globals the runtime
     // assigns, verified by scripts/verify.ts. The schema aliases
-    // (ssConfigSchema, ssDefaultConfig, ssFlatDefaults, ssFlatToNested) and
+    // (ssConfigSchema, ssFlatDefaults, ssFlatToNested) and
     // ssNormalizeConfig were added after this list was written and stayed
     // enumerable, which is exactly the drift the gate now prevents.
     const makeNonEnumerable: string[] = [
       'ssConfig', 'ssLoadConfig', 'ssValidateConfig', 'ssMigrateConfig', 'ssNormalizeConfig', 'ssFlattenConfig',
-      'ssGetSalt', 'ssConfigSchema', 'ssDefaultConfig', 'ssFlatDefaults',
+      'ssGetSalt', 'ssConfigSchema', 'ssFlatDefaults',
       'ssFlatToNested', 'ssDeriveSeed', 'ssDeriveSeedSimple',
       'ssDeriveStrongSeed', 'ssDeriveSurfaceSeed', 'ssDeriveStrongSeedAsync', 'ssDeriveSurfaceSeedAsync', 'ssHashString', 'ssMixString',
       'ssClampIterations', 'ssFnvInit', 'ssFnvUpdate', 'ssCreatePRNG',
@@ -143,35 +143,11 @@
     });
   }
 
-  // Proxy-based hooking (alternative to prototype modification)
-  //
-  // GAP-78: `new Proxy(target, undefined)` throws a TypeError, and the catch
-  // below turned that throw into `return target` - so a caller that forgot or
-  // mistyped the handler got the RAW object back and every later "is this a
-  // proxy?" check silently answered no. A missing handler is a programming
-  // error, not a runtime condition, so it is named here instead of being
-  // swallowed. The catch still protects a genuine Proxy failure (a revoked or
-  // otherwise unusable target), which is the case it was written for.
-  function createProxy<T extends object>(target: T, handler: ProxyHandler<T>): T {
-    if (!handler || typeof handler !== 'object') {
-      const err = new TypeError('ssStealth.createProxy requires a handler object');
-      err.name = 'SsProxyHandlerError';
-      throw err;
-    }
-    try {
-      return new Proxy(target, handler);
-    } catch (e) {
-      // Fallback to direct modification if Proxy fails
-      return target;
-    }
-  }
-
   // Expose stealth utilities
   globalThis.ssStealth = {
     isPatched,
     markPatched,
-    cleanupGlobals,
-    createProxy
+    cleanupGlobals
   };
 
   // Make ssStealth itself non-enumerable

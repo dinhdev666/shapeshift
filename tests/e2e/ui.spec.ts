@@ -15,6 +15,7 @@ import {
   reloadUnprotected,
   serviceWorker,
   setSiteEnabled,
+  waitForHooks,
 } from './helpers.js';
 
 test.describe('control-room write paths', () => {
@@ -91,9 +92,7 @@ test.describe('control-room write paths', () => {
     const real = await canvasFingerprint(page);
     await setSiteEnabled(context, origin, true);
     await page.reload();
-    await page.waitForFunction(() => window.__ssHooksReady === true, {
-      timeout: 15000,
-    });
+    await waitForHooks(page);
     const spoofed = await canvasFingerprint(page);
     expect(
       spoofed,

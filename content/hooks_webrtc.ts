@@ -47,8 +47,6 @@
     // produced a different SDP out. Key them on (seed, input) instead, exactly
     // like the media and WebGL surfaces already do.
     const webrtcHash = globalThis.ssHashString;
-    // stableRoll is defined in hooks_media.js; this file does not use it.
-    void webrtcHash;
 
     safeWrap(() => {
       if (!window.RTCPeerConnection) return;
