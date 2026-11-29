@@ -5,8 +5,6 @@
 // wait for the MAIN-world hooks, a way to reach the extension's own storage from
 // the service worker, and a canvas probe. They live here so a change to the
 // readiness signal or the storage contract is a one-file edit.
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { BrowserContext, Page, Worker } from '@playwright/test';
 
 export const FIXTURE_HTML =
@@ -237,31 +235,4 @@ export async function surfaceSnapshot(
       ownedNavigatorKeys: Object.getOwnPropertyNames(navigator).length,
     };
   });
-}
-
-/**
- * Playwright's reported browser version, for assertions that a spoofed value is
- * not simply the browser's real one.
- * @param page - Any page in the context.
- * @returns The browser version from the page's own engine.
- */
-export async function browserVersion(page: Page): Promise<string> {
-  return page.evaluate(() => {
-    const match = navigator.userAgent.match(/Chrome\/(\d+\.\d+\.\d+\.\d+)/);
-    return match ? match[1] : '';
-  });
-}
-
-/**
- * Resolve a file inside the packaged extension, for specs that need to read the
- * hook list the manifest actually loads.
- * @param parts - Path segments below dist/.
- * @returns Absolute path.
- */
-export function distPath(...parts: string[]): string {
-  // IMP-20: `new URL(import.meta.url).pathname` yields `/D:/...` on Windows, so
-  // the resolved path was `D:\D:\...` - unopenable. fileURLToPath is the only
-  // form that works on both platforms (the gate in verify.ts bans the other).
-  const here = dirname(fileURLToPath(import.meta.url));
-  return resolve(here, '../../dist', ...parts);
 }

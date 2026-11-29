@@ -41,7 +41,7 @@ function extractFunction (src, name) {
 function loadVerifyHelpers (h, names) {
   const src = h.read('scripts/verify.ts');
   const parts = names.map((n) => extractFunction(src, n));
-  const missing = names.filter((n, i) => parts[i] === null);
+  const missing = names.filter((_n, i) => parts[i] === null);
   if (missing.length > 0) return { missing: missing, helpers: null };
   const factory = new Function(parts.join(EOL) + EOL + 'return {' + names.join(', ') + '};');
   return { missing: [], helpers: factory() };
