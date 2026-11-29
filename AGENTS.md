@@ -127,9 +127,17 @@ pnpm run typecheck    # tsc --noEmit over every runtime .ts source, then the too
 pnpm run typecheck:scripts # tsc -p tsconfig.scripts.json over scripts/ + the root configs
 pnpm run typecheck:e2e # tsc -p tsconfig.e2e.json over tests/e2e only
 pnpm run build        # compile, gate, then package build/ into dist/
+pnpm run bench        # hot-path benchmark (deterministic derivations)
 pnpm run icons        # regenerate images/icon*.png
+pnpm run regen:zones  # rebuild ZONE_SIGNATURES from the host tz database (--check to diff)
 pnpm run migrate      # one-shot fp* -> ss* migration (idempotent)
+pnpm run bump         # stamp a new version into manifest.json and package.json
+pnpm run dev          # watch the runtime tree and rebuild dist/ on change
+pnpm run format       # prettier --write .
+pnpm run lint:eslint # ESLint alone
+pnpm run lint:prettier # Prettier alone
 pnpm run test:e2e     # Playwright + axe; run `node --import tsx scripts/build.ts` first
+pnpm run test:a11y    # the axe accessibility specs alone
 pnpm run lint:commits # Conventional Commits check over the branch history
 ```
 

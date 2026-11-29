@@ -24,6 +24,7 @@
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadCore as loadCoreFrom } from './lib/load-core.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -36,18 +37,8 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // `carried <= naive` keeps passing while a real regression is impossible to see.
 const PER_SAMPLE_CEILING_NS = 150;
 
-/**
- * Load a core module into a sandbox, the same way scripts/test.ts does.
- * @param {string} relPath - Repo-relative path.
- * @param {object} [sandbox] - Receives the module's globalThis assignments.
- * @returns {object} The sandbox.
- */
-function loadCore (relPath, sandbox?) {
-  const target = sandbox || {};
-  const code = readFileSync(join(ROOT, 'build', relPath), 'utf8');
-  new Function('globalThis', 'chrome', code)(target, undefined);
-  return target;
-}
+// Load a core module into a sandbox, the same way scripts/test.ts does.
+const loadCore = (relPath, sandbox?) => loadCoreFrom(join(ROOT, 'build'), relPath, sandbox);
 
 const hash = loadCore('core/hash.js');
 const hashString = hash.ssHashString;

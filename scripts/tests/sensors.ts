@@ -14,10 +14,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'sensor hooks (ISOLATED)';
 
-const SEED = 20260214;
 
 function buildRealm () {
   function Navigator () {}

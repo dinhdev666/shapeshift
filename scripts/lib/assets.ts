@@ -26,7 +26,7 @@ export const ASSET_FILES = [
  * one and forgotten by the other. A missing entry is reported and skipped
  * rather than thrown: the structural gate is what turns a missing runtime path
  * into a failure, and it reports it with the check that reads the file.
- * @param {{ root?: string, outDir: string, quiet?: boolean }} options
+ * @param {{ root?: string, outDir: string }} options
  *   `root` is the repository the assets are read from, `outDir` the tree they
  *   are copied into.
  * @returns {{ files: string[], dirs: string[], missing: string[] }}
@@ -34,7 +34,6 @@ export const ASSET_FILES = [
 export function copyAssets (options) {
   const root = (options && options.root) || ROOT;
   const outDir = options && options.outDir;
-  const quiet = Boolean(options && options.quiet);
   const files = [];
   const dirs = [];
   const missing = [];
@@ -55,9 +54,7 @@ export function copyAssets (options) {
     dirs.push(rel);
   });
 
-  if (!quiet) {
-    console.log('Copied ' + files.length + ' asset file' + (files.length === 1 ? '' : 's') +
-      ' and ' + dirs.length + ' asset director' + (dirs.length === 1 ? 'y' : 'ies') + ' -> ' + outDir);
-  }
+  console.log('Copied ' + files.length + ' asset file' + (files.length === 1 ? '' : 's') +
+    ' and ' + dirs.length + ' asset director' + (dirs.length === 1 ? 'y' : 'ies') + ' -> ' + outDir);
   return { files, dirs, missing };
 }

@@ -23,10 +23,11 @@ import { createContext, runInContext } from 'node:vm';
 
 import { completeConfig } from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { stripJsComments } from '../lib/source-scan.ts';
+import { HOSTS, SEED } from '../lib/fixtures.ts';
 
 export const name = 'shared persona record (WS-A)';
 
-const SEED = 20260214;
 
 // A config that turns on exactly the surfaces this suite reads. Every other
 // block in the injector is flag-gated, so leaving them `false` keeps the fake
@@ -109,30 +110,7 @@ const LOCALE_AREAS = {
 // Host profiles, in the module's convention: minutes EAST of UTC on the two
 // fixed sample instants (mid-January, mid-July 2024). Written out instead of
 // measured so the suite asserts the same thing on every machine.
-const HOSTS = {
-  berlin: { cores: 4, dpr: 2, screenW: 1920, screenH: 1080, zone: 'Europe/Berlin', offsetA: 60, offsetB: 120 },
-  newYork: { cores: 12, dpr: 2, screenW: 2560, screenH: 1440, zone: 'America/New_York', offsetA: -300, offsetB: -240 },
-  utc: { cores: 8, dpr: 1, screenW: 1920, screenH: 1080, zone: 'UTC', offsetA: 0, offsetB: 0 },
-  kolkata: { cores: 8, dpr: 1, screenW: 1366, screenH: 768, zone: 'Asia/Kolkata', offsetA: 330, offsetB: 330 },
-  sydney: { cores: 6, dpr: 2, screenW: 1512, screenH: 982, zone: 'Australia/Sydney', offsetA: 660, offsetB: 600 }
-};
 
-/**
- * Strip `//` comments so proof-of-absence checks cannot be satisfied by the
- * prose that documents a removal (the repo convention in scripts/verify.ts).
- * @param {string} src - JavaScript source.
- * @returns {string} Source with line comments removed.
- */
-function stripJsComments (src) {
-  return src
-    .split(String.fromCharCode(10))
-    .map((l) => {
-      const idx = l.search(/(^|[^:])\/\//);
-      return idx === -1 ? l : l.slice(0, idx + 1);
-    })
-    .filter((l) => !l.trim().startsWith('//'))
-    .join(String.fromCharCode(10));
-}
 
 /**
  * Load core/persona.js in its own realm (with the real core/hash.js) so the

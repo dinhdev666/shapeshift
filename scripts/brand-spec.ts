@@ -67,9 +67,3 @@ export function markSvg ({ id, size }) {
     `<circle ${parts.circle} fill="url(#${id})"/>` +
     '</svg>';
 }
-
-// The same aurora laid out for the 96x96 score rings, which reference it from
-// CSS with url(#id).
-export function ringGradient (id) {
-  return `<linearGradient id="${id}" x1="8" y1="8" x2="88" y2="88" gradientUnits="userSpaceOnUse">${stops()}</linearGradient>`;
-}

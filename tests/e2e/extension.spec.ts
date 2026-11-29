@@ -90,14 +90,10 @@ test.describe('ShapeShift extension behavior', () => {
     page,
   }) => {
     await openOrigin(page, 'https://stable.test');
-    await page.waitForFunction(() => window.__ssHooksReady === true, {
-      timeout: 10000,
-    });
+    await waitForHooks(page, 10000);
     const first = await canvasFingerprint(page);
     await page.reload();
-    await page.waitForFunction(() => window.__ssHooksReady === true, {
-      timeout: 10000,
-    });
+    await waitForHooks(page, 10000);
     const second = await canvasFingerprint(page);
     // Same origin + same salt + same generation = same data URL.
     expect(first).toBe(second);
@@ -476,9 +472,7 @@ test.describe('ShapeShift extension behavior', () => {
     await page.route(`${origin}/**`, serve);
     await page.route(`${otherOrigin}/**`, serve);
     await page.goto(`${origin}/index.html`);
-    await page.waitForFunction(() => window.__ssHooksReady === true, {
-      timeout: 15000,
-    });
+    await waitForHooks(page);
 
     const snapshot = () => {
       return {
@@ -501,9 +495,7 @@ test.describe('ShapeShift extension behavior', () => {
     const sibling = await context.newPage();
     await sibling.route(`${otherOrigin}/**`, serve);
     await sibling.goto(`${otherOrigin}/index.html`);
-    await sibling.waitForFunction(() => window.__ssHooksReady === true, {
-      timeout: 15000,
-    });
+    await waitForHooks(sibling);
     const otherTop = await sibling.evaluate(snapshot);
     await sibling.close();
 
@@ -514,9 +506,7 @@ test.describe('ShapeShift extension behavior', () => {
     for (const frame of childFrames) {
       // A frame that ran no hooks never sets this, so the wait also fails fast
       // when the manifest stops matching subframes again.
-      await frame.waitForFunction(() => window.__ssHooksReady === true, {
-        timeout: 15000,
-      });
+      await waitForHooks(frame);
       const child = await frame.evaluate(snapshot);
       const expected = frame.url().startsWith(otherOrigin) ? otherTop : top;
       const where =
@@ -581,9 +571,7 @@ test.describe('ShapeShift extension behavior', () => {
 
     await page.goto(`${parentOrigin}/index.html`);
     await waitForHooks(page);
-    await childFrame().waitForFunction(() => window.__ssHooksReady === true, {
-      timeout: 15000,
-    });
+    await waitForHooks(childFrame());
 
     const parentBefore = await page.evaluate(installState);
     const childBefore = await childFrame().evaluate(installState);

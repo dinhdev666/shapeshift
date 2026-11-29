@@ -87,7 +87,7 @@ function tokens (cells) {
   return found;
 }
 
-const failing = (h, message) => {
+const failing = (message) => {
   const verdict = validateMessage(message);
   return { verdict, failed: !verdict.ok };
 };
@@ -195,7 +195,7 @@ export function run (h) {
     ],
   ];
   for (const [label, message, expected] of bad) {
-    const { verdict, failed } = failing(h, message);
+    const { verdict, failed } = failing(message);
     const hit = verdict.errors.some((error) => expected.test(error));
     h.assert('rejects ' + label, failed && hit, verdict.errors.join('; ') || 'the message passed');
   }

@@ -10,10 +10,11 @@
   function debugEnabled () {
     return !!(globalThis.ssConfig && globalThis.ssConfig.debug);
   }
-  function dlog (..._args: unknown[]) {
+  function dlog (label: unknown, detail?: unknown) {
     if (!debugEnabled()) return;
     try {
-      console.log.apply(console, arguments);
+      if (detail === undefined) console.log(label);
+      else console.log(label, detail);
     } catch (e) { /* a console that refuses must not break the sample */ }
   }
 

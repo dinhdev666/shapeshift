@@ -184,7 +184,7 @@ export async function run (h) {
   // GAP-45 would trade a double count for a dropped batch.
   let rejectSend = null;
   const failing = loadTracker(h, {
-    respond: () => new Promise((resolve, reject) => { rejectSend = reject; })
+    respond: () => new Promise((_resolve, reject) => { rejectSend = reject; })
   });
   failing.deliver({ type: 'SS_STAT', protocol: 1, counts: { audioCalls: 2 } });
   failing.teardown();

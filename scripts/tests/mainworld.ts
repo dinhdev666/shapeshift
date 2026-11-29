@@ -23,10 +23,11 @@ import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS } from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
+import { stripJsComments } from '../lib/source-scan.ts';
+import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'main world (WS-A)';
 
-const SEED = 20260214;
 // GAP-01: the handshake payload must carry every top-level boolean the real
 // config has. `completeConfig` derives that list from the injector itself, so a
 // key added there cannot leave this fixture out of shape.
@@ -65,23 +66,6 @@ const CONFIG = Object.assign(completeConfig(), {
   webrtc: { mode: 'off' }
 });
 
-/**
- * Strip `//` comments so proof-of-absence checks cannot be satisfied by the
- * prose that documents a removal (same rule as scripts/verify.ts).
- * @param {string} src - JavaScript source.
- * @returns {string} Source with line comments removed.
- */
-function stripJsComments (src) {
-  return src
-    .split(String.fromCharCode(10))
-    .map((l) => {
-      // Drop a trailing `//` comment while keeping `https://` URLs intact.
-      const idx = l.search(/(^|[^:])\/\//);
-      return idx === -1 ? l : l.slice(0, idx + 1);
-    })
-    .filter((l) => !l.trim().startsWith('//'))
-    .join(String.fromCharCode(10));
-}
 
 
 /**
