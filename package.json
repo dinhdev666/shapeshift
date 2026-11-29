@@ -1,7 +1,7 @@
 {
   "name": "shapeshift",
   "version": "3.0.0",
-  "description": "ShapeShift - per-origin deterministic fingerprint spoofing for Chromium (MV3)",
+  "description": "ShapeShift - per-origin deterministic fingerprint spoofing for Chromium (MV3).",
   "keywords": [
     "shapeshift",
     "fingerprinting",
