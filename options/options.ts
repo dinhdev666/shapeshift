@@ -2325,12 +2325,12 @@ async function renderOverrides() {
 // rather than in the markup so the card uses createElement + textContent like
 // every other dynamic list on this page.
 //
-// The log is capped at 10 entries, but 10 rows of "when / scope / reason" still
-// pushed the "Clear history" button past the fold of the Identity pane, so the
-// card is laid out as head (title + clear) / one page of rows / count + pager.
-// The clear control lives in the head, so it is reachable without scrolling
-// whatever the log holds, and the rows are paged instead of scrolling.
-const ROTATION_HISTORY_PAGE_SIZE = 5;
+// The log is capped at 10 entries, and one page holds the whole cap, so the
+// pager only appears if the cap is ever raised. The card is still laid out as
+// head (title + clear) / one page of rows / count + pager: the clear control
+// lives in the head, so it is reachable without scrolling whatever the log
+// holds, and the rows page instead of scrolling if the cap grows.
+const ROTATION_HISTORY_PAGE_SIZE = 10;
 // Which page is shown, and the id of the newest render. The page is view state,
 // not storage: it resets on reload and is clamped on every render.
 let rotationHistoryPage = 0;
