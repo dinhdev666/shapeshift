@@ -2327,7 +2327,7 @@ async function renderOverrides() {
 //
 // The log is capped at 10 entries, but 10 rows of "when / scope / reason" still
 // pushed the "Clear history" button past the fold of the Identity pane, so the
-// card is laid out as head (title + clear) / count + pager / one page of rows.
+// card is laid out as head (title + clear) / one page of rows / count + pager.
 // The clear control lives in the head, so it is reachable without scrolling
 // whatever the log holds, and the rows are paged instead of scrolling.
 const ROTATION_HISTORY_PAGE_SIZE = 5;
@@ -2414,8 +2414,8 @@ async function renderRotationHistory(): Promise<void> {
     listBody.id = 'rotationHistoryBody';
     listBody.className = 'rows';
     card.appendChild(head);
-    card.appendChild(bar);
     card.appendChild(listBody);
+    card.appendChild(bar);
     panel.appendChild(card);
   }
   const body = $('rotationHistoryBody');
