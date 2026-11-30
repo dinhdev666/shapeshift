@@ -509,7 +509,8 @@ test.describe('rotation history card', () => {
       '10 rotations'
     );
 
-    // The clear control is in the card head, above the rows it clears.
+    // The clear control is in the card head, above the rows it clears; the
+    // count and the pager sit under the last row.
     const head = await page
       .locator('#rotationHistoryCard .card-head')
       .boundingBox();
@@ -519,6 +520,29 @@ test.describe('rotation history card', () => {
     expect(clear!.y, 'the clear control sits below the rows').toBeLessThan(
       (await body.boundingBox())!.y
     );
+    const bar = await page.locator('.rotation-history-bar').boundingBox();
+    expect(bar, 'the pager bar has no box').not.toBeNull();
+    const bodyBox = (await body.boundingBox())!;
+    expect(bar!.y, 'the pager bar sits above the rows').toBeGreaterThan(
+      bodyBox.y + bodyBox.height - 1
+    );
+    // UI-22: the three controls are the shared `.btn` box, so they are the same
+    // height as each other and as the page's other buttons.
+    const next = (await page.locator('#rotationHistoryNext').boundingBox())!;
+    const prev = (await page.locator('#rotationHistoryPrev').boundingBox())!;
+    const save = (await page.locator('#saveBtn').boundingBox())!;
+    expect(
+      Math.abs(clear!.height - save.height),
+      'Clear history is not a `.btn` height'
+    ).toBeLessThan(1);
+    expect(
+      Math.abs(next.height - save.height),
+      'Next is not a `.btn` height'
+    ).toBeLessThan(1);
+    expect(
+      Math.abs(prev.height - save.height),
+      'Previous is not a `.btn` height'
+    ).toBeLessThan(1);
 
     await page.locator('#rotationHistoryNext').click();
     await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
@@ -538,5 +562,46 @@ test.describe('rotation history card', () => {
     await expect(body).toContainText('No rotations yet');
     await expect(page.locator('#clearRotationHistoryBtn')).toBeDisabled();
     await expect(page.locator('#rotationHistoryPager')).toBeHidden();
+  });
+
+  // UI-22: the Manual-rotation status line is the card's last row and
+  // `.card-note` only carries a bottom margin, so it sat flush against the
+  // generate button above it.
+  test('the manual-rotation status line clears the generate button', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const worker = await serviceWorker(context);
+    await worker.evaluate(async () => {
+      const stored = await chrome.storage.local.get(['ssConfig']);
+      const config = (stored.ssConfig || {}) as Record<string, unknown>;
+      config.autoRotateFingerprint = false;
+      config.rotateOnStartup = true;
+      await chrome.storage.local.set({ ssConfig: config });
+    });
+
+    await page.goto(optionsUrl(extensionId));
+    await page.click('[data-panel="identity"]');
+    await page.waitForSelector('#panel-identity.active', { state: 'visible' });
+    const note = page.locator('#nextRotation');
+    await expect(note).toHaveText(
+      'Automatic rotation runs on every browser start'
+    );
+    const button = (await page.locator('#rotateNowBtn').boundingBox())!;
+    const noteBox = (await note.boundingBox())!;
+    expect(
+      noteBox.y - (button.y + button.height),
+      'the status line sits flush against the generate button'
+    ).toBeGreaterThanOrEqual(10);
+
+    // Restore the shipped defaults for later specs.
+    await worker.evaluate(async () => {
+      const stored = await chrome.storage.local.get(['ssConfig']);
+      const config = (stored.ssConfig || {}) as Record<string, unknown>;
+      config.autoRotateFingerprint = true;
+      config.rotateOnStartup = false;
+      await chrome.storage.local.set({ ssConfig: config });
+    });
   });
 });
