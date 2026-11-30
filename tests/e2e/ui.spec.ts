@@ -489,8 +489,11 @@ test.describe('rotation history card', () => {
   }) => {
     const worker = await serviceWorker(context);
     await worker.evaluate(async () => {
+      // 12 entries, not 10: the worker caps the log at 10, and a page holds 10,
+      // so the pager is only exercised by a log longer than the cap. The
+      // renderer must not assume the stored array obeys the cap.
       const history = [];
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 12; i++) {
         history.push({
           at: new Date(Date.UTC(2024, 0, i + 1, 12, 0, 0)).toISOString(),
           scope: i % 2 === 0 ? 'global' : 'https://rotation.test',
@@ -504,9 +507,9 @@ test.describe('rotation history card', () => {
     await page.click('[data-panel="identity"]');
     await page.waitForSelector('#panel-identity.active', { state: 'visible' });
     const body = page.locator('#rotationHistoryBody');
-    await expect(body.locator('.row')).toHaveCount(5);
+    await expect(body.locator('.row')).toHaveCount(10);
     await expect(page.locator('#rotationHistoryCount')).toContainText(
-      '10 rotations'
+      '12 rotations'
     );
 
     // The clear control is in the card head, above the rows it clears; the
@@ -548,7 +551,7 @@ test.describe('rotation history card', () => {
     await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
       'Page 2 of 2'
     );
-    await expect(body.locator('.row')).toHaveCount(5);
+    await expect(body.locator('.row')).toHaveCount(2);
     await expect(page.locator('#rotationHistoryPrev')).toBeEnabled();
 
     await page.locator('#clearRotationHistoryBtn').click();
@@ -562,6 +565,33 @@ test.describe('rotation history card', () => {
     await expect(body).toContainText('No rotations yet');
     await expect(page.locator('#clearRotationHistoryBtn')).toBeDisabled();
     await expect(page.locator('#rotationHistoryPager')).toBeHidden();
+
+    // A log at the cap is one page, so the pager hides itself and every entry
+    // is on screen at once.
+    await worker.evaluate(async () => {
+      const history = [];
+      for (let i = 0; i < 10; i++) {
+        history.push({
+          at: new Date(Date.UTC(2024, 0, i + 1, 12, 0, 0)).toISOString(),
+          scope: 'global',
+          reason: 'scheduled',
+        });
+      }
+      await chrome.storage.local.set({ ss_rotation_history: history });
+    });
+    await page.reload();
+    await page.click('[data-panel="identity"]');
+    await page.waitForSelector('#panel-identity.active', { state: 'visible' });
+    await expect(body.locator('.row')).toHaveCount(10);
+    await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
+      'Page 1 of 1'
+    );
+    await expect(page.locator('#rotationHistoryPager')).toBeHidden();
+    await expect(page.locator('#clearRotationHistoryBtn')).toBeEnabled();
+
+    // Leave the log empty for the specs that follow.
+    await page.locator('#clearRotationHistoryBtn').click();
+    await expect(body.locator('.row')).toHaveCount(1);
   });
 
   // UI-22: the Manual-rotation status line is the card's last row and
