@@ -2325,11 +2325,13 @@ async function renderOverrides() {
 // rather than in the markup so the card uses createElement + textContent like
 // every other dynamic list on this page.
 //
-// The log is capped at 10 entries, and one page holds the whole cap, so the
-// pager only appears if the cap is ever raised. The card is still laid out as
-// head (title + clear) / one page of rows / count + pager: the clear control
-// lives in the head, so it is reachable without scrolling whatever the log
-// holds, and the rows page instead of scrolling if the cap grows.
+// The log is capped at 10 entries and a page holds 10, so the whole log is one
+// page in practice; the pager stays visible regardless, so the card keeps the
+// same shape as rotations accumulate and only the label and the disabled state
+// change. The card is laid out as head (title + clear) / one page of rows /
+// count + pager: the clear control lives in the head, so it is reachable without
+// scrolling whatever the log holds, and the rows page instead of scrolling if
+// the cap is ever raised.
 const ROTATION_HISTORY_PAGE_SIZE = 10;
 // Which page is shown, and the id of the newest render. The page is view state,
 // not storage: it resets on reload and is clamped on every render.
@@ -2436,9 +2438,12 @@ async function renderRotationHistory(): Promise<void> {
       ? 'No rotations recorded'
       : history.length + (history.length === 1 ? ' rotation' : ' rotations') + ' - newest first';
   }
-  // One page needs no controls; the count line still says the log is empty.
+  // The pager stays on screen even when the log fits one page, so the control
+  // does not appear and disappear as rotations accumulate; with a single page
+  // both buttons are disabled and the label reads "Page 1 of 1". Only an empty
+  // log hides the bar, because there is nothing to page through.
   const pager = $('rotationHistoryPager');
-  if (pager) pager.hidden = pages <= 1;
+  if (pager) pager.hidden = history.length === 0;
   const pageLabel = $('rotationHistoryPageLabel');
   if (pageLabel) pageLabel.textContent = 'Page ' + (rotationHistoryPage + 1) + ' of ' + pages;
   const prev = $('rotationHistoryPrev');

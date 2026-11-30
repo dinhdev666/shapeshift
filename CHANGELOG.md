@@ -48,11 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The Rotation history card no longer needs scrolling and no longer states the
   empty log twice** — the card in Settings → Identity appended its rows to the
   end of a list capped at ten entries, so "Clear history" sat below the fold and
-  took real scrolling to reach on a full log. The rows are paged now (five per
+  took real scrolling to reach on a full log. The rows are paged now (ten per
   page, newest first), with the count and the Previous/Next controls on a bar
-  under the last row and a "Page 1 of 2" label that hides itself when one page is
-  enough; the clear control moved into the card head so it is reachable whatever
-  the log holds, and it keeps the shared button box instead of a shorter one.
+  under the last row and a "Page 1 of 1" label; the bar stays put as the log
+  grows, and only an empty log hides it. The clear control moved into the card
+  head so it is reachable whatever the log holds, and it keeps the shared button
+  box instead of a shorter one.
   Clearing a full log used to render "No rotations yet" twice, because the click
   handler's render and the `storage.onChanged` render for the same write both
   cleared the list, both awaited the read and both appended; a render generation

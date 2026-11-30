@@ -2820,6 +2820,10 @@ const historyChecks = [
   // storage watcher's render for the same write.
   ['the clear control sits in the card head', pauseOptionsSrc.includes('head.appendChild(clearBtn)') && !pauseOptionsSrc.includes('card.appendChild(clearBtn)')],
   ['the rows are paged', pauseOptionsSrc.includes('ROTATION_HISTORY_PAGE_SIZE') && pauseOptionsSrc.includes('rotationHistoryPager')],
+  // UI-22: the pager used to hide itself on a single page, so the card changed
+  // shape as the log grew. It stays, and only an empty log hides it.
+  ['the pager stays visible on one page', pauseOptionsSrc.includes('pager.hidden = history.length === 0')],
+  ['a page holds ten entries', /ROTATION_HISTORY_PAGE_SIZE = 10/.test(pauseOptionsSrc)],
   ['the pager bar sits under the rows', pauseOptionsSrc.indexOf('card.appendChild(listBody)') < pauseOptionsSrc.indexOf('card.appendChild(bar)')],
   // UI-22: the three controls had their own smaller padding, so they rendered
   // shorter than every other button on the page.

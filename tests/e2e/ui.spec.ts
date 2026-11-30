@@ -566,8 +566,8 @@ test.describe('rotation history card', () => {
     await expect(page.locator('#clearRotationHistoryBtn')).toBeDisabled();
     await expect(page.locator('#rotationHistoryPager')).toBeHidden();
 
-    // A log at the cap is one page, so the pager hides itself and every entry
-    // is on screen at once.
+    // A log at the cap is one page: the pager stays visible with both buttons
+    // disabled, and every entry is on screen at once.
     await worker.evaluate(async () => {
       const history = [];
       for (let i = 0; i < 10; i++) {
@@ -586,7 +586,9 @@ test.describe('rotation history card', () => {
     await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
       'Page 1 of 1'
     );
-    await expect(page.locator('#rotationHistoryPager')).toBeHidden();
+    await expect(page.locator('#rotationHistoryPager')).toBeVisible();
+    await expect(page.locator('#rotationHistoryPrev')).toBeDisabled();
+    await expect(page.locator('#rotationHistoryNext')).toBeDisabled();
     await expect(page.locator('#clearRotationHistoryBtn')).toBeEnabled();
 
     // Leave the log empty for the specs that follow.
