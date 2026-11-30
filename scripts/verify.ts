@@ -2781,6 +2781,7 @@ section('timed pause');
 // must stay indefinite, otherwise a hand-edited entry disables protection.
 const pauseBootSrc = text(rt('content/bootstrap.js'));
 const pauseOptionsSrc = text(rt('options/options.js'));
+const pauseOptionsCss = text(rt('options/options.css'));
 const pauseConfigSrc = text(rt('core/config.js'));
 const timedPauseChecks = [
   // CORE-03: bootstrap no longer re-implements the rule; it asks the predicate.
@@ -2819,6 +2820,11 @@ const historyChecks = [
   // storage watcher's render for the same write.
   ['the clear control sits in the card head', pauseOptionsSrc.includes('head.appendChild(clearBtn)') && !pauseOptionsSrc.includes('card.appendChild(clearBtn)')],
   ['the rows are paged', pauseOptionsSrc.includes('ROTATION_HISTORY_PAGE_SIZE') && pauseOptionsSrc.includes('rotationHistoryPager')],
+  ['the pager bar sits under the rows', pauseOptionsSrc.indexOf('card.appendChild(listBody)') < pauseOptionsSrc.indexOf('card.appendChild(bar)')],
+  // UI-22: the three controls had their own smaller padding, so they rendered
+  // shorter than every other button on the page.
+  ['the history controls keep the shared button box', !pauseOptionsCss.includes('rotation-history-head .btn') && !pauseOptionsCss.includes('rotation-history-pager .btn')],
+  ['the manual-rotation status line clears the button', /#nextRotation\s*\{[^}]*margin-top/.test(pauseOptionsCss)],
   ['only the newest render touches the list', pauseOptionsSrc.includes('rotationHistoryRender')]
 ];
 const historyFailures = historyChecks.filter(([, pass]) => !pass).map(([label]) => label);
