@@ -472,3 +472,71 @@ test.describe('round 4 — honest state in the two write surfaces', () => {
       .toBe(false);
   });
 });
+
+// UI-22: a full rotation log pushed "Clear history" past the fold of the Identity
+// pane, and clearing it announced "No rotations yet" twice - the click's render
+// and the storage watcher's render for the same write both appended into the
+// list. The card pages its rows, keeps the clear control in the head, and lets
+// only the newest render touch the list.
+test.describe('rotation history card', () => {
+  const optionsUrl = (extensionId: string) =>
+    `chrome-extension://${extensionId}/options/options.html`;
+
+  test('a full log pages its rows and clears to a single empty state', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const worker = await serviceWorker(context);
+    await worker.evaluate(async () => {
+      const history = [];
+      for (let i = 0; i < 10; i++) {
+        history.push({
+          at: new Date(Date.UTC(2024, 0, i + 1, 12, 0, 0)).toISOString(),
+          scope: i % 2 === 0 ? 'global' : 'https://rotation.test',
+          reason: 'scheduled',
+        });
+      }
+      await chrome.storage.local.set({ ss_rotation_history: history });
+    });
+
+    await page.goto(optionsUrl(extensionId));
+    await page.click('[data-panel="identity"]');
+    await page.waitForSelector('#panel-identity.active', { state: 'visible' });
+    const body = page.locator('#rotationHistoryBody');
+    await expect(body.locator('.row')).toHaveCount(5);
+    await expect(page.locator('#rotationHistoryCount')).toContainText(
+      '10 rotations'
+    );
+
+    // The clear control is in the card head, above the rows it clears.
+    const head = await page
+      .locator('#rotationHistoryCard .card-head')
+      .boundingBox();
+    const clear = await page.locator('#clearRotationHistoryBtn').boundingBox();
+    expect(head, 'the card head has no box').not.toBeNull();
+    expect(clear, 'the clear control has no box').not.toBeNull();
+    expect(clear!.y, 'the clear control sits below the rows').toBeLessThan(
+      (await body.boundingBox())!.y
+    );
+
+    await page.locator('#rotationHistoryNext').click();
+    await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
+      'Page 2 of 2'
+    );
+    await expect(body.locator('.row')).toHaveCount(5);
+    await expect(page.locator('#rotationHistoryPrev')).toBeEnabled();
+
+    await page.locator('#clearRotationHistoryBtn').click();
+    await expect(page.locator('#toast')).toContainText(
+      'Rotation history cleared'
+    );
+    await expect(
+      body.locator('.row'),
+      'the cleared log announced the empty state more than once'
+    ).toHaveCount(1);
+    await expect(body).toContainText('No rotations yet');
+    await expect(page.locator('#clearRotationHistoryBtn')).toBeDisabled();
+    await expect(page.locator('#rotationHistoryPager')).toBeHidden();
+  });
+});

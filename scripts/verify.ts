@@ -2813,7 +2813,13 @@ const historyChecks = [
   ['both rotation paths record', (serviceWorkerSrc.match(/recordRotationHistory\(/g) || []).length >= 3],
   ['the options page reads the history', pauseOptionsSrc.includes('ss_rotation_history')],
   ['the history card is rendered', pauseOptionsSrc.includes('rotationHistoryBody')],
-  ['history entries are built with textContent', pauseOptionsSrc.includes("body.textContent = ''")]
+  ['history entries are built with textContent', pauseOptionsSrc.includes("body.textContent = ''")],
+  // UI-22: a full log pushed "Clear history" past the fold, and clearing a full
+  // log announced the empty state twice because the click's render raced the
+  // storage watcher's render for the same write.
+  ['the clear control sits in the card head', pauseOptionsSrc.includes('head.appendChild(clearBtn)') && !pauseOptionsSrc.includes('card.appendChild(clearBtn)')],
+  ['the rows are paged', pauseOptionsSrc.includes('ROTATION_HISTORY_PAGE_SIZE') && pauseOptionsSrc.includes('rotationHistoryPager')],
+  ['only the newest render touches the list', pauseOptionsSrc.includes('rotationHistoryRender')]
 ];
 const historyFailures = historyChecks.filter(([, pass]) => !pass).map(([label]) => label);
 historyFailures.length === 0

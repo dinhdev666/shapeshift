@@ -2324,24 +2324,39 @@ async function renderOverrides() {
 // FEAT-2: the rotation log recorded by background/service-worker.js. Built here
 // rather than in the markup so the card uses createElement + textContent like
 // every other dynamic list on this page.
+//
+// The log is capped at 10 entries, but 10 rows of "when / scope / reason" still
+// pushed the "Clear history" button past the fold of the Identity pane, so the
+// card is laid out as head (title + clear) / count + pager / one page of rows.
+// The clear control lives in the head, so it is reachable without scrolling
+// whatever the log holds, and the rows are paged instead of scrolling.
+const ROTATION_HISTORY_PAGE_SIZE = 5;
+// Which page is shown, and the id of the newest render. The page is view state,
+// not storage: it resets on reload and is clamped on every render.
+let rotationHistoryPage = 0;
+let rotationHistoryRender = 0;
+
 async function renderRotationHistory(): Promise<void> {
   const panel = $('panel-identity');
   if (!panel) return;
+  // The clear button writes the key and then re-renders, and the storage watcher
+  // re-renders for the very same write, so two renders overlap: both cleared the
+  // body, both awaited the read and both appended. That is why clearing a full
+  // log announced "No rotations yet" twice (and a non-empty log listed every
+  // entry twice). Only the newest render may touch the DOM.
+  const render = ++rotationHistoryRender;
   let card: HTMLElement | null = $('rotationHistoryCard');
   if (!card) {
     card = document.createElement('div');
     card.className = 'card';
     card.id = 'rotationHistoryCard';
     const head = document.createElement('div');
-    head.className = 'card-head';
+    head.className = 'card-head rotation-history-head';
     // UI-17: card heads are h2 under the page h1. This card is built here, so it
     // has to match the ones in the markup.
     const title = document.createElement('h2');
     title.textContent = 'Rotation history';
     head.appendChild(title);
-    const listBody = document.createElement('div');
-    listBody.id = 'rotationHistoryBody';
-    listBody.className = 'rows';
     // The log is capped at 10 entries and is only a local timeline, so clearing
     // it needs no confirmation dialog: this page uses no alert/confirm, and the
     // button says exactly what it does. The rotation counter in ss_rotation_info
@@ -2356,28 +2371,89 @@ async function renderRotationHistory(): Promise<void> {
         storageFailureToast('Clearing the rotation history');
         return;
       }
+      rotationHistoryPage = 0;
       toast('Rotation history cleared');
       renderRotationHistory();
     });
+    head.appendChild(clearBtn);
+    const bar = document.createElement('div');
+    bar.className = 'rotation-history-bar';
+    const count = document.createElement('span');
+    count.id = 'rotationHistoryCount';
+    count.className = 'muted';
+    bar.appendChild(count);
+    const pager = document.createElement('div');
+    pager.id = 'rotationHistoryPager';
+    pager.className = 'rotation-history-pager';
+    const prev = document.createElement('button');
+    prev.type = 'button';
+    prev.id = 'rotationHistoryPrev';
+    prev.className = 'btn ghost';
+    prev.textContent = 'Previous';
+    prev.addEventListener('click', function () {
+      if (rotationHistoryPage > 0) rotationHistoryPage--;
+      renderRotationHistory();
+    });
+    const pageLabel = document.createElement('span');
+    pageLabel.id = 'rotationHistoryPageLabel';
+    pageLabel.className = 'rotation-history-page';
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.id = 'rotationHistoryNext';
+    next.className = 'btn ghost';
+    next.textContent = 'Next';
+    next.addEventListener('click', function () {
+      rotationHistoryPage++;
+      renderRotationHistory();
+    });
+    pager.appendChild(prev);
+    pager.appendChild(pageLabel);
+    pager.appendChild(next);
+    bar.appendChild(pager);
+    const listBody = document.createElement('div');
+    listBody.id = 'rotationHistoryBody';
+    listBody.className = 'rows';
     card.appendChild(head);
+    card.appendChild(bar);
     card.appendChild(listBody);
-    card.appendChild(clearBtn);
     panel.appendChild(card);
   }
   const body = $('rotationHistoryBody');
   if (!body) return;
   body.textContent = '';
   const stored = await get(['ss_rotation_history']);
+  // A newer render owns the card now; this one must not append over it.
+  if (render !== rotationHistoryRender) return;
   const history = Array.isArray(stored.ss_rotation_history) ? stored.ss_rotation_history : [];
   const clearBtn = $('clearRotationHistoryBtn');
   if (clearBtn) clearBtn.disabled = history.length === 0;
+  const pages = Math.max(1, Math.ceil(history.length / ROTATION_HISTORY_PAGE_SIZE));
+  if (rotationHistoryPage > pages - 1) rotationHistoryPage = pages - 1;
+  if (rotationHistoryPage < 0) rotationHistoryPage = 0;
+  const count = $('rotationHistoryCount');
+  if (count) {
+    count.textContent = history.length === 0
+      ? 'No rotations recorded'
+      : history.length + (history.length === 1 ? ' rotation' : ' rotations') + ' - newest first';
+  }
+  // One page needs no controls; the count line still says the log is empty.
+  const pager = $('rotationHistoryPager');
+  if (pager) pager.hidden = pages <= 1;
+  const pageLabel = $('rotationHistoryPageLabel');
+  if (pageLabel) pageLabel.textContent = 'Page ' + (rotationHistoryPage + 1) + ' of ' + pages;
+  const prev = $('rotationHistoryPrev');
+  if (prev) prev.disabled = rotationHistoryPage === 0;
+  const next = $('rotationHistoryNext');
+  if (next) next.disabled = rotationHistoryPage >= pages - 1;
   if (!history.length) {
     body.appendChild(diagnosticRow('No rotations yet', 'A rotation will appear here with its time and scope.'));
     return;
   }
+  const start = rotationHistoryPage * ROTATION_HISTORY_PAGE_SIZE;
   history
     .slice()
     .reverse()
+    .slice(start, start + ROTATION_HISTORY_PAGE_SIZE)
     .forEach(function (entry) {
       const at = entry && entry.at ? new Date(entry.at) : null;
       const when = at && Number.isFinite(at.getTime()) ? at.toLocaleString() : 'Unknown time';
