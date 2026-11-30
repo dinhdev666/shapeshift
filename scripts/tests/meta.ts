@@ -225,11 +225,11 @@ export function run (h) {
     JSON.stringify(parsedKeys)
   );
 
-  const contractProbe = ['ssConfig', 'ss_salt', 'ss_rotation_history'];
+  const contractProbe = ['ssConfig', 'ss_salt', 'ss_diagnostics'];
   const missingKeys = vh.undocumentedStorageKeys(tableDoc, contractProbe);
   h.assert(
     'the README diff names the key that is missing from the table',
-    missingKeys.length === 1 && missingKeys[0] === 'ss_rotation_history',
+    missingKeys.length === 1 && missingKeys[0] === 'ss_diagnostics',
     JSON.stringify(missingKeys)
   );
   h.assert(
@@ -249,7 +249,6 @@ export function run (h) {
     'ss_stats',
     'ss_site_settings',
     'ss_rotation_info',
-    'ss_rotation_history',
     'ss_diagnostics',
     'ss_salt_generation'
   ]);
@@ -263,8 +262,8 @@ export function run (h) {
     readme.indexOf('reason?: string') !== -1 && readme.indexOf('pausedUntil?: ISO') !== -1
   );
   h.assert(
-    'the README rotation history row is present',
-    liveKeys.indexOf('ss_rotation_history') !== -1,
+    'the README marks the retired rotation history key as retired',
+    /^\|\s*`ss_rotation_history`\s*\|[^\n]*retired/im.test(readme),
     JSON.stringify(liveKeys)
   );
 

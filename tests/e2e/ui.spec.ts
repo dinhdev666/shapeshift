@@ -473,132 +473,13 @@ test.describe('round 4 — honest state in the two write surfaces', () => {
   });
 });
 
-// UI-22: a full rotation log pushed "Clear history" past the fold of the Identity
-// pane, and clearing it announced "No rotations yet" twice - the click's render
-// and the storage watcher's render for the same write both appended into the
-// list. The card pages its rows, keeps the clear control in the head, and lets
-// only the newest render touch the list.
-test.describe('rotation history card', () => {
+// UI-22: the Manual-rotation status line is the card's last row and
+// `.card-note` only carries a bottom margin, so it sat flush against the
+// generate button above it.
+test.describe('manual rotation card', () => {
   const optionsUrl = (extensionId: string) =>
     `chrome-extension://${extensionId}/options/options.html`;
 
-  test('a full log pages its rows and clears to a single empty state', async ({
-    page,
-    context,
-    extensionId,
-  }) => {
-    const worker = await serviceWorker(context);
-    await worker.evaluate(async () => {
-      // 12 entries, not 10: the worker caps the log at 10, and a page holds 10,
-      // so the pager is only exercised by a log longer than the cap. The
-      // renderer must not assume the stored array obeys the cap.
-      const history = [];
-      for (let i = 0; i < 12; i++) {
-        history.push({
-          at: new Date(Date.UTC(2024, 0, i + 1, 12, 0, 0)).toISOString(),
-          scope: i % 2 === 0 ? 'global' : 'https://rotation.test',
-          reason: 'scheduled',
-        });
-      }
-      await chrome.storage.local.set({ ss_rotation_history: history });
-    });
-
-    await page.goto(optionsUrl(extensionId));
-    await page.click('[data-panel="identity"]');
-    await page.waitForSelector('#panel-identity.active', { state: 'visible' });
-    const body = page.locator('#rotationHistoryBody');
-    await expect(body.locator('.row')).toHaveCount(10);
-    await expect(page.locator('#rotationHistoryCount')).toContainText(
-      '12 rotations'
-    );
-
-    // The clear control is in the card head, above the rows it clears; the
-    // count and the pager sit under the last row.
-    const head = await page
-      .locator('#rotationHistoryCard .card-head')
-      .boundingBox();
-    const clear = await page.locator('#clearRotationHistoryBtn').boundingBox();
-    expect(head, 'the card head has no box').not.toBeNull();
-    expect(clear, 'the clear control has no box').not.toBeNull();
-    expect(clear!.y, 'the clear control sits below the rows').toBeLessThan(
-      (await body.boundingBox())!.y
-    );
-    const bar = await page.locator('.rotation-history-bar').boundingBox();
-    expect(bar, 'the pager bar has no box').not.toBeNull();
-    const bodyBox = (await body.boundingBox())!;
-    expect(bar!.y, 'the pager bar sits above the rows').toBeGreaterThan(
-      bodyBox.y + bodyBox.height - 1
-    );
-    // UI-22: the three controls are the shared `.btn` box, so they are the same
-    // height as each other and as the page's other buttons.
-    const next = (await page.locator('#rotationHistoryNext').boundingBox())!;
-    const prev = (await page.locator('#rotationHistoryPrev').boundingBox())!;
-    const save = (await page.locator('#saveBtn').boundingBox())!;
-    expect(
-      Math.abs(clear!.height - save.height),
-      'Clear history is not a `.btn` height'
-    ).toBeLessThan(1);
-    expect(
-      Math.abs(next.height - save.height),
-      'Next is not a `.btn` height'
-    ).toBeLessThan(1);
-    expect(
-      Math.abs(prev.height - save.height),
-      'Previous is not a `.btn` height'
-    ).toBeLessThan(1);
-
-    await page.locator('#rotationHistoryNext').click();
-    await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
-      'Page 2 of 2'
-    );
-    await expect(body.locator('.row')).toHaveCount(2);
-    await expect(page.locator('#rotationHistoryPrev')).toBeEnabled();
-
-    await page.locator('#clearRotationHistoryBtn').click();
-    await expect(page.locator('#toast')).toContainText(
-      'Rotation history cleared'
-    );
-    await expect(
-      body.locator('.row'),
-      'the cleared log announced the empty state more than once'
-    ).toHaveCount(1);
-    await expect(body).toContainText('No rotations yet');
-    await expect(page.locator('#clearRotationHistoryBtn')).toBeDisabled();
-    await expect(page.locator('#rotationHistoryPager')).toBeHidden();
-
-    // A log at the cap is one page: the pager stays visible with both buttons
-    // disabled, and every entry is on screen at once.
-    await worker.evaluate(async () => {
-      const history = [];
-      for (let i = 0; i < 10; i++) {
-        history.push({
-          at: new Date(Date.UTC(2024, 0, i + 1, 12, 0, 0)).toISOString(),
-          scope: 'global',
-          reason: 'scheduled',
-        });
-      }
-      await chrome.storage.local.set({ ss_rotation_history: history });
-    });
-    await page.reload();
-    await page.click('[data-panel="identity"]');
-    await page.waitForSelector('#panel-identity.active', { state: 'visible' });
-    await expect(body.locator('.row')).toHaveCount(10);
-    await expect(page.locator('#rotationHistoryPageLabel')).toHaveText(
-      'Page 1 of 1'
-    );
-    await expect(page.locator('#rotationHistoryPager')).toBeVisible();
-    await expect(page.locator('#rotationHistoryPrev')).toBeDisabled();
-    await expect(page.locator('#rotationHistoryNext')).toBeDisabled();
-    await expect(page.locator('#clearRotationHistoryBtn')).toBeEnabled();
-
-    // Leave the log empty for the specs that follow.
-    await page.locator('#clearRotationHistoryBtn').click();
-    await expect(body.locator('.row')).toHaveCount(1);
-  });
-
-  // UI-22: the Manual-rotation status line is the card's last row and
-  // `.card-note` only carries a bottom margin, so it sat flush against the
-  // generate button above it.
   test('the manual-rotation status line clears the generate button', async ({
     page,
     context,

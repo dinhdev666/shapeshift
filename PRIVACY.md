@@ -25,7 +25,7 @@ adopted from it. A local copy always wins over a synced one when sync is on.
 | `ss_stats` | local | Counters of how many fingerprint reads were intercepted, and the list of origins they came from. |
 | `ss_site_settings` | local | Per-origin pauses and overrides (persona, rotation interval, noise strength). |
 | `ss_rotation_info` | local | When the identity was last rotated and how many times. |
-| `ss_rotation_history` | local | The last ten rotations, with their scope and reason. |
+| `ss_rotation_history` | local | Retired: nothing writes it any more, and the extension deletes the key on startup, so a log kept by an earlier version is dropped rather than left behind. |
 | `ssConfigResetAt` | local | When you last used **Reset all**, so a synced replica cannot undo it. |
 | `ss_salt_generation` | local | A counter the salt-change guard compares against. |
 | `ss_diagnostics` | session | Hook installer failure counts, the names of the surfaces that installed or failed to install, and the last worker error (session storage, never synced). |

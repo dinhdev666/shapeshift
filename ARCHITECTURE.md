@@ -124,7 +124,7 @@ chrome.storage.local                      chrome.storage.session
   ss_salt / ss_salt:<origin>                ss_diagnostics
   ss_site_settings                          ss_tab_gen_<tabId>
   ssConfig, ss_stats                        ss_inject_<documentId>
-  ss_rotation_info, ss_rotation_history
+  ss_rotation_info
   ss_salt_generation, ssConfigResetAt
          │
          ▼
