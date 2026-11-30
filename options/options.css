@@ -383,7 +383,7 @@ select option { background: var(--control-bg); color: var(--text); }
    and the pager; the pager hides itself when one page is enough. The buttons keep
    the shared `.btn` box, so Previous/Next are the same height as Clear history
    and every other button here. */
-.rotation-history-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 0; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.rotation-history-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
 .rotation-history-bar[hidden] { display: none; }
 .rotation-history-pager { display: flex; align-items: center; gap: 8px; }
 .rotation-history-pager[hidden] { display: none; }
