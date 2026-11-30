@@ -620,12 +620,23 @@ test.describe('rotation history card', () => {
     await expect(note).toHaveText(
       'Automatic rotation runs on every browser start'
     );
+    // The gap is asserted through the computed margin, not through the rendered
+    // boxes: the box distance also contains the line box and the font's
+    // descender, so the same stylesheet measured 11.96px on Windows and 8.38px
+    // on the Linux runner and a pixel threshold there was a font test.
+    const marginTop = await note.evaluate(
+      (el) => parseFloat(getComputedStyle(el).marginTop) || 0
+    );
+    expect(
+      marginTop,
+      'the status line has no top margin, so it sits flush against the button'
+    ).toBeGreaterThanOrEqual(12);
     const button = (await page.locator('#rotateNowBtn').boundingBox())!;
     const noteBox = (await note.boundingBox())!;
     expect(
       noteBox.y - (button.y + button.height),
-      'the status line sits flush against the generate button'
-    ).toBeGreaterThanOrEqual(10);
+      'the status line overlaps the generate button'
+    ).toBeGreaterThan(0);
 
     // Restore the shipped defaults for later specs.
     await worker.evaluate(async () => {
