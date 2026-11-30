@@ -43,6 +43,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run by `pnpm run typecheck`) so the suite is type-checked rather than merely
   transpiled. `@types/node` is the one devDependency this adds.
 
+### Fixed
+
+- **The Rotation history card no longer needs scrolling and no longer states the
+  empty log twice** — the card in Settings → Identity appended its rows to the
+  end of a list capped at ten entries, so "Clear history" sat below the fold and
+  took real scrolling to reach on a full log. The rows are paged now (five per
+  page, newest first, with Previous/Next and a "Page 1 of 2" label that hides
+  itself when one page is enough), and the clear control moved into the card head
+  so it is reachable whatever the log holds. Clearing a full log used to render
+  "No rotations yet" twice, because the click handler's render and the
+  `storage.onChanged` render for the same write both cleared the list, both
+  awaited the read and both appended; a render generation now lets only the
+  newest render touch the list, so the same race can no longer duplicate a
+  non-empty log either. The card also states how many rotations are recorded.
+
 ## [3.0.0] - 2026-11-22
 
 ### Added
