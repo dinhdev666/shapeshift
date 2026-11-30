@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The rotation log is gone, and with it the Rotation history card** — the
+  extension runs with high privileges, so it now keeps the least it can: the
+  per-rotation timeline (`ss_rotation_history`, capped at ten) was more log than
+  debugging needs, and `ss_diagnostics` already carries the failures worth
+  reporting. The worker records nothing, the popup and the Options fallback
+  record nothing, and the Identity pane has no card, no "Clear history" and no
+  pager. `initializeStorageInner()` removes the key on every startup, so a
+  profile that still holds the old array drops it instead of leaving a log
+  behind that nothing reads. `ss_rotation_info` (last rotation, lifetime count)
+  is unchanged: it is one record the countdown needs, not a log.
+
 ### Changed
 
 - **A refactor pass that removes duplication without touching behavior** — the
@@ -45,23 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The Rotation history card no longer needs scrolling and no longer states the
-  empty log twice** — the card in Settings → Identity appended its rows to the
-  end of a list capped at ten entries, so "Clear history" sat below the fold and
-  took real scrolling to reach on a full log. The rows are paged now (ten per
-  page, newest first), with the count and the Previous/Next controls on a bar
-  under the last row and a "Page 1 of 1" label; the bar stays put as the log
-  grows, and only an empty log hides it. The clear control moved into the card
-  head so it is reachable whatever the log holds, and it keeps the shared button
-  box instead of a shorter one.
-  Clearing a full log used to render "No rotations yet" twice, because the click
-  handler's render and the `storage.onChanged` render for the same write both
-  cleared the list, both awaited the read and both appended; a render generation
-  now lets only the newest render touch the list, so the same race can no longer
-  duplicate a non-empty log either. The card also states how many rotations are
-  recorded. In the Manual-rotation card the status line under "Generate new
-  identity" gained the top margin it was missing, so it no longer sits flush
-  against the button.
+- **The Manual-rotation status line clears the generate button** — the line under
+  "Generate new identity" is the card's last row and `.card-note` carries only a
+  bottom margin, so it sat flush against the button above it. It has the top
+  margin it was missing now.
 
 ## [3.0.0] - 2026-11-22
 

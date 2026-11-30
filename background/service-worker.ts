@@ -139,6 +139,17 @@ function emptyStats() {
 async function initializeStorageInner() {
   const result = await chrome.storage.local.get(['ss_stats', 'ss_rotation_info']);
 
+  // The rotation log (`ss_rotation_history`) is retired: this extension runs with
+  // high privileges, so it keeps the least it can and a per-rotation timeline is
+  // not needed to debug anything `ss_diagnostics` does not already carry. A
+  // profile that still holds the old array drops it here, once, instead of
+  // leaving a log behind that nothing reads or clears.
+  try {
+    await chrome.storage.local.remove('ss_rotation_history');
+  } catch (e) {
+    // A profile without the key is the normal case; nothing to report.
+  }
+
   if (!result.ss_stats) {
     await chrome.storage.local.set({
       ss_stats: emptyStats()
@@ -1644,11 +1655,11 @@ async function getProtectedOrigins(): Promise<string[]> {
 }
 
 // Round 6 (N): rotateFingerprintNow() and rotateOriginSalt() both do a
-// read-modify-write of ss_rotation_info / ss_rotation_history, and both can run
-// from two triggers at once (the alarm plus "Generate new identity", or two
-// origins in one sweep). Two concurrent read-modify-writes lose a rotationCount
-// increment and drop a history row, so the whole rotation runs through one
-// promise chain - the same pattern bumpSaltGeneration() already uses.
+// read-modify-write of ss_rotation_info, and both can run from two triggers at
+// once (the alarm plus "Generate new identity", or two origins in one sweep).
+// Two concurrent read-modify-writes lose a rotationCount increment, so the whole
+// rotation runs through one promise chain - the same pattern
+// bumpSaltGeneration() already uses.
 const rotationQueue = makeSerialQueue();
 
 function enqueueRotation(task: () => Promise<any>): Promise<any> {
@@ -1686,7 +1697,6 @@ async function rotateFingerprintNowInner() {
     });
 
     console.log('[ShapeShift Rotation] Fingerprint rotated successfully');
-    await recordRotationHistory('global', 'full-rotation');
 
     // Both side effects are opt-in (Security 3): a background rotation used to
     // reload every open tab and raise an OS notification unconditionally, which
@@ -1887,7 +1897,6 @@ async function rotateOriginSaltInner(origin: string): Promise<void> {
   console.log('[ShapeShift Rotation] Per-origin rotation stamped', rotatedTabs, 'stale tab(s) at', origin,
     '- left', preservedStale, 'tab(s) stale from an earlier rotation');
 
-  await recordRotationHistory(origin, 'origin-rotation');
   console.log('[ShapeShift Rotation] Per-origin salt rotated for:', origin);
 }
 
@@ -2033,30 +2042,6 @@ let randomSaltCounter = 0;
 const SALT_GENERATION_KEY = 'ss_salt_generation';
 const TAB_STAMP_PREFIX = 'ss_tab_gen_';
 const SALT_GUARD_ALARM = 'salt-integrity-check';
-
-// FEAT-2: a bounded rotation log. `ss_rotation_info` only carries the latest
-// timestamp and a count, so the Identity pane could say "rotated 7 times" but
-// never when, or whether a given rotation was global or per-origin. A short
-// history gives a bug report a timeline. Capped at 10 entries so it can never
-// grow into a meaningful storage footprint, and it holds no salt or seed -
-// only a timestamp, a scope and a fixed reason label.
-const ROTATION_HISTORY_KEY = 'ss_rotation_history';
-const ROTATION_HISTORY_LIMIT = 10;
-
-async function recordRotationHistory(scope, reason) {
-  try {
-    const result = await chrome.storage.local.get([ROTATION_HISTORY_KEY]);
-    const previous = Array.isArray(result[ROTATION_HISTORY_KEY]) ? result[ROTATION_HISTORY_KEY] : [];
-    const entry = { at: new Date().toISOString(), scope: String(scope), reason: String(reason) };
-    const next = previous.concat([entry]).slice(-ROTATION_HISTORY_LIMIT);
-    await chrome.storage.local.set({ [ROTATION_HISTORY_KEY]: next });
-    return next;
-  } catch (e) {
-    // A history write must never abort the rotation it describes.
-    console.warn('[ShapeShift Rotation] Could not record rotation history:', e);
-    return null;
-  }
-}
 
 async function getSaltGeneration() {
   const result = await chrome.storage.local.get([SALT_GENERATION_KEY]);
