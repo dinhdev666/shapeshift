@@ -314,10 +314,10 @@ export async function run (h) {
   h.assert('SHAPE-18 the popup fallback advances the salt generation',
     popupFallback.indexOf('ss_salt_generation') !== -1,
     'a bfcache-restored tab keeps the pre-rotation identity forever');
-  h.assert('SHAPE-18 the popup fallback records one capped history entry',
-    popupFallback.indexOf('ss_rotation_history') !== -1 &&
-    popupFallback.indexOf('ROTATION_HISTORY_LIMIT') !== -1,
-    'the History card shows nothing for a rotation the popup performed');
+  h.assert('SHAPE-18 the popup fallback keeps no rotation history log',
+    popupFallback.indexOf('ss_rotation_history') === -1 &&
+    popupFallback.indexOf('ROTATION_HISTORY_LIMIT') === -1,
+    'the retired rotation log is written again');
   h.assert('SHAPE-18 the reset handler delegates instead of reloading every tab itself',
     resetHandler.indexOf('runFallbackRotation(config)') !== -1 &&
     resetHandler.indexOf('chrome.tabs.query({})') === -1,

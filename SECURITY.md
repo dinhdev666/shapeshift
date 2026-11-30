@@ -72,7 +72,7 @@ session:
 | `ss_stats` | local | Local counters of intercepted reads |
 | `ss_site_settings` | local | Per-origin pauses and overrides (`enabled`, `reason`, `pausedUntil`, `persona`, `rotationHours`, `noiseOverrides`) |
 | `ss_rotation_info` | local | Last rotation timestamp and count |
-| `ss_rotation_history` | local | The last ten rotations (`at`, `scope`, `reason`) |
+| `ss_rotation_history` | local | Retired: no rotation log is kept, and the key an earlier version wrote is deleted on startup |
 | `ss_salt_generation` | local | Integer generation counter for the bfcache staleness guard |
 | `ssConfigResetAt` | local | Timestamp of your last deliberate **Reset all** |
 | `ss_diagnostics` | session | Hook installer failure counts and the last bootstrap failure |

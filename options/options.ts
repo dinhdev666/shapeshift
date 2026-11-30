@@ -644,13 +644,9 @@ function reloadSummary(count: number): string {
 // to stamp ss_rotation_info only. Two things were lost. A tab restored from the
 // back/forward cache compares its own stamp against ss_salt_generation, so it
 // kept serving the pre-rotation identity for good (the guard believed nothing had
-// rotated), and the "Rotation history" card on this very page showed nothing for
-// the rotation the user had just performed. Mirror the popup's helper
-// (popup/popup.js runFallbackRotation, tagged SHAPE-18): move the generation
-// first, then log one bounded history entry, and let the caller reload.
-const ROTATION_HISTORY_KEY = 'ss_rotation_history';
-const ROTATION_HISTORY_LIMIT = 10;
-
+// rotated). Mirror the popup's helper (popup/popup.js runFallbackRotation, tagged
+// SHAPE-18): move the generation first, then stamp the rotation counter, and let
+// the caller reload.
 async function recordFallbackRotation(): Promise<boolean> {
   const generation = Number((await get(['ss_salt_generation'])).ss_salt_generation) || 0;
   const bumped = await set({ ss_salt_generation: generation + 1 });
@@ -661,16 +657,7 @@ async function recordFallbackRotation(): Promise<boolean> {
       rotationCount: (rotation.rotationCount || 0) + 1
     }
   });
-  // The same bounded log the worker keeps, so the History card can show this
-  // rotation even though it never reached the worker.
-  const previous = (await get([ROTATION_HISTORY_KEY]))[ROTATION_HISTORY_KEY];
-  const history = Array.isArray(previous) ? previous : [];
-  const logged = await set({
-    [ROTATION_HISTORY_KEY]: history
-      .concat([{ at: new Date().toISOString(), scope: 'global', reason: 'full-rotation' }])
-      .slice(-ROTATION_HISTORY_LIMIT)
-  });
-  return stamped && bumped && logged;
+  return stamped && bumped;
 }
 // --- rotation fallback (GAP-12) end ---
 
@@ -2321,153 +2308,6 @@ async function renderOverrides() {
   restorePaneFocus('overrideList', focusKey);
 }
 
-// FEAT-2: the rotation log recorded by background/service-worker.js. Built here
-// rather than in the markup so the card uses createElement + textContent like
-// every other dynamic list on this page.
-//
-// The log is capped at 10 entries and a page holds 10, so the whole log is one
-// page in practice; the pager stays visible regardless, so the card keeps the
-// same shape as rotations accumulate and only the label and the disabled state
-// change. The card is laid out as head (title + clear) / one page of rows /
-// count + pager: the clear control lives in the head, so it is reachable without
-// scrolling whatever the log holds, and the rows page instead of scrolling if
-// the cap is ever raised.
-const ROTATION_HISTORY_PAGE_SIZE = 10;
-// Which page is shown, and the id of the newest render. The page is view state,
-// not storage: it resets on reload and is clamped on every render.
-let rotationHistoryPage = 0;
-let rotationHistoryRender = 0;
-
-async function renderRotationHistory(): Promise<void> {
-  const panel = $('panel-identity');
-  if (!panel) return;
-  // The clear button writes the key and then re-renders, and the storage watcher
-  // re-renders for the very same write, so two renders overlap: both cleared the
-  // body, both awaited the read and both appended. That is why clearing a full
-  // log announced "No rotations yet" twice (and a non-empty log listed every
-  // entry twice). Only the newest render may touch the DOM.
-  const render = ++rotationHistoryRender;
-  let card: HTMLElement | null = $('rotationHistoryCard');
-  if (!card) {
-    card = document.createElement('div');
-    card.className = 'card';
-    card.id = 'rotationHistoryCard';
-    const head = document.createElement('div');
-    head.className = 'card-head rotation-history-head';
-    // UI-17: card heads are h2 under the page h1. This card is built here, so it
-    // has to match the ones in the markup.
-    const title = document.createElement('h2');
-    title.textContent = 'Rotation history';
-    head.appendChild(title);
-    // The log is capped at 10 entries and is only a local timeline, so clearing
-    // it needs no confirmation dialog: this page uses no alert/confirm, and the
-    // button says exactly what it does. The rotation counter in ss_rotation_info
-    // is a lifetime tally, not a log, so it is left alone.
-    const clearBtn = document.createElement('button');
-    clearBtn.type = 'button';
-    clearBtn.id = 'clearRotationHistoryBtn';
-    clearBtn.className = 'btn ghost';
-    clearBtn.textContent = 'Clear history';
-    clearBtn.addEventListener('click', async function () {
-      if (!(await set({ [ROTATION_HISTORY_KEY]: [] }))) {
-        storageFailureToast('Clearing the rotation history');
-        return;
-      }
-      rotationHistoryPage = 0;
-      toast('Rotation history cleared');
-      renderRotationHistory();
-    });
-    head.appendChild(clearBtn);
-    const bar = document.createElement('div');
-    bar.className = 'rotation-history-bar';
-    const count = document.createElement('span');
-    count.id = 'rotationHistoryCount';
-    count.className = 'muted';
-    bar.appendChild(count);
-    const pager = document.createElement('div');
-    pager.id = 'rotationHistoryPager';
-    pager.className = 'rotation-history-pager';
-    const prev = document.createElement('button');
-    prev.type = 'button';
-    prev.id = 'rotationHistoryPrev';
-    prev.className = 'btn ghost';
-    prev.textContent = 'Previous';
-    prev.addEventListener('click', function () {
-      if (rotationHistoryPage > 0) rotationHistoryPage--;
-      renderRotationHistory();
-    });
-    const pageLabel = document.createElement('span');
-    pageLabel.id = 'rotationHistoryPageLabel';
-    pageLabel.className = 'rotation-history-page';
-    const next = document.createElement('button');
-    next.type = 'button';
-    next.id = 'rotationHistoryNext';
-    next.className = 'btn ghost';
-    next.textContent = 'Next';
-    next.addEventListener('click', function () {
-      rotationHistoryPage++;
-      renderRotationHistory();
-    });
-    pager.appendChild(prev);
-    pager.appendChild(pageLabel);
-    pager.appendChild(next);
-    bar.appendChild(pager);
-    const listBody = document.createElement('div');
-    listBody.id = 'rotationHistoryBody';
-    listBody.className = 'rows';
-    card.appendChild(head);
-    card.appendChild(listBody);
-    card.appendChild(bar);
-    panel.appendChild(card);
-  }
-  const body = $('rotationHistoryBody');
-  if (!body) return;
-  body.textContent = '';
-  const stored = await get(['ss_rotation_history']);
-  // A newer render owns the card now; this one must not append over it.
-  if (render !== rotationHistoryRender) return;
-  const history = Array.isArray(stored.ss_rotation_history) ? stored.ss_rotation_history : [];
-  const clearBtn = $('clearRotationHistoryBtn');
-  if (clearBtn) clearBtn.disabled = history.length === 0;
-  const pages = Math.max(1, Math.ceil(history.length / ROTATION_HISTORY_PAGE_SIZE));
-  if (rotationHistoryPage > pages - 1) rotationHistoryPage = pages - 1;
-  if (rotationHistoryPage < 0) rotationHistoryPage = 0;
-  const count = $('rotationHistoryCount');
-  if (count) {
-    count.textContent = history.length === 0
-      ? 'No rotations recorded'
-      : history.length + (history.length === 1 ? ' rotation' : ' rotations') + ' - newest first';
-  }
-  // The pager stays on screen even when the log fits one page, so the control
-  // does not appear and disappear as rotations accumulate; with a single page
-  // both buttons are disabled and the label reads "Page 1 of 1". Only an empty
-  // log hides the bar, because there is nothing to page through.
-  const pager = $('rotationHistoryPager');
-  if (pager) pager.hidden = history.length === 0;
-  const pageLabel = $('rotationHistoryPageLabel');
-  if (pageLabel) pageLabel.textContent = 'Page ' + (rotationHistoryPage + 1) + ' of ' + pages;
-  const prev = $('rotationHistoryPrev');
-  if (prev) prev.disabled = rotationHistoryPage === 0;
-  const next = $('rotationHistoryNext');
-  if (next) next.disabled = rotationHistoryPage >= pages - 1;
-  if (!history.length) {
-    body.appendChild(diagnosticRow('No rotations yet', 'A rotation will appear here with its time and scope.'));
-    return;
-  }
-  const start = rotationHistoryPage * ROTATION_HISTORY_PAGE_SIZE;
-  history
-    .slice()
-    .reverse()
-    .slice(start, start + ROTATION_HISTORY_PAGE_SIZE)
-    .forEach(function (entry) {
-      const at = entry && entry.at ? new Date(entry.at) : null;
-      const when = at && Number.isFinite(at.getTime()) ? at.toLocaleString() : 'Unknown time';
-      const scope = entry && entry.scope === 'global' ? 'All sites' : (entry && entry.scope) || 'Unknown scope';
-      const reason = (entry && entry.reason) || 'rotation';
-      body.appendChild(diagnosticRow(when, scope + ' - ' + reason));
-    });
-}
-
 // FEAT-4: one filter box for every settings pane. Pure DOM filtering - no
 // storage write, no new dependency, and the typed value is only compared
 // against textContent, never injected as HTML.
@@ -2874,14 +2714,13 @@ function installStorageWatch() {
       // the popup can be shown immediately even while the config panes are dirty.
       refreshSitePanes();
     }
-    // Round 6 (IMP-11): the worker writes these three on every rotation -
+    // Round 6 (IMP-11): the worker writes these two on every rotation -
     // scheduled or manual - and nothing watched them, so a page sitting on
-    // Identity kept saying "No rotations yet" with frozen counters while the
-    // schedule was working exactly as configured. That panel is the one a user
-    // checks to confirm auto-rotation runs at all. Neither renderer touches the
-    // site lists, so the focus guard above does not apply.
-    if (changes.ss_rotation_history || changes.ss_rotation_info || changes.ss_stats) {
-      renderRotationHistory();
+    // Identity kept a frozen counter while the schedule was working exactly as
+    // configured. That panel is the one a user checks to confirm auto-rotation
+    // runs at all. Neither renderer touches the site lists, so the focus guard
+    // above does not apply.
+    if (changes.ss_rotation_info || changes.ss_stats) {
       refreshStats();
     }
   });
@@ -2899,7 +2738,6 @@ function refreshSitePanes() {
   if (focusIsInsidePane('siteList') || focusIsInsidePane('overrideList')) return;
   renderSites();
   renderOverrides();
-  renderRotationHistory();
   refreshStats();
 }
 
@@ -2950,7 +2788,6 @@ async function main() {
   refreshStats();
   renderSites();
   renderOverrides();
-  renderRotationHistory();
   installSettingsFilter();
   installSyncPull();
   // FEAT-03: a "Restore defaults" control on every settings card.
@@ -3002,7 +2839,6 @@ async function main() {
         if (!panelHeading.hasAttribute('tabindex')) panelHeading.setAttribute('tabindex', '-1');
         try { panelHeading.focus(); } catch (e) { /* focus is best effort */ }
       }
-      if (target === 'identity') renderRotationHistory();
       if (target === 'sites') renderSites();
       if (target === 'advanced') renderDiagnostics();
       if (target === 'about' || target === 'overview') { updateOverview(collect()); refreshStats(); }

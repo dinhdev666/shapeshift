@@ -301,14 +301,11 @@ async function reloadTab (tabId) {
 // --- rotation fallback (SHAPE-18) begin ---
 // SHAPE-18: the local fallback runs whenever the worker did not answer
 // `success: true`, and it used to reload EVERY http(s) tab while writing neither
-// the salt generation nor the rotation history. A tab restored from the
+// the salt generation nor the rotation counter. A tab restored from the
 // bfcache then kept the pre-rotation identity for good (the guard believes
-// nothing rotated) and the History card showed nothing for a rotation that did
-// happen. These helpers give the popup the same contract as the Options page:
-// honour reloadTabsOnRotation / rotationReloadScope, advance the generation
-// before reloading, and log one capped history entry.
-const ROTATION_HISTORY_KEY = 'ss_rotation_history';
-const ROTATION_HISTORY_LIMIT = 10;
+// nothing rotated). These helpers give the popup the same contract as the
+// Options page: honour reloadTabsOnRotation / rotationReloadScope, advance the
+// generation before reloading, and stamp the rotation counter.
 
 async function reloadRotationTabs (config: Record<string, any>): Promise<number> {
   if (config.reloadTabsOnRotation === false) return 0;
@@ -347,15 +344,6 @@ async function runFallbackRotation (config: Record<string, any>): Promise<{ reco
       lastRotation: new Date().toISOString(),
       rotationCount: (rotation.rotationCount || 0) + 1
     }
-  });
-  // Same bounded log the worker keeps, so the History card can show this
-  // rotation even when it never reached the worker.
-  const previous = (await storageGet([ROTATION_HISTORY_KEY]))[ROTATION_HISTORY_KEY];
-  const history = Array.isArray(previous) ? previous : [];
-  await storageSet({
-    [ROTATION_HISTORY_KEY]: history
-      .concat([{ at: new Date().toISOString(), scope: 'global', reason: 'full-rotation' }])
-      .slice(-ROTATION_HISTORY_LIMIT)
   });
 
   const reloaded = await reloadRotationTabs(config || {});

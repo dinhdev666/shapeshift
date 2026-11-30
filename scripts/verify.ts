@@ -2782,6 +2782,7 @@ section('timed pause');
 const pauseBootSrc = text(rt('content/bootstrap.js'));
 const pauseOptionsSrc = text(rt('options/options.js'));
 const pauseOptionsCss = text(rt('options/options.css'));
+const popupSrc = text(rt('popup/popup.js'));
 const pauseConfigSrc = text(rt('core/config.js'));
 const timedPauseChecks = [
   // CORE-03: bootstrap no longer re-implements the rule; it asks the predicate.
@@ -2802,39 +2803,31 @@ timedPauseFailures.length === 0
   ? ok('a timed pause is enforced, swept and reversible')
   : fail('a timed pause is enforced, swept and reversible', timedPauseFailures.join(', '));
 
-section('rotation history');
-// FEAT-2: the worker records a bounded log and the Identity pane renders it. A
-// log nobody renders is dead weight; a pane reading a key nobody writes is
-// permanently empty. Pin both ends, the cap, and that both rotation paths
-// (global and per-origin) record.
+section('rotation history is not kept');
+// The rotation log (`ss_rotation_history`) is retired on purpose: this extension
+// runs with high privileges, so it persists the least it can and a per-rotation
+// timeline is not what debugging needs - `ss_diagnostics` already carries the
+// failures. Pin the removal at both ends, so a log nobody renders cannot come
+// back as a key nobody clears, and pin the startup sweep that drops the array a
+// profile still holds.
+// The sweep has to live inside the startup seeding, not anywhere in the worker:
+// a removal in a rotation path would run on every rotation instead of once.
+const initStart = serviceWorkerSrc.indexOf('async function initializeStorageInner');
+const initBody = initStart === -1
+  ? ''
+  : serviceWorkerSrc.slice(initStart, initStart + 1200);
 const historyChecks = [
-  ['the worker declares the history key', serviceWorkerSrc.includes("ROTATION_HISTORY_KEY = 'ss_rotation_history'")],
-  ['history is capped at 10', /ROTATION_HISTORY_LIMIT = 10/.test(serviceWorkerSrc)],
-  ['the cap is applied on write', serviceWorkerSrc.includes('.slice(-ROTATION_HISTORY_LIMIT)')],
-  ['both rotation paths record', (serviceWorkerSrc.match(/recordRotationHistory\(/g) || []).length >= 3],
-  ['the options page reads the history', pauseOptionsSrc.includes('ss_rotation_history')],
-  ['the history card is rendered', pauseOptionsSrc.includes('rotationHistoryBody')],
-  ['history entries are built with textContent', pauseOptionsSrc.includes("body.textContent = ''")],
-  // UI-22: a full log pushed "Clear history" past the fold, and clearing a full
-  // log announced the empty state twice because the click's render raced the
-  // storage watcher's render for the same write.
-  ['the clear control sits in the card head', pauseOptionsSrc.includes('head.appendChild(clearBtn)') && !pauseOptionsSrc.includes('card.appendChild(clearBtn)')],
-  ['the rows are paged', pauseOptionsSrc.includes('ROTATION_HISTORY_PAGE_SIZE') && pauseOptionsSrc.includes('rotationHistoryPager')],
-  // UI-22: the pager used to hide itself on a single page, so the card changed
-  // shape as the log grew. It stays, and only an empty log hides it.
-  ['the pager stays visible on one page', pauseOptionsSrc.includes('pager.hidden = history.length === 0')],
-  ['a page holds ten entries', /ROTATION_HISTORY_PAGE_SIZE = 10/.test(pauseOptionsSrc)],
-  ['the pager bar sits under the rows', pauseOptionsSrc.indexOf('card.appendChild(listBody)') < pauseOptionsSrc.indexOf('card.appendChild(bar)')],
-  // UI-22: the three controls had their own smaller padding, so they rendered
-  // shorter than every other button on the page.
-  ['the history controls keep the shared button box', !pauseOptionsCss.includes('rotation-history-head .btn') && !pauseOptionsCss.includes('rotation-history-pager .btn')],
-  ['the manual-rotation status line clears the button', /#nextRotation\s*\{[^}]*margin-top/.test(pauseOptionsCss)],
-  ['only the newest render touches the list', pauseOptionsSrc.includes('rotationHistoryRender')]
+  ['the worker no longer declares the history key', !serviceWorkerSrc.includes('ss_rotation_history') || serviceWorkerSrc.includes("remove('ss_rotation_history')")],
+  ['no rotation history is recorded', !serviceWorkerSrc.includes('recordRotationHistory') && !popupSrc.includes('ss_rotation_history')],
+  ['the options page neither reads nor renders the log', !pauseOptionsSrc.includes('ss_rotation_history') && !pauseOptionsSrc.includes('rotationHistoryBody')],
+  ['the retired key is swept on startup', initBody.indexOf("remove('ss_rotation_history')") !== -1],
+  ['the history card styles are gone', !pauseOptionsCss.includes('rotation-history')],
+  ['the manual-rotation status line clears the button', /#nextRotation\s*\{[^}]*margin-top/.test(pauseOptionsCss)]
 ];
 const historyFailures = historyChecks.filter(([, pass]) => !pass).map(([label]) => label);
 historyFailures.length === 0
-  ? ok('rotation history is recorded, capped and rendered')
-  : fail('rotation history is recorded, capped and rendered', historyFailures.join(', '));
+  ? ok('no rotation history is recorded, rendered or left behind')
+  : fail('no rotation history is recorded, rendered or left behind', historyFailures.join(', '));
 
 section('settings filter');
 // FEAT-4: one filter box across every pane. It must stay a pure DOM filter: the
@@ -2949,6 +2942,10 @@ section('storage contract');
 // 'ss_salt:<origin>', so the prefix itself is a legal key token.
 // 'ss_salt_generation' and 'ss_tab_gen_' are internal bfcache-guard keys
 // (background/service-worker.js Feature 5.4) used as variables, not literals.
+// 'ss_rotation_history' is retired: nothing writes it any more, and the only
+// remaining use is the startup sweep that removes it from a profile that still
+// holds the old array. It stays in this set so that sweep is a known key rather
+// than a contract violation.
 const ALLOWED_KEYS = new Set(['ssConfig', 'ss_salt', 'ss_salt:', 'ss_stats', 'ss_site_settings', 'ss_rotation_info', 'ss_rotation_history', 'ss_diagnostics', 'ss_salt_generation', 'ssConfigResetAt']);
 // Keys constructed by appending a variable suffix (e.g. ss_tab_gen_<tabId>).
 // SHAPE-29: 'ss_inject_' was missing while background/service-worker.js wrote
@@ -3243,7 +3240,7 @@ if (!existsSync(join(ROOT, 'README.md'))) {
     ''
   ].join(String.fromCharCode(10));
   const probeMissing = undocumentedStorageKeys(probeTable, contractKeys);
-  readmeStorageKeys(probeTable).length === 1 && probeMissing.indexOf('ss_rotation_history') !== -1
+  readmeStorageKeys(probeTable).length === 1 && probeMissing.indexOf('ss_salt_generation') !== -1
     ? ok('the README key parser catches a drifted table')
     : fail('the README key parser catches a drifted table', probeMissing.join(', ') || '(no keys reported missing)');
   // And the same parser has to read the SECURITY.md heading, or the check above

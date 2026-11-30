@@ -640,7 +640,8 @@ export async function run (h) {
     'the user is told an override is gone while the page keeps applying it');
 
   // -------------------------------------------------------------------------
-  // GAP-12: the Options rotation fallback advances the generation and logs it.
+  // GAP-12: the Options rotation fallback advances the generation and stamps the
+  // counter. It keeps no log: the retired `ss_rotation_history` is gone.
   // -------------------------------------------------------------------------
   const rotationBlock = sliceBetween(js,
     '// --- rotation fallback (GAP-12) begin ---',
@@ -648,45 +649,35 @@ export async function run (h) {
   h.assert('GAP-12 the fallback rotation recorder is a marked, executable block',
     rotationBlock.length > 0 &&
     rotationBlock.indexOf('async function recordFallbackRotation') !== -1,
-    'the generation bump and the history log are inline in the click handler again');
+    'the generation bump and the counter stamp are inline in the click handler again');
+  h.assert('GAP-12 the fallback rotation writes no history log',
+    rotationBlock.indexOf('ss_rotation_history') === -1,
+    'the retired rotation log is written again');
   const rotationFactory = new Function('chrome', helpersBlock + '\n' + rotationBlock
-    + '\nreturn { recordFallbackRotation: recordFallbackRotation,'
-    + ' ROTATION_HISTORY_LIMIT: ROTATION_HISTORY_LIMIT };');
+    + '\nreturn { recordFallbackRotation: recordFallbackRotation };');
 
   const rotatedChrome = makeChrome();
   rotatedChrome.state.local.ss_salt_generation = 4;
   rotatedChrome.state.local.ss_rotation_info = {
     lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: 7
   };
-  // A full log, so the cap is exercised rather than assumed.
-  rotatedChrome.state.local.ss_rotation_history = Array.from({ length: 10 }, (unused, i) => ({
-    at: '2026-01-01T00:00:0' + (i % 9) + '.000Z', scope: 'global', reason: 'rotation-' + i
-  }));
   const rotationApi = rotationFactory(rotatedChrome.chrome);
   const recordedRotation = await rotationApi.recordFallbackRotation();
-  const rotatedHistory = rotatedChrome.state.local.ss_rotation_history;
   h.assert('GAP-12 the fallback rotation advances ss_salt_generation',
     recordedRotation === true && rotatedChrome.state.local.ss_salt_generation === 5,
     'generation: ' + String(rotatedChrome.state.local.ss_salt_generation));
   h.assert('GAP-12 the fallback rotation still stamps ss_rotation_info',
     rotatedChrome.state.local.ss_rotation_info.rotationCount === 8,
     JSON.stringify(rotatedChrome.state.local.ss_rotation_info));
-  h.assert('GAP-12 the fallback rotation appends one capped global history entry',
-    Array.isArray(rotatedHistory) && rotatedHistory.length === rotationApi.ROTATION_HISTORY_LIMIT &&
-    rotatedHistory[rotatedHistory.length - 1].scope === 'global' &&
-    !!rotatedHistory[rotatedHistory.length - 1].reason &&
-    /^\d{4}-\d{2}-\d{2}T/.test(rotatedHistory[rotatedHistory.length - 1].at) &&
-    rotatedHistory[0].reason === 'rotation-1',
-    JSON.stringify(rotatedHistory.slice(-1)) + ' | first: ' + JSON.stringify(rotatedHistory[0]));
 
   const freshRotationChrome = makeChrome();
   const freshRotationApi = rotationFactory(freshRotationChrome.chrome);
   const freshRecorded = await freshRotationApi.recordFallbackRotation();
-  h.assert('GAP-12 a first fallback rotation starts the log instead of failing on it',
+  h.assert('GAP-12 a first fallback rotation stamps the counter instead of failing on it',
     freshRecorded === true &&
     freshRotationChrome.state.local.ss_salt_generation === 1 &&
-    freshRotationChrome.state.local.ss_rotation_history.length === 1,
-    JSON.stringify(freshRotationChrome.state.local.ss_rotation_history));
+    freshRotationChrome.state.local.ss_rotation_info.rotationCount === 1,
+    JSON.stringify(freshRotationChrome.state.local.ss_rotation_info));
   const rotateHandler = sliceBetween(js, "if ($('rotateNowBtn'))", "if ($('addOverrideBtn'))");
   h.assert('GAP-12 the rotate button goes through the recorder, not its own stamp',
     rotateHandler.indexOf('await recordFallbackRotation()') !== -1 &&
@@ -1206,7 +1197,7 @@ export async function run (h) {
 
   const renderGroupsSrc = sliceBetween(js, 'function renderGroups(config) {', '// --- numeric clamp (GAP-17) begin ---');
   const renderSitesSrc = sliceBetween(js, 'async function renderSites() {', '// --- clear overrides (GAP-52) begin ---');
-  const renderOverridesSrc = sliceBetween(js, 'async function renderOverrides() {', '// FEAT-2: the rotation log');
+  const renderOverridesSrc = sliceBetween(js, 'async function renderOverrides() {', '// FEAT-4: one filter box');
   h.assert('PROP-26 every renderer re-applies the term it left on screen',
     renderGroupsSrc.indexOf('reapplySettingsFilter()') !== -1 &&
     renderSitesSrc.indexOf('reapplySettingsFilter()') !== -1 &&

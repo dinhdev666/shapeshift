@@ -1,8 +1,8 @@
 // GATE-15: rotation, driven from the UI and observed on a live page.
 //
 // Rotation is the feature with the most moving parts (a new salt per origin, a
-// generation counter, a bfcache guard, a history log, badge text) and the browser
-// suite never exercised it: "generate a new identity" could have done nothing and
+// generation counter, a bfcache guard, badge text) and the browser suite never
+// exercised it: "generate a new identity" could have done nothing and
 // every spec still passed. The property a user can check is stated here: values
 // CHANGE after a rotation and then STAY STABLE across reloads.
 //
@@ -17,14 +17,14 @@ import {
 } from './helpers.js';
 
 /**
- * The rotation records the worker writes, as the storage contract in AGENTS.md §6
- * defines them. `chrome.storage.local.get` hands back `unknown` values, so the
+ * The rotation record the worker writes, as the storage contract in AGENTS.md §6
+ * defines it. `chrome.storage.local.get` hands back `unknown` values, so the
  * reads below name the shape they expect through its type parameter instead of
- * casting at each use.
+ * casting at each use. There is no rotation log: the retired
+ * `ss_rotation_history` is swept on startup and nothing writes it.
  */
 type RotationStorage = {
   ss_rotation_info?: { rotationCount?: number; lastRotation?: string };
-  ss_rotation_history?: Array<{ at: string; scope: string }>;
 };
 
 test.describe('rotation', () => {
@@ -40,18 +40,11 @@ test.describe('rotation', () => {
 
     const worker = await serviceWorker(context);
     const startInfo = await worker.evaluate(async () => {
-      const stored = await chrome.storage.local.get<RotationStorage>([
-        'ss_rotation_info',
-        'ss_rotation_history',
-      ]);
-      const history = stored.ss_rotation_history || [];
-      const newest = history.length > 0 ? history[history.length - 1] : null;
+      const stored =
+        await chrome.storage.local.get<RotationStorage>('ss_rotation_info');
       return {
         count: (stored.ss_rotation_info || {}).rotationCount || 0,
         lastRotation: (stored.ss_rotation_info || {}).lastRotation || null,
-        history: history.length,
-        newestAt: newest ? newest.at : null,
-        newestScope: newest ? newest.scope : null,
       };
     });
 
@@ -89,31 +82,21 @@ test.describe('rotation', () => {
       .toBeGreaterThan(startInfo.count);
 
     const afterInfo = await worker.evaluate(async () => {
-      const stored = await chrome.storage.local.get<RotationStorage>([
-        'ss_rotation_info',
-        'ss_rotation_history',
-      ]);
-      const history = stored.ss_rotation_history || [];
-      const newest = history.length > 0 ? history[history.length - 1] : null;
+      const stored =
+        await chrome.storage.local.get<RotationStorage>('ss_rotation_info');
       return {
         count: (stored.ss_rotation_info || {}).rotationCount || 0,
         lastRotation: (stored.ss_rotation_info || {}).lastRotation || null,
-        history: history.length,
-        newestAt: newest ? newest.at : null,
-        newestScope: newest ? newest.scope : null,
       };
     });
     expect(afterInfo.lastRotation).not.toBe(startInfo.lastRotation);
-    // SHAPE-35: this used to be `history.length >= startInfo.history`, and the
-    // worker caps the array at ten - so once the log was full the assertion held
-    // even if no entry was appended at all. Compare the newest entry instead: it
-    // has to be a NEW one, scoped to the whole profile.
-    expect(
-      afterInfo.newestAt,
-      'no rotation was appended to the history log'
-    ).not.toBe(startInfo.newestAt);
-    expect(afterInfo.newestScope).toBe('global');
-    expect(afterInfo.history).toBe(Math.min(startInfo.history + 1, 10));
+    // The retired log must stay gone: a rotation is not allowed to bring the
+    // per-rotation timeline back, whatever else it writes.
+    const historyLeft = await worker.evaluate(async () => {
+      const stored = await chrome.storage.local.get(['ss_rotation_history']);
+      return stored.ss_rotation_history === undefined;
+    });
+    expect(historyLeft, 'a rotation wrote the retired history log').toBe(true);
 
     // The user-visible half: a new identity means new derived values.
     await page.reload();

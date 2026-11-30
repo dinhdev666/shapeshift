@@ -646,12 +646,8 @@ function loadPopup (seed, tabs) {
   // SHAPE-18 - the popup's local fallback rotation keeps the contract
   // ---------------------------------------------------------------------
   const FALLBACK_GEN = 3;
-  const OLD_HISTORY = [];
-  for (let i = 0; i < 10; i++) {
-    OLD_HISTORY.push({ at: new Date(Date.now() - (i + 1) * 3600000).toISOString(), scope: 'global', reason: 'full-rotation' });
-  }
   /**
-   * Seed one popup whose storage already holds salts and a full history log.
+   * Seed one popup whose storage already holds salts and a rotation counter.
    * @returns {object} Popup harness.
    */
   function fallbackSeed () {
@@ -659,8 +655,7 @@ function loadPopup (seed, tabs) {
       ss_salt_generation: FALLBACK_GEN,
       ss_salt: LEGACY_SALT,
       'ss_salt:https://rot.example': ORIGIN_SALT,
-      ss_rotation_info: { lastRotation: oldStamp, rotationCount: 1 },
-      ss_rotation_history: OLD_HISTORY
+      ss_rotation_info: { lastRotation: oldStamp, rotationCount: 1 }
     };
   }
   const fallbackPopup = loadPopup(fallbackSeed(), [
@@ -680,11 +675,9 @@ function loadPopup (seed, tabs) {
     JSON.stringify(fallbackPopup.reloadedTabs));
   assert('SHAPE-18: the fallback rotation still records the rotation counter',
     fallbackPopup.store.ss_rotation_info.rotationCount === 2, JSON.stringify(fallbackPopup.store.ss_rotation_info));
-  const fallbackHistory = fallbackPopup.store.ss_rotation_history;
-  assert('SHAPE-18: the fallback rotation appends one history entry, capped at ten',
-    Array.isArray(fallbackHistory) && fallbackHistory.length === 10 &&
-    fallbackHistory[9].scope === 'global' && fallbackHistory[9].reason === 'full-rotation',
-    JSON.stringify(fallbackHistory && fallbackHistory.length));
+  assert('SHAPE-18: the fallback rotation keeps no history log',
+    !Object.prototype.hasOwnProperty.call(fallbackPopup.store, 'ss_rotation_history'),
+    JSON.stringify(Object.keys(fallbackPopup.store)));
 
   // A tab stamped at the pre-fallback generation is stale afterwards, which is
   // the whole point of writing the generation: a bfcache restore re-derives.
