@@ -80,11 +80,17 @@ function unlistedConfigReads (reads, whitelist) {
   const booleanKeys = new Set(w.booleanKeys || []);
   const boundsKeys = w.boundsKeys || [];
   const personaKeys = new Set(w.personaKeys || []);
+  // IMP-81: the opt-in top-level booleans (CONFIG_OPT_IN_BOOLEAN_KEYS). They are
+  // copied by sanitizeConfig only when the payload says `true` and they stay out
+  // of CONFIG_BOOLEAN_KEYS on purpose, so they need their own coverage here or
+  // the diff would report a read the injector really does handle.
+  const optInKeys = new Set(w.optInKeys || []);
   const groupSubKeys = w.groupSubKeys || {};
   // `persona` is whitelisted by VALUE (PERSONA_MODES) rather than by name, so it
   // counts as covered as long as that list parsed.
   const unlistedTop = topReads.filter((key) => {
     if (key === 'persona') return personaKeys.size === 0;
+    if (optInKeys.has(key)) return false;
     return !booleanKeys.has(key) && boundsKeys.indexOf(key) === -1;
   });
   const unlistedGroups = groupReads.filter((pair) => {
@@ -102,10 +108,6 @@ const NON_PAGE_BOOLEAN_KEYS = {
   // The chrome.storage.sync mirror. A page has no sync engine, and the worker
   // owns every read of .sync.
   syncConfig: true,
-  // Opt-in, and read on its own path in sanitizeConfig (`=== true`, absent means
-  // off), so it must NOT join CONFIG_BOOLEAN_KEYS: the completeness loop would
-  // then refuse every payload from a realm whose config predates it.
-  blockServiceWorkers: true,
   // Rotation behaviour. The service worker acts on these while the page is
   // simply reloaded; no hook reads any of them.
   notifyOnRotation: true,
@@ -115,10 +117,11 @@ const NON_PAGE_BOOLEAN_KEYS = {
 
 // P-6: the schema-to-whitelist direction. `schemaKeys` is every top-level
 // boolean core/config-schema.js declares; `mainKeys` is the injector's
-// CONFIG_BOOLEAN_KEYS; `nonPageKeys` is the documented set it deliberately does
-// not copy. A key in none of the three is a toggle the page silently ignores -
-// dropped by sanitizeConfig, then the completeness loop refuses the payload and
-// installs nothing at all.
+// CONFIG_BOOLEAN_KEYS plus its CONFIG_OPT_IN_BOOLEAN_KEYS (IMP-81 - both are
+// copied by sanitizeConfig, one required and one opt-in); `nonPageKeys` is the
+// documented set it deliberately does not copy. A key in none of the three is a
+// toggle the page silently ignores - dropped by sanitizeConfig, then the
+// completeness loop refuses the payload and installs nothing at all.
 function unhandledSchemaBooleans (schemaKeys, mainKeys, nonPageKeys) {
   const main = new Set(mainKeys || []);
   const nonPage = new Set(nonPageKeys || []);
@@ -823,9 +826,31 @@ function diagnosticsFieldsWritten (src) {
   }
   (code.match(/\bcurrent\.([A-Za-z0-9_]+)\s*=/g) || [])
     .forEach((match) => add(match.replace(/^current\./, '').replace(/\s*=$/, '')));
-  const defaults = /return result\[DIAGNOSTICS_KEY\] \|\| \{([\s\S]*?)\};/.exec(code);
-  if (defaults) {
-    (defaults[1].match(/([A-Za-z0-9_]+)\s*:/g) || []).forEach((match) => add(match.replace(/\s*:$/, '')));
+  // IMP-89: the default record is a factory now, so the seed literal has to be
+  // read from `emptyDiagnostics()` as well - otherwise the gate reports the
+  // fields the merge paths write as undocumented. The factory body is located by
+  // name and brace counting: a regex with literal braces here would unbalance
+  // the brace count `scripts/tests/meta.ts` uses to lift this function.
+  const OPEN = String.fromCharCode(123);
+  const CLOSE = String.fromCharCode(125);
+  const factoryAt = code.indexOf('function emptyDiagnostics ()');
+  const returnAt = factoryAt === -1 ? -1 : code.indexOf('return ' + OPEN, factoryAt);
+  let body = null;
+  if (returnAt !== -1) {
+    let depth = 0;
+    for (let i = returnAt; i < code.length; i++) {
+      if (code[i] === OPEN) depth++;
+      else if (code[i] === CLOSE) {
+        depth--;
+        if (depth === 0) { body = code.slice(returnAt, i + 1); break; }
+      }
+    }
+  } else {
+    const defaults = /return result\[DIAGNOSTICS_KEY\] \|\| \{([\s\S]*?)\};/.exec(code);
+    if (defaults) body = defaults[1];
+  }
+  if (body) {
+    (body.match(/([A-Za-z0-9_]+)\s*:/g) || []).forEach((match) => add(match.replace(/\s*:$/, '')));
   }
   return fields.sort();
 }
@@ -1058,8 +1083,8 @@ function surfaceLabelKey (label) {
 // hides the type it thinks it is serving. ADR: two exceptions are structural and
 // documented - a handler may exist for a caller that does not exist yet
 // (GET_STATS/RESET_STATS), and the MAIN-world stats bridge (SS_STAT) travels
-// over window.postMessage, not chrome.runtime, so it is handled by
-// content/stats_tracker.js rather than the service worker.
+// over a transferred MessagePort (IMP-16), not chrome.runtime, so it is handled
+// by content/stats_tracker.js rather than the service worker.
 const MESSAGE_HANDLED_WITHOUT_SENDER = ['GET_STATS', 'RESET_STATS'];
 // PROP-33: the ghost-type scan now reads every backticked UPPER_SNAKE token out of
 // the documents, so the few that are not message types are named here instead of
@@ -1307,15 +1332,18 @@ if (manifest) {
     mainIdx > bootIdx ? ok('content_main.js loads last') : fail('content_main.js loads last');
 
     // P0 1.2/1.3: the debug self-test reads globalThis.ssTestFingerprint, which
-    // only content/test_fingerprint.js defines. The file existed in the tree but
-    // was never listed in the manifest, so the sampler was always undefined and
-    // the debug Before/After pair silently degraded to a no-op - the diagnostic
-    // looked wired while measuring nothing. It must ship, and load before the
-    // consumer that reads the global.
+    // only content/test_fingerprint.js defines. The file used to be listed here,
+    // so ~280 lines that build canvases and AudioContexts were parsed and
+    // executed at document_start in EVERY frame (IMP-52). It is loaded on demand
+    // by the Diagnostics pane instead, so the manifest must NOT list it and the
+    // Options page must be the thing that injects it.
     const testIdx = js.indexOf('content/test_fingerprint.js');
-    testIdx >= 0 && testIdx < mainIdx
-      ? ok('test_fingerprint.js loads before its consumer')
-      : fail('test_fingerprint.js loads before its consumer', 'test=' + testIdx + ' main=' + mainIdx);
+    const injectsSampler = text(rt('options/options.js')).indexOf("files: ['content/test_fingerprint.js']") !== -1;
+    testIdx === -1 && injectsSampler
+      ? ok('test_fingerprint.js loads on demand, not at document_start')
+      : fail('test_fingerprint.js loads on demand, not at document_start',
+        (testIdx === -1 ? '' : 'still listed at ' + testIdx) +
+        (injectsSampler ? '' : 'options does not inject it'));
 
     // Architecture §4: core/config.js builds its defaults from the schema, so
     // the schema has to be loaded first. Leaving it out silently gave every
@@ -1349,6 +1377,9 @@ if (manifest) {
       return m ? m[1] : '';
     };
     const booleanKeys = new Set(literalsOf('CONFIG_BOOLEAN_KEYS'));
+    // IMP-81: the opt-in list is a second whitelist, not an exemption - a read it
+    // names really is copied by sanitizeConfig, so it must count as covered.
+    const optInKeys = literalsOf('CONFIG_OPT_IN_BOOLEAN_KEYS');
     const personaKeys = new Set(literalsOf('PERSONA_MODES'));
     const groupNames = new Set(literalsOf('CONFIG_GROUP_KEYS'));
     const boundsKeys = (objectLiteralOf('CONFIG_BOUNDS').match(/^\s{4}([a-zA-Z0-9_]+)\s*:/gm) || [])
@@ -1383,13 +1414,29 @@ if (manifest) {
     }
     const unlisted = unlistedConfigReads(
       { top: Array.from(topReads), groups: Array.from(groupReads) },
-      { booleanKeys: Array.from(booleanKeys), boundsKeys: boundsKeys, personaKeys: Array.from(personaKeys), groupSubKeys: groupSubKeys }
+      { booleanKeys: Array.from(booleanKeys), boundsKeys: boundsKeys, personaKeys: Array.from(personaKeys), optInKeys: optInKeys, groupSubKeys: groupSubKeys }
     );
     booleanKeys.size > 20 && boundsKeys.length > 0 && groupNames.size > 0 &&
       unlisted.top.length === 0 && unlisted.groups.length === 0
       ? ok('the MAIN-world whitelist covers every config key the injector reads')
       : fail('the MAIN-world whitelist covers every config key the injector reads',
         unlisted.top.concat(unlisted.groups).join(', ') || 'the whitelist itself was not parsed');
+    // IMP-81: positive control for the opt-in half of that whitelist. The same
+    // read is reported when no list names it and accepted when the opt-in list
+    // does, so a filter that ignores `optInKeys` fails its own control instead
+    // of passing as a filter that found nothing.
+    const optInCovered = unlistedConfigReads(
+      { top: ['blockServiceWorkers'], groups: [] },
+      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: [], optInKeys: ['blockServiceWorkers'], groupSubKeys: {} }
+    );
+    const optInUncovered = unlistedConfigReads(
+      { top: ['blockServiceWorkers'], groups: [] },
+      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: [], optInKeys: [], groupSubKeys: {} }
+    );
+    optInCovered.top.length === 0 && optInUncovered.top.join(',') === 'blockServiceWorkers'
+      ? ok('the whitelist check accepts a read the opt-in list names')
+      : fail('the whitelist check accepts a read the opt-in list names',
+        JSON.stringify({ covered: optInCovered, uncovered: optInUncovered }));
     // Positive control: the same filter runs on a read the whitelist does not
     // name and on two it does, so a stubbed filter fails its own control
     // (GAP-18 - the control used to compare two literals and stayed green even
@@ -1433,7 +1480,7 @@ if (manifest) {
     const schemaBooleans = schemaDefaults
       ? Object.keys(schemaDefaults).filter((k) => typeof schemaDefaults[k] === 'boolean')
       : [];
-    const missingInMain = unhandledSchemaBooleans(schemaBooleans, Array.from(booleanKeys), Object.keys(NON_PAGE_BOOLEAN_KEYS));
+    const missingInMain = unhandledSchemaBooleans(schemaBooleans, Array.from(booleanKeys).concat(optInKeys), Object.keys(NON_PAGE_BOOLEAN_KEYS));
     // IMP-83: the same "exemption outlives the key" question, asked of both
     // exemption lists in this file. `staleExemptionsIn` is shared with the
     // ADVANCED_ONLY check below so the two cannot drift apart.
@@ -1444,6 +1491,21 @@ if (manifest) {
       : fail('every schema boolean is a MAIN-world whitelist entry or a declared non-page key',
         (missingInMain.length ? 'unhandled: ' + missingInMain.join(', ') + ' ' : '') +
         (staleExemptions.length ? 'stale exemption: ' + staleExemptions.join(', ') : '') ||
+        'the schema was not loaded');
+    // IMP-81: the opt-in list is a whitelist, so it is held to the schema the
+    // same way CONFIG_BOOLEAN_KEYS is - and to one rule the required list does
+    // not have: the two must be DISJOINT. A key in both would be simultaneously
+    // required by the completeness loop and optional, which is a contradiction
+    // no comment can resolve.
+    const optInOverlap = optInKeys.filter((key) => booleanKeys.has(key));
+    const undeclaredOptIn = optInKeys.filter((key) => schemaBooleans.indexOf(key) === -1);
+    optInKeys.length > 0 && schemaBooleans.length > 0 &&
+      optInOverlap.length === 0 && undeclaredOptIn.length === 0
+      ? ok('every opt-in MAIN-world boolean is a schema key and not a required one')
+      : fail('every opt-in MAIN-world boolean is a schema key and not a required one',
+        (optInOverlap.length ? 'in both lists: ' + optInOverlap.join(', ') + ' ' : '') +
+        (undeclaredOptIn.length ? 'not in the schema: ' + undeclaredOptIn.join(', ') + ' ' : '') +
+        (optInKeys.length === 0 ? 'CONFIG_OPT_IN_BOOLEAN_KEYS did not parse' : '') ||
         'the schema was not loaded');
     // Positive control (GAP-18): the same function, run on a key neither list
     // declares and on one each list covers, so a filter that returns nothing
@@ -1519,6 +1581,9 @@ section('hook coverage');
       if (!entry.endsWith('.ts') || entry.endsWith('.d.ts')) return;
       const rel = toJs(dir + '/' + entry);
       if (mainWorldFiles.indexOf(rel) !== -1) return;
+      // IMP-52: the sampler is injected on demand by the Diagnostics pane, so
+      // its absence from the manifest is the intended state, not a dead file.
+      if (rel === 'content/test_fingerprint.js') return;
       expectedIsolated.push(rel);
     });
   });
@@ -1724,8 +1789,10 @@ injectorCode.includes("event.data.protocol !== 1") && bootstrapSrc.includes('pro
 
 // The latch must be flipped AFTER sanitizeConfig() and the seed check, else a
 // malformed first message locks out the genuine one (P0 1.6).
+// IMP-16: the payload arrives on the transferred port, so the sanitize call
+// reads `data.config` rather than `event.data.config`.
 const latchAt = injectorCode.indexOf('ssInitialized = true;');
-const sanitizeAt = injectorCode.indexOf('sanitizeConfig(event.data.config)');
+const sanitizeAt = injectorCode.indexOf('sanitizeConfig(data.config)');
 latchAt > sanitizeAt && sanitizeAt !== -1
   ? ok('the one-shot latch flips only after the payload validates')
   : fail('the one-shot latch flips only after the payload validates', 'ssInitialized is set before validation');
@@ -2210,8 +2277,8 @@ fnvOk ? ok('FNV constants match between core and injector') : fail('FNV constant
 section('MAIN-world statistics bridge');
 // P2 7.1: the counters used to be ISOLATED-only, so a page that only ever read
 // the MAIN-world patched prototypes showed zero in the popup. The injector now
-// reports each read as an SS_STAT message and stats_tracker.js folds it into the
-// same counter the ISOLATED hooks use. Pin both halves plus the validating
+// reports each read as an SS_STAT message on the private port and
+// stats_tracker.js folds it into the same counter the ISOLATED hooks use. Pin both halves plus the validating
 // receiver: dropping either side leaves every gate green while the popup
 // silently reports nothing for page-visible reads.
 const trackerSrc = text(rt('content/stats_tracker.js'));
@@ -2901,8 +2968,16 @@ const initBody = initStart === -1
   : serviceWorkerSrc.slice(initStart, initStart + 1200);
 const historyChecks = [
   ['the worker no longer declares the history key', !serviceWorkerSrc.includes('ss_rotation_history') || serviceWorkerSrc.includes("remove('ss_rotation_history')")],
-  ['no rotation history is recorded', !serviceWorkerSrc.includes('recordRotationHistory') && !popupSrc.includes('ss_rotation_history')],
-  ['the options page neither reads nor renders the log', !pauseOptionsSrc.includes('ss_rotation_history') && !pauseOptionsSrc.includes('rotationHistoryBody')],
+  // IMP-116: both UIs name the retired key once, in a comment saying nothing
+  // writes it, so the check is for a write rather than for the word.
+  ['no rotation history is recorded',
+    !serviceWorkerSrc.includes('recordRotationHistory') &&
+    !/set\(\s*\{[\s\S]{0,40}ss_rotation_history/.test(popupSrc)],
+  // IMP-116: the options page mentions the retired key once, in the comment that
+  // says nothing writes it - so the check is for a READ, not for the word.
+  ['the options page neither reads nor renders the log',
+    !/storage\.local\.get\(\[?\s*'ss_rotation_history'/.test(pauseOptionsSrc) &&
+    !pauseOptionsSrc.includes('rotationHistoryBody')],
   ['the retired key is swept on startup', initBody.indexOf("remove('ss_rotation_history')") !== -1],
   ['the history card styles are gone', !pauseOptionsCss.includes('rotation-history')],
   ['the manual-rotation status line clears the button', /#nextRotation\s*\{[^}]*margin-top/.test(pauseOptionsCss)]
@@ -2937,7 +3012,9 @@ const syncOptionsSrc = text(rt('options/options.js'));
 const syncChecks = [
   ['options can pull the synced config', syncOptionsSrc.includes('pullConfigFromSync')],
   ['the pull normalizes then validates',
-    /pullConfigFromSync[\s\S]{0,900}ssNormalizeConfig[\s\S]{0,500}ssValidateConfig/.test(syncOptionsSrc)],
+    // IMP-71 added the lastError read inside the callback, so the normalize and
+    // validate calls sit further from the function head than they used to.
+    /pullConfigFromSync[\s\S]{0,1600}ssNormalizeConfig[\s\S]{0,900}ssValidateConfig/.test(syncOptionsSrc)],
   ['the pull writes only ssConfig', syncOptionsSrc.includes('set({ ssConfig: cleaned })')],
   ['the pull control exists and is labelled',
     syncOptionsSrc.includes("'pullSyncBtn'") && syncOptionsSrc.includes('Pull settings from sync')],

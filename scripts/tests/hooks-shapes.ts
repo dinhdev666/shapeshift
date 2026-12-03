@@ -45,6 +45,29 @@
 //
 // IMP-35 (hooks_detection): the `Atomics.wait` pass-through deleted an
 // ENUMERABLE native and was marked as an installed patch.
+//
+// IMP-38 (hooks_canvas): `globalThis.ssFnvUpdate` was resolved per byte, and the
+// per-pixel noise still has to be byte-identical after the hoist.
+//
+// IMP-39 (hooks_fonts): the allowed-family lookup is a Set built at install and
+// `measureText` parses the shorthand once.
+//
+// IMP-55 (hooks_audio): a negative `startInChannel` must reach the native call
+// so the native RangeError stands.
+//
+// IMP-56 (hooks_fonts): `measureText()` with no argument forwards `arguments`
+// verbatim, so the native TypeError stands.
+//
+// IMP-87 (hooks_detection / hooks_fonts): the `permissions.query`,
+// `performance.getEntriesByType` and font-iterator pass-throughs are deleted and
+// the three natives keep their identity.
+//
+// IMP-88 (hooks_touch): the ISOLATED-only `EventTarget` / `ontouchstart` blocks
+// are deleted, so the prototype method keeps its identity.
+//
+// IMP-93 (hooks_fonts / hooks_webrtc vs page_world_injector): the hand-copied
+// FONT_FAMILIES / GENERIC_FAMILIES tables and the `effectiveWebrtcMode`
+// derivation must not drift between the two worlds.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
@@ -208,7 +231,9 @@ const NATIVES_B = `(function () {
     return Promise.resolve({ supported: true, smooth: true, powerEfficient: true });
   };
   function Performance () {}
-  Performance.prototype.getEntriesByType = function () { return []; };
+  // Native arity 1, so the IMP-87 assertion can tell the native method from a
+  // wrapper that re-declared the parameter.
+  Performance.prototype.getEntriesByType = function (type) { return []; };
   // The realm's own Atomics, with the shape Chromium ships: wait is an
   // ENUMERABLE data property of length 3. Node's own Atomics.wait is
   // non-enumerable with length 4, which would make the IMP-35 assertion
@@ -289,8 +314,16 @@ const NATIVES_D = `(function () {
   FontFaceSet.prototype[Symbol.iterator] = function () { return [][Symbol.iterator](); };
   FontFaceSet.prototype.check = function () { return true; };
   function CanvasRenderingContext2D () {}
+  // Chromium's measureText(text) has a REQUIRED argument, so the zero-argument
+  // call throws a TypeError. The fixture reproduces that (and reports the text it
+  // was handed) so IMP-56 can tell a forwarded undefined from a forwarded
+  // argument list.
   CanvasRenderingContext2D.prototype.measureText = function (text) {
-    return { width: 100 };
+    if (arguments.length === 0) throw new TypeError('measureText requires an argument');
+    // A monospace measurement is one unit wider, so a substituted family is
+    // distinguishable from the real one.
+    var mono = String(this.font).indexOf('monospace') !== -1;
+    return { width: String(text).length + (mono ? 1 : 0) };
   };
   function Document () {}
   var g = globalThis;
@@ -314,7 +347,18 @@ const NATIVES_E = `(function () {
     this._data = new Float32Array(length);
   }
   AudioBuffer.prototype.getChannelData = function () { return this._data; };
-  AudioBuffer.prototype.copyFromChannel = function () { };
+  // The IDL shape: copyFromChannel(destination, channelNumber, startInChannel)
+  // rejects a bad destination and a missing channel with a TypeError, and a
+  // negative startInChannel with a RangeError. IMP-55 is only observable
+  // against a native that rejects.
+  AudioBuffer.prototype.copyFromChannel = function (destination, channelNumber, startInChannel) {
+    if (arguments.length < 2 || !(destination instanceof Float32Array)) {
+      throw new TypeError('bad copyFromChannel arguments');
+    }
+    var start = startInChannel === undefined ? 0 : startInChannel;
+    if (typeof start !== 'number' || start < 0) throw new RangeError('negative offset');
+    for (var i = 0; i < destination.length; i++) destination[i] = this._data[start + i];
+  };
   AudioBuffer.prototype.copyToChannel = function () { };
   var g = globalThis;
   g.AudioBuffer = AudioBuffer;
@@ -344,11 +388,15 @@ const NATIVES_F = `(function () {
   });
   function PointerEvent () {}
   function EventTarget () {}
-  EventTarget.prototype.addEventListener = function (type, listener, options) {
-    this._last = [type, listener, options, arguments.length];
+  // Chromium declares the pair (type, callback) - length 2 - and reads the
+  // options from arguments. IMP-28 used to be asserted against a hook that
+  // re-declared the third parameter; IMP-88 deletes that hook, so the fixture
+  // now carries the real native shape and the assertion pins "left alone".
+  EventTarget.prototype.addEventListener = function (type, listener) {
+    this._last = [type, listener, arguments[2], arguments.length];
   };
-  EventTarget.prototype.removeEventListener = function (type, listener, options) {
-    this._last = [type, listener, options, arguments.length];
+  EventTarget.prototype.removeEventListener = function (type, listener) {
+    this._last = [type, listener, arguments[2], arguments.length];
   };
   function Navigator () {}
   Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {
@@ -403,6 +451,58 @@ const NATIVES_G = `(function () {
   g.window = g;
   g.self = g;
 })();`;
+
+// ---------------------------------------------------------------------------
+// Realm H - canvas
+// ---------------------------------------------------------------------------
+const NATIVES_H = `(function () {
+  function CanvasRenderingContext2D () {}
+  CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+    var data = new Uint8ClampedArray(w * h * 4);
+    for (var i = 0; i < data.length; i++) data[i] = (i * 7) & 0xff;
+    return { data: data, width: w, height: h };
+  };
+  CanvasRenderingContext2D.prototype.createImageData = function (w, h) {
+    return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+  };
+  CanvasRenderingContext2D.prototype.putImageData = function () { };
+  function HTMLCanvasElement () {}
+  HTMLCanvasElement.prototype.getContext = function () {
+    return new CanvasRenderingContext2D();
+  };
+  HTMLCanvasElement.prototype.toDataURL = function () { return 'data:,'; };
+  HTMLCanvasElement.prototype.toBlob = function () { };
+  var g = globalThis;
+  g.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  g.HTMLCanvasElement = HTMLCanvasElement;
+  g.window = g;
+  g.self = g;
+})();`;
+
+/**
+ * Return the text of one balanced block, starting at `start` and ending after
+ * `end` (which must be the block's closing text).
+ * @param {string} src - File text.
+ * @param {string} start - Opening marker.
+ * @param {string} end - Closing marker.
+ * @returns {string} The slice, or '' when either marker is missing.
+ */
+function extractBlock (src, start, end) {
+  const at = src.indexOf(start);
+  if (at === -1) return '';
+  const close = src.indexOf(end, at + start.length);
+  return close === -1 ? '' : src.slice(at, close + end.length);
+}
+
+/**
+ * Collapse every whitespace run so two hand-copied blocks compare equal even
+ * when the surrounding indentation differs.
+ * @param {string} text - Block text.
+ * @returns {string} The text without whitespace.
+ */
+function squash (text) {
+  return text.replace(/\s+/g, '');
+}
 
 /**
  * Run the shape assertions.
@@ -525,6 +625,9 @@ export async function run (h) {
     loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js',
       'content/hooks_media.js'], NATIVES_B);
     const nativeWait = runInContext('Atomics.wait', realm);
+    // IMP-87: the values the two deleted pass-throughs must keep.
+    const nativePermissionsQuery = runInContext('navigator.permissions.query', realm);
+    const nativeEntriesByType = runInContext('performance.getEntriesByType', realm);
     install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
       'enableDetectionResistance: true, enableMediaProtection: true } }', 1);
 
@@ -547,11 +650,31 @@ export async function run (h) {
         marked: ssStealth.isPatched(Permissions.prototype.query)
       };
     })()`, realm);
+    // IMP-87: the block that defined `query` on the prototype is gone, so the
+    // prototype keeps the value the realm started with. The shape half of
+    // IMP-20 still holds - the instance owns nothing and the prototype does.
     h.assert('IMP-20: navigator.permissions owns no query key, and the prototype does',
-      permissions.instanceKeys === 0 && permissions.protoKeys !== -1 &&
-      permissions.marked === true,
+      permissions.instanceKeys === 0 && permissions.protoKeys !== -1,
       'own keys ' + permissions.instanceKeys + ', prototype index ' +
-      permissions.protoKeys + ', marked ' + permissions.marked);
+      permissions.protoKeys);
+    h.assert('IMP-87: navigator.permissions.query is the value the realm started with',
+      permissions.marked === false &&
+      runInContext('navigator.permissions.query', realm) === nativePermissionsQuery,
+      'marked ' + permissions.marked + ' - the pass-through was re-installed');
+
+    const entriesByType = runInContext(`(function () {
+      return {
+        marked: ssStealth.isPatched(performance.getEntriesByType),
+        length: performance.getEntriesByType.length,
+        entries: performance.getEntriesByType('resource').length
+      };
+    })()`, realm);
+    h.assert('IMP-87: performance.getEntriesByType is the value the realm started with',
+      entriesByType.marked === false && entriesByType.length === 1 &&
+      entriesByType.entries === 0 &&
+      runInContext('performance.getEntriesByType', realm) === nativeEntriesByType,
+      'marked ' + entriesByType.marked + ', length ' + entriesByType.length +
+      ', entries ' + entriesByType.entries);
 
     const capabilities = runInContext(`(function () {
       return {
@@ -619,14 +742,18 @@ export async function run (h) {
   }
 
   // ======================================================================
-  // Realm D - IMP-24
+  // Realm D - IMP-24 / IMP-39 / IMP-56 / IMP-87 (fonts)
   // ======================================================================
   {
     const realm = buildRealm();
     loadInto(h, realm, ['core/hash.js', 'core/persona.js',
       'content/hooks_fonts.js'], NATIVES_D);
+    const nativeIterator = runInContext(
+      'Object.getPrototypeOf(document.fonts)[Symbol.iterator]', realm);
+    // Pinned persona: the IMP-39 assertion needs a family the persona does NOT
+    // ship, and the persona pick is otherwise hash-derived from the seed.
     install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
-      'enableFontProtection: true } }', 1);
+      'enableFontProtection: true, persona: \'windows\' } }', 1);
 
     const iterator = runInContext(`(function () {
       var proto = Object.getPrototypeOf(document.fonts);
@@ -639,10 +766,46 @@ export async function run (h) {
     h.assert('IMP-24: FontFaceSet.prototype keeps Symbol.iterator enumerable',
       iterator.enumerable === true && iterator.iterated === 0,
       'enumerable ' + iterator.enumerable + ', iterated ' + iterator.iterated);
+
+    // IMP-87: the iterator block is gone, so the prototype keeps the native
+    // method - same identity, nothing marked.
+    h.assert('IMP-87: the FontFaceSet iterator is the value the realm started with',
+      runInContext('Object.getPrototypeOf(document.fonts)[Symbol.iterator]',
+        realm) === nativeIterator &&
+      runInContext('ssStealth.isPatched(document.fonts)', realm) === false,
+      'the pass-through was re-installed');
+
+    // IMP-56: `measureText()` with no argument must reach the native call and
+    // the native TypeError must stand; a real argument is measured verbatim.
+    const measure = runInContext(`(function () {
+      var ctx = document.createElement('canvas').getContext('2d');
+      var noArg = null;
+      try { ctx.measureText(); } catch (e) { noArg = e && e.name; }
+      return { noArg: noArg, three: ctx.measureText('abc').width };
+    })()`, realm);
+    h.assert('IMP-56: measureText() with no argument throws like the native',
+      measure.noArg === 'TypeError',
+      'the zero-argument call answered ' + measure.noArg);
+    h.assert('IMP-56: measureText(text) still measures the text it was given',
+      measure.three === 3,
+      'width ' + measure.three + ' for "abc" - the forwarded value was not the argument');
+
+    // IMP-39: a masked family is still measured through the substitute, so a
+    // "fix" that drops the mask cannot pass.
+    const masked = runInContext(`(function () {
+      var ctx = document.createElement('canvas').getContext('2d');
+      ctx.font = '12px "Helvetica"';
+      var maskedWidth = ctx.measureText('fingerprint').width;
+      ctx.font = '12px monospace';
+      return { masked: maskedWidth, mono: ctx.measureText('fingerprint').width };
+    })()`, realm);
+    h.assert('IMP-39: a masked family still measures as monospace',
+      masked.masked === masked.mono,
+      'masked ' + masked.masked + ' vs monospace ' + masked.mono);
   }
 
   // ======================================================================
-  // Realm E - IMP-23 (audio)
+  // Realm E - IMP-23 / IMP-55 (audio)
   // ======================================================================
   {
     const realm = buildRealm();
@@ -667,15 +830,39 @@ export async function run (h) {
         ' v[0] = 0.5; return v[0] === 0.5 && v.length === 4; })()', realm) === true,
       'fill ' + stable.fill + ', set ' + stable.set + ', map ' + stable.map +
       ', join ' + stable.join);
+
+    // IMP-55: a negative `startInChannel` must reach the native call, so the
+    // native RangeError stands instead of a clamped successful copy.
+    const negative = runInContext(`(function () {
+      var buffer = new AudioBuffer(8);
+      var name = null;
+      try { buffer.copyFromChannel(new Float32Array(2), 0, -1); }
+      catch (e) { name = e && e.name; }
+      return name;
+    })()`, realm);
+    h.assert('IMP-55: a negative copyFromChannel offset reaches the native call',
+      negative === 'RangeError',
+      'the call answered ' + negative + ' - a negative offset was clamped to 0');
+    const positive = runInContext(`(function () {
+      var buffer = new AudioBuffer(8);
+      var view = buffer.getChannelData(0);
+      var out = new Float32Array(2);
+      buffer.copyFromChannel(out, 0, 3);
+      return Math.abs(out[0] - view[3]) < 1e-6 && Math.abs(out[1] - view[4]) < 1e-6;
+    })()`, realm);
+    h.assert('IMP-55: a non-negative offset still copies the noised samples',
+      positive === true,
+      'copyFromChannel(dest, 0, 3) disagreed with getChannelData');
   }
 
   // ======================================================================
-  // Realm F - IMP-23 (touch) / IMP-28
+  // Realm F - IMP-23 (touch) / IMP-28 / IMP-88
   // ======================================================================
   {
     const realm = buildRealm();
     loadInto(h, realm, ['core/hash.js', 'core/persona.js',
       'content/hooks_touch.js'], NATIVES_F);
+    const nativeAdd = runInContext('EventTarget.prototype.addEventListener', realm);
     install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
       'enableTouchProtection: true } }', 1);
 
@@ -693,6 +880,14 @@ export async function run (h) {
       realm) === true,
       'arity ' + runInContext('EventTarget.prototype.addEventListener.length', realm) +
       '/' + runInContext('EventTarget.prototype.removeEventListener.length', realm));
+
+    // IMP-88: the ISOLATED-only block is gone, so the prototype method is the
+    // value the realm started with and nothing was marked.
+    h.assert('IMP-88: the touch hook leaves EventTarget.prototype alone',
+      runInContext('EventTarget.prototype.addEventListener', realm) === nativeAdd &&
+      runInContext('ssStealth.isPatched(EventTarget.prototype.addEventListener)',
+        realm) === false,
+      'the ISOLATED-only wrapper was re-installed');
 
     const mql = runInContext(`(function () {
       var list = window.matchMedia('(pointer: coarse)');
@@ -742,5 +937,133 @@ export async function run (h) {
       device.id !== 'device-1',
       'own names ' + device.ownNames + ', keys ' + device.keys +
       ', instanceof ' + device.isInfo + ', id ' + device.id);
+  }
+
+  // ======================================================================
+  // Realm H - IMP-38 (canvas noise is byte-identical after the hoist)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_canvas.js'], NATIVES_H);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableCanvasProtection: true, canvasNoiseStrength: 2 }, ' +
+      'noise: function () { return 0; } }', 1);
+
+    const readback = runInContext(`(function () {
+      var ctx = new HTMLCanvasElement().getContext('2d');
+      var image = ctx.getImageData(0, 0, 2, 2);
+      var out = [];
+      for (var i = 0; i < image.data.length; i++) out.push(image.data[i]);
+      var again = ctx.getImageData(0, 0, 2, 2);
+      var stable = true;
+      for (var j = 0; j < again.data.length; j++) {
+        if (again.data[j] !== out[j]) stable = false;
+      }
+      return { bytes: out, stable: stable };
+    })()`, realm);
+    // The golden vector, derived from the FNV contract the hook itself uses:
+    // prefix = fold(seed + ':'), then fold(index) per byte, scaled to the
+    // strength and added to the fixture's raw byte. The alpha byte of every
+    // pixel is left untouched, exactly as the hook leaves it.
+    const golden = runInContext(`(function () {
+      var prefix = ssFnvUpdate(ssFnvInit(), ${SEED} + ':');
+      var out = [];
+      for (var i = 0; i < 16; i++) {
+        var raw = (i * 7) & 0xff;
+        if (i % 4 === 3) { out.push(raw); continue; }
+        var noise = ((ssFnvUpdate(prefix, i) / 4294967296) - 0.5) * 2;
+        var byte = new Uint8ClampedArray(1);
+        byte[0] = raw + noise;
+        out.push(byte[0]);
+      }
+      return out;
+    })()`, realm);
+    h.assert('IMP-38: the per-pixel noise is byte-identical to the FNV golden ' +
+      'vector and stable across reads',
+      readback.stable === true &&
+      readback.bytes.length === golden.length &&
+      readback.bytes.every(function (value, index) {
+        return value === golden[index];
+      }),
+      'readback ' + readback.bytes.join(',') + ' vs golden ' + golden.join(','));
+  }
+
+  // ======================================================================
+  // Source scans - IMP-38 / IMP-39 / IMP-87 / IMP-88 / IMP-93
+  //
+  // The suites above pin behaviour; these pin the shape the behaviour rests
+  // on, because a per-call resolver or a hand-copied table is invisible from
+  // the outside until it drifts.
+  // ======================================================================
+  {
+    const read = (file) => readFileSync(join(h.BUILD, file), 'utf8');
+    const canvasSrc = read('content/hooks_canvas.js');
+    const fontsSrc = read('content/hooks_fonts.js');
+    const touchSrc = read('content/hooks_touch.js');
+    const detectionSrc = read('content/hooks_detection.js');
+    const injectorSrc = read('content/page_world_injector.js');
+    const webrtcSrc = read('content/hooks_webrtc.js');
+
+    const fnvLookups = canvasSrc.split('globalThis.ssFnvUpdate').length - 1;
+    h.assert('IMP-38: hooks_canvas resolves ssFnvUpdate once per install',
+      fnvLookups === 1,
+      'ssFnvUpdate is resolved ' + fnvLookups + ' times - the per-byte lookup is back');
+
+    const allowedSet = fontsSrc.includes('const ALLOWED_FONTS = new Set()') &&
+      fontsSrc.includes('ALLOWED_FONTS.add(');
+    const measureBody = extractBlock(fontsSrc,
+      'CanvasProto.measureText = function', 'origMeasureText.apply(this, arguments);');
+    const maskedBody = extractBlock(fontsSrc, 'function isMaskedFontRequest (',
+      'return false;\n    }');
+    h.assert('IMP-39: the allowed-family lookup is a Set built once at install',
+      allowedSet && maskedBody !== '' && maskedBody.indexOf('.indexOf(') === -1,
+      'set at install ' + allowedSet + ', no per-call indexOf ' +
+      (maskedBody !== '' && maskedBody.indexOf('.indexOf(') === -1));
+    h.assert('IMP-39: measureText parses the font shorthand once per call',
+      measureBody !== '' &&
+      measureBody.indexOf('isMaskedFontRequest(this.font, parsed)') !== -1,
+      'the wrapper does not hand the parsed list to the mask check');
+
+    h.assert('IMP-87: hooks_detection keeps the storage pair and drops the two ' +
+      'pass-throughs',
+      detectionSrc.includes("const SURFACE = 'detection';") &&
+      !detectionSrc.includes('permissions.query hooked') &&
+      !detectionSrc.includes('getEntriesByType hooked') &&
+      detectionSrc.includes('IMP-87'),
+      'a deleted pass-through is back, or the deferral note is gone');
+    h.assert('IMP-87: hooks_fonts drops the iterator pass-through',
+      !fontsSrc.includes('FontFaceSetProto') && fontsSrc.includes('IMP-87'),
+      'the iterator block is back');
+    // IMP-88 drops the ISOLATED-only `EventTarget` wrapper. The `ontouchstart`
+    // half STAYS: SHAPE-07 pins that a touch-free persona hides the inherited
+    // handler in BOTH worlds, and the self-test samples this realm.
+    h.assert('IMP-88: hooks_touch drops the EventTarget block and keeps the handler parity',
+      !touchSrc.includes('EventTarget.prototype.addEventListener =') &&
+      touchSrc.includes('hideTouchHandler') && touchSrc.includes('IMP-88'),
+      'the EventTarget block is back, or the SHAPE-07 parity half went with it');
+
+    // IMP-93: the two worlds hand-copy these tables, so drift is a one-line
+    // difference here instead of two contradictory answers in the page.
+    const fontTable = (src) =>
+      extractBlock(src, 'const FONT_FAMILIES = {', '};');
+    const genericTable = (src) =>
+      extractBlock(src, 'const GENERIC_FAMILIES = new Set([', ']);');
+    const modeTable = (src) =>
+      extractBlock(src, 'const WEBRTC_MODES = [', '];');
+    const modeFn = (src) =>
+      extractBlock(src, 'function effectiveWebrtcMode', "return 'block-host-srflx';");
+    h.assert('IMP-93: both worlds carry the identical FONT_FAMILIES table',
+      squash(fontTable(fontsSrc)) === squash(fontTable(injectorSrc)) &&
+      squash(fontTable(fontsSrc)) !== '',
+      'the two font tables differ');
+    h.assert('IMP-93: both worlds carry the identical GENERIC_FAMILIES table',
+      squash(genericTable(fontsSrc)) === squash(genericTable(injectorSrc)) &&
+      squash(genericTable(fontsSrc)) !== '',
+      'the two generic-family tables differ');
+    h.assert('IMP-93: both worlds derive the same effectiveWebrtcMode',
+      squash(modeFn(webrtcSrc)) === squash(modeFn(injectorSrc)) &&
+      squash(modeTable(webrtcSrc)) === squash(modeTable(injectorSrc)) &&
+      squash(modeFn(webrtcSrc)) !== '',
+      'the two mode derivations differ');
   }
 }

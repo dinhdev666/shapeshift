@@ -104,7 +104,20 @@ function loadWorker (options) {
     };
   }
 
+  // IMP-89: the worker mints a salt with the platform CSPRNG and nothing else,
+  // so the harness provides one the way Chrome does - deterministic, but a
+  // different value on every call, which is what a rotation needs. `noCrypto`
+  // omits it: that is the case a rotation must refuse rather than answer with a
+  // value derived from the salt it was replacing.
+  let cryptoCounter = 0;
   const sandbox: Record<string, any> = {
+    crypto: opts.noCrypto ? undefined : {
+      getRandomValues (buffer) {
+        cryptoCounter += 1;
+        for (let i = 0; i < buffer.length; i++) buffer[i] = (cryptoCounter * 7 + i * 13) & 0xff;
+        return buffer;
+      }
+    },
     console: {
       log () {},
       info () {},
@@ -995,9 +1008,15 @@ export async function run (h) {
   // =====================================================================
   h.section('CORE-13: the page-world seed exposure is documented');
   {
-    assert('CORE-13: the payload still carries the seed the injector requires',
-      /type: 'SS_INIT_PAGE_HOOKS',[\s\S]{0,200}seed: seed/.test(bootstrapSrc),
-      'the handshake no longer sends the seed the MAIN world derives from');
+    // IMP-16: the seed and the config used to cross the page's own window in the
+    // cleartext handshake. They cross a transferred MessagePort now, so the
+    // handshake itself carries neither - the assertion is the opposite of what it
+    // was, and a regression to the window payload fails here.
+    assert('CORE-13: the seed crosses on the port, not in the handshake',
+      /type: 'SS_CONFIG',\s*protocol: 1,\s*config: config,\s*seed: seed/.test(bootstrapSrc) &&
+      /window\.postMessage\(initMessage, postTarget, mainPort \? \[mainPort\] : \[\]\)/.test(bootstrapSrc) &&
+      !/type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config/.test(bootstrapSrc),
+      'the handshake carries the config/seed in the clear again');
     assert('CORE-13: the limitation is stated in the file, not just in SECURITY.md',
       bootstrapSrc.indexOf('accepted limitation') !== -1,
       'content/bootstrap.js has no "accepted limitation" note');
@@ -1620,6 +1639,7 @@ export async function run (h) {
     await settle();
     const reply = await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 5 } }, {});
     await settle();
+    await w.api('flushStatistics')?.();
     assert('GAP-63: a stored total above the ceiling is preserved',
       w.local.store.ss_stats.totalCanvasReads === 150005,
       JSON.stringify({ stored: w.local.store.ss_stats.totalCanvasReads, reply }));
@@ -1628,6 +1648,7 @@ export async function run (h) {
     await settle();
     await big.send({ type: 'UPDATE_STATS', data: { canvasReads: 7 } }, {});
     await settle();
+    await big.api('flushStatistics')?.();
     assert('GAP-63: 500 000 reads plus 7 stay 500 007',
       big.local.store.ss_stats.totalCanvasReads === 500007,
       JSON.stringify(big.local.store.ss_stats.totalCanvasReads));
@@ -1640,6 +1661,7 @@ export async function run (h) {
       await seq.send({ type: 'UPDATE_STATS', data: { canvasReads: add } }, {});
       await settle();
     }
+    await seq.api('flushStatistics')?.();
     assert('GAP-63: a flush sequence across the ceiling only grows',
       seq.local.store.ss_stats.totalCanvasReads === 120002,
       JSON.stringify(seq.local.store.ss_stats.totalCanvasReads));
@@ -1649,6 +1671,7 @@ export async function run (h) {
     await settle();
     await forged.send({ type: 'UPDATE_STATS', data: { canvasReads: 1e15, webglCalls: '7' } }, {});
     await settle();
+    await forged.api('flushStatistics')?.();
     const forgedStats = forged.local.store.ss_stats || {};
     assert('GAP-63: the per-message delta clamp still holds',
       forgedStats.totalCanvasReads === 100000 && forgedStats.totalWebGLCalls === 7,
@@ -1657,6 +1680,7 @@ export async function run (h) {
     await settle();
     await bad.send({ type: 'UPDATE_STATS', data: { canvasReads: 2 } }, {});
     await settle();
+    await bad.api('flushStatistics')?.();
     assert('GAP-63: a corrupt stored total is still coerced to zero',
       bad.local.store.ss_stats.totalCanvasReads === 2,
       JSON.stringify(bad.local.store.ss_stats.totalCanvasReads));
@@ -2074,6 +2098,9 @@ export async function run (h) {
     await pausedFlush.api('updateStatistics')(
       { canvasReads: 1 }, 'https://paused.example/', null);
     await settle();
+    // IMP-47: the counters land on the window's write, not on the message.
+    await pausedFlush.api('flushStatistics')?.();
+    await settle();
     const pausedStats = pausedFlush.local.store.ss_stats || {};
     assert('IMP-02: a flush from a paused site does not record the origin',
       (pausedStats.sitesProtectedArray || []).length === 0 && pausedStats.sitesProtected === 0,
@@ -2095,6 +2122,8 @@ export async function run (h) {
     });
     await settle();
     await capped.api('updateStatistics')({}, 'https://new.example/', null);
+    await settle();
+    await capped.api('flushStatistics')?.();
     await settle();
     const cappedArray = (capped.local.store.ss_stats || {}).sitesProtectedArray || [];
     assert('IMP-02: the 500-origin cap still evicts the oldest entry',
@@ -2654,6 +2683,21 @@ export async function run (h) {
       !Object.prototype.hasOwnProperty.call(w.session.store, 'ss_diagnostics'),
       JSON.stringify({ local: Object.keys(w.local.store), session: Object.keys(w.session.store) }));
 
+    // IMP-08: the popup and the Options page are extension pages that carry a
+    // `sender.tab` when they are open in a tab - the control room's own writes
+    // were refused as if a web page had sent them, which is the "not authorized"
+    // toast on the per-site switch and a rotation that never ran.
+    const roomUrl = 'chrome-extension://ours/options/options.html';
+    const roomInTab = { tab: { id: 13, url: roomUrl }, url: roomUrl };
+    const roomRotate = await w.send({ type: 'ROTATE_NOW' }, roomInTab);
+    const roomPause = await w.send({ type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://room.example', patch: { enabled: false } }, roomInTab);
+    await settle();
+    assert('IMP-08: an extension page in a tab may rotate the profile',
+      !!roomRotate && roomRotate.success === true, JSON.stringify(roomRotate));
+    assert('IMP-08: an extension page in a tab may write a site setting',
+      !!roomPause && roomPause.success === true, JSON.stringify(roomPause));
+
     // `sender.id` is checked before any branch, reads included.
     const foreign = await w.send({ type: 'GET_STATS' }, { id: 'another-extension' });
     const foreignRotate = await w.send({ type: 'ROTATE_NOW' },
@@ -2889,5 +2933,589 @@ export async function run (h) {
       trusted.corruptPauseUntil === hostile.slice(0, 80) &&
       trusted.corruptSalt === 'not-hex-at-all',
       JSON.stringify({ pause: trusted.corruptPauseUntil, salt: trusted.corruptSalt }));
+  }
+
+  // =====================================================================
+  // IMP-50 - normalise/validate memoised on the stored value, sync probe local-first
+  // =====================================================================
+  h.section('IMP-50: the normalised config is memoised on the stored value');
+  {
+    let seed: Record<string, unknown> = { canvasNoiseStrength: 3 };
+    const counts = { reads: 0, normalizes: 0, validates: 0 };
+    const chrome = {
+      runtime: { lastError: undefined, sendMessage () { return Promise.resolve({}); } },
+      storage: {
+        local: {
+          // A real storage read returns a FRESH object every time, so the memo
+          // cannot be keyed on identity.
+          get (keys, callback) {
+            counts.reads += 1;
+            callback({ ssConfig: JSON.parse(JSON.stringify(seed)) });
+          },
+          set (items, callback) { if (callback) callback(); }
+        },
+        sync: {
+          get (keys, callback) { callback({}); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        onChanged: { addListener () {} }
+      }
+    };
+    const sandbox = newSandbox({ chrome, location: { protocol: 'https:' } });
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    const normalize = sandbox.ssNormalizeConfig;
+    const validate = sandbox.ssValidateConfig;
+    sandbox.ssNormalizeConfig = function (value) {
+      counts.normalizes += 1;
+      return normalize(value);
+    };
+    sandbox.ssValidateConfig = function (value) {
+      counts.validates += 1;
+      return validate(value);
+    };
+    await sandbox.ssLoadConfig();
+    await sandbox.ssLoadConfig();
+    assert('IMP-50: an unchanged stored config is normalised and validated once',
+      counts.normalizes === 1 && counts.validates === 1,
+      JSON.stringify(counts));
+    assert('IMP-50: the memoised load still publishes the stored values',
+      sandbox.ssConfig.canvasNoiseStrength === 3,
+      'canvasNoiseStrength=' + String(sandbox.ssConfig.canvasNoiseStrength));
+    seed = { canvasNoiseStrength: 5 };
+    const changed = await sandbox.ssLoadConfig();
+    assert('IMP-50: a changed stored value is normalised again',
+      counts.normalizes === 2 && changed.canvasNoiseStrength === 5,
+      JSON.stringify(counts) + ' canvasNoiseStrength=' + String(changed.canvasNoiseStrength));
+  }
+
+  h.section('IMP-50: the sync-adopt probe is local-first');
+  {
+    // This device already has a config, so the synced replica can never be
+    // adopted. The probe used to read chrome.storage.sync first and paid for a
+    // synced read on every extension-page load.
+    let syncReads = 0;
+    const chrome = {
+      runtime: { lastError: undefined },
+      storage: {
+        local: {
+          get (keys, callback) { callback({ ssConfig: { debug: true } }); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        sync: {
+          get (keys, callback) { syncReads += 1; callback({ ssConfig: { syncConfig: true } }); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        onChanged: { addListener () {} }
+      }
+    };
+    const sandbox = newSandbox({ chrome, location: { protocol: 'chrome-extension:' } });
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    assert('IMP-50: a device with a local config never reads the synced store',
+      syncReads === 0, 'sync reads: ' + String(syncReads));
+  }
+
+  // =====================================================================
+  // IMP-57 - the override debug line snapshots the pre-merge values
+  // =====================================================================
+  h.section('IMP-57: the override debug line prints the pre-merge value');
+  {
+    const logs: string[] = [];
+    const bootSandbox = newSandbox({
+      console: {
+        log () { logs.push(Array.prototype.join.call(arguments, ' ')); },
+        warn () {}, error () {}, info () {}
+      },
+      crypto: { getRandomValues (buffer) { return buffer; } },
+      location: { origin: 'https://overrides.example' },
+      document: { referrer: '' },
+      postMessage () {},
+      chrome: {
+        runtime: { lastError: undefined, sendMessage () { return Promise.resolve({}); } },
+        storage: {
+          local: {
+            get (keys, callback) {
+              callback({
+                ssConfig: { debug: true },
+                ss_site_settings: {
+                  'https://overrides.example': {
+                    noiseOverrides: { canvasNoiseStrength: 7 }
+                  }
+                },
+                ss_salt_generation: 1
+              });
+            }
+          }
+        }
+      },
+      ssGetSalt: async function () { return 'unit-salt'; },
+      ssHashString: function () { return 1; },
+      ssDeriveSeed: function () { return 2; },
+      ssCreatePRNG: function () { return function () { return 0.5; }; },
+      ssDeriveSurfaceSeed: function () { return 3; }
+    });
+    bootSandbox.window = bootSandbox;
+    loadInto(bootSandbox, 'core/config-schema.js');
+    loadInto(bootSandbox, 'core/config.js');
+    loadInto(bootSandbox, 'content/bootstrap.js');
+    const env = await bootSandbox.ssReady;
+    const line = logs.filter((entry) => entry.indexOf('Per-origin noise overrides') !== -1)[0] || '';
+    assert('IMP-57: the debug line shows the default on the left of the arrow',
+      !!env && line.indexOf('canvasNoiseStrength:2 → canvasNoiseStrength:7') !== -1,
+      'line: ' + line);
+  }
+
+  // =====================================================================
+  // IMP-59 - the schema version is inside the pristine defaults
+  // =====================================================================
+  h.section('IMP-59: a fresh profile publishes the schema version');
+  {
+    const sandbox = newSandbox();
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    const version = sandbox.ssConfigSchema.version;
+    assert('IMP-59: the live config carries ssConfigVersion before any load',
+      sandbox.ssConfig.ssConfigVersion === version,
+      'live=' + String(sandbox.ssConfig.ssConfigVersion) + ' schema=' + String(version));
+    const fresh = await sandbox.ssLoadConfig();
+    assert('IMP-59: a load with no stored config keeps ssConfigVersion',
+      !!fresh && fresh.ssConfigVersion === version &&
+      sandbox.ssConfig.ssConfigVersion === version,
+      'fresh=' + String(fresh && fresh.ssConfigVersion) +
+      ' live=' + String(sandbox.ssConfig.ssConfigVersion));
+  }
+
+  // =====================================================================
+  // IMP-60 - the adoption echo is consumed by the listener, not by a timer
+  // =====================================================================
+  h.section('IMP-60: the adoption echo never reaches storage.sync');
+  {
+    const log: { sync: any[]; writes: any[]; listeners: Function[] } = {
+      sync: [], writes: [], listeners: []
+    };
+    const chrome = {
+      runtime: { lastError: undefined },
+      storage: {
+        local: {
+          get (keys, callback) {
+            if (log.writes.length === 0) { callback({}); return; }
+            callback({ ssConfig: log.writes[log.writes.length - 1].ssConfig });
+          },
+          set (items, callback) {
+            log.writes.push(items);
+            if (callback) callback();
+            // The change event lands a task later, exactly like a real storage
+            // event - and therefore AFTER the setTimeout(…, 0) the old code used
+            // to clear the flag. The listener gets a structured clone, never the
+            // object that was written.
+            setTimeout(function () {
+              log.listeners.forEach(function (fn) {
+                fn({
+                  ssConfig: {
+                    newValue: JSON.parse(JSON.stringify(items.ssConfig))
+                  }
+                }, 'local');
+              });
+            }, 0);
+          }
+        },
+        sync: {
+          get (keys, callback) {
+            callback({ ssConfig: { syncConfig: true, canvasNoiseStrength: 4 } });
+          },
+          set (items, callback) { log.sync.push(items); if (callback) callback(); }
+        },
+        onChanged: { addListener (fn) { log.listeners.push(fn); } }
+      }
+    };
+    const sandbox = newSandbox({ chrome, location: { protocol: 'chrome-extension:' } });
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    assert('IMP-60: the adopted config is not mirrored back into storage.sync',
+      log.sync.length === 0, 'sync writes: ' + String(log.sync.length));
+    assert('IMP-60: the adopted config is still published locally',
+      sandbox.ssConfig.canvasNoiseStrength === 4,
+      'canvasNoiseStrength=' + String(sandbox.ssConfig.canvasNoiseStrength));
+
+    // The suppression must not outlive its echo: a later, genuine edit mirrors.
+    log.listeners.forEach(function (fn) {
+      fn({ ssConfig: { newValue: { syncConfig: true, canvasNoiseStrength: 6 } } }, 'local');
+    });
+    assert('IMP-60: a later genuine edit is mirrored again',
+      log.sync.length === 1 && log.sync[0].ssConfig.canvasNoiseStrength === 6,
+      'sync writes: ' + JSON.stringify(log.sync));
+  }
+
+  // =====================================================================
+  // IMP-46 - a rotation names the salt keys instead of reading everything
+  // =====================================================================
+  h.section('IMP-46: the rotation drops the salts it can name');
+  {
+    // The whole of chrome.storage.local used to be read to find a few key
+    // NAMES. The set is derivable from the origins the profile records, so the
+    // assertion is both halves: the full read is gone, and every salt the
+    // profile can name is still dropped.
+    assert('IMP-46: the rotation no longer reads the whole local area',
+      workerSrc.indexOf('storage.local.get(null)') === -1 &&
+      workerSrc.indexOf('async function collectSaltKeys') !== -1,
+      'the full local read is still present: ' +
+      String(workerSrc.indexOf('storage.local.get(null)') !== -1));
+    const w = loadWorker({
+      local: {
+        ss_salt: GLOBAL_SALT,
+        'ss_salt:https://set.example': EXISTING_SALT,
+        'ss_salt:https://seen.example': EXPLICIT_SALT,
+        ss_site_settings: { 'https://set.example': { persona: 'mac' } },
+        ss_stats: { sitesProtectedArray: ['https://seen.example'] }
+      }
+    });
+    await settle();
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    const keys = Object.keys(w.local.store);
+    // IMP-65: the rotation now leaves a FRESH install salt behind instead of an
+    // empty key, so the assertion is "replaced", not "absent" - an unchanged
+    // salt is the regression this row exists for.
+    assert('IMP-46: the install salt is replaced and every named origin salt is dropped',
+      typeof w.local.store.ss_salt === 'string' &&
+      w.local.store.ss_salt !== GLOBAL_SALT &&
+      keys.indexOf('ss_salt:https://set.example') === -1 &&
+      keys.indexOf('ss_salt:https://seen.example') === -1,
+      JSON.stringify(keys));
+  }
+
+  // =====================================================================
+  // IMP-47 - the counters are accumulated and written once per window
+  // =====================================================================
+  h.section('IMP-47: the counters are written once per window');
+  {
+    const w = loadWorker({ local: {} });
+    await settle();
+    let statsWrites = 0;
+    const originalSet = w.local.set;
+    w.local.set = function (items, callback) {
+      if (items && Object.prototype.hasOwnProperty.call(items, 'ss_stats')) statsWrites += 1;
+      return originalSet.call(w.local, items, callback);
+    };
+    await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 3 } }, {});
+    await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 4 } }, {});
+    await settle();
+    assert('IMP-47: two flushes inside one window write nothing yet',
+      statsWrites === 0, 'writes: ' + String(statsWrites));
+    await w.api('flushStatistics')?.();
+    await settle();
+    assert('IMP-47: the window is written once, with both deltas',
+      statsWrites === 1 && w.local.store.ss_stats.totalCanvasReads === 7,
+      JSON.stringify({ writes: statsWrites, stored: w.local.store.ss_stats }));
+    assert('IMP-47: the window length is a named constant',
+      workerSrc.indexOf('const STATS_FLUSH_WINDOW_MS = 5000;') !== -1,
+      'constant missing');
+  }
+
+  // =====================================================================
+  // IMP-48 - one config read per rotation tick
+  // =====================================================================
+  h.section('IMP-48: a rotation tick reads the config once');
+  {
+    const w = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: true },
+        ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 },
+        ss_site_settings: {
+          'https://a.example': { rotationHours: 0.5, lastRotation: new Date(0).toISOString() },
+          'https://b.example': { rotationHours: 0.5, lastRotation: new Date(0).toISOString() }
+        }
+      }
+    });
+    await settle();
+    let configReads = 0;
+    const originalGet = w.local.get;
+    w.local.get = async function (keys) {
+      if (keys === 'ssConfig' || (Array.isArray(keys) && keys.indexOf('ssConfig') !== -1)) {
+        configReads += 1;
+      }
+      return originalGet.call(w.local, keys);
+    };
+    await w.api('checkAndRotateFingerprint')();
+    await settle();
+    // Two origins were due, so the old path read ssConfig three times: once for
+    // the tick and once per per-origin rotation.
+    assert('IMP-48: a two-origin tick reads ssConfig once',
+      configReads === 1, 'reads: ' + String(configReads));
+    assert('IMP-48: both origins were still rotated',
+      typeof w.local.store['ss_salt:https://a.example'] === 'string' &&
+      typeof w.local.store['ss_salt:https://b.example'] === 'string',
+      JSON.stringify(Object.keys(w.local.store)));
+  }
+
+  // =====================================================================
+  // IMP-49 - an unchanged site setting is not re-written
+  // =====================================================================
+  h.section('IMP-49: an unchanged site setting is not re-written');
+  {
+    const w = loadWorker({ local: { ss_site_settings: {} } });
+    await settle();
+    let mapWrites = 0;
+    const originalSet = w.local.set;
+    w.local.set = function (items, callback) {
+      if (items && Object.prototype.hasOwnProperty.call(items, 'ss_site_settings')) mapWrites += 1;
+      return originalSet.call(w.local, items, callback);
+    };
+    const first = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING', origin: 'https://a.example', patch: { persona: 'mac' }
+    }, {});
+    await settle();
+    const afterFirst = mapWrites;
+    const again = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING', origin: 'https://a.example', patch: { persona: 'mac' }
+    }, {});
+    await settle();
+    assert('IMP-49: the first save writes the map',
+      afterFirst === 1 && !!first && first.success === true,
+      JSON.stringify({ writes: afterFirst, first }));
+    assert('IMP-49: the identical save writes nothing',
+      mapWrites === afterFirst && !!again && again.success === true,
+      JSON.stringify({ writes: mapWrites, again }));
+    assert('IMP-49: the inject prune reads only the keys it wrote',
+      !/async function pruneMainInjectStamps[\s\S]{0,600}session\.get\(null\)/.test(workerSrc),
+      'prune still reads the whole session area');
+  }
+
+  // =====================================================================
+  // IMP-58 - one parser for a pause deadline
+  // =====================================================================
+  h.section('IMP-58: a numeric pause deadline is swept');
+  {
+    const w = loadWorker({
+      local: {
+        ss_site_settings: {
+          'https://numeric.example': { enabled: false, pausedUntil: Date.now() - 60000 },
+          'https://string.example': { enabled: false, pausedUntil: new Date(Date.now() - 60000).toISOString() },
+          'https://future.example': { enabled: false, pausedUntil: Date.now() + 600000 }
+        }
+      }
+    });
+    await settle();
+    await w.api('sweepExpiredPauses')();
+    await settle();
+    const store = w.local.store.ss_site_settings || {};
+    assert('IMP-58: a lapsed numeric deadline is swept like a lapsed string one',
+      store['https://numeric.example'] === undefined &&
+      store['https://string.example'] === undefined,
+      JSON.stringify(store));
+    assert('IMP-58: a deadline that has not passed is kept',
+      !!store['https://future.example'], JSON.stringify(store));
+  }
+
+  // =====================================================================
+  // IMP-61 - the toggle answers from the entry that survived the merge
+  // =====================================================================
+  h.section('IMP-61: the toggle answers from the merged entry');
+  {
+    const w = loadWorker({
+      local: { ss_site_settings: { 'https://t.example': { enabled: false, reason: 'manual' } } },
+      tabs: [{ id: 5, url: 'https://t.example/page' }]
+    });
+    await settle();
+    let mapReads = 0;
+    const originalGet = w.local.get;
+    w.local.get = async function (keys) {
+      if (Array.isArray(keys) && keys.indexOf('ss_site_settings') !== -1) mapReads += 1;
+      return originalGet.call(w.local, keys);
+    };
+    w.listeners.commands[0]('toggle-protection');
+    await settle();
+    assert('IMP-61: the merge is the only map read',
+      mapReads === 1, 'reads: ' + String(mapReads));
+    assert('IMP-61: the notification says what the merge wrote',
+      w.notifications.length === 1 &&
+      String(w.notifications[0].message).indexOf('resumed') !== -1,
+      JSON.stringify(w.notifications));
+    assert('IMP-61: the origin is protected again',
+      (w.local.store.ss_site_settings['https://t.example'] || {}).enabled !== false,
+      JSON.stringify(w.local.store.ss_site_settings));
+  }
+
+  // =====================================================================
+  // IMP-62 - an opted-in rotation reloads only reloadable tabs
+  // =====================================================================
+  h.section('IMP-62: an opted-in rotation reloads only reloadable tabs');
+  {
+    const w = loadWorker({
+      local: {
+        ssConfig: {
+          reloadTabsOnRotation: true, rotationReloadScope: 'all', notifyOnRotation: false
+        }
+      },
+      tabs: [
+        { id: 1, url: 'https://page.example/' },
+        { id: 2, url: 'about:blank' },
+        { id: 3, url: 'chrome://settings' },
+        { id: 4, url: 'devtools://devtools/bundled/inspector.html' }
+      ]
+    });
+    await settle();
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    // The inline `startsWith('chrome://'|'chrome-extension://')` pair reloaded
+    // the about:blank and the devtools tab as well.
+    assert('IMP-62: only the http(s) tab is reloaded',
+      JSON.stringify(w.reloads) === '[1]', JSON.stringify(w.reloads));
+  }
+
+  // =====================================================================
+  // IMP-63 - one error text for every router branch
+  // =====================================================================
+  h.section('IMP-63: a failed branch answers its error text');
+  {
+    assert('IMP-63: no branch keeps its own error.message copy',
+      workerSrc.indexOf(', function (error) { return error.message; }') === -1,
+      'a drifted copy is still passed to a call');
+    assert('IMP-63: one expression builds the text',
+      workerSrc.indexOf('function errorText (error)') !== -1,
+      'errorText() missing');
+    const w = loadWorker({ local: { ss_stats: {} } });
+    await settle();
+    // A handler that rejects with a STRING: `error.message` is undefined, the
+    // reply lost its `error` field and the UI's toast rendered empty.
+    w.sandbox.getStatistics = function () { return Promise.reject('plain string failure'); };
+    const reply = await w.send({ type: 'GET_STATS' }, {});
+    await settle();
+    assert('IMP-63: a thrown string reaches the caller as itself',
+      !!reply && reply.success === false && reply.error === 'plain string failure',
+      JSON.stringify(reply));
+  }
+
+  // =====================================================================
+  // IMP-64 - the re-stamp keeps the pair it needs
+  // =====================================================================
+  h.section('IMP-64: the re-stamp keeps { key, tabId } pairs');
+  {
+    assert('IMP-64: the stamp list carries both halves of the pair',
+      workerSrc.indexOf('tabStamps.push({ key:') !== -1 &&
+      workerSrc.indexOf('tabStamps[key] = t.id') === -1,
+      'the id-as-value map is still there');
+  }
+
+  // =====================================================================
+  // IMP-65 - the salt read is single-flight, not a queue slot
+  // =====================================================================
+  h.section('IMP-65: the install salt is read single-flight');
+  {
+    assert('IMP-65: the salt path no longer takes the rotation queue',
+      workerSrc.indexOf('function getInstallSalt ()') !== -1 &&
+      workerSrc.indexOf('let installSaltRequest = null;') !== -1,
+      'single-flight promise missing');
+    const w = loadWorker({ local: {} });
+    await settle();
+    if (typeof w.api('getInstallSalt') === 'function') {
+      let saltSets = 0;
+      const originalSet = w.local.set;
+      w.local.set = function (items, callback) {
+        if (items && Object.prototype.hasOwnProperty.call(items, 'ss_salt')) saltSets += 1;
+        return originalSet.call(w.local, items, callback);
+      };
+      const asked = await Promise.all([w.api('getInstallSalt')(), w.api('getInstallSalt')()]);
+      await settle();
+      assert('IMP-65: concurrent asks share one read and one write',
+        saltSets === 1 && asked[0].salt === asked[1].salt,
+        JSON.stringify({ writes: saltSets, asked }));
+
+      // IMP-65: the cache is per worker lifetime, so a rotation that removes
+      // ss_salt must drop it - otherwise the page keeps the identity the user
+      // just rotated away from (the e2e rotation spec caught exactly that).
+      const rotated = loadWorker({
+        local: {
+          ssConfig: { autoRotateFingerprint: false },
+          ss_salt: '00112233445566778899aabbccddeeff',
+          ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 }
+        }
+      });
+      await settle();
+      const beforeRotation = await rotated.api('getInstallSalt')();
+      await rotated.api('rotateFingerprintNow')();
+      await settle();
+      const afterRotation = await rotated.api('getInstallSalt')();
+      assert('IMP-65: a rotation drops the cached install salt',
+        !!beforeRotation && !!afterRotation &&
+        beforeRotation.salt !== afterRotation.salt &&
+        rotated.local.store.ss_salt === afterRotation.salt,
+        JSON.stringify({ before: beforeRotation, after: afterRotation,
+          stored: rotated.local.store.ss_salt }));
+    }
+  }
+
+  // =====================================================================
+  // IMP-84 - the two hand-synced salt patterns are the same
+  // =====================================================================
+  h.section('IMP-84: the hand-synced salt patterns are identical');
+  {
+    // core/salts.js and background/service-worker.js each spell the rule out,
+    // because the worker is a standalone file that cannot import core/. Nothing
+    // made the two copies equal - a change to one was a silent divergence, and
+    // the worker would have regenerated a salt core/ then rejected (or the
+    // other way round). Pin the text AND the behaviour on one table.
+    const saltsSrc = h.read('core/salts.js');
+    const workerHex = /const SALT_HEX_RE = (\/\^[\s\S]*?\/[a-z]*);/.exec(workerSrc);
+    const coreHex = /const HEX_SALT_RE = (\/\^[\s\S]*?\/[a-z]*);/.exec(saltsSrc);
+    const same = !!workerHex && !!coreHex && workerHex[1] === coreHex[1];
+    assert('IMP-84: the worker and core salt patterns are the same literal',
+      same, JSON.stringify({ worker: workerHex && workerHex[1], core: coreHex && coreHex[1] }));
+    if (same) {
+      const toRegExp = function (literal) {
+        const end = literal.lastIndexOf('/');
+        return new RegExp(literal.slice(1, end), literal.slice(end + 1));
+      };
+      const workerRe = toRegExp(workerHex[1]);
+      const coreRe = toRegExp(coreHex[1]);
+      const table: Array<[string, boolean]> = [
+        ['00112233445566778899aabbccddeeff', true],
+        ['0123456789ABCDEF0123456789ABCDEF', true],
+        ['0123456789abcdef0123456789abcde', false],
+        ['0123456789abcdef0123456789abcdeff', true],
+        ['not-a-salt-at-all', false]
+      ];
+      const disagreements = table.filter(function (row) {
+        return workerRe.test(row[0]) !== coreRe.test(row[0]) || workerRe.test(row[0]) !== row[1];
+      });
+      assert('IMP-84: both copies agree on every value in the table',
+        disagreements.length === 0, JSON.stringify(disagreements));
+    }
+  }
+
+  // =====================================================================
+  // IMP-89 - the dead leftovers are gone
+  // =====================================================================
+  h.section('IMP-89: no dead leftovers in the worker');
+  {
+    assert('IMP-89: a salt is minted from the CSPRNG only',
+      workerSrc.indexOf('randomSaltCounter') === -1 &&
+      /function randomSaltHex[\s\S]{0,400}No CSPRNG available/.test(workerSrc),
+      'the wall-clock fallback is still there');
+    assert('IMP-89: the inject key has no pre-106 frame fallback',
+      workerSrc.indexOf("sender.tab.id + ':' + sender.frameId") === -1,
+      'the frame fallback is still there');
+    assert('IMP-89: the retired history key is removed only when present',
+      /hasOwnProperty\.call\(result, 'ss_rotation_history'\)/.test(workerSrc),
+      'the unconditional removal is still there');
+    assert('IMP-89: one factory seeds the diagnostics record',
+      workerSrc.indexOf('function emptyDiagnostics ()') !== -1 &&
+      workerSrc.indexOf('|| emptyDiagnostics()') !== -1,
+      'the drifting literal is still there');
+    const w = loadWorker({ local: {}, noCrypto: true });
+    await settle();
+    const fresh = await w.api('getDiagnostics')();
+    assert('IMP-89: the default record carries the fields the merge writes',
+      !!fresh && fresh.failedSurfaceCount === 0 && fresh.lastWorkerError === null,
+      JSON.stringify(fresh));
+    const reply = await w.send({ type: 'SS_GET_SALT' }, {});
+    await settle();
+    assert('IMP-89: a host without a CSPRNG refuses to mint a salt',
+      !!reply && reply.success === false && reply.code === 'salt-unavailable' &&
+      String(reply.error).indexOf('CSPRNG') !== -1,
+      JSON.stringify(reply));
   }
 }
