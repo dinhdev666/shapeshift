@@ -109,8 +109,8 @@ message listener:
   installed from the first *valid* message, so an early forgery can at worst
   make the injector install with attacker-chosen *values of known fields*
   (`sanitizeConfig` still clamps them). The residual race — page script running
-  before `document_start` — is documented in `SECURITY.md` §3 as a known limit,
-  not as a solved problem.
+  before `document_start` — is documented in `SECURITY.md`, Known limitations, as
+  a known limit, not as a solved problem.
 - `protocol: 1` lets a future release change the payload shape without an old
   injector acting on a message it does not understand. `verify.ts` pins the tag,
   the latch order, the whitelist call and the listener shape.
@@ -294,6 +294,7 @@ a rotation occurred while it was in the cache. The tab generation is stamped at
 | `ssHookInstallers` | all `hooks_*.js` | Installer registration list |
 | `ssHookFailures` | any `hooks_*.js` that throws | Surface ids whose installer threw, read by `content/content_main.js` |
 | `ssHookWrap` | `content/hook_support.js` | The one wrapper every hook runs its install body through, so a failure swallowed inside a surface is still reported on `ssHookFailures` |
+| `ssHookTrack` | `content/hook_support.js` | The per-surface read counter every hook calls; hidden by `core/stealth.js` with the other `ss*` globals |
 | `ssReady`, `ssEnv` | `content/bootstrap.js` | Async env promise + resolved env |
 | `ssStatsTracker` | `content/stats_tracker.js` | Counter batching |
 | `ssTestFingerprint`, `ssTestFingerprintReport` | `content/test_fingerprint.js` | Diagnostic self-test |
@@ -301,9 +302,9 @@ a rotation occurred while it was in the cache. The tab generation is stamped at
 | `ssAntiBot` | `core/antibot.js` | Anti-bot challenge guard: the widget-frame / challenge-markup predicate `content/bootstrap.js` consults before installing anything |
 | `ssBuildWorkerShim` | `content/worker_shim.js` | Builds the worker-realm shim in the MAIN world; swept off the isolated global once the injector consumes it (or, on a challenge frame, dropped early) |
 
-All `ss*` globals are made non-enumerable by `core/stealth.js`
-(`cleanupGlobals` / `makeNonEnumerable`) so a single
-`Object.keys(globalThis)` cannot detect the extension.
+All `ss*` globals are made non-enumerable by `cleanupGlobals()` in
+`core/stealth.js` so a single `Object.keys(globalThis)` cannot detect the
+extension.
 
 ---
 
@@ -406,7 +407,6 @@ shapeshift/
 │   ├── bump-version.ts             Sync version across manifest + package
 │   ├── commit-msg.ts               Conventional Commits validator
 │   ├── generate-icons.ts           Regenerate toolbar icons
-│   ├── lib/brand-spec.ts           Brand constants the icon script reads
 │   ├── regen-zones.ts              Rebuild the timezone alias table
 │   ├── rename-namespace.ts         One-shot fp* → ss* migration
 │   └── watch.ts                    Rebuild dist/ on change
@@ -415,6 +415,15 @@ shapeshift/
 ├── build/                           Compiled runtime tree Chrome loads (git-ignored)
 ├── _locales/en/                     Message catalog the manifest's __MSG_*__ tokens resolve against
 ├── dist/                            Built extension (git-ignored; freshness-checked)
+├── BRAND.md                         Brand mark, aurora and numbers (human twin of scripts/lib/brand-spec.ts)
+├── LICENSE                          MIT license text
+├── package.json                     Scripts and the dev tooling (never shipped)
+├── tsconfig.json                    Typecheck scope: the shipped runtime
+├── tsconfig.scripts.json            Typecheck scope: scripts/ + the root configs
+├── tsconfig.e2e.json                Typecheck scope: tests/e2e
+├── eslint.config.ts                 ESLint flat config
+├── playwright.config.ts             Playwright runner config
+├── screenshot.png                   Store screenshot
 ├── README.md                        User-facing overview + protected-surface table
 ├── AGENTS.md                        Contribution rules + non-negotiable invariants
 ├── CONTRIBUTING.md                  Setup, coding standards, commit standard
