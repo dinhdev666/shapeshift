@@ -208,8 +208,64 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+// IMP-08: sender authorization for the message router.
+//
+// `handleMessage` used to run every branch for every caller, so any extension
+// context could ROTATE_NOW, ROTATE_ORIGIN for an origin it is not on,
+// SS_UPDATE_SITE_SETTING { origin: 'https://bank.example', patch:
+// { enabled: false } } or RESET_STATS. The ISOLATED bridge is type-gated today,
+// so this is defence in depth - but the manifest was the only thing standing
+// between a page and those branches, and that is one edit away from nothing.
+//
+// The model, per message:
+//   * `sender.id`, when the context reports one, must be this extension. A
+//     message from another extension is refused before any branch runs.
+//   * an ORIGIN-SCOPED request (SS_UPDATE_SITE_SETTING, ROTATE_ORIGIN) from a tab
+//     must name the origin of that tab - `normalizeOrigin(sender.tab.url)`,
+//     http/https only - so a frame can never reach another site's entry. A
+//     content script may still rotate or configure its OWN origin: that is the
+//     documented origin-scoped rule, and refusing even that would leave the rule
+//     with no caller it exists for.
+//   * a GLOBAL request (ROTATE_NOW, RESET_STATS, UPDATE_ROTATION_CONFIG) is
+//     refused for a tab sender: those are control-room actions, and the popup and
+//     the Options page have no `sender.tab` and keep working.
+//   * everything else (reads, statistics, hook reports, the salt handshake, the
+//     injector request) stays available to every context of this extension.
+//
+// A refusal answers `{ success: false, error, code }` and writes nothing. The
+// error text is a constant here: a value the sender chose is never echoed into a
+// response or a console line.
+const AUTH_ERROR = 'not authorized';
+
+function isTabSender (sender) {
+  return !!sender && !!sender.tab;
+}
+
+// The http(s) origin of the tab a message came from, or '' for an extension page
+// (no tab) and for a tab whose URL is not a real web origin.
+function senderOrigin (sender) {
+  return isTabSender(sender) ? normalizeOrigin(sender.tab.url) : '';
+}
+
+function isSenderThisExtension (sender) {
+  // No `id` at all is a harness or a context that predates the field, not a
+  // foreign extension: the check is "when present", as IMP-08 states.
+  if (!sender || sender.id === undefined || sender.id === null) return true;
+  return sender.id === chrome.runtime.id;
+}
+
+// Answer a refusal and close the channel. Always `false`: nothing is queued, so
+// there is no async reply to wait for.
+function refuseMessage (sendResponse, code) {
+  sendResponse({ success: false, error: AUTH_ERROR, code: code });
+  return false;
+}
+
 function handleMessage (message, sender, sendResponse) {
   if (!message || typeof message.type !== 'string') return false;
+  if (!isSenderThisExtension(sender)) {
+    return refuseMessage(sendResponse, 'unauthorized-sender');
+  }
 
   if (message.type === 'UPDATE_STATS') {
     respond(updateStatistics(message.data, sender.tab?.url, sender.url), sendResponse,
@@ -226,6 +282,12 @@ function handleMessage (message, sender, sendResponse) {
   }
 
   if (message.type === 'RESET_STATS') {
+    // IMP-08: global and destructive, so extension pages only - a tab that
+    // could reset the counters would also be able to erase the record of what
+    // it had read.
+    if (isTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
     respond(resetStatistics(), sendResponse, 'Failed to reset statistics:',
       function () { return { success: true }; },
       function (error) { return error.message; });
@@ -250,7 +312,11 @@ function handleMessage (message, sender, sendResponse) {
   // that. They now arrive here as a patch, so this worker stays the only writer
   // and the merge happens under its critical section.
   if (message.type === 'SS_DIAGNOSTIC') {
-    respond(reportPageDiagnostics(message.patch), sendResponse,
+    // IMP-12: the text fields in this patch are rendered verbatim by the
+    // Diagnostics pane, so a tab's copy is reduced to a fixed vocabulary or a
+    // hex digest before the merge. An extension page (and the worker's own
+    // corrupt-map report, which has no sender at all) is trusted as before.
+    respond(reportPageDiagnostics(message.patch, isTabSender(sender)), sendResponse,
       'Failed to record a page diagnostic:',
       function (diagnostics) { return { success: true, diagnostics }; },
       function (error) { return error.message; });
@@ -365,6 +431,12 @@ function handleMessage (message, sender, sendResponse) {
   }
 
   if (message.type === 'ROTATE_NOW') {
+    // IMP-08: a global rotation replaces every identity at once, so it is an
+    // extension-page action. A tab that could trigger it would also be able to
+    // reload every other tab the user has open.
+    if (isTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
     respond(rotateFingerprintNow(), sendResponse, 'Failed to rotate fingerprint:',
       function () { return { success: true }; },
       function (error) { return error.message; });
@@ -372,6 +444,11 @@ function handleMessage (message, sender, sendResponse) {
   }
 
   if (message.type === 'UPDATE_ROTATION_CONFIG') {
+    // IMP-08: global for the same reason - it re-arms the alarms that drive
+    // every schedule in the profile, so it is not a tab's call.
+    if (isTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
     respond(Promise.all([setupRotationAlarm(), setupSaltGuardAlarm()]), sendResponse,
       'Failed to update rotation config:',
       function () { return { success: true }; },
@@ -395,6 +472,19 @@ function handleMessage (message, sender, sendResponse) {
   //   response { success: true, entry, applied, dropped }
   //            { success: false, error, code }
   if (message.type === 'SS_UPDATE_SITE_SETTING') {
+    // IMP-08: origin-scoped. A tab may only write the origin it is on, so its
+    // batch may name exactly one origin and that origin has to be the tab's own -
+    // `updates` can name any number of origins, which is the whole point of the
+    // form and the reason a tab cannot use it to reach another site.
+    if (isTabSender(sender)) {
+      const tabOrigin = senderOrigin(sender);
+      const targets = isPlainObject(message.updates)
+        ? Object.keys(message.updates)
+        : [message.origin];
+      if (!tabOrigin || targets.length !== 1 || normalizeOrigin(targets[0]) !== tabOrigin) {
+        return refuseMessage(sendResponse, 'origin-mismatch');
+      }
+    }
     handleSiteSettingUpdate(message).then((result) => {
       sendResponse(result);
     }).catch((error) => {
@@ -412,6 +502,13 @@ function handleMessage (message, sender, sendResponse) {
     if (!parsedOrigin) {
       sendResponse({ success: false, error: 'invalid origin', code: 'invalid-origin' });
       return true;
+    }
+    // IMP-08: origin-scoped - a tab may rotate the origin it is on and no other.
+    // Rotating one's own origin is the documented case (the per-site control in
+    // the popup is the usual caller, but a frame asking for itself is the same
+    // request about the same origin); reaching across to another site is not.
+    if (isTabSender(sender) && senderOrigin(sender) !== parsedOrigin) {
+      return refuseMessage(sendResponse, 'origin-mismatch');
     }
     rotateOriginSalt(parsedOrigin).then(async () => {
       // Record the rotation time on the site settings entry so the next
@@ -679,60 +776,123 @@ function sanitizeSurfaceLabels (value: unknown): string[] | null {
 // diagnostics shape is what the Options pane renders and what
 // `failedInstallers` drives the badge from, so a frame must not be able to write
 // a field it does not own.
+//
+// IMP-12: every field now carries TWO reductions. `page` is the trusted one -
+// an extension page (the popup, the Options page) and this worker's own
+// corrupt-map report, which has no sender at all. `tab` is what a content script
+// gets: the pane renders these values verbatim and a frame is not a source the
+// user should be asked to trust, so page text becomes a fixed vocabulary or a
+// hex digest instead of being stored as typed. What core/config.js and
+// core/salts.js genuinely need still lands - a config key survives the
+// conservative pattern below, every timestamp is normalised, and the corrupt
+// salt becomes a digest that still tells two corruptions apart.
+// The fixed vocabulary a tab's page text is reduced to: one of 'string',
+// 'number', 'boolean', 'object', 'array', 'null', 'undefined', 'other'. The
+// pane gets the SHAPE of what was stored, never the value itself.
+function describeDiagnosticValue (value) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean' || kind === 'undefined') return kind;
+  if (kind === 'object') return 'object';
+  return 'other';
+}
+
+// FNV-1a twice over the text, 16 hex digits: stable across worker lifetimes,
+// different for two different corruptions, and no page text survives it.
+function diagnosticDigest (value) {
+  const text = String(value);
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    first = Math.imul(first ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    second = Math.imul(second ^ text.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  const hex = function (n) { return ('00000000' + n.toString(16)).slice(-8); };
+  return hex(first) + hex(second);
+}
+
+// A timestamp is the one page-supplied value with a real grammar: keep it only
+// when it parses, and store the canonical ISO form so two spellings of one
+// instant cannot both reach the pane.
+function diagnosticTimestamp (value) {
+  if (typeof value !== 'string' || value === '') return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+// Config keys are camelCase identifiers. A name outside that shape is not a key
+// this extension could have dropped, so a tab's list is FILTERED rather than
+// clamped: the pane still names the setting without carrying the frame's text.
+const CONFIG_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
+const CONFIG_KEY_BLOCKED = ['__proto__', 'constructor', 'prototype'];
+function diagnosticConfigKeys (value) {
+  if (!Array.isArray(value)) return null;
+  const keys = [];
+  for (let i = 0; i < value.length && keys.length < 50; i++) {
+    const raw = value[i];
+    if (typeof raw !== 'string' || !CONFIG_KEY_RE.test(raw)) continue;
+    if (CONFIG_KEY_BLOCKED.indexOf(raw) !== -1 || keys.indexOf(raw) !== -1) continue;
+    keys.push(raw);
+  }
+  return keys;
+}
+
 const PAGE_DIAGNOSTIC_FIELDS = {
-  invalidConfigKeys: function (value) {
-    if (!Array.isArray(value)) return null;
-    return value.filter(function (key) { return typeof key === 'string'; })
-      .slice(0, 50)
-      .map(function (key) { return key.slice(0, 60); });
+  invalidConfigKeys: {
+    page: function (value) {
+      if (!Array.isArray(value)) return null;
+      return value.filter(function (key) { return typeof key === 'string'; })
+        .slice(0, 50)
+        .map(function (key) { return key.slice(0, 60); });
+    },
+    tab: diagnosticConfigKeys
   },
-  invalidConfigAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
+  invalidConfigAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
+  corruptPauseUntil: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 80) : null; },
+    tab: function (value) { return describeDiagnosticValue(value); }
   },
-  corruptPauseUntil: function (value) {
-    return typeof value === 'string' ? value.slice(0, 80) : null;
-  },
-  corruptPauseAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
-  },
+  corruptPauseAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
   // PROP-13: core/salts.js has been sending these two since GAP-79, but a patch
   // field the whitelist does not name is dropped by the merge below - so a
   // stored salt that is not 32+ hex digits was repaired silently and the
-  // "reported once" record never reached the UI. Same clamps as the pause pair:
-  // the salt label is page-derived text (the sender slices to 80) and the
-  // timestamp is an ISO string.
-  corruptSalt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 80) : null;
+  // "reported once" record never reached the UI. A tab's copy is the page's own
+  // text, so it is reduced to a digest; the timestamp beside it is normalised.
+  corruptSalt: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 80) : null; },
+    tab: function (value) { return diagnosticDigest(value); }
   },
-  corruptSaltAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
-  },
+  corruptSaltAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
   // GAP-86: `ss_site_settings` is read by every path that touches it, and a
   // corrupt value (a string, a number, an array) used to be spread by
   // `Object.assign({}, value)` into index-keyed junk origins ("0".."6" for a
   // 7-character string) and written back, where it survived for the life of the
   // profile. The map is now rebuilt from a plain object only, and the first
   // corrupt read is recorded here so Diagnostics can show it instead of the
-  // seven fake sites.
-  corruptSiteSettings: function (value) {
-    return typeof value === 'string' ? value.slice(0, 120) : null;
+  // seven fake sites. Only this worker reports it, so a tab's value is reduced
+  // to the type it found rather than stored.
+  corruptSiteSettings: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 120) : null; },
+    tab: function (value) { return describeDiagnosticValue(value); }
   },
-  corruptSiteSettingsAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
-  }
+  corruptSiteSettingsAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp }
 };
 
 /**
  * Merge a page-context diagnostics patch through the one diagnostics queue.
  * @param {object} patch - Whitelisted fields reported by core/config.js.
+ * @param {boolean} [fromTab] - The sender is a content script, so its text is
+ *   reduced to the fixed vocabulary/digest instead of being stored as typed.
  * @returns {Promise<object>} The merged diagnostics record.
  */
-async function reportPageDiagnostics (patch) {
+async function reportPageDiagnostics (patch, fromTab?) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return getDiagnostics();
+  const profile = fromTab === true ? 'tab' : 'page';
   return updateDiagnostics(function (current) {
     for (const field in PAGE_DIAGNOSTIC_FIELDS) {
       if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
-      const cleaned = PAGE_DIAGNOSTIC_FIELDS[field](patch[field]);
+      const cleaned = PAGE_DIAGNOSTIC_FIELDS[field][profile](patch[field]);
       // `null` is "unusable value", not "clear the field": a diagnostic that
       // arrives garbled must not wipe a good one recorded a moment earlier.
       if (cleaned !== null) current[field] = cleaned;
@@ -1295,6 +1455,50 @@ async function readSiteSettingsMap (): Promise<Record<string, any>> {
 // message is accepted from any extension page. Validate every field the storage
 // contract in AGENTS.md §6 declares, drop anything else and report what was
 // dropped, exactly like ssValidateConfig does for ssConfig.
+//
+// IMP-11: `noiseOverrides` is the one field with an open key set, and its copy
+// used to take every key it was handed and `Object.assign` a nested object
+// whole. A message could therefore bloat ss_site_settings without end, or write
+// `__proto__` into the clone and set a prototype there - the config path has
+// refused those three names since core/config.ts (isSafeConfigKey). The same
+// three names are refused here, the key count is capped, and a nested object is
+// copied one level deep with the same rules instead of being taken whole.
+const UNSAFE_CONFIG_KEYS = ['__proto__', 'constructor', 'prototype'];
+const MAX_NOISE_OVERRIDE_KEYS = 32;
+
+// Copy one level of a noiseOverrides container. Scalars are kept, a nested
+// object is copied one level with the same rules, and every key refused by
+// UNSAFE_CONFIG_KEYS or by the budget is named in `dropped` so the UI can say
+// what it discarded instead of silently storing less than it was given.
+// `depth` 0 is the container the message named; depth 1 is the one nested level
+// a real override uses (`noiseOverrides.geolocation.noiseLevel`), and anything
+// object-shaped below that is dropped rather than copied.
+function copyNoiseOverrides (value: any, prefix: string, dropped: string[], depth: number) {
+  const cleaned: Record<string, any> = {};
+  let taken = 0;
+  for (const noiseKey in value) {
+    const path = prefix + noiseKey;
+    if (UNSAFE_CONFIG_KEYS.indexOf(noiseKey) !== -1 || taken >= MAX_NOISE_OVERRIDE_KEYS) {
+      dropped.push(path);
+      continue;
+    }
+    const noiseValue = value[noiseKey];
+    if (typeof noiseValue === 'number' && Number.isFinite(noiseValue)) {
+      cleaned[noiseKey] = noiseValue;
+      taken++;
+    } else if (typeof noiseValue === 'boolean') {
+      cleaned[noiseKey] = noiseValue;
+      taken++;
+    } else if (isPlainObject(noiseValue) && depth === 0) {
+      cleaned[noiseKey] = copyNoiseOverrides(noiseValue, path + '.', dropped, 1);
+      taken++;
+    } else {
+      dropped.push(path);
+    }
+  }
+  return cleaned;
+}
+
 function sanitizeSiteSettingUpdate (raw: any) {
   const update: { patch: Record<string, any>; unset: string[]; clear: boolean; dropped: string[] } = { patch: {}, unset: [], clear: false, dropped: [] };
   if (!isPlainObject(raw)) return update;
@@ -1324,15 +1528,7 @@ function sanitizeSiteSettingUpdate (raw: any) {
       }
     } else if (key === 'noiseOverrides') {
       if (!isPlainObject(value)) { update.dropped.push(key); continue; }
-      const cleaned: Record<string, any> = {};
-      for (const noiseKey in value) {
-        const noiseValue = value[noiseKey];
-        if (typeof noiseValue === 'number' && Number.isFinite(noiseValue)) cleaned[noiseKey] = noiseValue;
-        else if (typeof noiseValue === 'boolean') cleaned[noiseKey] = noiseValue;
-        else if (isPlainObject(noiseValue)) cleaned[noiseKey] = Object.assign({}, noiseValue);
-        else update.dropped.push(key + '.' + noiseKey);
-      }
-      update.patch.noiseOverrides = cleaned;
+      update.patch.noiseOverrides = copyNoiseOverrides(value, key + '.', update.dropped, 0);
     } else {
       update.dropped.push(key);
     }
