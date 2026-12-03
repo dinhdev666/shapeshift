@@ -274,8 +274,17 @@
     // the ~20 surfaces, and threw out of the listener: the page kept the real
     // fingerprint while the popup reported the site as protected, and the
     // opaque-frame retry could never recover because the latch had already
-    // fired. One outer try, and on failure BOTH latches are cleared so a
+    // fired. One outer try, and on failure the latches are cleared so a
     // re-posted handshake (the retry path) can install after all.
+    //
+    // IMP-06: "cleared on failure" is only safe while NOTHING has been
+    // installed. Once the first surface has run, a retry wraps canvas, audio,
+    // WebGL, Date and Intl a second time on top of "originals" that are already
+    // ours (mainWorldPatches is consulted at only three patch sites), and the
+    // page reads values no single install produces. So the latches are cleared
+    // only when the throw landed in the preamble; after the first surface the
+    // failure is permanent for this realm.
+    let surfacesStarted = false;
     try {
 
     // No streaming PRNG in MAIN world: every noise value is keyed on
@@ -1419,7 +1428,19 @@
     // answering a table locale while `navigator.language` answered the real one
     // - one read, two machines. One predicate now decides both surfaces, so the
     // two can never disagree about whether the language is spoofed.
-    const languageSpoofEnabled = !!config.enableUserAgentProtection &&
+    //
+    // IMP-30: the zone and the locale are ONE surface, so one predicate now
+    // decides both. The locale used to require `enableUserAgentProtection`
+    // (false by default) while the zone needed only `enableTimezoneProtection`
+    // (true by default), so a default install answered a persona `timeZone`
+    // beside the REAL `navigator.language` and the real `Intl` locale - two
+    // machines in one read, and exactly the contradiction README's Timezone row
+    // promises cannot happen. The locale bundle now follows the zone: with the
+    // zone off, the real zone and the real locale are the only pair guaranteed
+    // to agree, so nothing language-shaped is spoofed at all.
+    const zoneSpoofEnabled = config.enableTimezoneProtection !== false &&
+      !!persona.zone && !!persona.locale;
+    const languageSpoofEnabled = zoneSpoofEnabled &&
       config.navigator?.shuffleLanguages !== false &&
       !!spoofedLocale;
 
@@ -1463,6 +1484,10 @@
     // was dead weight that only invited a future call site to reintroduce a
     // drifting value. `config.useGaussianNoise` is still accepted and clamped
     // by sanitizeConfig; it now only documents the intended distribution.
+
+    // IMP-06: the first surface block. Everything above this line is preamble,
+    // and only a preamble failure may be retried.
+    surfacesStarted = true;
 
     // ========================================================================
     // CANVAS HOOKS
@@ -2071,10 +2096,20 @@
           // real zone, so `format()` keeps answering the correct local time for
           // the machine instead of silently shifting every date the page prints.
           const origResolvedOptions = OrigIntlDateTimeFormat.prototype.resolvedOptions;
+          // IMP-05: a request that NAMES a zone must keep it. `resolvedOptions`
+          // takes no arguments, so the request is read off the resolved value:
+          // a formatter built with `{timeZone: 'Asia/Tokyo'}` resolves to Tokyo
+          // and `.format()` prints Tokyo wall-clock, so overriding the name
+          // here reported the persona zone beside Tokyo time - a one-line
+          // detector and a functional break. The host zone is the "nothing was
+          // requested" marker, so naming the host zone counts as naming none.
+          const hostZone = origResolvedOptions.call(new OrigIntlDateTimeFormat()).timeZone;
           OrigIntlDateTimeFormat.prototype.resolvedOptions = function () {
             bumpStat('timezoneReads');
             const options = origResolvedOptions.call(this);
-            options.timeZone = spoofedZone;
+            if (!options.timeZone || options.timeZone === hostZone) {
+              options.timeZone = spoofedZone;
+            }
             return options;
           };
 
@@ -2154,6 +2189,7 @@
           // for free - and no cleanup pass in this file can un-publish it after
           // the page has already read it.
           try {
+            // ss-lint-allow: wall-clock (the page-visible zone label, not a seed input)
             ssDateZoneLabel = dateZoneLabelFor(new Date());
             const zoneOffsets = [Date.UTC(2024, 0, 15, 12), Date.UTC(2024, 3, 15, 12),
               Date.UTC(2024, 6, 15, 12), Date.UTC(2024, 9, 15, 12)];
@@ -2275,6 +2311,9 @@
         try {
           canonicalLocale = Intl.getCanonicalLocales(spoofedLocale)[0] || spoofedLocale;
         } catch (e) { /* keep the table value */ }
+        // IMP-05: the host default, read before any wrapper is installed. A
+        // resolved locale equal to it is a request that named no locale.
+        const hostLocale = new Intl.NumberFormat().resolvedOptions().locale;
         for (let i = 0; i < LOCALE_PROTOS.length; i++) {
           const proto = LOCALE_PROTOS[i].proto;
           if (!proto || typeof proto.resolvedOptions !== 'function') continue;
@@ -2288,7 +2327,12 @@
             value: function resolvedOptions () {
               const options = origLocaleResolvedOptions.call(this);
               if (options && typeof options === 'object') {
-                options.locale = canonicalLocale;
+                // IMP-05: same rule as the zone above - a locale the caller
+                // asked for is reported back unchanged, and the host default is
+                // the marker for "nothing was requested".
+                if (!options.locale || options.locale === hostLocale) {
+                  options.locale = canonicalLocale;
+                }
                 // Only rewrite the fields this constructor actually reports.
                 // A Collator's resolvedOptions has no `calendar` key, and adding
                 // one would be an own property the native never returns - a
@@ -2926,6 +2970,43 @@
           // The adapter instance is keyed in a WeakMap and the spoof happens in
           // the prototype getter, so no own property ever appears on the adapter
           // (Object.getOwnPropertyNames(adapter) must stay as native as it was).
+          //
+          // IMP-17: `info` used to answer an object LITERAL with four own
+          // enumerable properties and `Object.prototype` as its prototype, so
+          // three one-line probes separated a shimmed adapter from a real one:
+          //   Object.getPrototypeOf(a.info) === GPUAdapterInfo.prototype
+          //   a.info instanceof GPUAdapterInfo
+          //   Object.getOwnPropertyNames(a.info).length === 0
+          // all answered the wrong way. The real interface keeps its four
+          // readings behind PROTOTYPE accessors backed by internal slots, so the
+          // masked info object is now created from that prototype and the values
+          // travel in a WeakMap read by the patched getters - the
+          // `precisionShadows` pattern above. An adapter this hook did not tag
+          // returns the native object untouched.
+          const adapterInfoProto = (window as any).GPUAdapterInfo &&
+            (window as any).GPUAdapterInfo.prototype;
+          const adapterInfoShadows = new WeakMap();
+          if (adapterInfoProto) {
+            for (const key of ['vendor', 'architecture', 'device', 'description']) {
+              try {
+                const infoDesc = Object.getOwnPropertyDescriptor(adapterInfoProto, key);
+                if (!infoDesc || typeof infoDesc.get !== 'function') continue;
+                Object.defineProperty(adapterInfoProto, key, {
+                  get: function () {
+                    const held = adapterInfoShadows.get(this);
+                    if (held && Object.prototype.hasOwnProperty.call(held, key)) {
+                      return held[key];
+                    }
+                    return infoDesc.get.call(this);
+                  },
+                  // Keep the native descriptor flags: IDL attributes on a
+                  // prototype are enumerable and configurable.
+                  enumerable: infoDesc.enumerable,
+                  configurable: true
+                });
+              } catch (e) { /* a locked prototype leaves the value real */ }
+            }
+          }
           const adapterPersona = new WeakMap();
           const origInfoDesc = Object.getOwnPropertyDescriptor(GPUAdapterCtor.prototype, 'info');
           if (origInfoDesc && typeof origInfoDesc.get === 'function') {
@@ -2934,12 +3015,25 @@
                 const real = origInfoDesc.get.call(this);
                 const persona = adapterPersona.get(this);
                 if (!persona) return real;
-                return {
+                // A realm with no GPUAdapterInfo at all has no prototype to
+                // hide behind: the literal is the only shape left, and a
+                // plausible value still beats an unspoofed read.
+                if (!adapterInfoProto) {
+                  return {
+                    vendor: persona.vendor,
+                    architecture: persona.architecture,
+                    device: persona.device,
+                    description: persona.description
+                  };
+                }
+                const out = Object.create(adapterInfoProto);
+                adapterInfoShadows.set(out, {
                   vendor: persona.vendor,
                   architecture: persona.architecture,
                   device: persona.device,
                   description: persona.description
-                };
+                });
+                return out;
               },
               enumerable: nativeEnumerable(GPUAdapterCtor.prototype, 'info'),
               configurable: true
@@ -3693,23 +3787,50 @@
               });
               return out;
             };
+            // IMP-18: every member used to be built INSIDE the get trap, so
+            // `r.get === r.get` was false where a native RTCStatsReport keeps
+            // one stable operation per name, and `String(r.get)` printed the
+            // shim body. The five are hoisted once per report, named and
+            // registered like every other patched native. `entries` and
+            // `Symbol.iterator` are the SAME function, exactly as Map does.
+            const statsGet = function get (id) {
+              return maskStatsEntry(report.get(id));
+            };
+            const statsForEach = function forEach (callback, thisArg) {
+              return report.forEach(function (value, key) {
+                return callback.call(thisArg, maskStatsEntry(value), key);
+              });
+            };
+            const statsValues = function values () { return collect(false)[Symbol.iterator](); };
+            const statsEntries = function entries () { return collect(true)[Symbol.iterator](); };
+            registerNative(null, 'get', statsGet);
+            registerNative(null, 'forEach', statsForEach);
+            registerNative(null, 'values', statsValues);
+            registerNative(null, 'entries', statsEntries);
+            registerNative(null, Symbol.iterator, statsEntries);
+            // The bound fallback is cached per name for the same reason: a
+            // fresh `.bind(target)` per read made `r.anything === r.anything`
+            // false and printed 'bound …'.
+            const boundMembers = new Map();
             try {
               return new Proxy(report, {
                 get: function (target, prop) {
-                  if (prop === 'get') return function (id) { return maskStatsEntry(target.get(id)); };
-                  if (prop === 'forEach') {
-                    return function (cb, thisArg) {
-                      return target.forEach(function (value, key) {
-                        return cb.call(thisArg, maskStatsEntry(value), key);
-                      });
-                    };
-                  }
-                  if (prop === 'values') return function () { return collect(false)[Symbol.iterator](); };
-                  if (prop === 'entries' || prop === Symbol.iterator) {
-                    return function () { return collect(true)[Symbol.iterator](); };
-                  }
+                  if (prop === 'get') return statsGet;
+                  if (prop === 'forEach') return statsForEach;
+                  if (prop === 'values') return statsValues;
+                  if (prop === 'entries' || prop === Symbol.iterator) return statsEntries;
                   const value = target[prop];
-                  return typeof value === 'function' ? value.bind(target) : value;
+                  if (typeof value !== 'function') return value;
+                  let bound = boundMembers.get(prop);
+                  if (!bound) {
+                    bound = value.bind(target);
+                    boundMembers.set(prop, bound);
+                    // Registered like every other patched native, so the member
+                    // prints as the native it stands in for instead of
+                    // 'bound …'.
+                    registerNative(null, prop, bound);
+                  }
+                  return bound;
                 }
               });
             } catch (e) {
@@ -4212,11 +4333,41 @@
             }
           }
           // If the engine refused every getter there is nothing on the prototype
-          // to answer with, so fall back to the object-literal form: an
-          // unspoofed heap reading is worse than the own-property leak.
+          // to answer with, so fall back to an object of our own: an unspoofed
+          // heap reading is worse than the own-property leak.
+          //
+          // IMP-33: that fallback used to be an object LITERAL, which lost
+          // `PerformanceMemory.prototype` as well - `Object.getPrototypeOf(
+          // performance.memory) === PerformanceMemory.prototype` and
+          // `performance.memory instanceof PerformanceMemory` both answered
+          // false, on the surface that exists to hide the machine. It is now
+          // built FROM the real prototype, with the three getters installed on
+          // it, so the prototype chain and `instanceof` survive the one case
+          // where the prototype itself could not be patched. The literal is kept
+          // only for a realm whose prototype is missing or is
+          // `Object.prototype` (nothing to inherit) or that refuses the
+          // definitions too.
           let returnedMemory = realMemory;
           if (!memoryPatched) {
-            returnedMemory = {
+            const fallbackProto = memoryProto && memoryProto !== Object.prototype
+              ? memoryProto
+              : null;
+            let fallback = null;
+            if (fallbackProto) {
+              try {
+                fallback = Object.create(fallbackProto);
+                const fallbackKeys = Object.keys(memoryValues);
+                for (let i = 0; i < fallbackKeys.length; i++) {
+                  const key = fallbackKeys[i];
+                  // A genuinely new own member: non-enumerable, so the fallback
+                  // does not add names to the page's key lists either.
+                  Object.defineProperty(fallback, key, {
+                    get: memoryValues[key], enumerable: false, configurable: true
+                  });
+                }
+              } catch (e) { fallback = null; }
+            }
+            returnedMemory = fallback || {
               get jsHeapSizeLimit () { return memoryValues.jsHeapSizeLimit(); },
               get totalJSHeapSize () { return memoryValues.totalJSHeapSize(); },
               get usedJSHeapSize () { return memoryValues.usedJSHeapSize(); }
@@ -4536,7 +4687,15 @@
                 }
                 const viaName = PDF_MIME_TYPES.findIndex((m) => m.type === prop);
                 if (viaName !== -1) {
-                  return { value: pdfMimeEntries[viaName], writable: false, enumerable: true, configurable: true };
+                  // IMP-32: the NAME keys used to be `enumerable: true` here
+                  // while the identical named property of the mime dictionary
+                  // view (`dictView` above) answered `enumerable: false` - two
+                  // flags for one IDL rule. Both interfaces are declared
+                  // `[LegacyUnenumerableNamedProperties]`, and a clean realm
+                  // reports `Object.keys(navigator.plugins[0])` as the index
+                  // list only, so the name keys are own but NOT enumerable in
+                  // both views. One flag, one measurement.
+                  return { value: pdfMimeEntries[viaName], writable: false, enumerable: false, configurable: true };
                 }
               }
               return undefined;
@@ -4697,7 +4856,14 @@
         });
 
         const shouldHaveTouch = spoofedTouch > 0;
+        // IMP-31: the descriptors this surface takes away, kept so the "touch"
+        // branch can put them back. Reversibility is the AGENTS.md §3 rule 5
+        // contract: a patch that deletes a native accessor and keeps no copy of
+        // it can never be undone, and a second install (or a persona that does
+        // have touch) then runs against a realm the first one already broke.
+        const hiddenTouchHandlers = [];
         if (shouldHaveTouch) {
+          restoreTouchHandlers();
           if (!('ontouchstart' in window)) {
             try { window.ontouchstart = null; } catch (e) { /* ignore */ }
           }
@@ -4712,14 +4878,25 @@
           // VALUE - `'ontouchstart' in window` still answered true, which is the
           // check detectors actually use. A real non-touch Chromium answers
           // FALSE for `in` (verified), so the accessor has to be deleted from
-          // the object that owns it, with the own shadow kept as the fallback
-          // for an engine that refuses.
+          // the object that owns it.
+          //
+          // IMP-31: the own-property fallback that used to run when the delete
+          // was refused is GONE. It added an accessor to `window` that no native
+          // realm has - `Object.getOwnPropertyDescriptor(window,
+          // 'ontouchstart')` answered a descriptor where a clean realm answers
+          // `undefined` - so the "best effort" branch was a louder tell than the
+          // inherited accessor it was covering for. An engine that refuses the
+          // delete keeps the native member, which is what the page would see
+          // without the extension.
           hideTouchHandler(window);
           hideTouchHandler(document);
         }
 
         // Find the object that owns the `ontouchstart` accessor and delete it
-        // there; an inherited property cannot be removed from the receiver.
+        // there; an inherited property cannot be removed from the receiver. The
+        // descriptor is captured BEFORE the delete so the operation is
+        // reversible, and it is captured with its own flags, so putting it back
+        // restores the native member exactly rather than an approximation.
         function hideTouchHandler (target) {
           if (!target || !('ontouchstart' in target)) return;
           let holder = target;
@@ -4729,16 +4906,28 @@
             if (!holder) break;
             desc = Object.getOwnPropertyDescriptor(holder, 'ontouchstart');
           }
+          if (!holder || !desc) return;
           try {
-            if (holder) delete holder.ontouchstart;
-          } catch (e) { /* non-configurable: shadow below */ }
-          if ('ontouchstart' in target) {
-            try {
-              Object.defineProperty(target, 'ontouchstart', {
-                get: () => undefined, configurable: true, enumerable: false
-              });
-            } catch (e2) { /* best effort */ }
+            delete holder.ontouchstart;
+          } catch (e) { /* non-configurable: the native member stays */ }
+          // Only a removal has to be undone. A refused delete left the realm
+          // exactly as it was, and recording it would re-define a member the
+          // engine had just refused to touch.
+          if (!('ontouchstart' in target)) {
+            hiddenTouchHandlers.push({ holder: holder, key: 'ontouchstart', desc: desc });
           }
+        }
+
+        // The "touch" branch: put every accessor this surface removed back
+        // where it came from, with the descriptor it was captured from.
+        function restoreTouchHandlers () {
+          for (let i = 0; i < hiddenTouchHandlers.length; i++) {
+            const saved = hiddenTouchHandlers[i];
+            try {
+              Object.defineProperty(saved.holder, saved.key, saved.desc);
+            } catch (e) { /* a holder frozen since the delete: nothing to do */ }
+          }
+          hiddenTouchHandlers.length = 0;
         }
 
         const origMatchMedia = window.matchMedia;
@@ -4925,6 +5114,16 @@
               return out;
             });
           };
+          // IMP-18: the hoisted member is registered like every other patched
+          // native, so `String(navigator.userAgentData
+          // .getHighEntropyValues)` answers the native text instead of the shim
+          // body.
+          registerNative(null, 'getHighEntropyValues', highEntropyValues);
+          // IMP-18: the bound fallback is cached per name. A fresh
+          // `.bind(target)` per read made
+          // `navigator.userAgentData.toJSON === navigator.userAgentData.toJSON`
+          // false, where a native object keeps one stable member per name.
+          const uadBoundMembers = new Map();
           const uadProxy = new Proxy(realUAD, {
             get (target, prop) {
               if (prop === 'brands') return brands;
@@ -4932,7 +5131,14 @@
               if (prop === 'platform') return uadPlatform;
               if (prop === 'getHighEntropyValues') return highEntropyValues;
               const v = Reflect.get(target, prop, target);
-              return typeof v === 'function' ? v.bind(target) : v;
+              if (typeof v !== 'function') return v;
+              let bound = uadBoundMembers.get(prop);
+              if (!bound) {
+                bound = v.bind(target);
+                uadBoundMembers.set(prop, bound);
+                registerNative(null, prop, bound);
+              }
+              return bound;
             }
           });
           Object.defineProperty(navProto, 'userAgentData', {
@@ -5270,11 +5476,20 @@
         //  - with `navigator.shuffleLanguages` off (the default) the language
         //    list is the host's, so the same applies to `language`/`languages`.
         const uaSurfaceOn = config.enableUserAgentProtection !== false;
-        const languageSurfaceOn = navCfgForWorker.shuffleLanguages !== false;
+        // IMP-29: this used to be `shuffleLanguages !== false` alone, so with
+        // `shuffleLanguages: true` + `enableUserAgentProtection: false` the
+        // worker advertised `locale: persona.locale` while the page's own
+        // `navigator.language` and `Intl` stayed native - a one-round-trip
+        // oracle between two realms of the same document. The page's gate is
+        // the three-condition `languageSpoofEnabled` above (UA protection on,
+        // shuffleLanguages not off, and a coherent persona locale to publish),
+        // and the worker now reads that same predicate instead of a second,
+        // looser copy of it. `ssNavLanguages` is published under exactly the
+        // same condition, so the list is present whenever this is true.
+        const languageSurfaceOn = languageSpoofEnabled;
         // The zone surface is what the page's timezone block actually installs:
         // it needs the toggle AND a persona locale to pair the zone with.
-        const zoneSurfaceOn = config.enableTimezoneProtection !== false &&
-          !!persona.zone && !!persona.locale;
+        const zoneSurfaceOn = zoneSpoofEnabled;
         const workerPersona = {
           hardwareConcurrency: navCfgForWorker.fuzzHardwareConcurrency !== false && ssNavCores !== null
             ? ssNavCores
@@ -6039,6 +6254,12 @@
                 const notifPermission = (typeof Notification !== 'undefined' && Notification)
                   ? Notification.permission
                   : status.state;
+                // IMP-18: the bound fallback is cached per name, so
+                // `status.addEventListener === status.addEventListener` holds
+                // again (a native PermissionStatus inherits one stable member
+                // per name) and the member prints as the native it stands in
+                // for instead of 'bound …'.
+                const statusBoundMembers = new Map();
                 return new Proxy(status, {
                   get (t, prop) {
                     // Round 6 (G): Notification.permission speaks
@@ -6050,7 +6271,14 @@
                       return notifPermission === 'default' ? 'prompt' : notifPermission;
                     }
                     const v = Reflect.get(t, prop, t);
-                    return typeof v === 'function' ? v.bind(t) : v;
+                    if (typeof v !== 'function') return v;
+                    let bound = statusBoundMembers.get(prop);
+                    if (!bound) {
+                      bound = v.bind(t);
+                      statusBoundMembers.set(prop, bound);
+                      registerNative(null, prop, bound);
+                    }
+                    return bound;
                   }
                 });
               }
@@ -6285,6 +6513,12 @@
       // hook closure when a page read `.get.toString()` off the descriptor, so
       // they are registered on the same object the block patched.
       registerAccessors(window.GPUAdapter && window.GPUAdapter.prototype, ['info']);
+      // IMP-17: the four masked readings are answered by accessors installed on
+      // GPUAdapterInfo.prototype, so they are patched functions too and must
+      // print the native getter text like the `info` accessor above.
+      registerAccessors(
+        (window as any).GPUAdapterInfo && (window as any).GPUAdapterInfo.prototype,
+        ['vendor', 'architecture', 'device', 'description']);
       // SHAPE-04: the accessors SHAPE-04 moved from the copies onto the real
       // prototypes are patched functions too, so their descriptors must answer
       // the native getter text as well.
@@ -6509,11 +6743,29 @@
       } catch (e) { /* ignore */ }
     }
     } catch (installError) {
-      // A half-installed realm is worse than no install: clear the latches so
-      // the next SS_INIT_PAGE_HOOKS is not refused by a guard that claims a
-      // success which never happened.
-      ssInitialized = false;
-      realmInstalled = false;
+      // IMP-06: the latches used to be CLEARED here, on the theory that a
+      // half-installed realm is worse than none and a re-posted handshake (the
+      // opaque-frame retry) should get a second chance. It does not: the ~20
+      // surfaces that already ran are still installed, and `mainWorldPatches`
+      // is consulted at only three of the patch sites - so the retry wrapped
+      // canvas, audio, WebGL, Date and Intl a SECOND time, on top of "originals"
+      // that were already ours. Noise and jitter then applied twice, and the
+      // page read values no single install produces.
+      //
+      // Once a surface has run the latch is PERMANENT for this realm: every
+      // later SS_INIT_PAGE_HOOKS is refused at the guard above. That is the
+      // honest failure direction - the surfaces that installed keep working, the
+      // ones that did not stay native, and nothing is double-wrapped - and it is
+      // the only one that cannot be turned into a second, inconsistent install by
+      // a message the page itself can post. Snapshot/restore was the alternative;
+      // it would have to enumerate and re-define ~20 prototypes correctly while
+      // the engine is in an unknown state, which is strictly more risk than a
+      // latch that stays shut. A PREAMBLE failure installed nothing at all, so
+      // that one still clears both latches and lets the retry in (SHAPE-10).
+      if (!surfacesStarted) {
+        ssInitialized = false;
+        realmInstalled = false;
+      }
       if (config && config.debug) {
         console.error('[shapeshift][page] Hook installation failed:', installError);
       }

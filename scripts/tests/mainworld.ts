@@ -100,6 +100,23 @@ async function exportOffscreen (realm, width, height) {
   return { canvas: canvas, digest: digestBytes(blob.__bytes) };
 }
 
+/**
+ * Draw once into a canvas of a realm and digest the pixels the page reads back.
+ * The canvas noise is keyed on (seed, offset), so two realms installed from the
+ * same config digest the SAME bytes - and a surface wrapped twice does not.
+ * @param {object} realm - Sandbox that supplies document/canvas.
+ * @returns {number} The 32-bit digest of the read pixels.
+ */
+function canvasDigest (realm) {
+  const canvas = realm.document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  ctx.fillText('ShapeShift', 2);
+  const data = ctx.getImageData(0, 0, 8, 8).data;
+  let digest = 0;
+  for (let i = 0; i < data.length; i++) digest = (digest * 33 + data[i]) >>> 0;
+  return digest;
+}
+
 // ---------------------------------------------------------------------------
 // The fake realm.
 //
@@ -390,6 +407,30 @@ function buildRealm (origin) {
     value: function () { return Promise.resolve(batteryManager); },
     writable: true, enumerable: true, configurable: true
   });
+
+  // --- WebGPU --------------------------------------------------------------
+  // IMP-17: the masked adapter info is judged against the REAL interface, so
+  // the stub keeps the native placement: four PROTOTYPE getters on
+  // GPUAdapterInfo, an `info` accessor on GPUAdapter.prototype, and instances
+  // that own nothing. A stub that returned a literal would make the shim's own
+  // wrong shape look right.
+  function GPUAdapterInfo () {}
+  Object.defineProperties(GPUAdapterInfo.prototype, {
+    vendor: { get: () => 'real-vendor', enumerable: true, configurable: true },
+    architecture: { get: () => 'real-architecture', enumerable: true, configurable: true },
+    device: { get: () => 'real-device', enumerable: true, configurable: true },
+    description: { get: () => 'real-description', enumerable: true, configurable: true }
+  });
+  const adapterInfo = new GPUAdapterInfo();
+  function GPUAdapter () {}
+  Object.defineProperty(GPUAdapter.prototype, 'info', {
+    get: () => adapterInfo, enumerable: true, configurable: true
+  });
+  const gpuAdapter = new GPUAdapter();
+  function GPU () {}
+  GPU.prototype.requestAdapter = function () { return Promise.resolve(gpuAdapter); };
+  const gpu = new GPU();
+  defineNav(Navigator.prototype, 'gpu', () => gpu);
 
   // --- Screen --------------------------------------------------------------
   function Screen () {}
@@ -698,7 +739,7 @@ function buildRealm (origin) {
     },
     Navigator, Geolocation, GeolocationCoordinates, GeolocationPosition,
     Keyboard, MediaCapabilities, DeprecatedStorageQuota, MediaDeviceInfo, MediaDevices,
-    BatteryManager,
+    BatteryManager, GPUAdapter, GPUAdapterInfo, GPU,
     MemoryInfo, Performance, SpeechSynthesis, EventTarget, RTCPeerConnection,
     RTCPeerConnectionIceEvent,
     RTCIceCandidate, RTCSessionDescription, Document, AudioBuffer, AudioContext,
@@ -729,11 +770,16 @@ function buildRealm (origin) {
 /**
  * Run the injector inside a fresh fake realm and drive the real handshake.
  * @param {object} [config] - Config payload for SS_INIT_PAGE_HOOKS.
+ * @param {string} [origin] - Origin the realm reports.
+ * @param {Function} [tweaks] - Called with the sandbox after the realm is built
+ *   and before the injector loads, so a test can model a hostile engine (a
+ *   frozen prototype, a refused descriptor) without a second realm builder.
  * @returns {object} Realm handles: sandbox, captured, logs, dispatch.
  */
-function installInjector (root, config?, origin?) {
+function installInjector (root, config?, origin?, tweaks?) {
   const realm = buildRealm(origin);
   const sandbox = realm.sandbox;
+  if (typeof tweaks === 'function') tweaks(sandbox);
   // The contextified inner global is NOT the outer sandbox object, and the
   // injector rejects any message whose `event.source` is not `window`.
   // `ontouchstart` lives on the window's PROTOTYPE CHAIN in a browser (the
@@ -1051,7 +1097,7 @@ export async function run (h) {
   // BUG-09 - `delete window.ontouchstart` cannot remove an inherited accessor.
   // =========================================================================
   h.assert('BUG-09: the post-delete state is checked, not assumed',
-    injectorCode.includes("if ('ontouchstart' in target) {") &&
+    injectorCode.includes("if (!('ontouchstart' in target)) {") &&
     injectorCode.includes('function hideTouchHandler (target)'),
     'the fallback still only runs when `delete` throws');
   h.assert('BUG-09: a shadowed touch handler reads as absent',
@@ -2325,6 +2371,329 @@ export async function run (h) {
   }
 
   // =========================================================================
+  // IMP-06 - a mid-install throw must not leave a half-installed realm that a
+  // re-posted SS_INIT_PAGE_HOOKS wraps a second time.
+  // =========================================================================
+  {
+    // The retry path needs a realm that throws AFTER a surface has installed:
+    // `Navigator.prototype` is frozen, so the navigator block's first define
+    // throws, and the console sink throws on the `Failed` line `failSurface`
+    // logs - which is what carries that throw out of the surface's own catch
+    // and into the install's outer catch (the SHAPE-10 case).
+    const fault = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableNavigatorFuzz: true
+    }), undefined, (sandbox) => {
+      Object.freeze(sandbox.Navigator.prototype);
+      const sink = sandbox.console.log;
+      sandbox.console.log = function (...args) {
+        if (String(args[0]).indexOf('Failed') !== -1) {
+          throw new Error('the diagnostic sink is down');
+        }
+        return sink.apply(sandbox.console, args);
+      };
+    });
+    fault.dispatch();
+    const afterFirst = canvasDigest(fault.sandbox);
+    const singleInstall = canvasDigest(w);
+    fault.dispatch();
+    const afterRetry = canvasDigest(fault.sandbox);
+    h.assert(
+      'IMP-06: a re-posted handshake after a mid-install throw does not re-wrap canvas',
+      afterFirst === singleInstall && afterRetry === singleInstall,
+      'first=' + afterFirst + ' retry=' + afterRetry +
+        ' single-install=' + singleInstall);
+    // IMP-06: the outer catch used to assign both latches back to `false`
+    // unconditionally, which turned a re-posted handshake into a second install
+    // on top of our own "originals". The clear now exists exactly once and only
+    // for a PREAMBLE failure (`surfacesStarted` still false) - a throw after the
+    // first surface leaves the realm as it is. SHAPE-10 owns the retry path.
+    const latchDecls = (name) => injectorCode.split(name).length - 1;
+    const preambleOnly = /if \(!surfacesStarted\) \{\s*ssInitialized = false;\s*realmInstalled = false;\s*\}/.test(
+      injectorCode);
+    h.assert('IMP-06: the install failure latch is permanent for the realm',
+      preambleOnly &&
+      latchDecls('ssInitialized = false') === 2 &&
+      latchDecls('realmInstalled = false') === 2 &&
+      latchDecls('surfacesStarted = true') === 1,
+      'the clear is not preamble-only: ' + latchDecls('ssInitialized = false') + '/' +
+        latchDecls('realmInstalled = false'));
+  }
+
+  // =========================================================================
+  // IMP-17 - GPUAdapter.info must keep GPUAdapterInfo.prototype.
+  // =========================================================================
+  {
+    const gpuRealm = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableWebGPUProtection: true
+    }));
+    gpuRealm.dispatch();
+    const gw = gpuRealm.sandbox;
+    const adapter = await gw.navigator.gpu.requestAdapter();
+    const info = adapter.info;
+    const infoProto = Object.getPrototypeOf(info);
+    const sourceInRealm = (fn) => {
+      Object.defineProperty(gw, '__probeFn', {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      try { return runInContext('String(__probeFn)', gw); } finally {
+        delete gw.__probeFn;
+      }
+    };
+    h.assert('IMP-17: the masked adapter info keeps GPUAdapterInfo.prototype',
+      infoProto === gw.GPUAdapterInfo.prototype &&
+      info instanceof gw.GPUAdapterInfo,
+      'prototype matches=' + (infoProto === gw.GPUAdapterInfo.prototype) +
+        ' instanceof=' + (info instanceof gw.GPUAdapterInfo));
+    h.assert('IMP-17: the masked adapter info owns no property',
+      Object.getOwnPropertyNames(info).length === 0,
+      'own names: ' + JSON.stringify(Object.getOwnPropertyNames(info)));
+    h.assert('IMP-17: the four readings are the persona, not the host',
+      info.vendor !== 'real-vendor' &&
+      info.architecture !== 'real-architecture' &&
+      info.device !== 'real-device' &&
+      info.description !== 'real-description',
+      JSON.stringify({
+        vendor: info.vendor, architecture: info.architecture,
+        device: info.device, description: info.description
+      }));
+    const vendorDesc = Object.getOwnPropertyDescriptor(
+      gw.GPUAdapterInfo.prototype, 'vendor');
+    h.assert('IMP-17: the masked readings are enumerable prototype getters',
+      !!vendorDesc && typeof vendorDesc.get === 'function' &&
+      vendorDesc.enumerable === true &&
+      sourceInRealm(vendorDesc.get) === 'function get vendor() { [native code] }',
+      'descriptor=' + JSON.stringify({
+        enumerable: vendorDesc && vendorDesc.enumerable,
+        source: vendorDesc && sourceInRealm(vendorDesc.get)
+      }));
+  }
+
+  // =========================================================================
+  // IMP-18 - proxy members must be stable, registered functions.
+  // =========================================================================
+  {
+    const sourceInRealm = (realm, fn) => {
+      Object.defineProperty(realm, '__probeFn', {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      try { return runInContext('String(__probeFn)', realm); } finally {
+        delete realm.__probeFn;
+      }
+    };
+    const stable = (realm, label, obj, keys, arities) => {
+      const bad = [];
+      keys.forEach((key) => {
+        const first = obj[key];
+        const second = obj[key];
+        if (first !== second) {
+          bad.push(label + '.' + String(key) + ' is a fresh function per read');
+        } else if (typeof first !== 'function') {
+          bad.push(label + '.' + String(key) + ' is not callable');
+        } else if (first.length !== arities[key]) {
+          bad.push(label + '.' + String(key) + '.length=' + first.length +
+            ' (native ' + arities[key] + ')');
+        }
+      });
+      return bad;
+    };
+
+    // RTCStatsReport: the five members are hoisted once per report now.
+    const report = await new w.RTCPeerConnection().getStats();
+    const reportKeys = ['get', 'forEach', 'values', 'entries'];
+    const reportProblems = stable(w, 'RTCStatsReport', report, reportKeys,
+      { get: 1, forEach: 2, values: 0, entries: 0 });
+    h.assert('IMP-18: the getStats members are stable functions',
+      reportProblems.length === 0,
+      reportProblems.join(' | '));
+    h.assert('IMP-18: the getStats members print as native and keep their names',
+      sourceInRealm(w, report.get) === 'function get() { [native code] }' &&
+      sourceInRealm(w, report.forEach) === 'function forEach() { [native code] }' &&
+      report.get.name === 'get' && report.forEach.name === 'forEach',
+      'get=' + sourceInRealm(w, report.get) +
+        ' forEach=' + sourceInRealm(w, report.forEach));
+    h.assert('IMP-18: the report iterator is the entries function, as Map does',
+      report[Symbol.iterator] === report.entries &&
+      report.get('missing') === undefined,
+      'iterator===entries is ' + (report[Symbol.iterator] === report.entries));
+
+    // navigator.userAgentData: the hoisted client-hint method and the cached
+    // bound fallback.
+    const uadRealm = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      function NavigatorUAData () {}
+      NavigatorUAData.prototype.getHighEntropyValues = function () {
+        return Promise.resolve({ brands: [], mobile: false, platform: 'Win32' });
+      };
+      NavigatorUAData.prototype.toJSON = function () { return {}; };
+      defineNav(sandbox.Navigator.prototype, 'userAgentData',
+        () => new NavigatorUAData());
+    });
+    uadRealm.dispatch();
+    const uad = uadRealm.sandbox.navigator.userAgentData;
+    const uadProblems = stable(uadRealm.sandbox, 'userAgentData', uad,
+      ['getHighEntropyValues', 'toJSON'], { getHighEntropyValues: 1, toJSON: 0 });
+    h.assert('IMP-18: the client-hint members are stable functions',
+      uadProblems.length === 0 && uad.getHighEntropyValues.name === 'getHighEntropyValues',
+      uadProblems.join(' | '));
+    h.assert('IMP-18: getHighEntropyValues prints as native',
+      sourceInRealm(uadRealm.sandbox, uad.getHighEntropyValues) ===
+      'function getHighEntropyValues() { [native code] }',
+      sourceInRealm(uadRealm.sandbox, uad.getHighEntropyValues));
+
+    // permissions.query: the resolved status is a proxy with a cached bound
+    // fallback, so `status.addEventListener === status.addEventListener`.
+    const permRealm = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      const status = new sandbox.EventTarget();
+      function PermissionsStub () {}
+      PermissionsStub.prototype.query = function () { return Promise.resolve(status); };
+      defineNav(sandbox.Navigator.prototype, 'permissions',
+        () => new PermissionsStub());
+    });
+    permRealm.dispatch();
+    const status = await permRealm.sandbox.navigator.permissions.query({
+      name: 'notifications'
+    });
+    const permProblems = stable(permRealm.sandbox, 'PermissionStatus', status,
+      ['addEventListener', 'removeEventListener'],
+      { addEventListener: 2, removeEventListener: 2 });
+    h.assert('IMP-18: the permission status members are stable functions',
+      permProblems.length === 0 &&
+      status.addEventListener.name === 'addEventListener',
+      permProblems.join(' | '));
+  }
+
+  // =========================================================================
+  // IMP-29 - the worker locale gate is the page's own three conditions.
+  // =========================================================================
+  {
+    const workerPersonaOf = (realm) => {
+      new realm.Worker('worker.js');
+      const source = realm.captured.blobs.length
+        ? realm.captured.blobs[realm.captured.blobs.length - 1].__parts.join('')
+        : '';
+      // The persona is one line, but its UA string contains `;` - so the JSON
+      // has to be matched to the end of the LINE, not to the first semicolon.
+      const match = /var P=(\{[\s\S]*?\});\r?\n/.exec(source);
+      return match ? JSON.parse(match[1]) : null;
+    };
+    // IMP-30: the language surface follows the zone toggle now, so the switch
+    // that leaves the page's own language native is `enableTimezoneProtection`
+    // off - and the worker must not advertise a locale the page does not.
+    const langOff = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableTimezoneProtection: false
+    }));
+    langOff.dispatch();
+    const offPersona = workerPersonaOf(langOff.sandbox);
+    const langOn = installInjector(h.ROOT, CONFIG);
+    langOn.dispatch();
+    const onPersona = workerPersonaOf(langOn.sandbox);
+    h.assert('IMP-29: the worker advertises no locale the page leaves native',
+      !!offPersona && !('locale' in offPersona) && !('languages' in offPersona),
+      'worker persona=' + JSON.stringify(offPersona));
+    h.assert('IMP-29: the worker still mirrors the locale the page does spoof',
+      !!onPersona && typeof onPersona.locale === 'string' &&
+      Array.isArray(onPersona.languages) && onPersona.languages.length > 0,
+      'worker persona=' + JSON.stringify(onPersona));
+    h.assert('IMP-29: both gates read the one predicate',
+      injectorCode.includes('const languageSurfaceOn = languageSpoofEnabled;'),
+      'the worker gate is still a second, looser copy of the page gate');
+  }
+
+  // =========================================================================
+  // IMP-31 - hideTouchHandler is reversible and adds no own property.
+  // =========================================================================
+  {
+    // A realm whose `ontouchstart` accessor CANNOT be deleted: the engine
+    // refuses, which is exactly the case the removed own-property fallback was
+    // written for - and the case that made `window` answer a descriptor no
+    // native realm has.
+    const locked = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      const handlerProto = { ontouchstart: null };
+      Object.defineProperty(handlerProto, 'ontouchstart', {
+        value: null, writable: true, enumerable: true, configurable: false
+      });
+      Object.setPrototypeOf(sandbox, handlerProto);
+    });
+    locked.dispatch();
+    const lw = locked.sandbox;
+    h.assert('IMP-31: a refused delete leaves no own property on window',
+      Object.getOwnPropertyDescriptor(lw, 'ontouchstart') === undefined,
+      'own descriptor: ' + JSON.stringify(
+        Object.getOwnPropertyDescriptor(lw, 'ontouchstart')));
+    h.assert('IMP-31: the native member the engine refused to drop is still there',
+      'ontouchstart' in lw === true,
+      'the inherited accessor disappeared from the realm');
+    h.assert('IMP-31: the removed descriptor is captured and re-defined',
+      injectorCode.includes('hiddenTouchHandlers.push(') &&
+      injectorCode.includes('Object.defineProperty(saved.holder, saved.key, saved.desc)'),
+      'hideTouchHandler still deletes without keeping the descriptor');
+    h.assert('IMP-31: the own-property fallback is gone',
+      !injectorCode.includes("get: () => undefined, configurable: true, enumerable: false"),
+      'the shadow accessor is still installed on window');
+  }
+
+  // =========================================================================
+  // IMP-32 - both plugin views use ONE enumerable flag for a named property.
+  // =========================================================================
+  {
+    const plugin = w.navigator.plugins[0];
+    const mimeTypes = w.navigator.mimeTypes;
+    const pluginKeys = Object.keys(plugin);
+    const pluginNames = Object.getOwnPropertyNames(plugin);
+    const mimeKeys = Object.keys(mimeTypes);
+    h.assert('IMP-32: a Plugin lists its indices only from Object.keys',
+      pluginKeys.length > 0 &&
+      pluginKeys.every((key) => /^\d+$/.test(key)) &&
+      pluginNames.length > pluginKeys.length,
+      'keys=' + JSON.stringify(pluginKeys) +
+        ' names=' + JSON.stringify(pluginNames));
+    h.assert('IMP-32: the named property is own but not enumerable',
+      pluginNames.some((key) => key.indexOf('/') !== -1) &&
+      Object.getOwnPropertyDescriptor(plugin, 'application/pdf') !== undefined &&
+      Object.getOwnPropertyDescriptor(plugin, 'application/pdf').enumerable === false,
+      'names=' + JSON.stringify(pluginNames));
+    h.assert('IMP-32: the mime dictionary answers the same way',
+      mimeKeys.length > 0 && mimeKeys.every((key) => /^\d+$/.test(key)),
+      'mime keys=' + JSON.stringify(mimeKeys));
+  }
+
+  // =========================================================================
+  // IMP-33 - the performance.memory fallback keeps PerformanceMemory.prototype.
+  // =========================================================================
+  {
+    // Every prototype getter is refused: the engine answers a non-configurable
+    // accessor, so the patch on MemoryInfo.prototype cannot land and the
+    // fallback object is what the page reads.
+    const refused = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize'].forEach((key) => {
+        const desc = Object.getOwnPropertyDescriptor(sandbox.MemoryInfo.prototype, key);
+        Object.defineProperty(sandbox.MemoryInfo.prototype, key, {
+          get: desc.get, enumerable: desc.enumerable, configurable: false
+        });
+      });
+    });
+    refused.dispatch();
+    const rw = refused.sandbox;
+    const memory = rw.performance.memory;
+    const memoryProto = Object.getPrototypeOf(memory);
+    h.assert('IMP-33: the memory fallback keeps PerformanceMemory.prototype',
+      memoryProto === rw.MemoryInfo.prototype &&
+      memory instanceof rw.MemoryInfo,
+      'prototype matches=' + (memoryProto === rw.MemoryInfo.prototype) +
+        ' instanceof=' + (memory instanceof rw.MemoryInfo));
+    h.assert('IMP-33: the fallback readings are still spoofed',
+      memory.usedJSHeapSize !== 25000000 &&
+      memory.totalJSHeapSize > memory.usedJSHeapSize &&
+      memory.jsHeapSizeLimit > memory.totalJSHeapSize,
+      JSON.stringify({
+        used: memory.usedJSHeapSize, total: memory.totalJSHeapSize,
+        limit: memory.jsHeapSizeLimit
+      }));
+    h.assert('IMP-33: the fallback adds no enumerable name',
+      Object.keys(memory).length === 0,
+      'Object.keys=' + JSON.stringify(Object.keys(memory)));
+  }
+
+  // =========================================================================
   // Coverage note and the determinism floor.
   // =========================================================================
   // GATE-18: this used to grep the injector's own comment for the words
@@ -2418,6 +2787,9 @@ function runIsolatedNavigator (h, shuffleLanguages?) {
       config: {
         enableNavigatorFuzz: true,
         enableUserAgentProtection: true,
+        // IMP-30: the language bundle follows the zone toggle, so the mirror
+        // needs the same two switches the real default config carries.
+        enableTimezoneProtection: true,
         navigator: { shuffleLanguages: ${shuffle} }
       }
     };
