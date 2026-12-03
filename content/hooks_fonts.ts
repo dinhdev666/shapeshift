@@ -222,6 +222,13 @@
       // Override the prototype iterator
       try {
         if (origIterator) {
+          // IMP-24: `FontFaceSet.prototype[Symbol.iterator]` is ENUMERABLE in
+          // Chromium, so the hard-coded `enumerable: false` deleted the Symbol
+          // from the prototype's key list - `Object.getOwnPropertySymbols(
+          // FontFaceSet.prototype).length` and the `propertyIsEnumerable`
+          // answer both dated the shim. Copy the flag off the descriptor being
+          // replaced (AGENTS.md §3 rule 5).
+          const origDescriptor = Object.getOwnPropertyDescriptor(FontFaceSetProto, Symbol.iterator);
           Object.defineProperty(FontFaceSetProto, Symbol.iterator, {
             value: function () {
               // Return fonts in the browser's natural system order. Shuffling
@@ -234,8 +241,8 @@
               // real receiver.
               return origIterator.call(this);
             },
-            writable: true,
-            enumerable: false,
+            writable: origDescriptor ? origDescriptor.writable : true,
+            enumerable: origDescriptor ? origDescriptor.enumerable : false,
             configurable: true
           });
           log('[shapeshift][fonts] Font iterator passed through (system order)');

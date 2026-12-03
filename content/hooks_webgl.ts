@@ -229,12 +229,18 @@
           const desc = Object.getOwnPropertyDescriptor(PrecisionProto, key);
           if (!desc || typeof desc.get !== 'function') return;
           const nativeGetter = desc.get;
+          // IMP-19: the native accessor is named `get rangeMin` (likewise
+          // rangeMax / precision); an anonymous wrapper answers ''.
+          const wrapper = function () {
+            const held = precisionShadows.get(this);
+            if (held && Object.prototype.hasOwnProperty.call(held, key)) return held[key];
+            return nativeGetter.call(this);
+          };
+          Object.defineProperty(wrapper, 'name', {
+            value: 'get ' + key
+          });
           Object.defineProperty(PrecisionProto, key, {
-            get: function () {
-              const held = precisionShadows.get(this);
-              if (held && Object.prototype.hasOwnProperty.call(held, key)) return held[key];
-              return nativeGetter.call(this);
-            },
+            get: wrapper,
             enumerable: desc.enumerable,
             configurable: true
           });
@@ -269,9 +275,18 @@
 
         // ORACLE-11: a hardware limit must describe the persona GPU, not the
         // host. MAX_VIEWPORT_DIMS is the one limit that comes back as an array.
+        //
+        // IMP-25: the persona answer is substituted only for a value the
+        // native call actually produced. `getParameter(0x84E8)` on a context
+        // without EXT_texture_filter_anisotropic is null natively, and
+        // answering 16384 there is a one-call oracle - so the numeric branch
+        // below is gated on `typeof value === 'number'` and the array branch
+        // on the native value being an array.
         if (p === 0x0D3A) {
-          const dims = webglPersonaLimit(p);
-          if (dims) return new Int32Array(dims);
+          if (Array.isArray(value) || (typeof value === 'object' && value !== null)) {
+            const dims = webglPersonaLimit(p);
+            if (dims) return new Int32Array(dims);
+          }
         }
         if (typeof value === "number") {
           const limit = webglPersonaLimit(p);
@@ -281,8 +296,13 @@
           // MAX_TEXTURE_SIZE = 16385, a number no real GPU ever returns.
           if (INTEGER_LIMIT_PARAMS.has(p) || isIntegerValue(value)) return value;
           if (!hashString) return value;
+          // IMP-25: a non-positive value is never jittered - no GL context
+          // returns a negative parameter, and `value + delta` turned a 0
+          // negative. The result is clamped to the legal range (>= 0) too.
+          if (!(value > 0)) return value;
           const key = (((seed >>> 0) || 0) + ':wgl:' + p + ':' + value);
-          return value + (((hashString(key) % 1000) / 1000) - 0.5) * jitter;
+          const out = value + (((hashString(key) % 1000) / 1000) - 0.5) * jitter;
+          return out > 0 ? out : value;
         }
 
         const gl = this;
@@ -327,8 +347,8 @@
             // through the family-specific names (PVRTC is Apple, sRGB S3TC is
             // D3D11). Only names in the persona family's allowlist survive, and
             // the filter runs whether or not shuffling is on - the order is only
-            // a tell, the contradiction is the leak. A subset of the native list
-            // keeps getExtension() in agreement.
+            // a tell, the contradiction is the leak. getExtension() filters by
+            // the SAME allowlist below, so the two answers cannot disagree.
             const filtered = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
             if (!shuffleExt) return filtered;
             // Seed-keyed Fisher-Yates: the SET is identical to native, only the
@@ -344,6 +364,22 @@
             return out;
           };
           if (globalThis.ssStealth) globalThis.ssStealth.markPatched(proto.getSupportedExtensions);
+        }
+      }
+
+      // IMP-26: getSupportedExtensions() is filtered to the persona allowlist,
+      // so getExtension(name) must not hand back a live object for a name the
+      // list no longer advertises - the old comment claimed the two agreed
+      // while only the list was filtered, and probing one filtered-out name
+      // was enough to see the real GPU.
+      if (proto.getExtension) {
+        const origGetExtension = proto.getExtension;
+        if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(proto.getExtension)) {
+          proto.getExtension = function (name) {
+            if (typeof name === 'string' && !GL_ALLOWED_EXTENSIONS.has(name)) return null;
+            return origGetExtension.call(this, name);
+          };
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(proto.getExtension);
         }
       }
 
