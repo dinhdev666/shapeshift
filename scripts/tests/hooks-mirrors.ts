@@ -15,6 +15,27 @@
 // the CAPTURED native instead of the INSTALLED wrapper, so a second injection
 // wrapped the first wrapper. hooks_media.js is the reference shape: guard on, and
 // mark, the value that is actually in place.
+//
+// IMP-04 (hooks_useragent.js): the UA-CH brand triple indexed the persona brands
+// with `brands.length`, which counts the grease entry too, so `greaseSlot === 1`
+// advertised [Chromium, <grease>, Chromium] - one brand twice and no
+// 'Google Chrome' at all. The suite forces all three grease slots and asserts
+// the shape a real Chrome emits: both brands, exactly one grease entry, no
+// duplicate.
+//
+// IMP-05 (hooks_timezone.js): `resolvedOptions()` rewrote `timeZone` and
+// `locale` unconditionally, so `new Intl.DateTimeFormat('en-US', { timeZone:
+// 'Asia/Tokyo' }).resolvedOptions().timeZone` answered the persona zone while
+// `.format()` still printed Tokyo wall clock - a one-line detector and a
+// functional break for every page that names a zone of its own. The block below
+// pins both directions: a request that names a zone/locale is reported back
+// unchanged, and a request that names nothing reports the persona.
+//
+// IMP-30 (hooks_timezone.js): the zone needed only `enableTimezoneProtection`
+// while the locale mirror also needed `enableUserAgentProtection` (false by
+// default), so a default install reported a persona `timeZone` beside the real
+// `navigator.language`. Both halves now read one predicate, and the last two
+// assertions here are that agreement.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
@@ -75,6 +96,29 @@ const NATIVES = `(function () {
   });
   Object.defineProperty(Navigator.prototype, 'userAgent', {
     get: function () { return 'Mozilla/5.0 (Macintosh) Chrome/120.0.0.0 Safari/537.36'; },
+    enumerable: true, configurable: true
+  });
+  // IMP-30: navigator.language is the surface a reported timeZone has to agree
+  // with, so the realm carries the ENUMERABLE accessor a real Navigator has - a
+  // hook that shadows it must keep the name in Object.keys.
+  Object.defineProperty(Navigator.prototype, 'language', {
+    get: function () { return 'en-US'; }, enumerable: true, configurable: true
+  });
+  Object.defineProperty(Navigator.prototype, 'languages', {
+    get: function () { return ['en-US', 'en']; }, enumerable: true, configurable: true
+  });
+  // IMP-04: the useragent hook rebuilds the whole UA-CH hint set, so the realm
+  // has to carry the object it replaces. The shape is Chromium's: an ENUMERABLE
+  // accessor on the prototype, and a fresh object per read.
+  Object.defineProperty(Navigator.prototype, 'userAgentData', {
+    get: function () {
+      return {
+        brands: [{ brand: 'Chromium', version: '120' }],
+        mobile: false,
+        platform: 'macOS',
+        getHighEntropyValues: function () { return Promise.resolve({}); }
+      };
+    },
     enumerable: true, configurable: true
   });
   function Screen () {}
@@ -139,12 +183,38 @@ function install (sandbox, envLiteral, times) {
 }
 
 /**
- * Run the PROP-14 / PROP-15 assertions.
+ * Read the UA-CH values a page sees once the useragent hook ran with `seed`.
+ *
+ * A realm per read, like every other block here: the hook replaces a prototype
+ * accessor, so two reads in one realm would measure the second install rather
+ * than the value the first one produced.
+ * @param {object} h - Host harness (`h.read`, `h.BUILD`).
+ * @param {number} seed - Seed the installer derives the grease entry from.
+ * @returns {Promise<{brands: Array<object>, fullVersionList: Array<object>,
+ *   ua: string}>} The page-visible hint set.
+ */
+async function uaChRead (h, seed) {
+  const realm = buildRealm();
+  loadInto(h, realm, ['core/hash.js', 'content/hooks_useragent.js']);
+  const env = '{ seed: ' + seed + ', config: { debug: false, ' +
+    'enableUserAgentProtection: true } }';
+  install(realm, env, 1);
+  return {
+    brands: runInContext('navigator.userAgentData.brands', realm),
+    fullVersionList: await runInContext(
+      'navigator.userAgentData.getHighEntropyValues([]).then(function (v) {' +
+      ' return v.fullVersionList; })', realm),
+    ua: runInContext('navigator.userAgent', realm)
+  };
+}
+
+/**
+ * Run the PROP-14 / PROP-15 / IMP-04 assertions.
  * @param {{assert: Function, section: Function, read: Function, ROOT: string}} h
  *   Host harness.
- * @returns {void}
+ * @returns {Promise<void>}
  */
-export function run (h) {
+export async function run (h) {
   h.section(name);
 
   // ======================================================================
@@ -248,5 +318,194 @@ export function run (h) {
     h.assert('PROP-15: the second injection records no hook failure',
       runInContext('(globalThis.ssHookFailures || []).length', tzRealm) === 0,
       'the second injection threw inside the timezone hook');
+  }
+
+  // ======================================================================
+  // IMP-04 - useragent: the brand triple is one real Chrome's, at every slot
+  // ======================================================================
+  {
+    // The grease slot is `(hashString(seed + ':uagrease') >>> 8) % 3`, so the
+    // only way to force one is a seed that lands on it. Scan with the realm's
+    // own hash rather than restating the formula here - a second copy of the
+    // derivation is exactly what this suite exists to catch.
+    const probe = buildRealm();
+    loadInto(h, probe, ['core/hash.js']);
+    const seedsBySlot = [null, null, null];
+    for (let seed = 1; seedsBySlot.indexOf(null) !== -1 && seed < 5000; seed++) {
+      const slot = runInContext(
+        '(ssHashString(' + seed + ' + \':uagrease\') >>> 8) % 3', probe);
+      if (seedsBySlot[slot] === null) seedsBySlot[slot] = seed;
+    }
+    const reachable = seedsBySlot.map((s) => (s === null ? 'none' : String(s))).join(',');
+    h.assert('IMP-04: every grease slot has a seed that forces it',
+      seedsBySlot.indexOf(null) === -1,
+      'seeds by slot (0,1,2): ' + reachable);
+
+    for (let slot = 0; slot < 3; slot++) {
+      const seed = seedsBySlot[slot];
+      if (seed === null) continue;
+      const label = 'IMP-04 (greaseSlot ' + slot + ', seed ' + seed + ')';
+      const first = await uaChRead(h, seed);
+      const second = await uaChRead(h, seed);
+      const brands = first.brands;
+      const names = brands.map((b) => b.brand);
+      const versions = brands.map((b) => b.version).join(',');
+      const uaMatch = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(first.ua);
+      // The brand entries carry the MAJOR only; the full release is what the
+      // UA string and `fullVersionList` carry. Comparing a brand version to
+      // the whole release made every brand look like a grease entry.
+      const major = uaMatch ? uaMatch[1] : '';
+      const release = uaMatch
+        ? uaMatch[1] + '.' + uaMatch[2] + '.' + uaMatch[3] + '.' + uaMatch[4]
+        : '';
+      const grease = brands.filter((b) => b.version !== major);
+      const greaseVersion = grease.length === 1 ? grease[0].version : '';
+
+      h.assert(label + ': the list holds three brands',
+        brands.length === 3,
+        'got ' + brands.length + ' - ' + names.join(','));
+      h.assert(label + ': exactly one grease entry, in the forced slot',
+        grease.length === 1 && brands[slot].version === greaseVersion,
+        'versions: ' + versions + ', grease version: ' + greaseVersion);
+      h.assert(label + ': both Chromium and Google Chrome are advertised',
+        names.indexOf('Chromium') !== -1 && names.indexOf('Google Chrome') !== -1,
+        'brands: ' + names.join(','));
+      h.assert(label + ': no brand appears twice',
+        names.filter((n, i) => names.indexOf(n) === i).length === 3,
+        'brands: ' + names.join(','));
+      h.assert(label + ': the grease version sits on the grease entry only',
+        greaseVersion !== '' &&
+        brands.filter((b) => b.version === greaseVersion).length === 1,
+        'versions: ' + versions);
+      h.assert(label + ': the full version list matches that same shape',
+        first.fullVersionList.length === brands.length &&
+        first.fullVersionList.every((v, i) =>
+          v.brand === brands[i].brand &&
+          v.version === (brands[i].version === major
+            ? release
+            : brands[i].version + '.0.0.0')),
+        JSON.stringify(first.fullVersionList));
+      h.assert(label + ': the same seed answers the same list twice',
+        JSON.stringify(first) === JSON.stringify(second),
+        'two loads of one seed disagreed');
+    }
+  }
+
+  // ======================================================================
+  // IMP-05 - resolvedOptions reports what the caller asked for
+  // ======================================================================
+  {
+    const tzRealm = buildRealm();
+    loadInto(h, tzRealm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_navigator.js', 'content/hooks_timezone.js']);
+    const persona = runInContext('ssCreatePersona(' + SEED + ', {})', tzRealm);
+    const canonicalPersonaLocale = runInContext(
+      'Intl.getCanonicalLocales(' + JSON.stringify(persona.locale) + ')[0]', tzRealm) ||
+      persona.locale;
+    // The host answers these two, and a request that names NOTHING resolves to
+    // them - which is how the wrapper tells an unnamed request from a named one.
+    const hostZone = runInContext(
+      'new Intl.DateTimeFormat().resolvedOptions().timeZone', tzRealm);
+    const hostLocale = runInContext(
+      'new Intl.DateTimeFormat().resolvedOptions().locale', tzRealm);
+    // A zone the host is not in, so "reported back unchanged" cannot pass by
+    // accident on a machine that happens to sit in the first candidate.
+    const otherZone = runInContext("(function () { var zones = ['Asia/Tokyo'," +
+      " 'America/Chicago', 'Europe/Lisbon', 'Australia/Brisbane'];" +
+      ' for (var i = 0; i < zones.length; i++) { if (zones[i] !== ' +
+      JSON.stringify(hostZone) + ') return zones[i]; } return \'UTC\'; })()', tzRealm);
+    const otherLocale = hostLocale === 'ja-JP' ? 'en-US' : 'ja-JP';
+    // The language persona has to be ON for the zone to be spoofed at all
+    // (IMP-30), so the handshake carries both switches.
+    const tzEnv = '{ seed: ' + SEED + ', config: { debug: false, enableNavigatorFuzz: true, ' +
+      'enableTimezoneProtection: true, enableUserAgentProtection: true, ' +
+      'navigator: { shuffleLanguages: true } } }';
+    install(tzRealm, tzEnv, 1);
+
+    const namedZone = runInContext('new Intl.DateTimeFormat("en-US", { timeZone: "' +
+      otherZone + '" }).resolvedOptions()', tzRealm);
+    h.assert('IMP-05: an explicitly requested zone is reported back unchanged',
+      namedZone.timeZone === otherZone,
+      'reported ' + namedZone.timeZone + ' for a request of ' + otherZone);
+    // The reported name is only half the surface: the FORMAT has to follow the
+    // request too, which is what the unconditional rewrite broke.
+    const pristine = createContext({});
+    const nativeZoneFormat = runInContext('new Intl.DateTimeFormat("en-US", { timeZone: "' +
+      otherZone + '" }).format(0)', pristine);
+    const realmZoneFormat = runInContext('new Intl.DateTimeFormat("en-US", { timeZone: "' +
+      otherZone + '" }).format(0)', tzRealm);
+    h.assert('IMP-05: a formatter that names a zone still formats in that zone',
+      realmZoneFormat === nativeZoneFormat,
+      'patched ' + realmZoneFormat + ' vs native ' + nativeZoneFormat);
+    h.assert('IMP-05: a request with no zone reports the persona zone',
+      runInContext('new Intl.DateTimeFormat().resolvedOptions().timeZone', tzRealm) ===
+      persona.zone,
+      'reported the host zone ' + hostZone + ' instead of ' + persona.zone);
+    h.assert('IMP-05: an explicitly requested locale is reported unchanged',
+      runInContext('new Intl.NumberFormat("' + otherLocale +
+        '").resolvedOptions().locale', tzRealm) === otherLocale,
+      'a request of ' + otherLocale + ' came back as the persona locale');
+    h.assert('IMP-05: a request with no locale reports the persona locale',
+      runInContext('new Intl.NumberFormat().resolvedOptions().locale', tzRealm) ===
+      canonicalPersonaLocale,
+      'reported the host locale ' + hostLocale + ' instead of ' + canonicalPersonaLocale);
+    // The wrapper reads the request off the resolved value, so the instance
+    // still owns nothing: an own `resolvedOptions` here is the P2 5.5 leak.
+    h.assert('IMP-05: the formatter instance still owns no resolvedOptions property',
+      runInContext('Object.getOwnPropertyNames(new Intl.DateTimeFormat("en-US", { timeZone: "' +
+        otherZone + '" })).length', tzRealm) === 0,
+      'the patch added an own property to the formatter instance');
+  }
+
+  // ======================================================================
+  // IMP-30 - the zone and navigator.language follow ONE predicate
+  // ======================================================================
+  {
+    // A realm per config: the installer replaces a shared prototype, so two
+    // configs in one realm would measure the second install.
+    const read = (configLiteral) => {
+      const realm = buildRealm();
+      loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+        'content/hooks_navigator.js', 'content/hooks_timezone.js']);
+      const hostZone = runInContext(
+        'new Intl.DateTimeFormat().resolvedOptions().timeZone', realm);
+      // A FIXED persona record instead of the seed-derived one: on a host in a
+      // single-zone country the record's zone IS the host zone, and the
+      // agreement asserted below would then hold for the wrong reason. The zone
+      // is picked to differ from this machine's, so "the zone moved" is measured
+      // rather than assumed.
+      const stubZone = hostZone === 'Asia/Tokyo' ? 'America/Chicago' : 'Asia/Tokyo';
+      runInContext('globalThis.ssCreatePersona = function () { return { zone: ' +
+        JSON.stringify(stubZone) + ", locale: 'ja-JP', languages: ['ja-JP', 'ja'] }; };", realm);
+      install(realm, '{ seed: ' + SEED + ', config: ' + configLiteral + ' }', 1);
+      return {
+        zone: runInContext('new Intl.DateTimeFormat().resolvedOptions().timeZone', realm),
+        language: runInContext('navigator.language', realm),
+        personaZone: stubZone,
+        personaLocale: 'ja-JP',
+        hostZone: hostZone
+      };
+    };
+
+    // The schema defaults: the language persona ships off, so nothing on this
+    // surface may claim a machine the navigator does not describe.
+    const defaults = read('{ debug: false, enableNavigatorFuzz: true, ' +
+      'enableTimezoneProtection: true, enableUserAgentProtection: false, ' +
+      'navigator: { shuffleLanguages: false } }');
+    h.assert('IMP-30: with the default config the reported zone and navigator.language agree',
+      defaults.zone === defaults.hostZone && defaults.language === 'en-US',
+      'zone ' + defaults.zone + ' (host ' + defaults.hostZone + '), ' +
+      'navigator.language ' + defaults.language + ' (host en-US)');
+
+    // Both switches on: the two halves move together, and they move to the SAME
+    // record - a persona zone beside the host language is the bug again.
+    const personaOn = read('{ debug: false, enableNavigatorFuzz: true, ' +
+      'enableTimezoneProtection: true, enableUserAgentProtection: true, ' +
+      'navigator: { shuffleLanguages: true } }');
+    h.assert('IMP-30: with the language persona on both surfaces report the persona',
+      personaOn.zone === personaOn.personaZone &&
+      personaOn.language === personaOn.personaLocale,
+      'zone ' + personaOn.zone + ' (persona ' + personaOn.personaZone + '), ' +
+      'navigator.language ' + personaOn.language + ' (persona ' + personaOn.personaLocale + ')');
   }
 }

@@ -214,6 +214,11 @@
     });
   }
 
+  // IMP-16: the private MAIN bridge is owned by `content/stats_tracker.js`,
+  // which loads before this file and keeps its end in a closure. Nothing is
+  // published here: the handshake asks the tracker for the far end and transfers
+  // it, so no config, seed or counter passes through a window message.
+
   const readyPromise = (async () => {
     try {
       const getSalt = globalThis.ssGetSalt;
@@ -344,10 +349,14 @@
             // sub-key, and used a hand-maintained numeric table instead of the
             // schema. ssMergeOriginOverrides clones the effective config, keeps
             // the siblings, and validates against the same schema the loader uses.
+            // IMP-57: snapshot the pre-merge values BEFORE the merge, and
+            // before `config` is reassigned. The old order computed this line
+            // after both, so the debug output printed the post-merge value on
+            // each side of the `→` and an override looked like a no-op.
+            const prevOverrides = Object.keys(siteSetting.noiseOverrides).map(function (k) { return k + ':' + config[k]; });
             const appliedMerge = globalThis.ssMergeOriginOverrides(config, siteSetting.noiseOverrides);
             config = appliedMerge.config;
             const dropped = appliedMerge.dropped;
-            const prevOverrides = Object.keys(siteSetting.noiseOverrides).map(function (k) { return k + ':' + config[k]; });
             if (config.debug) {
               const nextOverrides = appliedMerge.applied.map(function (k) { return k + ':' + config[k]; });
               console.log('[shapeshift][bootstrap] Per-origin noise overrides for', currentOrigin, ':', prevOverrides.join(', '), '→', nextOverrides.join(', '));
@@ -488,14 +497,22 @@
       globalThis.ssNoise = noise;
       globalThis.ssEnv = env;
 
-      // Send config to page-world injector (MAIN world).
+      // IMP-16: send the config to the page-world injector (MAIN world) over a
+      // transferred `MessagePort` instead of the page's own window.
       //
-      // A window message is observable by the page, so this channel is not a
-      // secret: the injector's one-shot latch and config whitelist are what stop
-      // a page script from re-installing hooks or smuggling extra keys through a
-      // forged SS_INIT_PAGE_HOOKS message. `protocol` lets a future release
-      // change the payload shape without old injectors acting on a message they
-      // do not understand.
+      // A window message is readable by ANY `message` listener the page installs,
+      // so the old handshake published the seed, the whole config, every counter
+      // and the names of the surfaces that failed - a page needed one listener to
+      // identify the extension. A `MessagePort` is a private channel: the page
+      // holds no end of it, so nothing that crosses here is observable. The one
+      // window message left is the handshake below, and it carries only a protocol
+      // tag plus the transferred port - no config, no seed, no counters.
+      //
+      // The port is created by `content/stats_tracker.js`, which loads first and
+      // keeps this world's end in its own closure. The MAIN world receives the
+      // other end and sends its counters back on it; the tracker reads them from
+      // this end. `protocol` lets a future release change the payload shape
+      // without old injectors acting on a message they do not understand.
       //
       // Post immediately without waiting for a nonce: page inline scripts see
       // real APIs for the shortest possible window, and the injector installs
@@ -509,15 +526,13 @@
       // whose origin is not its own, so '*' widens nothing the page could not
       // already observe from its own document.
       const postTarget = isRealOrigin(location.origin) ? location.origin : '*';
-      // CORE-13 (accepted limitation): this payload carries the raw numeric
-      // `seed` and the whole config, so a page listener can read the key every
-      // spoofed value is derived from. SECURITY.md accepts the exposure - the
-      // page can measure the values anyway, and the injector hard-requires a
-      // finite numeric seed that matches what the hooks already derive
-      // (page_world_injector.js rejects the handshake otherwise). Surface-scoped
-      // keys would mean re-deriving in the MAIN world without the salt, which
-      // buys nothing against a page that can just keep listening. Kept, and
-      // documented rather than silently widened.
+      // CORE-13 (accepted limitation, now closed): the payload used to carry the
+      // raw numeric `seed` and the whole config in a window message any page
+      // listener could read. Both travel on the private port instead, so the key
+      // every spoofed value is derived from is no longer published to the page.
+      // The injector still hard-requires a finite numeric seed that matches what
+      // the hooks already derive (page_world_injector.js rejects the config
+      // otherwise).
       // Anti-bot challenge guard, authoritative pass. This is the last gate before
       // anything becomes page-visible: the ISOLATED hooks install from this
       // promise's return value and the MAIN world installs only from the
@@ -534,16 +549,40 @@
         return null;
       }
 
+      // The private bridge. `content/stats_tracker.js` owns this world's end and
+      // keeps it in a closure; the MAIN world gets the other end in the handshake
+      // and never sees this variable. Where no `MessageChannel` exists the bridge
+      // stays closed rather than falling back to a channel the page can read.
+      // IMP-01's single page-visible post happens either way.
+      //
+      // IMP-16: `openMainBridge` is read through a local structural type because
+      // the ambient declaration for `ssStatsTracker` lives in
+      // core/global-types.d.ts, which this change does not own. The property is
+      // published by content/stats_tracker.js next to `increment` and `flush`.
+      const tracker = globalThis.ssStatsTracker;
+      const mainPort = typeof MessageChannel === 'undefined' || !tracker ||
+        typeof tracker.openMainBridge !== 'function'
+        ? null
+        : tracker.openMainBridge({
+          type: 'SS_CONFIG',
+          protocol: 1,
+          config: config,
+          seed: seed
+        });
       const initMessage = {
         type: 'SS_INIT_PAGE_HOOKS',
-        protocol: 1,
-        config: config,
-        seed: seed
+        protocol: 1
       };
-      window.postMessage(initMessage, postTarget);
+      // The config has already been posted on the near end of that port by
+      // openMainBridge(), so it is readable only through the end the MAIN world
+      // holds. The handshake itself is posted either way: a frame that cannot
+      // have a port still gets the one page-visible message the opaque-origin
+      // retry is counted by, and the MAIN world simply installs nothing without
+      // a port (IMP-16's direction).
+      window.postMessage(initMessage, postTarget, mainPort ? [mainPort] : []);
 
       if (config.debug) {
-        console.log('[shapeshift][bootstrap] Sent config to page-world injector');
+        console.log('[shapeshift][bootstrap] Sent config to page-world injector over a private port');
       }
 
       // BUG-16: Chromium does not inject a `world: "MAIN"` content script into
@@ -564,7 +603,20 @@
         const RETRY_DELAYS = [0, 120, 350, 800, 1500];
         RETRY_DELAYS.forEach(function (delay) {
           setTimeout(function () {
-            try { window.postMessage(initMessage, postTarget); } catch (e) { /* detached */ }
+            try {
+              // IMP-16: a retry needs a FRESH channel. A transferred port is
+              // neutered on the sender, so re-posting the same one would hand the
+              // MAIN world a dead end and the handshake would be lost for good.
+              const retry = !tracker || typeof tracker.openMainBridge !== 'function'
+                ? null
+                : tracker.openMainBridge({
+                  type: 'SS_CONFIG',
+                  protocol: 1,
+                  config: config,
+                  seed: seed
+                });
+              window.postMessage(initMessage, postTarget, retry ? [retry] : []);
+            } catch (e) { /* detached */ }
           }, delay);
         });
       }

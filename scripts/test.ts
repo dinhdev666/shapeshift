@@ -534,8 +534,13 @@ const sensorsCode = stripLineComments(sensorsSrc);
 assert('ISOLATED webgl numeric jitter keys on (seed, param, value)',
   webglSrc.includes("hashString(key)") && webglSrc.includes("':wgl:' + p + ':' + value"),
   'no :wgl: keyed jitter in hooks_webgl.js');
+// IMP-92: the memo is keyed on (param, value) alone - the seed is already in the
+// hash, and dropping `value` from the key returned the first call's shifted
+// number for a different real value.
 assert('MAIN-world webgl numeric jitter keys on (seed, param, value)',
-  injectorSrc.includes("hashString(seed + ':wgl:' + p + ':' + value)"),
+  injectorSrc.includes("const key = p + ':' + value;") &&
+  injectorSrc.includes('if (cache.has(key)) return cache.get(key);') &&
+  injectorSrc.includes("hashString(seed + ':wgl:' + key)"),
   'no :wgl: keyed jitter in page_world_injector.js');
 assert('both worlds pick the same GPU persona from the seed',
   webglSrc.includes("':gpu'") && injectorSrc.includes("hashString(seed + ':gpu')"));
@@ -1236,20 +1241,39 @@ function loadInjector () {
   return { sandbox, innerGlobal, listeners, posted, logs };
 }
 
-// GAP-01: the handshake requires a payload that carries every top-level boolean
+// IMP-16: the window message is the handshake only - it carries the transferred
+// port - and the config plus the seed arrive on that port. A realm with no
+// MessageChannel installs nothing, which is why every case below builds a pair.
+function makePortPair () {
+  const make = () => ({ onmessage: null, postMessage: null, close () { this.onmessage = null; } });
+  const local = make();
+  const remote = make();
+  local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
+  remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
+  return { local, remote };
+}
+
+// GAP-01: the handshake requires a config that carries every top-level boolean
 // the real config has (an empty object is truthy but protects nothing and used
 // to consume the one-shot latch). `completeConfig` reads that key list from the
 // injector, so these payloads always have the shape the real bootstrap posts.
 function driveHandshake () {
   const inj = loadInjector();
   const initLogs = () => inj.logs.filter((l) => l.indexOf('Initializing page-world hooks') !== -1).length;
-  const dispatch = (data) => {
+  const dispatch = (data, ports) => {
     // Mirror the two guards the injector applies to every message: the event has
     // to come from this window and from the page's own origin.
-    const event = { source: inj.innerGlobal, origin: inj.sandbox.location.origin, data };
+    const event = { source: inj.innerGlobal, origin: inj.sandbox.location.origin, data, ports };
     inj.listeners.forEach((fn) => fn(event));
   };
-  return { inj, initLogs, dispatch };
+  // One full handshake: the window message with the port, then SS_CONFIG on it.
+  const send = (config: any, seed: any, handshake?: any) => {
+    const pair = makePortPair();
+    dispatch(handshake || { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 }, [pair.remote]);
+    pair.local.postMessage({ type: 'SS_CONFIG', protocol: 1, config, seed });
+    return pair;
+  };
+  return { inj, initLogs, dispatch, send };
 }
 
 const hs = driveHandshake();
@@ -1257,22 +1281,26 @@ assert('injector registers a message listener', hs.inj.listeners.length === 1, S
 assert('injector does not announce READY at load (no nonce handshake)', hs.inj.posted.length === 0, String(hs.inj.posted.length));
 assert('injector installs hooks on first valid SS_INIT_PAGE_HOOKS', hs.initLogs() === 0, String(hs.initLogs()));
 
-// Dispatch a valid init: config + numeric seed.
-hs.dispatch({ type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config: completeConfig({ debug: true }), seed: 1 });
+// A valid init: the handshake transfers the port, SS_CONFIG carries the payload.
+hs.send(completeConfig({ debug: true }), 1);
 assert('a valid init installs hooks once', hs.initLogs() === 1, String(hs.initLogs()));
 
 // The forged attempt must be refused WITHOUT latching the one-shot guard: a
 // malformed first message used to set ssInitialized, so the genuine bootstrap
-// post that followed was ignored and no hook ever installed.
-hs.dispatch({ type: 'SS_INIT_PAGE_HOOKS', protocol: 1, nonce: 'deadbeef', config: completeConfig({ debug: true }), seed: 1 });
+// post that followed was ignored and no hook ever installed. The forged message
+// gets a port and is never handed a config.
+{
+  const pair = makePortPair();
+  hs.dispatch({ type: 'SS_INIT_PAGE_HOOKS', protocol: 1, nonce: 'deadbeef' }, [pair.remote]);
+}
 assert('a message with an unknown nonce field is refused', hs.initLogs() === 1, String(hs.initLogs()));
 
 // Repeated init is rejected by the ssInitialized latch.
-hs.dispatch({ type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config: completeConfig({ debug: true }), seed: 1 });
+hs.send(completeConfig({ debug: true }), 1);
 assert('the one-shot latch rejects a repeated init', hs.initLogs() === 1, String(hs.initLogs()));
 
 // A malformed payload cannot re-latch the injector.
-hs.dispatch({ type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config: null, seed: 1 });
+hs.send(null, 1);
 assert('a malformed payload cannot re-latch the injector', hs.initLogs() === 1, String(hs.initLogs()));
 
 section('self-test surface (feature 7.3)');
@@ -1522,9 +1550,12 @@ assert('both worlds key canvas noise on the absolute offset',
 assert('MAIN-world returns a live getChannelData view instead of a copy',
   injectorCode.includes('new Proxy(live,') && !/new Float32Array\(data.length\)/.test(injectorCode),
   'page_world_injector.js still copies the channel data');
+// IMP-37: both worlds derive 256 points from the channel prefix once and pick a
+// slot with the same integer mix, so one buffer reads the same in either realm.
 assert('both worlds fold audio noise per index, not as a chain',
-  audioSrc.includes('upd(prefix, index)') &&
-  injectorCode.includes('fnvUpdate(prefixState, idx)') &&
+  audioSrc.includes('tableNoise(channelNoiseTable(channel, prefix), index)') &&
+  audioSrc.includes('table[x & 0xff]') &&
+  injectorCode.includes('audioTableNoise(noiseTable, idx)') &&
   !/audioPrefixState = fnvUpdate\(audioPrefixState/.test(injectorCode),
   'the two worlds derive different audio noise');
 
@@ -1546,7 +1577,7 @@ assert('MAIN-world re-emits scrubbed SDP with CRLF line endings',
 // the platform's - 8 on Chromium 156), not an empty array, and a patched accessor
 // without a setter throws where the native one did not.
 assert('hidden gamepads keep the native slot count and null the entries',
-  injectorCode.includes('const real = origGamepads.call(navigator);') &&
+  injectorCode.includes('const real = origGamepads.call(this);') &&
   injectorCode.includes('return hidden;') &&
   !injectorCode.includes('return [null, null, null, null];'),
   'getGamepads() answers a hard-coded or empty array');
@@ -1577,9 +1608,11 @@ assert('the ISOLATED visibility patch stays removed',
   !/defineProperty\(Document\.prototype, 'hidden'/.test(detectionSrc) &&
   !/defineProperty\(Document\.prototype, 'visibilityState'/.test(detectionSrc),
   'a pass-through wrapper is redefining hidden/visibilityState again');
-assert('the font iterator forwards the real receiver',
-  readFileSync(rt('content/hooks_fonts.js'), 'utf8').includes('return origIterator.call(this);'),
-  'the iterator always iterates document.fonts');
+// IMP-87: the ISOLATED FontFaceSet iterator only flipped a descriptor, so the
+// block is gone and the native iterator has to stay the realm's own value.
+assert('the font iterator pass-through stays deleted',
+  !readFileSync(rt('content/hooks_fonts.js'), 'utf8').includes('origIterator.call(this)'),
+  'the iterator pass-through is back');
 
 section('round-6 fixes (WebRTC candidate scrub, parity, config fold)');
 
@@ -1754,7 +1787,7 @@ assert('every suite ran', suiteResult.failed.length === 0, suiteResult.failed.jo
 // list, which is the one place that says what the suite set is.
 const EXPECTED_SUITES = [
   'antibot', 'audio', 'commits', 'config', 'determinism', 'hooks-detection', 'hooks-mirrors',
-  'mainworld', 'meta', 'options', 'persona', 'rotation', 'selftest', 'sensors',
+  'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'selftest', 'sensors',
   'stats', 'ui-contract', 'worker-state'
 ];
 const missingSuites = EXPECTED_SUITES.filter((name) => suiteResult.names.indexOf(name) === -1);

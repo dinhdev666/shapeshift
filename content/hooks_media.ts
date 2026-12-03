@@ -30,6 +30,31 @@
 
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'media');
 
+    // IMP-20: `decodingInfo` is a data method of MediaCapabilities.prototype
+    // natively (writable, enumerable, configurable), so assigning onto the
+    // instance left `navigator.mediaCapabilities` owning a key real Chrome
+    // never owns - `Object.keys()` answered ['decodingInfo'] where the native
+    // answer is []. Define on the prototype, copy the flags off the descriptor
+    // being replaced (AGENTS.md §3 rule 5), and fall back to the instance only
+    // when the prototype is locked.
+    function defineInterfaceMethod (holder, prop, wrapper) {
+      const proto = Object.getPrototypeOf(holder) || holder;
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      const flags = {
+        value: wrapper,
+        writable: desc ? desc.writable : true,
+        enumerable: desc ? desc.enumerable : false,
+        configurable: true
+      };
+      try {
+        Object.defineProperty(proto, prop, flags);
+      } catch (e) {
+        // A frozen prototype must not make the protection vanish silently.
+        Object.defineProperty(holder, prop, flags);
+      }
+      return wrapper;
+    }
+
     // ORACLE-18 (codec coherence), ISOLATED mirror: canPlayType() and
     // MediaSource.isTypeSupported() rolled independent keys (':canplay:' vs
     // ':mstype:'), so for one message string one API could answer 'probably'
@@ -143,32 +168,33 @@
       const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.mediaCapabilities.decodingInfo)) {
-        navigator.mediaCapabilities.decodingInfo = async function(configuration) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+        const installedDecodingInfo = defineInterfaceMethod(
+          navigator.mediaCapabilities, 'decodingInfo', async function (configuration) {
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+            }
 
-          const info = await origDecodingInfo.call(this, configuration);
+            const info = await origDecodingInfo.call(this, configuration);
 
-          // Add subtle variations to the results.
-          // Deterministic per configuration so two decodingInfo() calls for the
-          // same input agree (10% of inputs flip).
-          //
-          // P1: `info` is the object the UA handed back and may be a cached or
-          // shared instance, so flipping a field on it leaked the change into
-          // every later caller (and into the page's own reads of the same
-          // configuration). Copy it first, exactly like the MAIN-world hook.
-          if (stableRoll('power', JSON.stringify(configuration)) < 0.1 && info.powerEfficient !== undefined) {
-            const copy = Object.assign({}, info);
-            copy.powerEfficient = !copy.powerEfficient;
-            log('[shapeshift][media] decodingInfo: Flipped powerEfficient');
-            return copy;
-          }
+            // Add subtle variations to the results.
+            // Deterministic per configuration so two decodingInfo() calls for the
+            // same input agree (10% of inputs flip).
+            //
+            // P1: `info` is the object the UA handed back and may be a cached or
+            // shared instance, so flipping a field on it leaked the change into
+            // every later caller (and into the page's own reads of the same
+            // configuration). Copy it first, exactly like the MAIN-world hook.
+            if (stableRoll('power', JSON.stringify(configuration)) < 0.1 && info.powerEfficient !== undefined) {
+              const copy = Object.assign({}, info);
+              copy.powerEfficient = !copy.powerEfficient;
+              log('[shapeshift][media] decodingInfo: Flipped powerEfficient');
+              return copy;
+            }
 
-          // Keep supported and smooth as-is to avoid breaking playback
-          return info;
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(navigator.mediaCapabilities.decodingInfo);
+            // Keep supported and smooth as-is to avoid breaking playback
+            return info;
+          });
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedDecodingInfo);
 
         log('[shapeshift][media] navigator.mediaCapabilities.decodingInfo hooked');
       }

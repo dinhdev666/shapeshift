@@ -118,20 +118,27 @@
             flags.set = descriptor.set;
           }
 
+          // IMP-19: Chromium names this accessor `get <prop>` (e.g.
+          // `get width`); an anonymous wrapper is a one-descriptor tell.
+          const wrapper = function () {
+            // Track statistics
+            if (globalThis.ssStatsTracker) {
+              globalThis.ssStatsTracker.increment('screenReads');
+            }
+
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+              globalThis.ssTimingUtils.executionJitter();
+            }
+            return getter.call(this);
+          };
+          Object.defineProperty(wrapper, 'name', {
+            value: 'get ' + prop
+          });
+
           Object.defineProperty(obj, prop, {
             ...flags,
-            get: function() {
-              // Track statistics
-              if (globalThis.ssStatsTracker) {
-                globalThis.ssStatsTracker.increment('screenReads');
-              }
-
-              if (globalThis.ssTimingUtils) {
-                globalThis.ssTimingUtils.randomDelaySync();
-                globalThis.ssTimingUtils.executionJitter();
-              }
-              return getter.call(this);
-            }
+            get: wrapper
           });
         } catch (e) {
           log(`[shapeshift][screen] Failed to define ${prop}:`, e.message);

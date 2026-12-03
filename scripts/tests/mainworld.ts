@@ -28,6 +28,21 @@ import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'main world';
 
+// The host WebGL extension list: a mix the persona family allows and one it does
+// not, so the IMP-41 filter has something to remove and the permutation has
+// something to order. It is module-scoped because the realm builder installs it
+// on the stub and the assertions compare against it.
+const HOST_WEBGL_EXTENSIONS = [
+  'EXT_color_buffer_float',
+  'OES_texture_float_linear',
+  'WEBGL_debug_renderer_info',
+  'WEBGL_lose_context',
+  'WEBGL_multi_draw',
+  'KHR_parallel_shader_compile',
+  'EXT_texture_filter_anisotropic',
+  'OES_element_index_uint'
+];
+
 // GAP-01: the handshake payload must carry every top-level boolean the real
 // config has. `completeConfig` derives that list from the injector itself, so a
 // key added there cannot leave this fixture out of shape.
@@ -100,6 +115,23 @@ async function exportOffscreen (realm, width, height) {
   return { canvas: canvas, digest: digestBytes(blob.__bytes) };
 }
 
+/**
+ * Draw once into a canvas of a realm and digest the pixels the page reads back.
+ * The canvas noise is keyed on (seed, offset), so two realms installed from the
+ * same config digest the SAME bytes - and a surface wrapped twice does not.
+ * @param {object} realm - Sandbox that supplies document/canvas.
+ * @returns {number} The 32-bit digest of the read pixels.
+ */
+function canvasDigest (realm) {
+  const canvas = realm.document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  ctx.fillText('ShapeShift', 2);
+  const data = ctx.getImageData(0, 0, 8, 8).data;
+  let digest = 0;
+  for (let i = 0; i < data.length; i++) digest = (digest * 33 + data[i]) >>> 0;
+  return digest;
+}
+
 // ---------------------------------------------------------------------------
 // The fake realm.
 //
@@ -112,7 +144,7 @@ async function exportOffscreen (realm, width, height) {
 function buildRealm (origin) {
   const captured = {
     workers: [], blobs: [], matchMediaCalls: [], toBlobCalls: [],
-    offscreenExports: [], dataUrlCalls: [], mediaLists: []
+    offscreenExports: [], dataUrlCalls: [], mediaLists: [], swRegistrations: []
   };
 
   // --- Navigator -----------------------------------------------------------
@@ -301,6 +333,9 @@ function buildRealm (origin) {
   defineNav(Navigator.prototype, 'keyboard', () => new Keyboard());
   defineNav(Navigator.prototype, 'mediaCapabilities', () => new MediaCapabilities());
   defineNav(Navigator.prototype, 'webkitTemporaryStorage', () => new DeprecatedStorageQuota());
+  // IMP-81: a real `navigator.serviceWorker` is one ServiceWorkerContainer whose
+  // members live on the prototype and whose own-property list is empty.
+  defineNav(Navigator.prototype, 'serviceWorker', () => serviceWorker);
   // SHAPE-04: MediaDeviceInfo keeps its four fields on the prototype, so the
   // masked copies must answer through the same placement. The backing store is a
   // WeakMap (a real implementation keeps internal slots), so the instance owns
@@ -336,6 +371,93 @@ function buildRealm (origin) {
   defineNav(Navigator.prototype, 'storage', () => ({ estimate: () => Promise.resolve({ quota: 0, usage: 0 }) }));
   defineNav(Navigator.prototype, 'permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
   defineNav(Navigator.prototype, 'connection', () => ({ effectiveType: '4g', downlink: 10 }));
+  // IMP-54: getGamepads has to exist for the MAIN-world patch to be installed at
+  // all, and the stub answers with a slot count taken from the RECEIVER, so a
+  // patch that forwards with `navigator` instead of `this` is observable.
+  Navigator.prototype.getGamepads = function () {
+    const slots = this && typeof this.__gamepadSlots === 'number' ? this.__gamepadSlots : 4;
+    const out = [];
+    for (let i = 0; i < slots; i++) out.push(null);
+    return out;
+  };
+
+  // --- BatteryManager ------------------------------------------------------
+  // IMP-03: the battery proxy can only be as honest as the object it wraps. The
+  // real interface keeps all four readings behind PROTOTYPE accessors backed by
+  // internal slots, so a get trap that forwards with `this` = the Proxy throws
+  // `TypeError: Illegal invocation` - the exact break the assertion below pins.
+  // The brand check is the slot lookup a real implementation performs, and the
+  // instance owns no property, so `getOwnPropertyNames` stays empty natively.
+  const batterySlots = new WeakMap();
+  const batterySlot = (self) => {
+    const slot = batterySlots.get(self);
+    if (!slot) throw new TypeError('Illegal invocation');
+    return slot;
+  };
+  function BatteryManager (charging) {
+    batterySlots.set(this, { charging: charging === true, level: 0.62 });
+  }
+  // EventTarget.prototype carries the listener members in a browser, so the
+  // prototype chain - not the instance - is where `addEventListener` lives.
+  BatteryManager.prototype = Object.create(EventTarget.prototype);
+  Object.defineProperty(BatteryManager.prototype, 'constructor', {
+    value: BatteryManager, writable: true, enumerable: false, configurable: true
+  });
+  Object.defineProperties(BatteryManager.prototype, {
+    charging: {
+      get: function () { return batterySlot(this).charging; },
+      enumerable: true, configurable: true
+    },
+    chargingTime: {
+      get: function () {
+        return batterySlot(this).charging ? 0 : Infinity;
+      },
+      enumerable: true, configurable: true
+    },
+    dischargingTime: {
+      get: function () {
+        return batterySlot(this).charging ? Infinity : 21600;
+      },
+      enumerable: true, configurable: true
+    },
+    level: {
+      get: function () { return batterySlot(this).level; },
+      enumerable: true, configurable: true
+    }
+  });
+  const batteryManager = new BatteryManager(true);
+  // `getBattery` is a WebIDL OPERATION, not an accessor: the prototype owns a
+  // writable, enumerable, configurable METHOD. Declaring it as a getter that
+  // returns the promise made `navigator.getBattery` a Promise, so the injector
+  // captured a non-callable and its wrapper threw on the first read.
+  Object.defineProperty(Navigator.prototype, 'getBattery', {
+    value: function () { return Promise.resolve(batteryManager); },
+    writable: true, enumerable: true, configurable: true
+  });
+
+  // --- WebGPU --------------------------------------------------------------
+  // IMP-17: the masked adapter info is judged against the REAL interface, so
+  // the stub keeps the native placement: four PROTOTYPE getters on
+  // GPUAdapterInfo, an `info` accessor on GPUAdapter.prototype, and instances
+  // that own nothing. A stub that returned a literal would make the shim's own
+  // wrong shape look right.
+  function GPUAdapterInfo () {}
+  Object.defineProperties(GPUAdapterInfo.prototype, {
+    vendor: { get: () => 'real-vendor', enumerable: true, configurable: true },
+    architecture: { get: () => 'real-architecture', enumerable: true, configurable: true },
+    device: { get: () => 'real-device', enumerable: true, configurable: true },
+    description: { get: () => 'real-description', enumerable: true, configurable: true }
+  });
+  const adapterInfo = new GPUAdapterInfo();
+  function GPUAdapter () {}
+  Object.defineProperty(GPUAdapter.prototype, 'info', {
+    get: () => adapterInfo, enumerable: true, configurable: true
+  });
+  const gpuAdapter = new GPUAdapter();
+  function GPU () {}
+  GPU.prototype.requestAdapter = function () { return Promise.resolve(gpuAdapter); };
+  const gpu = new GPU();
+  defineNav(Navigator.prototype, 'gpu', () => gpu);
 
   // --- Screen --------------------------------------------------------------
   function Screen () {}
@@ -364,7 +486,10 @@ function buildRealm (origin) {
   AudioBuffer.prototype.numberOfChannels = function () { return this.__channels.length; };
   function AudioContext () {}
   function AnalyserNode () {}
-  AnalyserNode.prototype.getFloatFrequencyData = function (array) { array.fill(-30); };
+  AnalyserNode.prototype.getFloatFrequencyData = function (array) { array.fill(0.001); };
+  // IMP-37: the analyser stub fills a small value rather than a large negative
+  // one, so the per-sample noise is READABLE in float32 instead of being rounded
+  // away (0.001 has an ulp of ~1e-10, -30 has an ulp of ~2e-6).
 
   // --- Canvas / WebGL ------------------------------------------------------
   // PROP-03/04 put the export paths under test, so the canvas has to be a real
@@ -375,7 +500,15 @@ function buildRealm (origin) {
   // exports agree iff they encoded the same pixels.
   function CanvasRenderingContext2D (canvas) {
     this.canvas = canvas || null;
+    this.font = '10px sans-serif';
   }
+  // IMP-40: measureText has to be observable for the masked-family path, and the
+  // stub answers a different width for the substitute, so a call that forgot to
+  // restore `ctx.font` - or never substituted - is visible.
+  CanvasRenderingContext2D.prototype.measureText = function (_text) {
+    const substituted = String(this.font).indexOf('monospace') !== -1;
+    return { width: substituted ? 10 : 20 };
+  };
   CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
     const data = new Uint8ClampedArray(w * h * 4);
     if (this.canvas) data.set(this.canvas.__pixels.subarray(0, data.length));
@@ -453,6 +586,31 @@ function buildRealm (origin) {
     const pixels = this.canvas.__pixels;
     for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 29 + seedByte * 13) & 0xff;
   };
+  // IMP-36 / IMP-41 / IMP-92: the three calls the MAIN-world WebGL patch
+  // replaces. Without them `patchWebGL` returns early and the noise table, the
+  // per-context extension cache and the jitter key are only ever read as source.
+  WebGLStub.prototype.getParameter = function (p) {
+    if (p === 0x9245) return 'WebKit';
+    if (p === 0x9246) return 'WebKit WebGL';
+    if (p === 0x0D3A) return new Int32Array([4096, 4096]);
+    // A float-valued enum whose REAL answer changes between calls: a jitter
+    // cache keyed on the parameter alone answers the second read with the
+    // first read's number, which is the IMP-92 tell.
+    if (p === 0x2000) return this.__drifting === undefined ? 1.5 : this.__drifting;
+    return 16384;
+  };
+  WebGLStub.prototype.getSupportedExtensions = function () {
+    return HOST_WEBGL_EXTENSIONS.slice();
+  };
+  WebGLStub.prototype.readPixels = function (x, y, w, h, format, type, pixels) {
+    const covered = Math.min(pixels.length, Math.max(0, (w | 0) * (h | 0) * 4));
+    for (let i = 0; i < covered; i++) pixels[i] = 0x80;
+  };
+  // The injector patches `WebGLRenderingContext.prototype`, so the stub has to be
+  // reachable under that name with the same prototype object the canvas hands out.
+  function WebGLRenderingContext () {}
+  WebGLRenderingContext.prototype = WebGLStub.prototype;
+  WebGLStub.prototype.constructor = WebGLRenderingContext;
   HTMLCanvasElement.prototype.toDataURL = function (type) {
     const digest = digestBytes(this.__pixels);
     captured.dataUrlCalls.push({ type: type, digest: digest });
@@ -577,6 +735,30 @@ function buildRealm (origin) {
     captured.workers.push({ url: url, options: options, shared: true });
   }
 
+  // --- ServiceWorkerContainer ----------------------------------------------
+  // IMP-81: the real container keeps `register` on the PROTOTYPE, owns no
+  // property of its own, and reports the IDL arity (`register(scriptURL,
+  // optional options)` -> length 1). The stub mirrors all three, because the
+  // assertion is about the descriptor the patch leaves behind.
+  function ServiceWorkerContainer () {}
+  ServiceWorkerContainer.prototype.register = function register (scriptURL) {
+    captured.swRegistrations.push({ url: scriptURL, blocked: false });
+    return Promise.resolve({ scope: String(scriptURL) });
+  };
+  ServiceWorkerContainer.prototype.getRegistrations = function getRegistrations () {
+    return Promise.resolve([]);
+  };
+  const serviceWorker = new ServiceWorkerContainer();
+  // `DOMException` is a browser global a vm context does not carry, so the realm
+  // provides the shape the injector constructs.
+  function DOMExceptionStub (message, name) {
+    this.message = String(message);
+    this.name = String(name);
+  }
+  DOMExceptionStub.prototype.toString = function () {
+    return this.name + ': ' + this.message;
+  };
+
   // --- media query engine --------------------------------------------------
   // PROP-06: the listener members record what they were given and can fire, so a
   // test can prove the wrapper still hands the page a spoofed `matches` after the
@@ -644,12 +826,15 @@ function buildRealm (origin) {
     },
     Navigator, Geolocation, GeolocationCoordinates, GeolocationPosition,
     Keyboard, MediaCapabilities, DeprecatedStorageQuota, MediaDeviceInfo, MediaDevices,
+    BatteryManager, GPUAdapter, GPUAdapterInfo, GPU,
     MemoryInfo, Performance, SpeechSynthesis, EventTarget, RTCPeerConnection,
     RTCPeerConnectionIceEvent,
     RTCIceCandidate, RTCSessionDescription, Document, AudioBuffer, AudioContext,
     AnalyserNode, CanvasRenderingContext2D, HTMLCanvasElement,
+    WebGLRenderingContext,
     OffscreenCanvas, OffscreenCanvasRenderingContext2D, HTMLMediaElement,
     MediaSource, MediaRecorder, Worker, SharedWorker, Blob, URL: URLWithBase,
+    ServiceWorkerContainer, DOMException: DOMExceptionStub,
     navigator, document, performance, speechSynthesis, Screen, screen,
     matchMedia, MediaQueryList,
     // `CSS.supports` answers like a browser that supports nothing special; the
@@ -666,19 +851,69 @@ function buildRealm (origin) {
     error: () => {},
     warn: () => {}
   };
-  sandbox.addEventListener = (type, fn) => { if (type === 'message') sandbox.__onmessage = fn; };
-  sandbox.postMessage = (data, origin) => { posted.push({ data, origin }); };
+  // IMP-16: a window `message` listener is PAGE traffic - the realm records what
+  // such a listener would be handed, which is how the bridge test proves the page
+  // observes nothing. `postMessage` fans out to every listener exactly as a
+  // browser does, so the injector's own listener still gets the handshake.
+  sandbox.__messageListeners = [];
+  sandbox.addEventListener = (type, fn) => {
+    if (type !== 'message') return;
+    sandbox.__messageListeners.push(fn);
+    sandbox.__onmessage = fn;
+  };
+  sandbox.postMessage = (data, origin, ports) => {
+    posted.push({ data, origin, ports: ports || [] });
+    const event = {
+      source: sandbox,
+      origin: sandbox.location.origin,
+      data,
+      ports: ports || []
+    };
+    sandbox.__messageListeners.slice().forEach((fn) => fn(event));
+  };
   return { sandbox, posted, logs };
+}
+
+/**
+ * A synchronous `MessagePort` pair standing in for a transferred
+ * `MessageChannel`.
+ *
+ * IMP-16 moved the MAIN<->ISOLATED bridge onto a transferred port, so the realm
+ * has to hand one over. The stub keeps the two properties the suites rely on:
+ * `postMessage` delivers SYNCHRONOUSLY (the real suites drive a handshake and
+ * assert on the install in the same tick), and the ends are indistinguishable
+ * from the page's point of view - there is no name for either one.
+ *
+ * Exported because scripts/tests/persona.ts drives the same handshake and must
+ * not keep a second spelling of the bridge.
+ * @returns {{local: object, remote: object}} This world's end and the MAIN end.
+ */
+export function makePortPair () {
+  const make = () => ({
+    onmessage: null,
+    postMessage: null,
+    close () { this.onmessage = null; }
+  });
+  const local = make();
+  const remote = make();
+  local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
+  remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
+  return { local, remote };
 }
 
 /**
  * Run the injector inside a fresh fake realm and drive the real handshake.
  * @param {object} [config] - Config payload for SS_INIT_PAGE_HOOKS.
+ * @param {string} [origin] - Origin the realm reports.
+ * @param {Function} [tweaks] - Called with the sandbox after the realm is built
+ *   and before the injector loads, so a test can model a hostile engine (a
+ *   frozen prototype, a refused descriptor) without a second realm builder.
  * @returns {object} Realm handles: sandbox, captured, logs, dispatch.
  */
-function installInjector (root, config?, origin?) {
+function installInjector (root, config?, origin?, tweaks?) {
   const realm = buildRealm(origin);
   const sandbox = realm.sandbox;
+  if (typeof tweaks === 'function') tweaks(sandbox);
   // The contextified inner global is NOT the outer sandbox object, and the
   // injector rejects any message whose `event.source` is not `window`.
   // `ontouchstart` lives on the window's PROTOTYPE CHAIN in a browser (the
@@ -686,27 +921,43 @@ function installInjector (root, config?, origin?) {
   // no-op there; the loader puts `sandbox.__handlerProto` on the inner global's
   // chain for the same reason.
   const { innerGlobal } = loadInjectorRealm(root, sandbox, sandbox.__handlerProto);
-  // GAP-01: `dispatch()` posts the genuine handshake; `dispatch(payloadConfig)`
-  // posts whatever payload the test wants, which is how the forged-message
-  // cases are driven on a realm that has not latched yet.
+  // IMP-16: the bridge. `statMessages` is what arrives on THIS world's end of the
+  // private port - the MAIN world's counters and failure reports. Nothing else in
+  // the realm can see them, which is the property the IMP-16 test pins.
+  const statMessages = [];
+  // GAP-01: `dispatch()` performs the genuine handshake; `dispatch(payloadConfig)`
+  // sends whatever config the test wants, which is how the forged-message cases
+  // are driven on a realm that has not latched yet.
   const dispatch = (payloadConfig?) => {
+    const pair = makePortPair();
+    sandbox.__port = pair.local;
+    pair.local.onmessage = (event) => { statMessages.push(event.data); };
     const event = {
       source: innerGlobal,
       origin: sandbox.location.origin,
       data: {
         type: 'SS_INIT_PAGE_HOOKS',
-        protocol: 1,
-        config: payloadConfig || config || CONFIG,
-        seed: SEED
-      }
+        protocol: 1
+      },
+      // The transferred end. A page that received this same event would hold a
+      // neutered clone, never the live port.
+      ports: [pair.remote]
     };
     if (typeof sandbox.__onmessage === 'function') sandbox.__onmessage(event);
+    // The config follows on the port, as content/bootstrap.js sends it.
+    pair.local.postMessage({
+      type: 'SS_CONFIG',
+      protocol: 1,
+      config: payloadConfig || config || CONFIG,
+      seed: SEED
+    });
   };
   return {
     sandbox,
     innerGlobal,
     captured: sandbox.captured,
     posted: realm.posted,
+    statMessages,
     logs: realm.logs,
     dispatch
   };
@@ -806,14 +1057,33 @@ export async function run (h) {
     const table = coreTarget.ssChromeStableVersions;
     const inlineMatch = /const pickChromeVersion = function \(hash, hostMajor\) \{[\s\S]*?\n {8}\};/
       .exec(injectorCode);
+    // IMP-75: the window is a named constant in both worlds now, and the MAIN
+    // copy of the policy closes over it - so it has to travel with the
+    // extracted function. Passing the CORE value here would hide a drifted
+    // injector constant, so the injector's own literal is read and passed.
+    const windowMatch = /const CHROME_VERSION_WINDOW = (\d+);/.exec(injectorCode);
+    const inlineWindow = windowMatch ? Number(windowMatch[1]) : null;
     let inlinePick = null;
     if (inlineMatch) {
-      inlinePick = new Function('CHROME_STABLE_VERSIONS',
-        inlineMatch[0] + '\nreturn pickChromeVersion;')(table);
+      inlinePick = new Function('CHROME_STABLE_VERSIONS', 'CHROME_VERSION_WINDOW',
+        inlineMatch[0] + '\nreturn pickChromeVersion;')(table, inlineWindow);
     }
     h.assert('SHAPE-11: the MAIN copy of the version policy is present and evaluable',
       typeof inlinePick === 'function' && typeof corePick === 'function',
       'the MAIN policy could not be extracted, so nothing pins the two worlds together');
+    // IMP-75: the candidate window must be the SAME number in both worlds. A
+    // bare `8` in the injector used to make this uncomparable, so a change to
+    // core/chrome-versions.ts silently moved only one world's candidate set.
+    const coreWindowMatch = /CHROME_VERSION_WINDOW\s*=\s*(\d+)/.exec(h.read('core/chrome-versions.js'));
+    const coreWindow = coreWindowMatch ? Number(coreWindowMatch[1]) : null;
+    h.assert('IMP-75: CHROME_VERSION_WINDOW matches between core and injector',
+      coreWindow !== null && inlineWindow === coreWindow,
+      'core=' + JSON.stringify(coreWindow) + ' injector=' + JSON.stringify(inlineWindow));
+    h.assert('IMP-75: the MAIN policy reads the named window, not a bare literal',
+      !!windowMatch &&
+      /CHROME_STABLE_VERSIONS\.length - CHROME_VERSION_WINDOW/.test(injectorCode) &&
+      !/CHROME_STABLE_VERSIONS\.length - \d+/.test(injectorCode),
+      'the injector still slices the table by a literal');
     if (typeof inlinePick === 'function') {
       const mismatches = [];
       const illegal = [];
@@ -837,9 +1107,11 @@ export async function run (h) {
       h.assert('SHAPE-11: every picked version is a release that actually shipped',
         illegal.length === 0,
         'fabricated releases: ' + illegal.slice(0, 3).join(', '));
+      // IMP-76: the table now ends at 159, so "newer than the whole table" is a
+      // host major above it - 156 is an ordinary in-table client now.
       h.assert('SHAPE-11: a host newer than the whole table keeps its own release',
-        corePick(0, 156) === null && corePick(0, 141).full.indexOf('141.') === 0,
-        'a 156 client was handed a fabricated or downgraded release');
+        corePick(0, 170) === null && corePick(0, 159).full.indexOf('159.') === 0,
+        'a 170 client was handed a fabricated or downgraded release');
     }
   }
 
@@ -996,7 +1268,7 @@ export async function run (h) {
   // BUG-09 - `delete window.ontouchstart` cannot remove an inherited accessor.
   // =========================================================================
   h.assert('BUG-09: the post-delete state is checked, not assumed',
-    injectorCode.includes("if ('ontouchstart' in target) {") &&
+    injectorCode.includes("if (!('ontouchstart' in target)) {") &&
     injectorCode.includes('function hideTouchHandler (target)'),
     'the fallback still only runs when `delete` throws');
   h.assert('BUG-09: a shadowed touch handler reads as absent',
@@ -1084,6 +1356,41 @@ export async function run (h) {
     JSON.parse(JSON.stringify(maskedDevices[0])).deviceId === maskedDevices[0].deviceId &&
     maskedDevices[0].kind === 'audioinput',
     'device ids: ' + JSON.stringify(maskedDevices.map((d) => d.deviceId + '/' + d.groupId)));
+
+  // =========================================================================
+  // IMP-03 - the battery proxy must answer like the native BatteryManager.
+  // The get trap forwarded with `Reflect.get(target, prop, receiver)`, so
+  // `receiver` = the Proxy handed a BatteryManager.prototype accessor `this` =
+  // the Proxy: every name outside the level/chargingTime/dischargingTime
+  // allowlist threw `TypeError: Illegal invocation`, and
+  // `navigator.getBattery().then(b => b.charging)` rejected where native
+  // resolves.
+  // =========================================================================
+  const battery = await w.navigator.getBattery();
+  let chargingRead = null;
+  let chargingError = null;
+  try {
+    chargingRead = battery.charging;
+  } catch (e) {
+    chargingError = e;
+  }
+  h.assert('IMP-03: a proxied BatteryManager answers charging without throwing',
+    chargingError === null && typeof chargingRead === 'boolean',
+    'charging=' + JSON.stringify(chargingRead) +
+    ' threw=' + JSON.stringify(chargingError && String(chargingError)));
+  h.assert('IMP-03: a proxied BatteryManager keeps a stable member identity',
+    typeof battery.addEventListener === 'function' &&
+    battery.addEventListener === battery.addEventListener,
+    'addEventListener stable=' +
+    (typeof battery.addEventListener === 'function' &&
+      battery.addEventListener === battery.addEventListener));
+  const batteryLevel = battery.level;
+  const secondBattery = await w.navigator.getBattery();
+  h.assert('IMP-03: the spoofed battery level is in range and stable across reads',
+    typeof batteryLevel === 'number' && batteryLevel >= 0.5 && batteryLevel <= 1.0 &&
+    secondBattery.level === batteryLevel,
+    'level=' + JSON.stringify(batteryLevel) +
+    ' second=' + JSON.stringify(secondBattery.level));
 
   // SHAPE-09: an omitted locales argument must resolve to the persona locale, so
   // the FORMATTING agrees with the locale resolvedOptions() reports.
@@ -1668,26 +1975,93 @@ export async function run (h) {
   // GAP-47 - statistics from an opaque origin were dropped by postMessage.
   // `postMessage(data, 'null')` throws `SyntaxError: Invalid target origin
   // 'null'`, so a data:/srcdoc frame's canvas reads never reached the counters.
+  // IMP-16 moved the counts onto the private port, which has no target origin at
+  // all - so the opaque case is now covered by construction, and both halves are
+  // asserted here: the counts arrive, and nothing is posted on the window.
   // =========================================================================
   {
     const opaque = installInjector(h.ROOT, undefined, 'null');
     opaque.dispatch();
     new w.CanvasRenderingContext2D().getImageData(0, 0, 2, 2);
     new opaque.sandbox.CanvasRenderingContext2D().getImageData(0, 0, 2, 2);
-    // The bridge batches for STAT_FLUSH_MS (500 ms) before it posts.
+    // The bridge batches for STAT_FLUSH_MS (500 ms) before it sends.
     await new Promise((resolve) => setTimeout(resolve, 900));
-    const statPosts = (realm) => realm.posted.filter(
-      (entry) => entry.data && entry.data.type === 'SS_STAT');
+    const statPosts = (realm) => realm.statMessages.filter(
+      (data) => data && data.type === 'SS_STAT');
     const topPost = statPosts(main).pop();
     const opaquePost = statPosts(opaque).pop();
-    h.assert('GAP-47: an opaque frame posts its counts with a target origin it can match',
-      !!opaquePost && opaquePost.origin === '*' &&
-      !!opaquePost.data.counts && opaquePost.data.counts.canvasReads > 0,
-      'posted ' + JSON.stringify(opaquePost && { origin: opaquePost.origin, counts: opaquePost.data.counts }));
-    h.assert('GAP-47: a frame with a real origin still posts to that strict origin',
-      !!topPost && topPost.origin === 'https://ws-a.test' &&
-      !!topPost.data.counts && topPost.data.counts.canvasReads > 0,
-      'posted ' + JSON.stringify(topPost && { origin: topPost.origin, counts: topPost.data.counts }));
+    h.assert('GAP-47: an opaque frame delivers its counts over the private port',
+      !!opaquePost && !!opaquePost.counts && opaquePost.counts.canvasReads > 0,
+      'received ' + JSON.stringify(opaquePost));
+    h.assert('GAP-47: a frame with a real origin delivers the same way',
+      !!topPost && !!topPost.counts && topPost.counts.canvasReads > 0,
+      'received ' + JSON.stringify(topPost));
+    h.assert('GAP-47: neither frame posts a counter on the window any more',
+      opaque.posted.concat(main.posted).every(
+        (entry) => !entry.data || entry.data.type !== 'SS_STAT'),
+      'a counter still crossed the page-visible window');
+  }
+
+  // =========================================================================
+  // IMP-16 - the bridge was the page's own window.
+  // `window.postMessage({type:'SS_STAT'})` and `{type:'HOOK_STATUS'}` are
+  // readable by ONE `message` listener anywhere in the page, and the handshake
+  // published the `seed` and the whole `config` the same way: a site could
+  // identify the extension, name the surfaces that failed to install, and read
+  // the key every spoofed value is derived from. The traffic now crosses a
+  // transferred `MessagePort` whose other end is a closure variable, so the page
+  // holds no end of it. This is the regression test: a page listener records
+  // NOTHING while the MAIN world still installs from the config and the counters
+  // still arrive.
+  // =========================================================================
+  {
+    const realm = installInjector(h.ROOT);
+    // The page's own listener, registered before the handshake and never removed.
+    const pageSaw = [];
+    realm.sandbox.__messageListeners.push((event) => { pageSaw.push(event.data); });
+    realm.dispatch();
+    const canvas = new realm.sandbox.CanvasRenderingContext2D();
+    canvas.getImageData(0, 0, 2, 2);
+    canvas.getImageData(0, 0, 2, 2);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+
+    h.assert('IMP-16: the page message listener observes nothing at all',
+      pageSaw.length === 0,
+      'the page was handed ' + JSON.stringify(pageSaw.slice(0, 2)));
+    h.assert('IMP-16: the handshake carries no config and no seed',
+      realm.posted.every((entry) => {
+        const data = entry.data || {};
+        return data.config === undefined && data.seed === undefined &&
+          data.counts === undefined && data.surfaces === undefined;
+      }),
+      'a window post still carried bridge payload: ' + JSON.stringify(realm.posted.slice(0, 2)));
+    h.assert('IMP-16: the MAIN world still receives the config and installs',
+      realm.logs.indexOf('[shapeshift][page] All hooks installed successfully') !== -1,
+      'the install never ran: ' + JSON.stringify(realm.logs.slice(-3)));
+    const counts = realm.statMessages.filter(
+      (data) => data && data.type === 'SS_STAT' && data.counts);
+    h.assert('IMP-16: the counters still reach this world over the port',
+      counts.length > 0 && counts[counts.length - 1].counts.canvasReads > 0,
+      'no SS_STAT arrived: ' + JSON.stringify(realm.statMessages));
+    // The forged window message is inert: the config only exists on the port, so
+    // a page that self-posts a complete payload installs nothing and cannot even
+    // consume the one-shot latch (GAP-01's direction, kept).
+    const forged = installInjector(h.ROOT);
+    forged.sandbox.postMessage({
+      type: 'SS_INIT_PAGE_HOOKS',
+      protocol: 1,
+      config: CONFIG,
+      seed: SEED
+    }, 'https://ws-a.test');
+    h.assert('IMP-16: a page-forged handshake installs nothing',
+      forged.logs.indexOf('[shapeshift][page] All hooks installed successfully') === -1 &&
+      forged.statMessages.length === 0,
+      'a forged window message reached the injector');
+    // The port is the only ingress, so the latch is still free for the real one.
+    forged.dispatch();
+    h.assert('IMP-16: the genuine handshake still lands after a forged one',
+      forged.logs.indexOf('[shapeshift][page] All hooks installed successfully') !== -1,
+      'the forged message consumed the latch: ' + JSON.stringify(forged.logs.slice(-3)));
   }
 
   // =========================================================================
@@ -2235,6 +2609,658 @@ export async function run (h) {
   }
 
   // =========================================================================
+  // IMP-06 - a mid-install throw must not leave a half-installed realm that a
+  // re-posted SS_INIT_PAGE_HOOKS wraps a second time.
+  // =========================================================================
+  {
+    // The retry path needs a realm that throws AFTER a surface has installed:
+    // `Navigator.prototype` is frozen, so the navigator block's first define
+    // throws, and the console sink throws on the `Failed` line `failSurface`
+    // logs - which is what carries that throw out of the surface's own catch
+    // and into the install's outer catch (the SHAPE-10 case).
+    const fault = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableNavigatorFuzz: true
+    }), undefined, (sandbox) => {
+      Object.freeze(sandbox.Navigator.prototype);
+      const sink = sandbox.console.log;
+      sandbox.console.log = function (...args) {
+        if (String(args[0]).indexOf('Failed') !== -1) {
+          throw new Error('the diagnostic sink is down');
+        }
+        return sink.apply(sandbox.console, args);
+      };
+    });
+    fault.dispatch();
+    const afterFirst = canvasDigest(fault.sandbox);
+    const singleInstall = canvasDigest(w);
+    fault.dispatch();
+    const afterRetry = canvasDigest(fault.sandbox);
+    h.assert(
+      'IMP-06: a re-posted handshake after a mid-install throw does not re-wrap canvas',
+      afterFirst === singleInstall && afterRetry === singleInstall,
+      'first=' + afterFirst + ' retry=' + afterRetry +
+        ' single-install=' + singleInstall);
+    // IMP-06: the outer catch used to assign both latches back to `false`
+    // unconditionally, which turned a re-posted handshake into a second install
+    // on top of our own "originals". The clear now exists exactly once and only
+    // for a PREAMBLE failure (`surfacesStarted` still false) - a throw after the
+    // first surface leaves the realm as it is. SHAPE-10 owns the retry path.
+    const latchDecls = (name) => injectorCode.split(name).length - 1;
+    const preambleOnly = /if \(!surfacesStarted\) \{\s*ssInitialized = false;\s*realmInstalled = false;\s*\}/.test(
+      injectorCode);
+    h.assert('IMP-06: the install failure latch is permanent for the realm',
+      preambleOnly &&
+      latchDecls('ssInitialized = false') === 2 &&
+      latchDecls('realmInstalled = false') === 2 &&
+      latchDecls('surfacesStarted = true') === 1,
+      'the clear is not preamble-only: ' + latchDecls('ssInitialized = false') + '/' +
+        latchDecls('realmInstalled = false'));
+  }
+
+  // =========================================================================
+  // IMP-17 - GPUAdapter.info must keep GPUAdapterInfo.prototype.
+  // =========================================================================
+  {
+    const gpuRealm = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableWebGPUProtection: true
+    }));
+    gpuRealm.dispatch();
+    const gw = gpuRealm.sandbox;
+    const adapter = await gw.navigator.gpu.requestAdapter();
+    const info = adapter.info;
+    const infoProto = Object.getPrototypeOf(info);
+    const sourceInRealm = (fn) => {
+      Object.defineProperty(gw, '__probeFn', {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      try { return runInContext('String(__probeFn)', gw); } finally {
+        delete gw.__probeFn;
+      }
+    };
+    h.assert('IMP-17: the masked adapter info keeps GPUAdapterInfo.prototype',
+      infoProto === gw.GPUAdapterInfo.prototype &&
+      info instanceof gw.GPUAdapterInfo,
+      'prototype matches=' + (infoProto === gw.GPUAdapterInfo.prototype) +
+        ' instanceof=' + (info instanceof gw.GPUAdapterInfo));
+    h.assert('IMP-17: the masked adapter info owns no property',
+      Object.getOwnPropertyNames(info).length === 0,
+      'own names: ' + JSON.stringify(Object.getOwnPropertyNames(info)));
+    h.assert('IMP-17: the four readings are the persona, not the host',
+      info.vendor !== 'real-vendor' &&
+      info.architecture !== 'real-architecture' &&
+      info.device !== 'real-device' &&
+      info.description !== 'real-description',
+      JSON.stringify({
+        vendor: info.vendor, architecture: info.architecture,
+        device: info.device, description: info.description
+      }));
+    const vendorDesc = Object.getOwnPropertyDescriptor(
+      gw.GPUAdapterInfo.prototype, 'vendor');
+    h.assert('IMP-17: the masked readings are enumerable prototype getters',
+      !!vendorDesc && typeof vendorDesc.get === 'function' &&
+      vendorDesc.enumerable === true &&
+      sourceInRealm(vendorDesc.get) === 'function get vendor() { [native code] }',
+      'descriptor=' + JSON.stringify({
+        enumerable: vendorDesc && vendorDesc.enumerable,
+        source: vendorDesc && sourceInRealm(vendorDesc.get)
+      }));
+  }
+
+  // =========================================================================
+  // IMP-18 - proxy members must be stable, registered functions.
+  // =========================================================================
+  {
+    const sourceInRealm = (realm, fn) => {
+      Object.defineProperty(realm, '__probeFn', {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      try { return runInContext('String(__probeFn)', realm); } finally {
+        delete realm.__probeFn;
+      }
+    };
+    const stable = (realm, label, obj, keys, arities) => {
+      const bad = [];
+      keys.forEach((key) => {
+        const first = obj[key];
+        const second = obj[key];
+        if (first !== second) {
+          bad.push(label + '.' + String(key) + ' is a fresh function per read');
+        } else if (typeof first !== 'function') {
+          bad.push(label + '.' + String(key) + ' is not callable');
+        } else if (first.length !== arities[key]) {
+          bad.push(label + '.' + String(key) + '.length=' + first.length +
+            ' (native ' + arities[key] + ')');
+        }
+      });
+      return bad;
+    };
+
+    // RTCStatsReport: the five members are hoisted once per report now.
+    const report = await new w.RTCPeerConnection().getStats();
+    const reportKeys = ['get', 'forEach', 'values', 'entries'];
+    const reportProblems = stable(w, 'RTCStatsReport', report, reportKeys,
+      { get: 1, forEach: 2, values: 0, entries: 0 });
+    h.assert('IMP-18: the getStats members are stable functions',
+      reportProblems.length === 0,
+      reportProblems.join(' | '));
+    h.assert('IMP-18: the getStats members print as native and keep their names',
+      sourceInRealm(w, report.get) === 'function get() { [native code] }' &&
+      sourceInRealm(w, report.forEach) === 'function forEach() { [native code] }' &&
+      report.get.name === 'get' && report.forEach.name === 'forEach',
+      'get=' + sourceInRealm(w, report.get) +
+        ' forEach=' + sourceInRealm(w, report.forEach));
+    h.assert('IMP-18: the report iterator is the entries function, as Map does',
+      report[Symbol.iterator] === report.entries &&
+      report.get('missing') === undefined,
+      'iterator===entries is ' + (report[Symbol.iterator] === report.entries));
+
+    // navigator.userAgentData: the hoisted client-hint method and the cached
+    // bound fallback.
+    const uadRealm = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      function NavigatorUAData () {}
+      NavigatorUAData.prototype.getHighEntropyValues = function () {
+        return Promise.resolve({ brands: [], mobile: false, platform: 'Win32' });
+      };
+      NavigatorUAData.prototype.toJSON = function () { return {}; };
+      defineNav(sandbox.Navigator.prototype, 'userAgentData',
+        () => new NavigatorUAData());
+    });
+    uadRealm.dispatch();
+    const uad = uadRealm.sandbox.navigator.userAgentData;
+    const uadProblems = stable(uadRealm.sandbox, 'userAgentData', uad,
+      ['getHighEntropyValues', 'toJSON'], { getHighEntropyValues: 1, toJSON: 0 });
+    h.assert('IMP-18: the client-hint members are stable functions',
+      uadProblems.length === 0 && uad.getHighEntropyValues.name === 'getHighEntropyValues',
+      uadProblems.join(' | '));
+    h.assert('IMP-18: getHighEntropyValues prints as native',
+      sourceInRealm(uadRealm.sandbox, uad.getHighEntropyValues) ===
+      'function getHighEntropyValues() { [native code] }',
+      sourceInRealm(uadRealm.sandbox, uad.getHighEntropyValues));
+
+    // permissions.query: the resolved status is a proxy with a cached bound
+    // fallback, so `status.addEventListener === status.addEventListener`.
+    const permRealm = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      const status = new sandbox.EventTarget();
+      function PermissionsStub () {}
+      PermissionsStub.prototype.query = function () { return Promise.resolve(status); };
+      defineNav(sandbox.Navigator.prototype, 'permissions',
+        () => new PermissionsStub());
+    });
+    permRealm.dispatch();
+    const status = await permRealm.sandbox.navigator.permissions.query({
+      name: 'notifications'
+    });
+    const permProblems = stable(permRealm.sandbox, 'PermissionStatus', status,
+      ['addEventListener', 'removeEventListener'],
+      { addEventListener: 2, removeEventListener: 2 });
+    h.assert('IMP-18: the permission status members are stable functions',
+      permProblems.length === 0 &&
+      status.addEventListener.name === 'addEventListener',
+      permProblems.join(' | '));
+  }
+
+  // =========================================================================
+  // IMP-29 - the worker locale gate is the page's own three conditions.
+  // =========================================================================
+  {
+    const workerPersonaOf = (realm) => {
+      new realm.Worker('worker.js');
+      const source = realm.captured.blobs.length
+        ? realm.captured.blobs[realm.captured.blobs.length - 1].__parts.join('')
+        : '';
+      // The persona is one line, but its UA string contains `;` - so the JSON
+      // has to be matched to the end of the LINE, not to the first semicolon.
+      const match = /var P=(\{[\s\S]*?\});\r?\n/.exec(source);
+      return match ? JSON.parse(match[1]) : null;
+    };
+    // IMP-30: the language surface follows the zone toggle now, so the switch
+    // that leaves the page's own language native is `enableTimezoneProtection`
+    // off - and the worker must not advertise a locale the page does not.
+    const langOff = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableTimezoneProtection: false
+    }));
+    langOff.dispatch();
+    const offPersona = workerPersonaOf(langOff.sandbox);
+    const langOn = installInjector(h.ROOT, CONFIG);
+    langOn.dispatch();
+    const onPersona = workerPersonaOf(langOn.sandbox);
+    h.assert('IMP-29: the worker advertises no locale the page leaves native',
+      !!offPersona && !('locale' in offPersona) && !('languages' in offPersona),
+      'worker persona=' + JSON.stringify(offPersona));
+    h.assert('IMP-29: the worker still mirrors the locale the page does spoof',
+      !!onPersona && typeof onPersona.locale === 'string' &&
+      Array.isArray(onPersona.languages) && onPersona.languages.length > 0,
+      'worker persona=' + JSON.stringify(onPersona));
+    h.assert('IMP-29: both gates read the one predicate',
+      injectorCode.includes('const languageSurfaceOn = languageSpoofEnabled;'),
+      'the worker gate is still a second, looser copy of the page gate');
+  }
+
+  // =========================================================================
+  // IMP-31 - hideTouchHandler is reversible and adds no own property.
+  // =========================================================================
+  {
+    // A realm whose `ontouchstart` accessor CANNOT be deleted: the engine
+    // refuses, which is exactly the case the removed own-property fallback was
+    // written for - and the case that made `window` answer a descriptor no
+    // native realm has.
+    const locked = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      const handlerProto = { ontouchstart: null };
+      Object.defineProperty(handlerProto, 'ontouchstart', {
+        value: null, writable: true, enumerable: true, configurable: false
+      });
+      Object.setPrototypeOf(sandbox, handlerProto);
+    });
+    locked.dispatch();
+    const lw = locked.sandbox;
+    h.assert('IMP-31: a refused delete leaves no own property on window',
+      Object.getOwnPropertyDescriptor(lw, 'ontouchstart') === undefined,
+      'own descriptor: ' + JSON.stringify(
+        Object.getOwnPropertyDescriptor(lw, 'ontouchstart')));
+    h.assert('IMP-31: the native member the engine refused to drop is still there',
+      'ontouchstart' in lw === true,
+      'the inherited accessor disappeared from the realm');
+    h.assert('IMP-31: the removed descriptor is captured and re-defined',
+      injectorCode.includes('hiddenTouchHandlers.push(') &&
+      injectorCode.includes('Object.defineProperty(saved.holder, saved.key, saved.desc)'),
+      'hideTouchHandler still deletes without keeping the descriptor');
+    h.assert('IMP-31: the own-property fallback is gone',
+      !injectorCode.includes("get: () => undefined, configurable: true, enumerable: false"),
+      'the shadow accessor is still installed on window');
+  }
+
+  // =========================================================================
+  // IMP-32 - both plugin views use ONE enumerable flag for a named property.
+  // =========================================================================
+  {
+    const plugin = w.navigator.plugins[0];
+    const mimeTypes = w.navigator.mimeTypes;
+    const pluginKeys = Object.keys(plugin);
+    const pluginNames = Object.getOwnPropertyNames(plugin);
+    const mimeKeys = Object.keys(mimeTypes);
+    h.assert('IMP-32: a Plugin lists its indices only from Object.keys',
+      pluginKeys.length > 0 &&
+      pluginKeys.every((key) => /^\d+$/.test(key)) &&
+      pluginNames.length > pluginKeys.length,
+      'keys=' + JSON.stringify(pluginKeys) +
+        ' names=' + JSON.stringify(pluginNames));
+    h.assert('IMP-32: the named property is own but not enumerable',
+      pluginNames.some((key) => key.indexOf('/') !== -1) &&
+      Object.getOwnPropertyDescriptor(plugin, 'application/pdf') !== undefined &&
+      Object.getOwnPropertyDescriptor(plugin, 'application/pdf').enumerable === false,
+      'names=' + JSON.stringify(pluginNames));
+    h.assert('IMP-32: the mime dictionary answers the same way',
+      mimeKeys.length > 0 && mimeKeys.every((key) => /^\d+$/.test(key)),
+      'mime keys=' + JSON.stringify(mimeKeys));
+  }
+
+  // =========================================================================
+  // IMP-33 - the performance.memory fallback keeps PerformanceMemory.prototype.
+  // =========================================================================
+  {
+    // Every prototype getter is refused: the engine answers a non-configurable
+    // accessor, so the patch on MemoryInfo.prototype cannot land and the
+    // fallback object is what the page reads.
+    const refused = installInjector(h.ROOT, CONFIG, undefined, (sandbox) => {
+      ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize'].forEach((key) => {
+        const desc = Object.getOwnPropertyDescriptor(sandbox.MemoryInfo.prototype, key);
+        Object.defineProperty(sandbox.MemoryInfo.prototype, key, {
+          get: desc.get, enumerable: desc.enumerable, configurable: false
+        });
+      });
+    });
+    refused.dispatch();
+    const rw = refused.sandbox;
+    const memory = rw.performance.memory;
+    const memoryProto = Object.getPrototypeOf(memory);
+    h.assert('IMP-33: the memory fallback keeps PerformanceMemory.prototype',
+      memoryProto === rw.MemoryInfo.prototype &&
+      memory instanceof rw.MemoryInfo,
+      'prototype matches=' + (memoryProto === rw.MemoryInfo.prototype) +
+        ' instanceof=' + (memory instanceof rw.MemoryInfo));
+    h.assert('IMP-33: the fallback readings are still spoofed',
+      memory.usedJSHeapSize !== 25000000 &&
+      memory.totalJSHeapSize > memory.usedJSHeapSize &&
+      memory.jsHeapSizeLimit > memory.totalJSHeapSize,
+      JSON.stringify({
+        used: memory.usedJSHeapSize, total: memory.totalJSHeapSize,
+        limit: memory.jsHeapSizeLimit
+      }));
+    h.assert('IMP-33: the fallback adds no enumerable name',
+      Object.keys(memory).length === 0,
+      'Object.keys=' + JSON.stringify(Object.keys(memory)));
+  }
+
+  // =========================================================================
+  // IMP-81 - the service-worker block is MAIN-world, descriptor-faithful and
+  // reversible. Before this item `blockServiceWorkers` was copied by
+  // sanitizeConfig and rendered as a switch, but nothing read it and
+  // `navigator.serviceWorker.register` was never patched.
+  // =========================================================================
+  {
+    // The shipped default: the key is absent, so not one descriptor is touched
+    // and a page that registers a worker for offline use still succeeds.
+    const offRealm = installInjector(h.ROOT, CONFIG);
+    offRealm.dispatch();
+    const offContainer = offRealm.sandbox.navigator.serviceWorker;
+    const offResult = offContainer.register('/sw-off.js');
+    h.assert('IMP-81: with the switch off the container keeps its native register',
+      offRealm.captured.swRegistrations.length === 1 &&
+      offRealm.captured.swRegistrations[0].blocked === false &&
+      typeof offResult.then === 'function',
+      'registrations=' + JSON.stringify(offRealm.captured.swRegistrations));
+    h.assert('IMP-81: the off switch leaves the register descriptor untouched',
+      offContainer.register.name === 'register' &&
+      offContainer.register.length === 1 &&
+      Object.getOwnPropertyNames(offContainer).length === 0,
+      'name=' + offContainer.register.name + ' length=' + offContainer.register.length +
+        ' own=' + JSON.stringify(Object.getOwnPropertyNames(offContainer)));
+
+    // The switch on: the block is installed on the PROTOTYPE, so the instance
+    // still owns nothing and the member keeps the flags it replaced.
+    const onRealm = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      blockServiceWorkers: true
+    }));
+    onRealm.dispatch();
+    const onContainer = onRealm.sandbox.navigator.serviceWorker;
+    // `String(fn)` inside the realm, so the toString guard the injector installs
+    // is the one that answers.
+    const sourceInRealm = (realm, fn) => {
+      Object.defineProperty(realm, '__probeFn', {
+        value: fn, writable: true, enumerable: false, configurable: true
+      });
+      try { return runInContext('String(__probeFn)', realm); } finally {
+        delete realm.__probeFn;
+      }
+    };
+    const proto = Object.getPrototypeOf(onContainer);
+    const desc = Object.getOwnPropertyDescriptor(proto, 'register');
+    h.assert('IMP-81: the blocked register keeps the native descriptor flags',
+      !!desc && desc.enumerable === true && desc.writable === true &&
+      desc.configurable === true && typeof desc.value === 'function',
+      'descriptor=' + JSON.stringify(desc && {
+        enumerable: desc.enumerable, writable: desc.writable, configurable: desc.configurable
+      }));
+    h.assert('IMP-81: the blocked register keeps the native name and arity',
+      onContainer.register.name === 'register' && onContainer.register.length === 1,
+      'name=' + onContainer.register.name + ' length=' + onContainer.register.length);
+    h.assert('IMP-81: the blocked register prints as native',
+      sourceInRealm(onRealm.sandbox, onContainer.register) ===
+      'function register() { [native code] }',
+      sourceInRealm(onRealm.sandbox, onContainer.register));
+    h.assert('IMP-81: the patch adds no own property to the container',
+      Object.getOwnPropertyNames(onContainer).length === 0 &&
+      Object.keys(onContainer).length === 0,
+      'names=' + JSON.stringify(Object.getOwnPropertyNames(onContainer)));
+
+    // The refusal is a REJECTED PROMISE carrying a SecurityError, exactly like a
+    // permissions-policy denial - never a synchronous throw and never a hang.
+    const blocked = onContainer.register('/sw.js', { scope: '/' });
+    h.assert('IMP-81: a blocked registration returns a promise instead of throwing',
+      !!blocked && typeof blocked.then === 'function',
+      'returned ' + String(blocked));
+    const refusal = await blocked.then(
+      () => null,
+      (error) => error
+    );
+    h.assert('IMP-81: a blocked registration rejects with a SecurityError',
+      !!refusal && refusal.name === 'SecurityError' &&
+      /permissions policy/.test(String(refusal.message)) &&
+      refusal instanceof onRealm.sandbox.DOMException,
+      'rejection=' + (refusal && refusal.name + ': ' + refusal.message));
+    h.assert('IMP-81: a blocked registration never reaches the real container',
+      onRealm.captured.swRegistrations.length === 0,
+      'registrations=' + JSON.stringify(onRealm.captured.swRegistrations));
+
+    // Only `register` is refused: a registration this origin made before the
+    // switch went on keeps answering, so the block cannot strand a live worker.
+    const existing = await onContainer.getRegistrations();
+    h.assert('IMP-81: the block leaves the other container members alone',
+      Array.isArray(existing) && existing.length === 0,
+      'getRegistrations answered ' + JSON.stringify(existing));
+
+    // Reversible and invisible: no new global name, and the gate is the opt-in
+    // read rather than an unconditional patch.
+    const enumerableSs = runInContext(
+      'Object.keys(globalThis).filter(function (k) { return /^ss[A-Za-z0-9_]*$/.test(k); })' +
+      '.join(",")', onRealm.sandbox);
+    h.assert('IMP-81: the block adds no enumerable ss* name to the window',
+      enumerableSs === '',
+      'Object.keys(window) still names ' + enumerableSs);
+    h.assert('IMP-81: the block is gated on the opt-in key',
+      /if \(config\.blockServiceWorkers === true\) \{/.test(injectorCode) &&
+      injectorCode.indexOf('CONFIG_OPT_IN_BOOLEAN_KEYS') !== -1 &&
+      injectorCode.indexOf("'blockServiceWorkers'") !== -1,
+      'the block is installed unconditionally or the key is not whitelisted');
+    h.assert('IMP-81: the refusal is the permissions-policy failure shape',
+      injectorCode.indexOf("new globalThis.DOMException(SERVICE_WORKER_DENIED, 'SecurityError')") !== -1 &&
+      injectorCode.indexOf('return Promise.reject(serviceWorkerPolicyError());') !== -1,
+      'the refusal throws synchronously or returns a never-settling promise');
+  }
+
+  // =========================================================================
+  // IMP-36 / IMP-37 / IMP-40 / IMP-41 / IMP-42 / IMP-43 / IMP-44 / IMP-45 /
+  // IMP-54 / IMP-92 - the hot-path rows. Each block pins the NEW contract: the
+  // noise tables are golden vectors (a range would pass on the old per-byte
+  // hash too), the caches are pinned by the source shape that installs them,
+  // and the two real bugs (IMP-54 `this`, IMP-92 cache key) are driven through
+  // the realm.
+  // =========================================================================
+  {
+    // The WebGL block is gated on `enableWebGlProtection` (lower-case `gl`),
+    // which CONFIG does not set - so the shared realm never installs it and a
+    // readPixels assertion there would pass on an unpatched prototype.
+    const glRealm = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableWebGlProtection: true
+    }));
+    glRealm.dispatch();
+    const gw = glRealm.sandbox;
+    const canvas = gw.document.createElement('canvas');
+    const gl = canvas.getContext('webgl');
+    h.assert('IMP-36: the WebGL block installed in this realm',
+      typeof gl.readPixels === 'function' &&
+      typeof gl.getSupportedExtensions === 'function' &&
+      typeof gl.getParameter(0x0D3A) === 'object',
+      'patchWebGL did not run, so the rows below would pass vacuously');
+
+    // IMP-36: readPixels noise comes from the 256-entry table. The expected
+    // float32 values are the table's own sequence for (seed, index) - a golden
+    // vector, not a range: the previous commit hashed
+    // `seed + ':webgl:readPixels:' + index + ':'` per byte and answered
+    // different numbers.
+    // Typed arrays are built INSIDE the realm: the injector's `instanceof`
+    // checks run against the realm's own intrinsics, so a host-realm array
+    // would skip the noise branch entirely.
+    const f32 = (n) => runInContext('new Float32Array(' + n + ')', gw);
+    const u8 = (n) => runInContext('new Uint8Array(' + n + ')', gw);
+    const goldenPixels = f32(4);
+    gl.readPixels(0, 0, 1, 1, 0x1908, 0x1406, goldenPixels);
+    h.assert('IMP-36: readPixels noise is the table sequence (golden vector)',
+      goldenPixels[0] === 127.99977111816406 &&
+      goldenPixels[1] === 128.00083923339844 &&
+      goldenPixels[2] === 127.99967956542969,
+      'got ' + JSON.stringify(Array.from(goldenPixels)));
+    const againPixels = f32(4);
+    gl.readPixels(0, 0, 1, 1, 0x1908, 0x1406, againPixels);
+    h.assert('IMP-36: two reads of the same rectangle agree',
+      goldenPixels.every((v, i) => v === againPixels[i]),
+      'a read is not a pure function of (seed, index)');
+    const bytePixels = u8(4);
+    gl.readPixels(0, 0, 1, 1, 0x1908, 0x1401, bytePixels);
+    h.assert('IMP-36: the byte path still truncates into 0..255',
+      bytePixels[0] === 127 && bytePixels[1] === 128 && bytePixels[2] === 127 &&
+      bytePixels[3] === 127,
+      'got ' + JSON.stringify(Array.from(bytePixels)));
+    h.assert('IMP-36: the table is built once and the per-byte hash is gone',
+      injectorCode.includes('READPIXELS_NOISE_TABLE') &&
+      injectorCode.includes('readPixelsByteNoise') &&
+      !injectorCode.includes("':webgl:readPixels:' + index"),
+      'the per-byte string build is still in the injector');
+
+    // IMP-92: the jitter cache must be keyed on (param, value). The stub's real
+    // answer for 0x2000 changes between calls, so a cache keyed on the parameter
+    // alone answers the second read with the first read's number.
+    const drift = canvas.getContext('webgl');
+    const firstRead = drift.getParameter(0x2000);
+    drift.__drifting = 2.5;
+    const secondRead = drift.getParameter(0x2000);
+    h.assert('IMP-92: a changed value is re-jittered, not answered from cache',
+      firstRead !== secondRead,
+      'both reads answered ' + JSON.stringify(firstRead));
+    drift.__drifting = 1.5;
+    h.assert('IMP-92: the same (param, value) still reads the same number',
+      drift.getParameter(0x2000) === firstRead,
+      'the jitter is not stable per (param, value)');
+
+    // IMP-41: the extension list is filtered, permuted once per context, and a
+    // fresh array is handed back every call.
+    const extA = gl.getSupportedExtensions();
+    const extB = gl.getSupportedExtensions();
+    h.assert('IMP-41: getSupportedExtensions answers a fresh array each call',
+      Array.isArray(extA) && Array.isArray(extB) && extA !== extB &&
+      extA.length === extB.length && extA.every((n, i) => n === extB[i]),
+      'the cached array is handed back by reference');
+    h.assert('IMP-41: the extension list stays inside the persona allowlist',
+      extA.length > 0 && extA.length < HOST_WEBGL_EXTENSIONS.length &&
+      extA.every((n) => HOST_WEBGL_EXTENSIONS.indexOf(n) !== -1),
+      'got ' + JSON.stringify(extA));
+    h.assert('IMP-41: the permutation is cached per context',
+      injectorCode.includes('glExtensionCache') &&
+      injectorCode.indexOf("hashString(seed + ':wglext:'") !== -1,
+      'the per-call hash is still on the read path');
+    h.assert('IMP-41: the vendor parameter list is hoisted',
+      injectorCode.includes('GL_VENDOR_PARAMS') &&
+      !injectorCode.includes('const vendorParams = ['),
+      'the four constants are still rebuilt per getParameter call');
+  }
+
+  // IMP-37: the audio noise tables, as golden float32 values.
+  {
+    const audio = installInjector(h.ROOT, Object.assign({}, CONFIG));
+    audio.dispatch();
+    const aw = audio.sandbox;
+    const buffer = new aw.AudioBuffer([runInContext('new Float32Array(8)', aw)]);
+    // The live array is written through the buffer's own slot, not through the
+    // proxy: a proxy write marks the sample as written and it reads back clean.
+    // Index 1, not 0: the old per-sample hash and the table agree at slot 0
+    // (the avalanche maps 0 to 0), so a golden at index 0 cannot tell the two
+    // apart. Index 1 lands in slot 167.
+    buffer.__channels[0][1] = 0.5;
+    const view = buffer.getChannelData(0);
+    h.assert('IMP-37: channel noise is the table sequence (golden vector)',
+      view[1] === 0.4999999763136673,
+      'got ' + JSON.stringify(view[1]));
+    const analyser = new aw.AnalyserNode();
+    const freqData = runInContext('new Float32Array(4)', aw);
+    analyser.getFloatFrequencyData(freqData);
+    h.assert('IMP-37: the analyser float path reads the table (golden vector)',
+      freqData[1] === 0.001000001560896635,
+      'got ' + JSON.stringify(freqData[1]));
+    h.assert('IMP-37: the tables replace the per-sample hash',
+      injectorCode.includes('audioNoiseTable') &&
+      injectorCode.includes('audioTableNoise') &&
+      !injectorCode.includes("':audio:float:' + i"),
+      'a per-sample string build is still on the analyser path');
+  }
+
+  // IMP-40: the font shorthand is parsed once per measureText call.
+  {
+    const ctx = w.document.createElement('canvas').getContext('2d');
+    ctx.font = '12px NoSuchFamily';
+    const measured = ctx.measureText('x');
+    h.assert('IMP-40: a masked family is measured through the substitute',
+      measured.width === 10,
+      'width was ' + JSON.stringify(measured.width));
+    h.assert('IMP-40: the original font is restored after the substitute',
+      ctx.font === '12px NoSuchFamily',
+      'font was ' + JSON.stringify(ctx.font));
+    ctx.font = '12px Arial';
+    h.assert('IMP-40: an allowed family is measured natively',
+      ctx.measureText('x').width === 20,
+      'an allowed family was substituted');
+    h.assert('IMP-40: the shorthand is parsed once and the list is reused',
+      injectorCode.includes('isMaskedFontList(parsed.families)') &&
+      !injectorCode.includes('isMaskedFontRequest'),
+      'the mask check still re-parses the shorthand');
+    h.assert('IMP-40: the per-call regex literals are hoisted',
+      injectorCode.includes('FONT_SIZE_RE') &&
+      injectorCode.includes('INDEX_KEY_RE') &&
+      (injectorCode.match(/INDEX_KEY_RE = \/\^\\d\+\$\//g) || []).length === 1 &&
+      !injectorCode.includes("/^\\d+$/.test(prop)"),
+      'a regex literal is still compiled inside a call or a loop');
+  }
+
+  // IMP-42: the memory triples and the resolution hash are derived once.
+  {
+    const m1 = w.performance.memory;
+    const first = [m1.jsHeapSizeLimit, m1.totalJSHeapSize, m1.usedJSHeapSize];
+    const second = [m1.jsHeapSizeLimit, m1.totalJSHeapSize, m1.usedJSHeapSize];
+    h.assert('IMP-42: repeated memory reads agree',
+      first.every((v, i) => v === second[i]),
+      'a read moved between calls');
+    h.assert('IMP-42: the memory triples are precomputed',
+      injectorCode.includes('const memoryNoise = {') &&
+      !injectorCode.includes("jitter('ml'"),
+      'the hashes are still re-derived per read');
+    h.assert('IMP-42: the resolution hash is derived once',
+      injectorCode.includes("const memNoiseHash = hashString(seed + ':membytes:' + memBaseBytes)") &&
+      injectorCode.includes('const noiseHash = memNoiseHash;') &&
+      !injectorCode.includes('const noiseHash = hashString('),
+      'the roll key is still hashed per resolution');
+  }
+
+  // IMP-43 / IMP-44 / IMP-45: bounded, memoised derivations.
+  {
+    h.assert('IMP-43: the device id derivation is memoised and bounded',
+      injectorCode.includes('deviceIdMemo') &&
+      injectorCode.includes('deviceIdMemo.size >= 256'),
+      'the memo is missing or unbounded');
+    const devices = w.navigator.mediaDevices;
+    const listA = await devices.enumerateDevices();
+    const listB = await devices.enumerateDevices();
+    h.assert('IMP-43: two enumerations report the same masked ids',
+      listA.length === listB.length &&
+      listA.every((d, i) => d.deviceId === listB[i].deviceId),
+      'the memo changed an id between calls');
+    h.assert('IMP-44: an unknown codec string is not remembered',
+      injectorCode.includes('if (record) {') &&
+      injectorCode.indexOf('nativeCanPlay.set(String(type), result)') !== -1 &&
+      injectorCode.indexOf('nativeCanPlay.size >= 256') !== -1,
+      'the map still grows on every distinct string');
+    const probe = new w.HTMLMediaElement();
+    probe.canPlayType('video/x-shape-shift-unknown');
+    h.assert('IMP-44: an unknown container still answers natively',
+      typeof probe.canPlayType('video/mp4') === 'string',
+      'canPlayType stopped answering');
+    const config = { mediaType: 'video', width: 1920, height: 1080, bitrate: 8000000 };
+    const snapshot = JSON.stringify(config);
+    const infoA = await w.navigator.mediaCapabilities.decodingInfo(config);
+    const infoB = await w.navigator.mediaCapabilities.decodingInfo(config);
+    h.assert('IMP-45: decodingInfo is stable for one configuration object',
+      JSON.stringify(infoA) === JSON.stringify(infoB),
+      'two resolutions of one object disagreed');
+    h.assert('IMP-45: decodingInfo leaves the configuration alone',
+      JSON.stringify(config) === snapshot,
+      'the configuration object was mutated');
+    h.assert('IMP-45: the roll is memoised per configuration object',
+      injectorCode.includes('powerRollCache') &&
+      !injectorCode.includes("roll('power', JSON.stringify(configuration)) < 0.1"),
+      'the roll still re-serialises the dictionary per call');
+  }
+
+  // IMP-54: getGamepads forwards the receiver.
+  {
+    const pads = w.navigator.getGamepads();
+    h.assert('IMP-54: the receiver\'s own slot count is used',
+      pads.length === 4,
+      'the navigator answered ' + pads.length + ' slots');
+    const borrowed = w.navigator.getGamepads.call({ __gamepadSlots: 2 });
+    h.assert('IMP-54: a borrowed call derives from the receiver, not navigator',
+      borrowed.length === 2,
+      'a borrowed call answered ' + borrowed.length + ' slots');
+  }
+
+  // =========================================================================
   // Coverage note and the determinism floor.
   // =========================================================================
   // GATE-18: this used to grep the injector's own comment for the words
@@ -2328,6 +3354,9 @@ function runIsolatedNavigator (h, shuffleLanguages?) {
       config: {
         enableNavigatorFuzz: true,
         enableUserAgentProtection: true,
+        // IMP-30: the language bundle follows the zone toggle, so the mirror
+        // needs the same two switches the real default config carries.
+        enableTimezoneProtection: true,
         navigator: { shuffleLanguages: ${shuffle} }
       }
     };

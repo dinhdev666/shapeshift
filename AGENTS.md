@@ -37,7 +37,11 @@ content/                      Content scripts (ISOLATED world unless noted)
   content-globals.d.ts          Ambient types for the globals content/ publishes
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
-scripts/                      Node utilities (verify, compile, build, icons, migration)
+scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
+_locales/en/                  Message catalog the manifest's __MSG_*__ tokens resolve against
+images/                       Icon assets (16/32/48/128) + icon.png master + logo.svg
+tests/e2e/                    Playwright + axe specs against dist/
+.github/workflows/            CI: the gate, ESLint, Prettier, typecheck, bench, e2e, commit lint
 build/                        GENERATED: the type-stripped .js Chrome loads
 dist/                         GENERATED: packaged build/ + docs, git-ignored
 ```
@@ -90,12 +94,12 @@ The UI is intentionally opinionated: deep-space glass, aurora accents, Inter for
 | Key | Shape | Owner |
 |---|---|---|
 | `ssConfig` | flat config object (see `options/options.ts` `DEFAULTS` and `core/config-schema.ts`), including `syncConfig` (boolean, default `false`) | options page |
-| `ss_salt` | hex string | `core/salts.ts` |
+| `ss_salt` | hex string (install-wide `ss_salt`, or `ss_salt:<origin>` per site) | `core/salts.ts` |
 | `ss_stats` | counters, e.g. `totalCanvasReads`, `sitesProtected` | `stats_tracker.ts` / service worker |
 | `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: object } }` | written by `background/service-worker.ts` (`SS_UPDATE_SITE_SETTING`, serialised through one queue), read by popup + options. A controller sends a delta (`patch` / `unset` / `clear`) rather than the whole map, so two open UIs cannot revert each other. The only exception is a page-local write when the worker answers nothing at all (a dead channel); it is never used for an explicit `success: false` |
 | `ss_rotation_info` | `{ lastRotation: ISO, rotationCount: number }` | service worker |
 | `ss_rotation_history` | **retired.** Nothing writes it: a per-rotation timeline is more log than a high-privilege extension should keep, and `ss_diagnostics` already carries what debugging needs. `initializeStorageInner()` removes the key on every startup, so a profile that still holds the old array drops it | service worker (removal only) |
-| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, bootstrapFailureReason?, bootstrapFailureAt? }` (storage.session). `corruptSalt`/`corruptSaltAt` record the first time `core/salts.ts` found an unusable stored salt (a legacy or hand-edited value that is not a 32-hex-digit string) and had to replace it, so a silently regenerated identity is visible instead of looking like a first-run install; `corruptSiteSettings`/`corruptSiteSettingsAt` record the first read that found `ss_site_settings` was not a plain object (a string, an array, `null`), so a map that has been replaced by garbage is visible instead of reading as "no sites"; `lastWorkerError`/`lastWorkerErrorAt` record an unexpected throw inside a router handler, so Diagnostics can show a worker that is failing silently; `installedSurfaces`/`installedSurfaceCount` are the surface labels the last page installed, so a surface that never ran is visible instead of counted; `failedSurfaces` is the distinct, sanitised list of surface labels whose installer threw (top-frame report replaces, a subframe only fills it while empty), so the UI can name the failure instead of counting it | `background/service-worker.ts` (sole writer; `core/config.ts` only sends `SS_DIAGNOSTIC`) |
+| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, bootstrapFailureReason?, bootstrapFailureAt? }` (storage.session). `corruptSalt`/`corruptSaltAt` record the first time `core/salts.ts` found an unusable stored salt (a legacy or hand-edited value that is not a 32-hex-digit string) and had to replace it, so a silently regenerated identity is visible instead of looking like a first-run install; `corruptSiteSettings`/`corruptSiteSettingsAt` record the first read that found `ss_site_settings` was not a plain object (a string, an array, `null`), so a map that has been replaced by garbage is visible instead of reading as "no sites"; `lastWorkerError`/`lastWorkerErrorAt` record an unexpected throw inside a router handler, so Diagnostics can show a worker that is failing silently; `installedSurfaces`/`installedSurfaceCount` are the surface labels the last page installed, so a surface that never ran is visible instead of counted; `failedSurfaces` is the distinct, sanitised list of surface labels whose installer threw (top-frame report replaces, a subframe only fills it while empty), so the UI can name the failure instead of counting it | `background/service-worker.ts` (sole writer; `core/config.ts` and `core/salts.ts` only send `SS_DIAGNOSTIC`) |
 | `ss_salt_generation` | integer generation counter (chrome.storage.local) | `background/service-worker.ts` (salt-change guard) |
 | `ss_tab_gen_<tabId>` | integer generation stamp (chrome.storage.session) | `background/service-worker.ts` (salt-change guard) |
 | `ss_inject_<documentId>` | short-lived marker (chrome.storage.session) | `background/service-worker.ts` — dedupes `SS_INJECT_MAIN` so one opaque-origin document is not injected twice |
@@ -131,7 +135,7 @@ pnpm run bench        # hot-path benchmark (deterministic derivations)
 pnpm run icons        # regenerate images/icon*.png
 pnpm run regen:zones  # rebuild ZONE_SIGNATURES from the host tz database (--check to diff)
 pnpm run migrate      # one-shot fp* -> ss* migration (idempotent)
-pnpm run bump         # stamp a new version into manifest.json and package.json
+pnpm run bump         # stamp a new version into manifest.json, package.json and CHANGELOG.md
 pnpm run dev          # watch the runtime tree and rebuild dist/ on change
 pnpm run format       # prettier --write .
 pnpm run lint:eslint # ESLint alone

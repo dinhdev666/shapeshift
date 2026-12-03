@@ -25,6 +25,10 @@ import { loadInjectorRealm } from '../lib/injector-realm.ts';
 import { defineNav } from '../lib/vm-realm.ts';
 import { stripJsComments } from '../lib/source-scan.ts';
 import { HOSTS, SEED } from '../lib/fixtures.ts';
+// IMP-16: the MAIN<->ISOLATED bridge is a transferred port, so this suite drives
+// the same handshake mainworld.ts does and reuses its port stub rather than
+// keeping a second spelling of it.
+import { makePortPair } from './mainworld.ts';
 
 export const name = 'shared persona record';
 
@@ -239,12 +243,24 @@ function buildInjectorRealm (root, config, host?, seed?) {
   };
   sandbox.window = sandbox;
   const { innerGlobal } = loadInjectorRealm(root, sandbox, sandbox.__handlerProto);
+  // IMP-16: the config crosses a transferred port, so the realm hands one over
+  // and posts the payload on it exactly as content/bootstrap.js does. The stub
+  // delivers synchronously, which is what lets the suite assert on the install
+  // in the same tick.
   const dispatch = () => {
     if (typeof sandbox.__onmessage !== 'function') return;
+    const pair = makePortPair();
     sandbox.__onmessage({
       source: innerGlobal,
       origin: sandbox.location.origin,
-      data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config: config, seed: handshakeSeed }
+      data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 },
+      ports: [pair.remote]
+    });
+    pair.local.postMessage({
+      type: 'SS_CONFIG',
+      protocol: 1,
+      config: config,
+      seed: handshakeSeed
     });
   };
   return { sandbox, dispatch, logs };
@@ -698,9 +714,17 @@ export function run (h) {
   const pristine = createContext({});
   const nativeRows = CONSTRUCTORS.map(
     (name) => [name, runInContext(intlProbe(name), pristine)]);
+  // The expectation is the NATIVE constructor asked for the spoofed locale:
+  // `new Intl.Collator('vi-VN')` canonically resolves to 'vi', so comparing the
+  // raw tag would measure ICU's canonicalisation, not the patch. IMP-05 means an
+  // explicit request is reported back unchanged, which is exactly what this
+  // baseline does.
+  const nativeForSpoofed = CONSTRUCTORS.map(
+    (name) => [name, runInContext(intlProbe(name, pageState.language), pristine)]);
   const localeDrift = patchedRows
-    .filter(([, out]) => out.locale !== pageState.language)
-    .map(([name, out]) => name + '=' + out.locale);
+    .filter(([, out], i) => out.locale !== nativeForSpoofed[i][1].locale)
+    .map(([name, out], i) => name + '=' + out.locale +
+      ' want ' + nativeForSpoofed[i][1].locale);
   h.assert('ORACLE-03: all eight locale-reporting Intl constructors agree with navigator.language',
     localeDrift.length === 0,
     localeDrift.join(', ') + ' vs navigator.language=' + pageState.language);
@@ -729,9 +753,28 @@ export function run (h) {
     toggledLanguage === 'en-US' && toggledIntl === 'en-US',
     'navigator.language=' + toggledLanguage + ' Intl.locale=' + toggledIntl);
   h.assert('ORACLE-04: the toggle is part of the one language predicate',
-    /const languageSpoofEnabled = !!config\.enableUserAgentProtection &&[\s\S]{0,120}shuffleLanguages !== false/.test(
+    /const languageSpoofEnabled = zoneSpoofEnabled &&[\s\S]{0,160}shuffleLanguages !== false/.test(
+      stripJsComments(h.read('content/page_world_injector.js'))) &&
+    /const zoneSpoofEnabled = config\.enableTimezoneProtection !== false &&[\s\S]{0,120}persona\.zone/.test(
       stripJsComments(h.read('content/page_world_injector.js'))),
-    'the injector still gates the Intl locale on enableUserAgentProtection alone');
+    'the injector still gates the Intl locale on a predicate of its own');
+
+  // IMP-05 (page side): a formatter that NAMES a zone or a locale keeps it.
+  // `resolvedOptions()` takes no arguments, so the request is read off the
+  // resolved value; the host default is the "nothing was requested" marker.
+  const asked = runInContext(`(function () {
+    var zone = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo' }).resolvedOptions();
+    var locale = new Intl.NumberFormat('ja-JP').resolvedOptions();
+    var dflt = new Intl.DateTimeFormat().resolvedOptions();
+    return { zoned: zone.timeZone, locale: locale.locale, dflt: dflt.timeZone };
+  })()`, w);
+  h.assert('IMP-05: an explicitly requested zone is reported back unchanged',
+    asked.zoned === 'Asia/Tokyo', 'reported ' + asked.zoned);
+  h.assert('IMP-05: an explicitly requested locale is reported back unchanged',
+    asked.locale === 'ja-JP', 'reported ' + asked.locale);
+  h.assert('IMP-05: a request with no zone still reports the persona zone',
+    asked.dflt === liveRecord.zone,
+    'reported ' + asked.dflt + ' record ' + liveRecord.zone);
 
   // =========================================================================
   // ORACLE-05 - the panel families answer from the spoofed screen.
@@ -980,8 +1023,14 @@ function aspect (width, height) {
  * @param {string} name - Intl constructor name.
  * @returns {string} JavaScript source to run inside a realm.
  */
-function intlProbe (name) {
-  const args = name === 'DisplayNames' ? '"en-US", { type: "language" }' : '"en-US"';
+function intlProbe (name, locale?: string) {
+  // IMP-05: the probe must ask for the DEFAULT locale, because a request that
+  // names a locale is now reported back unchanged (as it is natively). Passing
+  // "en-US" here would measure the request, not the spoof.
+  const requested = locale === undefined ? '' : JSON.stringify(locale);
+  const args = name === 'DisplayNames'
+    ? (requested || 'undefined') + ', { type: "language" }'
+    : requested;
   return `(function () {
     var o = new Intl.${name}(${args}).resolvedOptions();
     return {

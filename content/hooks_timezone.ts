@@ -40,14 +40,30 @@
     // beside it came from an unrelated draw - `es-ES` at `Asia/Bangkok`. The
     // persona filters candidate zones by their DST RULES (offsets on two fixed
     // instants) and pairs the pick with a locale from that zone's own region.
+    //
+    // IMP-30: the zone and the locale are ONE surface and now read ONE
+    // predicate. The zone used to need only `enableTimezoneProtection` while
+    // the locale mirror also needed `enableUserAgentProtection` (false by
+    // default), so a default install reported a persona `timeZone` beside the
+    // real `navigator.language` - two machines in one read, and exactly the
+    // contradiction README's Timezone row promises cannot happen.
+    // `enableTimezoneProtection` is therefore the toggle for the whole
+    // zone+locale bundle: with it off, the real zone and the real locale are
+    // the only pair guaranteed to agree, so neither is spoofed.
+    const langConfig: any = config.navigator || {};
+    const localeSpoofEnabled = !!config.enableTimezoneProtection &&
+      langConfig.shuffleLanguages !== false &&
+      persona && persona.locale;
     const spoofedTimezone = config.enableTimezoneProtection &&
-      persona && persona.zone && persona.locale
+      localeSpoofEnabled && persona.zone
       ? persona.zone
       : null;
 
     if (config.enableTimezoneProtection && !spoofedTimezone) {
       // Coherence beats coverage: the real zone and the real locale are the only
-      // pair guaranteed to agree, so nothing is spoofed for this host.
+      // pair guaranteed to agree, so nothing is spoofed for this host - either
+      // the host has no coherent zone, or the language persona this zone has to
+      // agree with is off (IMP-30).
       log('[shapeshift][timezone] No coherent zone for this host, protection left off');
     }
     if (spoofedTimezone) {
@@ -71,6 +87,20 @@
         // prototype. One prototype patch keeps both worlds presenting the same
         // surface, and the instance's own property list stays empty.
         const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;
+        // IMP-05: what the HOST answers for a formatter built with no options,
+        // read before the patch goes in. `resolvedOptions()` takes no arguments,
+        // so this is the only way the wrapper can tell "the caller named a zone"
+        // from "the caller named nothing" without touching the constructor -
+        // GAP-09 removed that replacement because it broke
+        // `Object.getPrototypeOf(Intl.DateTimeFormat) === Function.prototype`
+        // and `new Intl.DateTimeFormat().constructor === Intl.DateTimeFormat`,
+        // and the MAIN world never replaced it. A WeakMap keyed on the instance
+        // would need the same constructor patch to be filled, and an own property
+        // on the instance is the leak P2 5.5 just removed.
+        let hostZone = null;
+        try {
+          hostZone = origResolvedOptions.call(new OrigDateTimeFormat()).timeZone || null;
+        } catch (e) { hostZone = null; }
         OrigDateTimeFormat.prototype.resolvedOptions = function () {
           // Track statistics
           globalThis.ssHookTrack('timezoneReads');
@@ -80,8 +110,18 @@
           }
 
           const options = origResolvedOptions.call(this);
-          // Only spoof the timezone name, offset remains unchanged
-          options.timeZone = spoofedTimezone;
+          // Only spoof the timezone name, offset remains unchanged.
+          // IMP-05: and only when the caller did not name one. A request that
+          // names no zone resolves to the HOST zone, so that is the value which
+          // means "nothing was requested" (the host zone itself counts: asking
+          // for the zone the machine is in is the same request). Substituting
+          // unconditionally reported the persona zone while `.format()` still
+          // printed Tokyo wall clock - a one-line detector and a functional
+          // break for every page that formats in a zone of its own.
+          if (options && typeof options === 'object' &&
+              (!options.timeZone || options.timeZone === hostZone)) {
+            options.timeZone = spoofedTimezone;
+          }
           return options;
         };
 
@@ -111,19 +151,27 @@
     //
     // The gate is the same single predicate the navigator accessors and the MAIN
     // world use (ORACLE-04), including `shuffleLanguages`: with the toggle off,
-    // the locale must stay real on BOTH surfaces instead of only one.
+    // the locale must stay real on BOTH surfaces instead of only one. IMP-30:
+    // the zone block above reads that same predicate, so the two halves of the
+    // persona can no longer be half-applied.
     // ========================================================================
     safeWrap(() => {
-      const langConfig: any = config.navigator || {};
-      const localeSpoofEnabled = !!config.enableUserAgentProtection &&
-        langConfig.shuffleLanguages !== false &&
-        persona && persona.locale;
       if (!localeSpoofEnabled) return;
 
       let canonicalLocale = persona.locale;
       try {
         canonicalLocale = Intl.getCanonicalLocales(persona.locale as string)[0] || persona.locale;
       } catch (e) { /* keep the table value */ }
+
+      // IMP-05: the host's own default locale, read before the first mirror goes
+      // in. A request that names no locale resolves to it, so it is the value
+      // that means "the caller named nothing" - the same rule the zone block
+      // above applies to `timeZone`. The zone wrapper leaves `locale` alone, so
+      // this read still answers the host default.
+      let hostLocale = null;
+      try {
+        hostLocale = new Intl.DateTimeFormat().resolvedOptions().locale || null;
+      } catch (e) { hostLocale = null; }
 
       const LOCALE_CONSTRUCTORS = [
         'DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules',
@@ -150,7 +198,14 @@
         const installedLocaleMirror = function resolvedOptions () {
           const options = origLocaleResolvedOptions.call(this);
           if (options && typeof options === 'object') {
-            options.locale = canonicalLocale;
+            // IMP-05: only a request that resolved to the host default is
+            // rewritten. `new Intl.NumberFormat('ja-JP').resolvedOptions()
+            // .locale` has to keep answering 'ja-JP' - reporting the persona
+            // locale beside Japanese-formatted output is the same one-line
+            // detector the zone substitution was.
+            if (!options.locale || options.locale === hostLocale) {
+              options.locale = canonicalLocale;
+            }
             // Only the fields this constructor actually reports: a Collator
             // has no `calendar` key, and adding one would be an own property
             // the native never returns.

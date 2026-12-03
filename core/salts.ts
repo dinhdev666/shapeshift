@@ -71,6 +71,7 @@
       if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
         const sent = chrome.runtime.sendMessage({
           type: 'SS_DIAGNOSTIC',
+          // ss-lint-allow: wall-clock (a diagnostic timestamp, never a seed input)
           patch: { corruptSalt: label, corruptSaltAt: new Date().toISOString() }
         });
         if (sent && typeof sent.catch === 'function') sent.catch(function () { });

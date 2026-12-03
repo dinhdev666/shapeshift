@@ -48,21 +48,26 @@
     // is computed once and only the index digits are folded per byte. The
     // output is byte-identical to the old formula, so existing identities do
     // not shift.
+    // IMP-38: the ssFnvUpdate global used to be resolved inside pixelNoise(),
+    // i.e. three times per pixel - ~8.3 million property reads on one
+    // 1920x1080 readback, in the page's thread. FNV-1a is a pure sequential
+    // fold, so the resolver is read once per install and the per-byte
+    // arithmetic is unchanged: the same (prefixState, index) pair feeds the
+    // same call, so every derived value is byte-identical.
+    const fnvUpdate = globalThis.ssFnvUpdate;
     const prefixState = (function () {
       const init = globalThis.ssFnvInit;
-      const upd = globalThis.ssFnvUpdate;
-      if (!init || !upd) return null;
-      return upd(init(), seed + ':');
+      if (!init || !fnvUpdate) return null;
+      return fnvUpdate(init(), seed + ':');
     })();
 
     function pixelNoise (index) {
-      const upd = globalThis.ssFnvUpdate;
-      if (!upd || prefixState === null) {
+      if (!fnvUpdate || prefixState === null) {
         const hash = globalThis.ssHashString;
         if (!hash) return noise(noiseStrength);
         return (((hash(seed + ':' + index)) / 4294967296) - 0.5) * noiseStrength;
       }
-      const h = upd(prefixState, index);
+      const h = fnvUpdate(prefixState, index);
       return ((h / 4294967296) - 0.5) * noiseStrength;
     }
 

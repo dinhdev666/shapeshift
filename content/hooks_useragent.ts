@@ -41,6 +41,21 @@
       const desc = Object.getOwnPropertyDescriptor(navTarget, prop);
       return desc ? desc.enumerable === true : false;
     }
+    // IMP-34: this installer was the one surface with no reversibility guard,
+    // so a second content-script run redefined all six accessors and stacked
+    // another timing wrapper on each. Guard on the object whose prototype gets
+    // patched and mark it once; the marker is on Navigator.prototype, which no
+    // other surface claims (navigator/screen/touch guard their own objects).
+    if (globalThis.ssStealth && globalThis.ssStealth.isPatched(navTarget)) return;
+    if (globalThis.ssStealth) globalThis.ssStealth.markPatched(navTarget);
+    // IMP-19: Chromium names a prototype accessor `get <prop>` (`get
+    // platform`); an anonymous `get: function () {}` answers 'get' and a
+    // wrapper that keeps its variable's inferred name answers that instead -
+    // both are one-descriptor tells.
+    function namedGetter (prop: string, body: () => any) {
+      Object.defineProperty(body, 'name', { value: 'get ' + prop });
+      return body;
+    }
     function personaRoll (label) {
       if (!uaHash) return 0.5;
       return uaHash(uaSeed + ':ua:' + label) / 4294967296;
@@ -103,7 +118,7 @@
     safeWrap(() => {
       try {
         Object.defineProperty(navTarget, 'platform', {
-          get: function() {
+          get: namedGetter('platform', function () {
             // Track statistics
             globalThis.ssHookTrack('navigatorReads');
 
@@ -111,7 +126,7 @@
               globalThis.ssTimingUtils.randomDelaySync();
             }
             return spoofedPlatform;
-          },
+          }),
           enumerable: nativeEnumerable('platform'),
           configurable: true
         });
@@ -179,7 +194,7 @@
 
       try {
         Object.defineProperty(navTarget, 'userAgent', {
-          get: function() {
+          get: namedGetter('userAgent', function () {
             // Track statistics
             globalThis.ssHookTrack('navigatorReads');
 
@@ -187,7 +202,7 @@
               globalThis.ssTimingUtils.randomDelaySync();
             }
             return modifiedUserAgent;
-          },
+          }),
           enumerable: nativeEnumerable('userAgent'),
           configurable: true
         });
@@ -229,12 +244,12 @@
 
       try {
         Object.defineProperty(navTarget, 'appVersion', {
-          get: function() {
+          get: namedGetter('appVersion', function () {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
             }
             return modifiedAppVersion;
-          },
+          }),
           enumerable: nativeEnumerable('appVersion'),
           configurable: true
         });
@@ -252,13 +267,13 @@
 
       try {
         Object.defineProperty(navTarget, 'oscpu', {
-          get: function() {
+          get: namedGetter('oscpu', function () {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
             }
             // Keep same OS but slight variation
             return origOscpu;
-          },
+          }),
           // P-9: `oscpu` is the one member here the browser does not ship, so
           // `nativeEnumerable('oscpu')` answers false. Non-enumerable is
           // correct for a member that genuinely did not exist before
@@ -278,13 +293,13 @@
 
       try {
         Object.defineProperty(navTarget, 'vendor', {
-          get: function() {
+          get: namedGetter('vendor', function () {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
             }
             // Keep same vendor to avoid breaking sites
             return origVendor;
-          },
+          }),
           enumerable: nativeEnumerable('vendor'),
           configurable: true
         });
@@ -325,12 +340,22 @@
       const greaseVersion = ['8', '24', '99'][Number(major) % 3];
       const greaseSlot = (greaseHash >>> 8) % 3;
       const personaBrands = ['Chromium', 'Google Chrome'];
+      // IMP-04 (P0): the persona brands used to be indexed with `brands.length`,
+      // and that length counts the grease entry too - so `greaseSlot === 1`
+      // produced [Chromium, <grease>, Chromium]: one brand twice and no
+      // 'Google Chrome' at all, an impossible list a page checks in one line.
+      // Real Chrome always advertises both brands plus exactly one grease entry,
+      // so advance a counter that only the non-grease slots touch.
+      let personaBrandIndex = 0;
       const brands = [];
       for (let i = 0; i < 3; i++) {
         if (i === greaseSlot) {
           brands.push({ brand: greaseLabel, version: greaseVersion });
         } else {
-          brands.push({ brand: personaBrands[brands.length] || personaBrands[0], version: major });
+          brands.push({
+            brand: personaBrands[personaBrandIndex++],
+            version: major
+          });
         }
       }
       const fullVersionList = brands.map((b) => ({
@@ -386,12 +411,12 @@
         // false - a one-line oracle, and a divergence from the MAIN world.
         const proxiedUserAgentData = new Proxy(origUserAgentData, handler);
         Object.defineProperty(navTarget, 'userAgentData', {
-          get: function() {
+          get: namedGetter('userAgentData', function () {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
             }
             return proxiedUserAgentData;
-          },
+          }),
           enumerable: nativeEnumerable('userAgentData'),
           configurable: true
         });

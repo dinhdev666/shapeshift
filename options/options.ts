@@ -16,7 +16,9 @@ export type {};
 const DEFAULTS = (function () {
   const flat = Object.assign({}, globalThis.ssFlatDefaults || {});
   if (flat.mode !== undefined && flat.webrtcMode === undefined) flat.webrtcMode = flat.mode;
-  if (flat.webrtcMode !== undefined && flat.mode === undefined) flat.mode = flat.webrtcMode;
+  // IMP-95: the reverse alias (`webrtcMode` -> `mode`) is gone. ssFlatDefaults
+  // always carries `mode`, because the schema declares webrtc.mode, so the
+  // condition could never be true.
   return flat;
 })();
 
@@ -111,11 +113,15 @@ const GROUPS = {
     // GAP-96: a page can move its fingerprint reads into a service worker, a
     // realm no content script can reach, so the only remedy is to refuse the
     // registration for a protected origin. It is off by default because a site
-    // that needs a service worker cannot register one while it is on. The engine
-    // declares `blockServiceWorkers`; until that key exists in the shipped schema
-    // the row is not rendered, so a toggle cannot promise a setting the save path
-    // would validate away.
-    { key: 'blockServiceWorkers', name: 'Block service workers', desc: 'Stop protected pages from registering a service worker, so fingerprint reads cannot move into a realm ShapeShift does not shape. Sites that need one, e.g. offline caching, will fail to register it.', requiresKey: true },
+    // that needs a service worker cannot register one while it is on. IMP-81
+    // wired the switch up: `content/page_world_injector.js` replaces
+    // `ServiceWorkerContainer.prototype.register` in the MAIN world with one
+    // that rejects the way a permissions-policy denial does, so the row now
+    // controls a block the page actually performs. IMP-95: this row used to
+    // carry `requiresKey: true` and a comment calling the key "opt-in rather
+    // than required". The key is in the schema, so the flag never fired and the
+    // comment described a distinction that does not exist - both are gone.
+    { key: 'blockServiceWorkers', name: 'Block service workers', desc: 'Stop protected pages from registering a service worker, so fingerprint reads cannot move into a realm ShapeShift does not shape. Sites that need one, e.g. offline caching, will fail to register it.' },
     // IMP-1: both keys were read by background/service-worker.js but had no
     // control anywhere, so the bfcache guard cadence and the rotation reload
     // scope could only be changed by hand-editing storage.
@@ -231,15 +237,13 @@ function storageFailureToast(action: string): void {
 // BUG-13: whether an origin is protected is decided by one shared predicate in
 // core/config.js, which options.html loads before this file.
 //
-// P-11: this used to be called "defensively" - a readiness check with a local
-// `entry.enabled !== false` fallback for a page that had not loaded
-// core/config.js. No such page exists (options.html loads it first), and the
-// fallback is precisely the rule BUG-13 was about: it ignores `pausedUntil`, so a
-// lapsed timed pause would read as still paused here while the popup and the
-// engine said protected. One definition, called directly.
-function originEnabled(entry) {
-  return globalThis.ssOriginEnabled(entry);
-}
+// P-11 / IMP-95: this used to be called "defensively" - a readiness check with a
+// local `entry.enabled !== false` fallback for a page that had not loaded
+// core/config.js - and then that fallback became a one-line wrapper around
+// globalThis.ssOriginEnabled(). No page needs the wrapper (options.html loads
+// core/config.js first) and an indirection whose body is one call is a second
+// name for the same rule, which is how BUG-13 happened. Call the shared
+// predicate directly.
 // BUG-13: an indefinite pause used to be built with Object.assign over the
 // existing entry, which carried a `pausedUntil` from an earlier timed pause. The
 // engine then auto-resumed the "indefinite" pause the moment that old timestamp
@@ -359,14 +363,15 @@ async function applySiteSettingDeltas(origins: Record<string, SiteSettingDelta>)
 // delta is exact; omit it and the entry is sent as a patch.
 async function writeSiteSettings(next: Record<string, any>, previous?: Record<string, any>): Promise<boolean> {
   const origins = siteSettingDeltas(next, previous);
+  lastSiteSettingsDropped = [];
   if (Object.keys(origins).length === 0) return true;
   const response = await requestSiteSettingUpdate(origins);
   if (response && response.success === true) {
-    // A dropped field is not a failed write: the rest of the delta landed, and
-    // the schema bounds are the worker's to enforce.
-    if (Array.isArray(response.dropped) && response.dropped.length) {
-      toast('Ignored invalid site settings: ' + response.dropped.join(', '));
-    }
+    // IMP-68: a dropped field is not a failed write - the rest of the delta
+    // landed and the schema bounds are the worker's to enforce - but the caller
+    // has to say so, because it toasts the success on the next line and that
+    // toast would otherwise erase this warning.
+    if (Array.isArray(response.dropped)) lastSiteSettingsDropped = response.dropped.slice();
     await notifyRotationConfigChanged();
     return true;
   }
@@ -382,6 +387,18 @@ async function writeSiteSettings(next: Record<string, any>, previous?: Record<st
   }
   await notifyRotationConfigChanged();
   return true;
+}
+// IMP-68: `dropped` is the half of a successful write the caller has to report.
+// writeSiteSettings() used to toast the dropped-key warning itself and the
+// caller toasted "Site paused" on the very next line, so the warning the user
+// needed was on screen for a frame and then replaced by a success message. The
+// write now records what the worker dropped and the caller appends it to its own
+// toast; siteSettingsDroppedNote() is '' when nothing was dropped.
+let lastSiteSettingsDropped: string[] = [];
+
+function siteSettingsDroppedNote(): string {
+  if (!lastSiteSettingsDropped.length) return '';
+  return ' (ignored: ' + lastSiteSettingsDropped.join(', ') + ')';
 }
 // --- per-origin state (BUG-13, IMP-09) end ---
 
@@ -691,13 +708,47 @@ async function resetAllSettings() {
   // The marker also gives core/config.js's adopt path something to honour; the
   // tombstone half lives there (WS-B), so this page only writes the intent.
   const marker = await set({ ssConfigResetAt: new Date().toISOString() });
-  const sites = await remove(['ss_site_settings']);
+  // IMP-72: the per-origin map used to be dropped with a whole-key
+  // `remove()` outside the worker's queue, so a delta the popup had in flight
+  // was resurrected by its own fallback write - the one write the contract says
+  // must never happen. The reset now goes through the same
+  // SS_UPDATE_SITE_SETTING path every other controller uses: one `clear` delta
+  // per origin, merged inside the worker's serialised queue. The worker answers
+  // nothing at all only when the channel is dead, and that is the single case
+  // the page-local whole-key removal below is still allowed for (AGENTS.md §6).
+  const sites = await clearAllSiteSettings();
   // Rewrite the defaults instead of leaving local empty. An absent local ssConfig
   // is exactly the state core/config.js adopts sync.ssConfig for, so clearing
   // alone means a sync clear that failed - or a stale replica written back by
   // another device - silently re-applies the settings the user just reset.
   const rewritten = await persistConfig(Object.assign({}, DEFAULTS));
   return { local: local, sync: sync, marker: marker, sites: sites, rewritten: rewritten.ok };
+}
+// IMP-72: clear every per-origin entry through the worker. The protocol has no
+// wildcard, so the clear-all delta is the batch of per-origin `clear` deltas the
+// existing SS_UPDATE_SITE_SETTING message already accepts - which is what makes
+// the reset serialised with the popup instead of racing it. False only when the
+// worker refused the batch or the page-local fallback write failed.
+async function clearAllSiteSettings(): Promise<boolean> {
+  const data = await get(['ss_site_settings']);
+  if (lastReadError) return false;
+  const store = data.ss_site_settings && typeof data.ss_site_settings === 'object' ? data.ss_site_settings : {};
+  const origins = Object.keys(store);
+  if (!origins.length) return true;
+  const updates: Record<string, SiteSettingDelta> = {};
+  origins.forEach(function (origin) { updates[origin] = { clear: true }; });
+  const response = await requestSiteSettingUpdate(updates);
+  if (response && response.success === true) return true;
+  if (response && response.success === false) {
+    lastStorageError = response.error || response.code || 'the worker refused the update';
+    storageFailureToast('Resetting site settings');
+    return false;
+  }
+  // Dead channel: the documented contract exception, narrowed to the whole map
+  // because there is no delta left to send.
+  const cleared = await remove(['ss_site_settings']);
+  if (!cleared) storageFailureToast('Resetting site settings');
+  return cleared;
 }
 // --- reset (BUG-01) end ---
 
@@ -864,7 +915,14 @@ function controlRow(item, config) {
     };
     const chip = document.createElement('span');
     chip.className = 'value-chip';
-    chip.textContent = formatValue(value);
+    // IMP-70: the chip used to be formatted from the stored value while the
+    // browser had already snapped `input.value` onto the min/step lattice, so an
+    // imported `kdfIterations: 1050` read "1050" over a slider standing at 1100
+    // and the next save wrote 1100. Format what the control actually holds: the
+    // read-back after the assignment is the browser's own lattice.
+    const shown = input.value;
+    chip.textContent = formatValue(shown);
+    input.setAttribute('aria-valuetext', formatValue(shown));
     input.addEventListener('input', function () {
       chip.textContent = formatValue(input.value);
       input.setAttribute('aria-valuetext', formatValue(input.value));
@@ -898,13 +956,21 @@ function controlRow(item, config) {
     // back on change instead of letting the engine clamp it silently on save.
     const bounds = numberBounds(item.key);
     if (bounds) {
-      input.min = bounds.min;
-      input.max = bounds.max;
+      input.min = String(bounds.min);
+      input.max = String(bounds.max);
       // A strength can be far below 1 (audio ships 1e-7), which the browser's
       // whole-number default step would mark invalid, so the step stays free and
       // min/max carry the range.
       input.step = 'any';
       input.addEventListener('change', function () { syncNumberField(input, item.key); });
+      // IMP-70: `change` only fires on blur, so an out-of-range value sat in the
+      // field - and in the overview and the dirty counter - for as long as the
+      // user typed. The same clamp now also runs from a debounced `input` path:
+      // late enough not to rewrite the field under the user's fingers, early
+      // enough that the page never renders a value the engine would refuse.
+      input.addEventListener('input', debounce(function () {
+        syncNumberField(input, item.key);
+      }, NUMBER_FIELD_SYNC_MS));
     }
     control.appendChild(input);
   }
@@ -984,9 +1050,12 @@ function clampNumber(key: string, raw: unknown): number {
 // from the same bounds table collect() clamps against, and the clamped value is
 // written back once the field is left, so the number on screen is the number that
 // gets stored.
+// IMP-95: `min`/`max` were typed as strings while the bounds table holds numbers,
+// so every caller had to cast. They are numbers now and the assignment to the DOM
+// attribute converts at the one place that needs a string.
 interface NumberBounds {
-  min: string;
-  max: string;
+  min: number;
+  max: number;
 }
 
 function numberBounds (key: string): NumberBounds | null {
@@ -994,7 +1063,7 @@ function numberBounds (key: string): NumberBounds | null {
   if (!boundsKey) return null;
   const bounds = globalThis.ssConfigNumericBounds[boundsKey];
   if (!Array.isArray(bounds) || bounds.length < 2) return null;
-  return { min: bounds[0] as unknown as string, max: bounds[1] as unknown as string };
+  return { min: Number(bounds[0]), max: Number(bounds[1]) };
 }
 
 // Write the value collect() would store back into the field. Returns that value, or
@@ -1006,6 +1075,28 @@ function syncNumberField (input: HTMLInputElement | null, key: string): number {
   input.value = String(clamped);
   return clamped;
 }
+
+// IMP-70: how long a number field may disagree with the value collect() would store
+// before the clamp is written back. Long enough that typing "0.0000001" is not
+// rewritten mid-keystroke, short enough that the overview never paints a value the
+// engine would refuse.
+const NUMBER_FIELD_SYNC_MS = 400;
+
+// --- debounce (IMP-70) begin ---
+// Trailing-edge debounce. Used for the number fields, where the clamp must not run
+// on every keystroke; the seed path never waits on a timer, so determinism is
+// untouched (AGENTS.md §3).
+function debounce (fn: () => void, wait: number): () => void {
+  let timer: number | null = null;
+  return function () {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(function () {
+      timer = null;
+      fn();
+    }, wait) as unknown as number;
+  };
+}
+// --- debounce (IMP-70) end ---
 // --- numeric clamp (GAP-17) end ---
 
 function collect(): Record<string, any> {
@@ -1056,12 +1147,10 @@ const MODULE_KEYS = [
   'enableGeolocationProtection'
 ];
 
-function switchKeys(): string[] {
-  return MODULE_KEYS;
-}
-
+// IMP-95: `switchKeys()` was a pass-through for MODULE_KEYS with one caller. The
+// list is the one definition; call it directly.
 function updateOverview(config: Record<string, any>): void {
-  const keys = switchKeys();
+  const keys = MODULE_KEYS;
   let on = 0;
   keys.forEach(function (k) { if (config[k] !== false) on++; });
   const pct = Math.round((on / keys.length) * 100);
@@ -1170,6 +1259,7 @@ async function renderDiagnostics() {
   // it, so the same capture/restore the site panes use applies here.
   const focusKey = paneFocusKey('diagnosticsBody');
   host.textContent = '';
+  const renderToken = beginPaneRender('diagnosticsBody');
   // GAP-97: the very first load of an origin races the ISOLATED bootstrap that
   // derives the seed and installs the MAIN-world hooks, so a page that samples
   // in its first frame reads native values. That window is real (measured at
@@ -1182,6 +1272,9 @@ async function renderDiagnostics() {
     const res = await chrome.runtime.sendMessage({ type: 'GET_DIAGNOSTICS' });
     if (res && res.success) diagnostics = res.diagnostics;
   } catch (e) { /* service worker may be restarting */ }
+  // IMP-66: the newest render for this host owns it; an older one that was still
+  // waiting on the worker must not append a second copy of every row.
+  if (!isPaneRenderCurrent('diagnosticsBody', renderToken)) return;
   if (!diagnostics) {
     host.appendChild(diagnosticRow('Status', 'Unavailable - reload the extension and try again.'));
     return;
@@ -1358,6 +1451,17 @@ async function renderSelfTest(): Promise<void> {
     return;
   }
 
+  // IMP-52: the sampler is no longer a content script (it built canvases and
+  // AudioContexts at document_start in every frame), so it is injected here,
+  // on the one user action that needs it. `scripting` + host access are already
+  // granted, and executeScript needs no web_accessible_resources entry.
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['content/test_fingerprint.js']
+    });
+  } catch (e) { /* the tab refuses injection - the status below says so */ }
+
   let response = null;
   try {
     response = await chrome.tabs.sendMessage(tab.id, { type: 'SS_RUN_SELF_TEST' });
@@ -1378,7 +1482,7 @@ async function renderSelfTest(): Promise<void> {
   try {
     const origin = new URL(tab.url).origin;
     const store = (await get(['ss_site_settings'])).ss_site_settings || {};
-    tabPaused = !originEnabled(store[origin]);
+    tabPaused = !globalThis.ssOriginEnabled(store[origin]);
   } catch (e) { /* unparseable url - treat as protected */ }
 
   const report = response.report || {};
@@ -1487,15 +1591,10 @@ async function exportConfigToFile(): Promise<{ ok: boolean; error?: string; payl
   if (lastReadError) return { ok: false, error: lastReadError };
   const version = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.version) || 1;
   const payload = buildExportPayload(stored, version);
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'shapeshift-config.json';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  // IMP-95: this was the fourth copy of the create/click/remove/revoke sequence,
+  // written out one line at a time while downloadJson() - added by PROP-25 for
+  // exactly this - sat below it. One helper owns the sequence.
+  downloadJson(payload, 'shapeshift-config.json');
   return { ok: true, payload: payload };
 }
 // --- export payload (GAP-51) end ---
@@ -1914,7 +2013,7 @@ async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope
   } catch (e) { /* no tabs permission result */ }
   const store = (await get(['ss_site_settings'])).ss_site_settings || {};
   if (scope.origin) {
-    scope.protected = originEnabled(store[scope.origin]);
+    scope.protected = globalThis.ssOriginEnabled(store[scope.origin]);
     const pinned = sitePersonaValue(store[scope.origin]);
     if (pinned) scope.persona = pinned;
   }
@@ -1924,7 +2023,7 @@ async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope
   }
   Object.keys(store).forEach(function (origin) {
     const entry = store[origin] || {};
-    if (!originEnabled(entry)) scope.pausedSites++;
+    if (!globalThis.ssOriginEnabled(entry)) scope.pausedSites++;
     if (entry.rotationHours != null || sitePersonaValue(entry) || (entry.noiseOverrides && Object.keys(entry.noiseOverrides).length > 0)) {
       scope.overrides++;
     }
@@ -2002,6 +2101,27 @@ function focusIsInsidePane (hostId: string): boolean {
 }
 // --- pane focus restoration (PROP-27) end ---
 
+// --- pane render tokens (IMP-66) begin ---
+// IMP-66: every pane renderer clears its host synchronously and then awaits
+// storage, while its callers do not await it. Two renders that overlapped
+// therefore both appended into the same host - a storage event landing during
+// the await produced duplicated site rows and duplicated diagnostic rows. Each
+// host now carries a token: the newest render for a host owns it, and a render
+// whose token is stale when its await resolves drops its own output instead of
+// appending to the winner's.
+const paneRenderTokens: Record<string, number> = {};
+
+function beginPaneRender (hostId: string): number {
+  const next = (paneRenderTokens[hostId] || 0) + 1;
+  paneRenderTokens[hostId] = next;
+  return next;
+}
+
+function isPaneRenderCurrent (hostId: string, token: number): boolean {
+  return (paneRenderTokens[hostId] || 0) === token;
+}
+// --- pane render tokens (IMP-66) end ---
+
 async function renderSites() {
   const host = $('siteList');
   if (!host) return;
@@ -2009,7 +2129,12 @@ async function renderSites() {
   // rebuild - the row this action belongs to is rebuilt from scratch.
   const focusKey = paneFocusKey('siteList');
   host.textContent = '';
+  const renderToken = beginPaneRender('siteList');
   const store = (await get(['ss_site_settings'])).ss_site_settings || {};
+  // IMP-66: a newer render for this host started while the read was in flight.
+  // It owns the host now, so this one drops its output rather than appending a
+  // second copy of every row.
+  if (!isPaneRenderCurrent('siteList', renderToken)) return;
   const origins = Object.keys(store);
   if (!origins.length) {
     const empty = document.createElement('div');
@@ -2025,7 +2150,7 @@ async function renderSites() {
     // BUG-13: a lapsed timed pause must read as protected here, exactly like the
     // popup and content/bootstrap.js do, so the two UIs cannot contradict each
     // other. The shared predicate owns that rule.
-    const paused = !originEnabled(entry);
+    const paused = !globalThis.ssOriginEnabled(entry);
     const item = document.createElement('div');
     item.className = 'site-item';
     const text = document.createElement('div');
@@ -2047,6 +2172,11 @@ async function renderSites() {
     btn.className = 'btn ghost';
     btn.type = 'button';
     btn.textContent = paused ? 'Resume' : 'Pause';
+    // IMP-99: every row's button had the same accessible name, so a screen
+    // reader's button list was a column of identical "Pause" entries with no way
+    // to tell which origin each one acted on (WCAG 2.4.4). `timedBtn` below
+    // already named the origin; this one now does too.
+    btn.setAttribute('aria-label', (paused ? 'Resume protection on ' : 'Pause protection on ') + origin);
     // PROP-27: this handler rebuilds the list it was clicked from. The key names
     // the control, not its position, so the rebuild can hand focus back to it.
     btn.dataset.focusKey = 'sites:' + origin + ':toggle';
@@ -2072,7 +2202,7 @@ async function renderSites() {
         // what the toast describes, because a closed tab or a chrome:// page makes
         // the promise reject and "affected tabs reloaded" would be a claim.
         const reloaded = await reloadTabsForOrigin(origin);
-        toast('Protection resumed on ' + origin + ' - ' + reloadSummary(reloaded));
+        toast('Protection resumed on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
       } else {
         // BUG-13: go through pauseEntry, which drops any pausedUntil left by an
         // earlier timed pause - otherwise this indefinite pause silently expired
@@ -2086,7 +2216,7 @@ async function renderSites() {
         // silently reloaded, which made the two directions behave differently
         // with nothing in the UI saying so.
         const reloaded = await reloadTabsForOrigin(origin);
-        toast('Protection paused on ' + origin + ' - ' + reloadSummary(reloaded));
+        toast('Protection paused on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
       }
       renderSites();
       refreshStats();
@@ -2095,6 +2225,8 @@ async function renderSites() {
     rotBtn.className = 'btn';
     rotBtn.type = 'button';
     rotBtn.textContent = 'Rotate this site';
+    // IMP-99: same ambiguity as the pause button - name the origin.
+    rotBtn.setAttribute('aria-label', 'Rotate the identity for ' + origin);
     rotBtn.dataset.focusKey = 'sites:' + origin + ':rotate';
     rotBtn.addEventListener('click', async function () {
       // CORE-06: the worker answers {success:false, code} when it refuses, and
@@ -2147,7 +2279,7 @@ async function renderSites() {
         if (!written) return;
         const reloaded = await reloadTabsForOrigin(origin);
         toast('Protection paused on ' + origin + ' until ' + new Date(until).toLocaleTimeString()
-          + ' - ' + reloadSummary(reloaded));
+          + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
         renderSites();
         refreshStats();
       });
@@ -2172,14 +2304,17 @@ async function renderSites() {
       const before = JSON.parse(JSON.stringify(current));
       const next = setSitePersona(current, origin, persona.value);
       const written = await writeSiteSettings(next, before);
-      if (!written) return;
+      // IMP-69: a refused write used to leave the <select> on the value the user
+      // just picked, so the row showed a persona the engine was not applying.
+      // The popup already restores its control here; this page now does too.
+      if (!written) { persona.value = sitePersonaValue(entry); return; }
       // Round 6 (IMP-10): the sibling controls in this row reload the origin and
       // word the toast from the real count. content/bootstrap.js reads the pinned
       // persona ONCE at document_start, so without this the open tab kept the old
       // OS family while the toast claimed the pin had taken effect.
       const reloaded = await reloadTabsForOrigin(origin);
       toast((persona.value ? personaLabel(persona.value) + ' persona pinned for ' + origin : 'Automatic persona for ' + origin)
-        + ' - ' + reloadSummary(reloaded));
+        + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
       renderSites();
       renderOverrides();
     });
@@ -2237,7 +2372,9 @@ async function renderOverrides() {
   // PROP-27: capture before the rows are replaced, restore after the rebuild.
   const focusKey = paneFocusKey('overrideList');
   host.textContent = '';
+  const renderToken = beginPaneRender('overrideList');
   const store = (await get(['ss_site_settings'])).ss_site_settings || {};
+  if (!isPaneRenderCurrent('overrideList', renderToken)) return;
   const origins = Object.keys(store);
   const overrides = origins.filter(function (o) {
     const e = store[o];
@@ -2295,7 +2432,7 @@ async function renderOverrides() {
         storageFailureToast('Clearing overrides');
         return;
       }
-      toast('Overrides cleared for ' + origin);
+      toast('Overrides cleared for ' + origin + siteSettingsDroppedNote());
       renderOverrides();
     });
     item.appendChild(text);
@@ -2349,11 +2486,22 @@ function applySettingsFilter(rawTerm: unknown): number {
   filterTerm = String(rawTerm || '');
   const rows = document.querySelectorAll<HTMLElement>(FILTER_SELECTOR);
   let matched = 0;
+  // IMP-100: a filter that hides the row the user is standing in dropped focus
+  // to <body>, and the next Tab restarted at the top of the document - the
+  // keyboard user lost their place entirely. The focus moves to the filter box,
+  // which is the control that hid the row and the way back.
+  const active = document.activeElement as HTMLElement | null;
+  let activeHidden = false;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const visible = term === '' || row.textContent.toLowerCase().indexOf(term) !== -1;
     row.hidden = !visible;
+    if (!visible && active && (row === active || row.contains(active))) activeHidden = true;
     if (visible && term !== '') matched++;
+  }
+  if (activeHidden) {
+    const filter = $('settingsFilter');
+    if (filter) filter.focus();
   }
   const groups = document.querySelectorAll(FILTER_GROUPS);
   for (let i = 0; i < groups.length; i++) {
@@ -2399,11 +2547,27 @@ function reapplySettingsFilter(): number {
 // so a second machine that ever saved settings never sees the synced copy. This
 // gives the user an explicit, validated way to pull it back. Local keeps
 // winning automatically; the pull is the deliberate override.
+// IMP-71: the sync read's own failure, kept apart from `lastReadError` (which
+// belongs to the page's ssConfig read, so borrowing it would report a stale
+// failure or hide this one). Read by the button after the pull resolves.
+let lastSyncPullError = '';
+
 async function pullConfigFromSync(): Promise<boolean> {
+  lastSyncPullError = '';
   try {
     const synced = await new Promise<Record<string, any>>(function (resolve) {
-      chrome.storage.sync.get(['ssConfig'], function (result) { resolve(result || {}); });
+      chrome.storage.sync.get(['ssConfig'], function (result) {
+        // IMP-71: the callback never read chrome.runtime.lastError, so a sync
+        // area the browser refused (no provider, a signed-out profile) resolved
+        // as "no synced settings" and the button reported an empty mirror
+        // instead of a failed read. The message is read inside the callback -
+        // reading it a tick later is undefined by the platform.
+        lastSyncPullError = storageErrorMessage();
+        resolve(result || {});
+      });
     });
+    // IMP-71: distinguish the two answers the button used to conflate.
+    if (lastSyncPullError) return false;
     if (!synced.ssConfig || typeof synced.ssConfig !== 'object' || Array.isArray(synced.ssConfig)) return false;
     // Same normalize + validate path every other write uses, so a config from
     // an older build or a hand-edited sync store cannot reach the hooks raw.
@@ -2450,7 +2614,9 @@ function installSyncPull() {
     btn.disabled = true;
     const pulled = await pullConfigFromSync();
     btn.disabled = false;
-    toast(pulled ? 'Settings pulled from sync - reloading' : 'No synced settings found');
+    // IMP-71: a failed sync read is not an empty mirror.
+    if (lastSyncPullError) toast('Could not read synced settings: ' + lastSyncPullError);
+    else toast(pulled ? 'Settings pulled from sync - reloading' : 'No synced settings found');
     if (pulled) setTimeout(function () { location.reload(); }, 600);
   });
   panel.appendChild(btn);
@@ -2822,7 +2988,14 @@ async function main() {
       const target = btn.dataset.panel;
       const items = nav.querySelectorAll('.nav-item');
       for (let i = 0; i < items.length; i++) items[i].classList.toggle('active', items[i] === btn);
-      for (let i = 0; i < items.length; i++) items[i].setAttribute('aria-current', items[i] === btn ? 'page' : 'false');
+      // IMP-97: the inactive items were given aria-current="false", which is not
+      // a value the attribute takes - it is either "page" or absent, and a
+      // screen reader that tokenises the value announces the literal "false".
+      // Only the current item carries it.
+      for (let i = 0; i < items.length; i++) {
+        if (items[i] === btn) items[i].setAttribute('aria-current', 'page');
+        else items[i].removeAttribute('aria-current');
+      }
       const panels = document.querySelectorAll('.panel');
       for (let i = 0; i < panels.length; i++) panels[i].classList.toggle('active', panels[i].id === 'panel-' + target);
       const meta = TITLES[target] || ['', ''];
@@ -3127,8 +3300,11 @@ async function main() {
           const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
           if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
         } catch (e) { /* best effort */ }
-        // GAP-12: the generation bump, the rotation stamp and the capped history
-        // entry live in one helper, so this path cannot drift from the popup's.
+        // GAP-12 / IMP-116: the generation bump and the rotation stamp live in
+        // one helper, so this path cannot drift from the popup's. The comment
+        // used to promise a capped `ss_rotation_history` entry as well; that key
+        // is retired (AGENTS.md §6) and nothing writes it, so the claim described
+        // a log a high-privilege extension no longer keeps.
         const recorded = await recordFallbackRotation();
         // IMP-08: the salts are already gone at this point, so a failed stamp has
         // to be reported rather than followed by "New identity generated".
@@ -3171,7 +3347,12 @@ async function main() {
       catch (e) { toast('Enter a valid domain'); return; }
       const store = (await get(['ss_site_settings'])).ss_site_settings || {};
       const before = JSON.parse(JSON.stringify(store));
-      const entry = store[origin] || { enabled: true };
+      // IMP-73: a new entry used to be seeded with `{ enabled: true }`, which the
+      // contract says is NOT state - absence of an origin means protected - so the
+      // map carried a key whose only content was the default. Copy the existing
+      // entry (never mutate the snapshot `before` is compared against) and add no
+      // `enabled` of its own.
+      const entry = Object.assign({}, store[origin] || {});
       const rotHours = $('overrideRotationHours').value;
       const personaVal = $('overridePersona').value;
       const noiseLevel = $('overrideNoiseLevel').value;
@@ -3200,9 +3381,16 @@ async function main() {
         delete entry.noiseOverrides.geolocation;
         if (Object.keys(entry.noiseOverrides).length === 0) delete entry.noiseOverrides;
       }
-      // Preserve the user's paused state instead of silently un-pausing.
-      if (store[origin] && typeof store[origin].enabled === 'boolean') entry.enabled = store[origin].enabled;
-      else entry.enabled = true;
+      // Preserve the user's paused state instead of silently un-pausing. IMP-73:
+      // only an explicit pause is carried; a brand-new origin gets no `enabled`
+      // key at all.
+      if (store[origin] && store[origin].enabled === false) entry.enabled = false;
+      else delete entry.enabled;
+      // Nothing was entered and there was no entry: there is no override to save.
+      if (!Object.keys(entry).length) {
+        toast('Enter an interval, a persona or a noise level');
+        return;
+      }
       store[origin] = entry;
       const written = await writeSiteSettings(store, before);
       if (!written) return;
@@ -3214,7 +3402,7 @@ async function main() {
       // UI-06: an override only reaches a page that reloads. The popup's row
       // button already reloaded; this path wrote the entry and stopped.
       const reloaded = await reloadTabsForOrigin(origin);
-      toast('Override saved for ' + origin + ' - ' + reloadSummary(reloaded));
+      toast('Override saved for ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
     });
   }
   if ($('addSiteBtn')) {
@@ -3251,7 +3439,7 @@ async function main() {
       // UI-06: same as above - the row button reloads, this one did not, so the
       // page kept running the hooks the toast said were paused.
       const reloaded = await reloadTabsForOrigin(origin);
-      toast('Paused on ' + origin + ' - ' + reloadSummary(reloaded));
+      toast('Paused on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
     });
   }
 }

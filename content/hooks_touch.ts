@@ -237,22 +237,43 @@
             return wrapped;
           };
 
+          // IMP-23: the wrapper functions used to be built inside the `get`
+          // trap, so `mql.addEventListener === mql.addEventListener` was false
+          // where it is true natively (methods are stable IDL operations) - a
+          // one-line oracle. One cache per proxy, keyed by property, keeps the
+          // identity stable for the lifetime of that MediaQueryList.
+          const boundCache = new Map();
           const handler = {
             get(target, prop) {
               if (prop === 'matches') return spoofedMatches();
               if (prop === 'addEventListener' || prop === 'addListener') {
-                return function (listener, rest) {
-                  return target[prop](wrapListener(listener), rest);
-                };
+                let fn = boundCache.get(prop);
+                if (!fn) {
+                  fn = function (listener, rest) {
+                    return target[prop](wrapListener(listener), rest);
+                  };
+                  boundCache.set(prop, fn);
+                }
+                return fn;
               }
               if (prop === 'removeEventListener' || prop === 'removeListener') {
-                return function (listener, rest) {
-                  return target[prop](listenerMap.get(listener) || listener, rest);
-                };
+                let fn = boundCache.get(prop);
+                if (!fn) {
+                  fn = function (listener, rest) {
+                    return target[prop](listenerMap.get(listener) || listener, rest);
+                  };
+                  boundCache.set(prop, fn);
+                }
+                return fn;
               }
               const value = target[prop];
-              if (typeof value === 'function') return value.bind(target);
-              return value;
+              if (typeof value !== 'function') return value;
+              let fn = boundCache.get(prop);
+              if (!fn) {
+                fn = value.bind(target);
+                boundCache.set(prop, fn);
+              }
+              return fn;
             }
           };
 
@@ -271,67 +292,11 @@
       log('[shapeshift][touch] matchMedia hooked for pointer queries');
     });
 
-    // Hook PointerEvent detection
-    safeWrap(() => {
-      if (!window.PointerEvent) return;
-
-      // Can't easily modify pointer events without breaking functionality
-      // Just add timing resistance
-      const origPointerEvent = window.PointerEvent;
-      if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origPointerEvent)) {
-        globalThis.ssStealth.markPatched(origPointerEvent);
-
-        // Add event listener wrapper to add timing jitter.
-        // Wrapped listeners are registered in a WeakMap so removeEventListener
-        // still resolves the original listener and actually detaches it.
-        const origAddEventListener = EventTarget.prototype.addEventListener;
-        const origRemoveEventListener = EventTarget.prototype.removeEventListener;
-        const listenerMap = new WeakMap();
-
-        if (!globalThis.ssStealth.isPatched(origAddEventListener)) {
-          globalThis.ssStealth.markPatched(origAddEventListener);
-          globalThis.ssStealth.markPatched(origRemoveEventListener);
-
-          EventTarget.prototype.addEventListener = function(type, listener, options) {
-            // P0: `type` is caller-controlled; .startsWith on a non-string threw
-            // where the native addEventListener would have coerced it.
-            const typeStr = typeof type === 'string' ? type : String(type);
-            if ((typeStr.startsWith('pointer') || typeStr.startsWith('touch')) && typeof listener === 'function') {
-              let perTarget = listenerMap.get(listener);
-              if (!perTarget) {
-                perTarget = new WeakMap();
-                listenerMap.set(listener, perTarget);
-              }
-              let wrappedListener = perTarget.get(this);
-              if (!wrappedListener) {
-                wrappedListener = function(event) {
-                  if (globalThis.ssTimingUtils) {
-                    globalThis.ssTimingUtils.executionJitter();
-                  }
-                  return listener.call(this, event);
-                };
-                perTarget.set(this, wrappedListener);
-              }
-              return origAddEventListener.call(this, type, wrappedListener, options);
-            }
-            return origAddEventListener.call(this, type, listener, options);
-          };
-
-          EventTarget.prototype.removeEventListener = function(type, listener, options) {
-            const typeStr = typeof type === 'string' ? type : String(type);
-            if ((typeStr.startsWith('pointer') || typeStr.startsWith('touch')) && typeof listener === 'function') {
-              const perTarget = listenerMap.get(listener);
-              const wrappedListener = perTarget && perTarget.get(this);
-              if (wrappedListener) {
-                return origRemoveEventListener.call(this, type, wrappedListener, options);
-              }
-            }
-            return origRemoveEventListener.call(this, type, listener, options);
-          };
-
-          log('[shapeshift][touch] Pointer/touch event listeners wrapped with timing jitter');
-        }
-      }
-    });
+    // IMP-88: the ISOLATED-only `PointerEvent` / `EventTarget` listener wrapper
+    // used to sit here. It replaced EventTarget.prototype.addEventListener in a
+    // realm the page cannot read, so it bought no protection and cost a
+    // per-listener WeakMap on every touch-capable page. The `ontouchstart` half
+    // above stays: SHAPE-07 pins that a touch-free persona hides the inherited
+    // handler in BOTH worlds, and the self-test samples this realm.
   });
 })();

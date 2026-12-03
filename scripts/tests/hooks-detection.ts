@@ -26,6 +26,10 @@ import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 
 import { completeConfig } from '../lib/handshake-fixture.ts';
+// IMP-16: the config now crosses a transferred MessagePort, so the realm models
+// one. The pair is shared with the mainworld suite so both drive the same
+// handshake.
+import { makePortPair } from './mainworld.ts';
 import { caught, makeAudioBufferCtor, makeAudioContextCtor } from '../lib/audio-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
 import { loadInjectorRealm } from '../lib/injector-realm.ts';
@@ -509,7 +513,10 @@ function buildRealm () {
   };
   sandbox.window = sandbox;
   sandbox.addEventListener = (type, fn) => { if (type === 'message') sandbox.__onmessage = fn; };
-  sandbox.postMessage = () => {};
+  // IMP-16: the handshake transfers a port; a page post is recorded but never
+  // reaches the injector.
+  sandbox.posted = [];
+  sandbox.postMessage = (data, target, ports) => { sandbox.posted.push({ data, ports }); };
   return sandbox;
 }
 
@@ -843,17 +850,22 @@ function installInjector (root, config?, seed?) {
   const sandbox = buildRealm();
   const { innerGlobal } = loadInjectorRealm(root, sandbox);
   const dispatch = () => {
+    // IMP-16: one window message carries the handshake and the port; the config
+    // and the seed arrive on the port itself.
+    const pair = makePortPair();
     const event = {
       source: innerGlobal,
       origin: sandbox.location.origin,
-      data: {
-        type: 'SS_INIT_PAGE_HOOKS',
-        protocol: 1,
-        config: config || CONFIG,
-        seed: seed === undefined ? SEED : seed
-      }
+      ports: [pair.remote],
+      data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 }
     };
     if (typeof sandbox.__onmessage === 'function') sandbox.__onmessage(event);
+    pair.local.postMessage({
+      type: 'SS_CONFIG',
+      protocol: 1,
+      config: config || CONFIG,
+      seed: seed === undefined ? SEED : seed
+    });
   };
   return { sandbox, dispatch };
 }

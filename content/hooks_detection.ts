@@ -42,7 +42,43 @@
 
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'detection');
 
+    // IMP-20: `estimate`, `query` and `decodingInfo` are data methods of their
+    // interface PROTOTYPE natively (writable, enumerable, configurable), so
+    // assigning onto `navigator.storage` / `navigator.permissions` left the
+    // instance owning a key real Chrome never owns:
+    // `Object.keys(navigator.permissions)` answered ['query'] where the native
+    // answer is []. Define on the prototype, copy the flags off the descriptor
+    // being replaced (AGENTS.md §3 rule 5), and fall back to the instance only
+    // when the prototype is locked.
+    function defineInterfaceMethod (holder, prop, wrapper) {
+      const proto = Object.getPrototypeOf(holder) || holder;
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      const flags = {
+        value: wrapper,
+        writable: desc ? desc.writable : true,
+        enumerable: desc ? desc.enumerable : false,
+        configurable: true
+      };
+      try {
+        Object.defineProperty(proto, prop, flags);
+        return wrapper;
+      } catch (e) {
+        // A frozen prototype must not make the protection vanish silently.
+        Object.defineProperty(holder, prop, flags);
+        return wrapper;
+      }
+    }
+
     // Prevent FileSystem API quota checks (incognito detection)
+    //
+    // IMP-87 (deferred, deliberately): this branch is NOT a pass-through. It
+    // rewrites the (used, granted) pair the callback receives, and that pair is
+    // pinned by scripts/tests/hooks-detection.ts ORACLE-19 - the deprecated API
+    // and `navigator.storage.estimate()` must report one set of numbers. The
+    // block is dead in current Chrome (the API was removed), so deleting it
+    // would be invisible to a page, but it would silently drop a gate assertion
+    // that lives outside this file's write scope. Keep it until that assertion
+    // moves with it.
     safeWrap(() => {
       if (!navigator.webkitTemporaryStorage && !navigator.webkitPersistentStorage) return;
 
@@ -94,71 +130,50 @@
       const origEstimate = navigator.storage.estimate;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.storage.estimate)) {
-        navigator.storage.estimate = async function() {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+        const installedEstimate = defineInterfaceMethod(
+          navigator.storage, 'estimate', async function () {
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+            }
 
-          const estimate = await origEstimate.call(this);
+            const estimate = await origEstimate.call(this);
 
-          // P0: never write into the object the UA handed back - it can be a
-          // cached/shared record, and mutating it made the change leak into
-          // later callers and into the page's own reads. Build a copy.
-          const out = Object.assign({}, estimate);
+            // P0: never write into the object the UA handed back - it can be a
+            // cached/shared record, and mutating it made the change leak into
+            // later callers and into the page's own reads. Build a copy.
+            const out = Object.assign({}, estimate);
 
-          // Normalize quota to appear as normal mode
-          // Incognito mode often has restricted quota
-          // ORACLE-19: delegated to the shared helper. The old branch only
-          // fired below 1 GB, so a browser that granted 2 GB kept its real
-          // number here while queryUsageAndQuota() inflated the same value -
-          // the two surfaces disagreed above the threshold.
-          if (typeof out.quota === 'number') {
-            out.quota = normalizeQuota(out.quota);
-            log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
-          }
+            // Normalize quota to appear as normal mode
+            // Incognito mode often has restricted quota
+            // ORACLE-19: delegated to the shared helper. The old branch only
+            // fired below 1 GB, so a browser that granted 2 GB kept its real
+            // number here while queryUsageAndQuota() inflated the same value -
+            // the two surfaces disagreed above the threshold.
+            if (typeof out.quota === 'number') {
+              out.quota = normalizeQuota(out.quota);
+              log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
+            }
 
-          // Add a stable amount of usage, from the same key MAIN uses.
-          if (out.usage !== undefined) {
-            out.usage = normalizeUsage(out.usage);
-          }
+            // Add a stable amount of usage, from the same key MAIN uses.
+            if (out.usage !== undefined) {
+              out.usage = normalizeUsage(out.usage);
+            }
 
-          return out;
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(navigator.storage.estimate);
+            return out;
+          });
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedEstimate);
 
         log('[shapeshift][detection] navigator.storage.estimate hooked');
       }
     });
 
-    // Hook permissions API (extension/privacy tool detection)
-    safeWrap(() => {
-      if (!navigator.permissions || !navigator.permissions.query) return;
-
-      const origQuery = navigator.permissions.query;
-      // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.permissions.query)) {
-        navigator.permissions.query = async function(permissionDesc) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
-
-          log(`[shapeshift][detection] permissions.query called for ${JSON.stringify(permissionDesc)}`);
-
-          // Call original
-          const result = await origQuery.call(this, permissionDesc);
-
-          // Add timing jitter
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.executionJitter();
-          }
-
-          return result;
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(navigator.permissions.query);
-
-        log('[shapeshift][detection] navigator.permissions.query hooked');
-      }
-    });
+    // IMP-87: the `navigator.permissions.query` block that used to live here is
+    // gone. It awaited the native answer and returned it unchanged - the timing
+    // jitter was its only effect, in a realm page script cannot observe - while
+    // replacing an ENUMERABLE prototype method with a wrapper identity and a
+    // patch registration. The prototype keeps the native method, so
+    // `Object.keys(navigator.permissions)` is still [] and
+    // `navigator.permissions.query` is still the value the realm started with.
 
     // P1 2.12: the chrome.runtime object visible here belongs to the ISOLATED
     // content-script world. A page script cannot observe it, so wrapping
@@ -209,29 +224,11 @@
     // gain. Extension URLs are never exposed to the page world in the first
     // place, so there was nothing to redact from a page-visible stack.
 
-    // Prevent resource timing detection (ad blocker detection via blocked requests)
-    safeWrap(() => {
-      if (!window.performance || !window.performance.getEntriesByType) return;
-
-      const origGetEntriesByType = window.performance.getEntriesByType;
-      // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(window.performance.getEntriesByType)) {
-        window.performance.getEntriesByType = function(type) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
-
-          const entries = origGetEntriesByType.call(this, type);
-
-          // Sites check for missing resources to detect ad blockers
-          // We don't modify this (would be complex), just add timing resistance
-          return entries;
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(window.performance.getEntriesByType);
-
-        log('[shapeshift][detection] performance.getEntriesByType hooked');
-      }
-    });
+    // IMP-87: the `performance.getEntriesByType` block that used to live here is
+    // gone. It called the native method and returned its array unchanged, so the
+    // timing jitter was again the whole effect - in the ISOLATED realm, where the
+    // page has its own `Performance` and can never see the wrapper. The native
+    // method keeps its identity and its arity.
 
     // P-9: the `document.hidden` / `visibilityState` redefinitions that used
     // to live here are gone. They were pass-through wrappers - the returned
@@ -244,24 +241,13 @@
     // `visibilityState` from `Object.keys(Document.prototype)`. The MAIN
     // world already declined to patch them for the same reason (GAP-05).
 
-    // FEAT-8: when SharedArrayBuffer is available (cross-origin isolated
-    // documents), Atomics.wait becomes a high-resolution timing primitive.
-    // Apply the same deterministic jitter the other detection hooks use so a
-    // timing oracle cannot measure the wait duration. Guarded on existence so
-    // it is a no-op on builds where SAB is never exposed.
-    safeWrap(() => {
-      if (typeof SharedArrayBuffer === 'undefined' || !globalThis.Atomics || typeof globalThis.Atomics.wait !== 'function') return;
-      // GAP-85: guard the installed value and mark the wrapper that replaces it.
-      if (globalThis.ssStealth && globalThis.ssStealth.isPatched(globalThis.Atomics.wait)) return;
-      const origAtomicsWait = globalThis.Atomics.wait;
-      globalThis.Atomics.wait = function () {
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-        }
-        return origAtomicsWait.apply(this, arguments);
-      };
-      if (globalThis.ssStealth) globalThis.ssStealth.markPatched(globalThis.Atomics.wait);
-      log('[shapeshift][detection] Atomics.wait hooked with timing resistance');
-    });
+    // IMP-35: the `Atomics.wait` pass-through block that used to live here is
+    // gone. It returned the native result unchanged and only added a timing
+    // jitter inside the ISOLATED world, where page script has its own Atomics
+    // and can never observe the wrapper - the PROP-14 class again (compare the
+    // `document.hidden` pair above). On the way it replaced an ENUMERABLE
+    // native with a non-enumerable own property, deleting `wait` from
+    // `Object.keys(Atomics)` - a one-line oracle for a surface that protects
+    // nothing. The MAIN world never patched it either.
   });
 })();
