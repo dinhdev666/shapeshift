@@ -44,7 +44,10 @@ function loadWorker (options) {
   const opts = options || {};
   const runtime = {
     lastError: undefined,
-    onInstalled: { addListener () {} },
+    // IMP-07: the install path holds the worker open through the event it is
+    // handed, so the harness records the listener and fires it with an event
+    // the way Chrome does.
+    onInstalled: { addListener (fn) { listeners.installed.push(fn); } },
     // IMP-17: onStartup re-asserts the whole storage contract (salt, stats,
     // alarms, expired pauses) and its body was never executed by a test - the
     // stub accepted the listener and threw it away. Record it like the rest.
@@ -54,7 +57,10 @@ function loadWorker (options) {
   };
   // PROP-12: the keyboard shortcut is a listener like any other, so the harness
   // records it and the suite fires it the way Chrome does.
-  const listeners = { message: [], updated: [], activated: [], removed: [], alarm: [], commands: [], startup: [] };
+  const listeners = {
+    message: [], updated: [], activated: [], removed: [], alarm: [], commands: [],
+    startup: [], installed: []
+  };
   const local = makeArea(opts.local, runtime);
   const session = makeArea(opts.session, runtime);
   const alarms = new Map();
@@ -65,6 +71,11 @@ function loadWorker (options) {
   const reloads = [];
   const notifications = [];
   const warns = [];
+  // IMP-02: every chrome.browsingData.remove call, in call order. The wipe is
+  // the destructive half of a rotation, so the origins it is handed are
+  // recorded rather than discarded - an assertion that the stub was called
+  // would pass with the wrong origin list.
+  const wipes = [];
   let tabs = opts.tabs || [];
 
   const alarmsApi: Record<string, any> = {
@@ -129,7 +140,12 @@ function loadWorker (options) {
       notifications: {
         create (options) { notifications.push(options); return Promise.resolve('id'); }
       },
-      browsingData: { remove () { return Promise.resolve(); } },
+      browsingData: {
+        remove (options, dataTypes) {
+          wipes.push({ options: clone(options), dataTypes: clone(dataTypes) });
+          return Promise.resolve();
+        }
+      },
       scripting: {
         executeScript (injection) { injections.push(injection); return Promise.resolve([{ result: null }]); }
       }
@@ -160,6 +176,7 @@ function loadWorker (options) {
     reloads: reloads,
     notifications: notifications,
     warns: warns,
+    wipes: wipes,
     setTabs (next) { tabs = next; },
     // Top-level function declarations land on the context's global object.
     api (fnName) { return sandbox[fnName]; },
@@ -1960,6 +1977,210 @@ export async function run (h) {
     assert('PROP-12: the worker mirror answers exactly what ssOriginEnabled answers',
       disagreements.length === 0,
       'these entries disagreed: ' + disagreements.join(', '));
+  }
+
+  // =====================================================================
+  // IMP-02 - a paused origin is not a wipe target
+  // =====================================================================
+  h.section('IMP-02: a paused origin is never wiped by a rotation');
+  {
+    // The wipe list used to be "every origin we have ever seen" union "every
+    // key of ss_site_settings", so pausing a site from the popup put it on the
+    // list of origins whose cookies, localStorage and IndexedDB a rotation
+    // deletes - the user asked for the opposite.
+    const past = new Date(Date.now() - 60000).toISOString();
+    const future = new Date(Date.now() + 3600000).toISOString();
+    const w = loadWorker({
+      local: {
+        ssConfig: {
+          clearSiteDataOnRotation: true,
+          notifyOnRotation: false,
+          reloadTabsOnRotation: false
+        },
+        ss_stats: {
+          sitesProtectedArray: [
+            'https://paused.example',
+            'https://timed.example',
+            'https://lapsed.example',
+            'https://live.example',
+            'https://absent.example'
+          ],
+          sitesProtected: 5
+        },
+        ss_site_settings: {
+          'https://paused.example': { enabled: false, reason: 'Paused from popup' },
+          'https://timed.example': { enabled: false, pausedUntil: future },
+          'https://lapsed.example': { enabled: false, pausedUntil: past },
+          'https://live.example': { enabled: true }
+        }
+      }
+    });
+    await settle();
+    const listed = await w.api('getProtectedOrigins')();
+    assert('IMP-02: an indefinitely paused origin is not protected',
+      listed.indexOf('https://paused.example') === -1, JSON.stringify(listed));
+    assert('IMP-02: a pause whose deadline has not passed is not protected',
+      listed.indexOf('https://timed.example') === -1, JSON.stringify(listed));
+    // A lapsed pause is RESUMED, not paused (AGENTS.md §6, ssOriginEnabled):
+    // the origin is protected again, so it belongs on the wipe list.
+    assert('IMP-02: a lapsed pause counts as protected again',
+      listed.indexOf('https://lapsed.example') !== -1, JSON.stringify(listed));
+    assert('IMP-02: an enabled origin is still protected',
+      listed.indexOf('https://live.example') !== -1, JSON.stringify(listed));
+    assert('IMP-02: an origin with no entry at all is still protected',
+      listed.indexOf('https://absent.example') !== -1, JSON.stringify(listed));
+
+    // The list is only half the story: the rotation is what calls
+    // chrome.browsingData.remove, so the origins it is actually handed are
+    // what the assertion above has to agree with.
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    const wiped = (w.wipes || []).map(function (call) {
+      return (call.options && call.options.origins) || [];
+    });
+    assert('IMP-02: the rotation wipes the origins it protects',
+      wiped.length === 1, JSON.stringify(w.wipes));
+    const origins = wiped[0] || [];
+    assert('IMP-02: the wipe skips every paused origin',
+      origins.indexOf('https://paused.example') === -1 &&
+      origins.indexOf('https://timed.example') === -1,
+      JSON.stringify(origins));
+    assert('IMP-02: the wipe still covers the enabled and the absent origin',
+      origins.indexOf('https://live.example') !== -1 &&
+      origins.indexOf('https://absent.example') !== -1,
+      JSON.stringify(origins));
+    assert('IMP-02: the wipe never covers the whole profile',
+      !!w.wipes[0] && w.wipes[0].options.origins !== undefined,
+      JSON.stringify(w.wipes[0] && w.wipes[0].options));
+    assert('IMP-02: the wipe leaves the shared HTTP cache alone',
+      !!w.wipes[0] && w.wipes[0].dataTypes.cache !== true,
+      JSON.stringify(w.wipes[0] && w.wipes[0].dataTypes));
+
+    // The array itself is a "visited" record, not a wipe list: a flush from a
+    // paused site must not put that site on it in the first place.
+    const pausedFlush = loadWorker({
+      local: {
+        ss_stats: { sitesProtectedArray: [], sitesProtected: 0 },
+        ss_site_settings: {
+          'https://paused.example': { enabled: false, reason: 'Paused from popup' }
+        }
+      }
+    });
+    await settle();
+    await pausedFlush.api('updateStatistics')(
+      { canvasReads: 1 }, 'https://paused.example/', null);
+    await settle();
+    const pausedStats = pausedFlush.local.store.ss_stats || {};
+    assert('IMP-02: a flush from a paused site does not record the origin',
+      (pausedStats.sitesProtectedArray || []).length === 0 && pausedStats.sitesProtected === 0,
+      JSON.stringify(pausedStats.sitesProtectedArray));
+    assert('IMP-02: the counters from that flush still land',
+      pausedStats.totalCanvasReads === 1, JSON.stringify(pausedStats.totalCanvasReads));
+
+    // The cap is what keeps the array bounded, and skipping paused origins must
+    // not disturb it: the oldest entry is still the one evicted.
+    const capped = loadWorker({
+      local: {
+        ss_stats: {
+          sitesProtectedArray: Array.from({ length: 500 }, function (unused, i) {
+            return 'https://h' + i + '.example';
+          }),
+          sitesProtected: 500
+        }
+      }
+    });
+    await settle();
+    await capped.api('updateStatistics')({}, 'https://new.example/', null);
+    await settle();
+    const cappedArray = (capped.local.store.ss_stats || {}).sitesProtectedArray || [];
+    assert('IMP-02: the 500-origin cap still evicts the oldest entry',
+      cappedArray.length === 500 && cappedArray[0] === 'https://h1.example' &&
+      cappedArray[499] === 'https://new.example',
+      'len=' + cappedArray.length + ' first=' + cappedArray[0] +
+      ' last=' + cappedArray[499]);
+  }
+
+  // =====================================================================
+  // IMP-07 - a listener holds the worker open for its body
+  // =====================================================================
+  h.section('IMP-07: a listener holds the worker open for its body');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const held = [];
+    const sentinel = { held: true };
+    const returned = w.listeners.installed[0]({
+      waitUntil (pending) { held.push(pending); return sentinel; }
+    });
+    assert('IMP-07: the install listener returns what waitUntil returns',
+      returned === sentinel, String(returned));
+    assert('IMP-07: the pending work reaches waitUntil in the same tick',
+      held.length === 1 && !!held[0] && typeof held[0].then === 'function',
+      'held=' + held.length);
+    await settle();
+    assert('IMP-07: the held work still runs to completion',
+      !!w.local.store.ss_stats, JSON.stringify(Object.keys(w.local.store)));
+
+    // IMP-07: the body starts in the listener's own tick. A body deferred by a
+    // microtask issues its first chrome.* call after the listener has already
+    // returned, which is exactly the gap an eviction falls into.
+    const alarmWorker = loadWorker({
+      local: {
+        ssConfig: {
+          autoRotateFingerprint: true,
+          rotationIntervalHours: 6,
+          notifyOnRotation: false
+        }
+      },
+      session: {}
+    });
+    await settle();
+    let reads = 0;
+    alarmWorker.local.onCall = function (op) { if (op === 'get') reads += 1; };
+    const alarmHeld = [];
+    alarmWorker.listeners.alarm[0]({
+      name: 'fingerprint-rotation-check',
+      waitUntil (pending) { alarmHeld.push(pending); return 'held'; }
+    });
+    assert('IMP-07: the first storage read is issued in the listener’s own tick',
+      reads > 0, 'reads=' + reads);
+    assert('IMP-07: the alarm listener hands its work to waitUntil',
+      alarmHeld.length === 1, 'held=' + alarmHeld.length);
+    await settle();
+
+    // A rejection is still reported, and a task that throws before its first
+    // await is caught instead of escaping into Chrome's event dispatch.
+    const rejected = loadWorker({ local: {}, session: {} });
+    await settle();
+    rejected.api('guardListener')('IMP-07-probe', function () {
+      return Promise.reject(new Error('probe rejection'));
+    }, { waitUntil () { return 'held'; } });
+    await settle();
+    const rejectedDiag = rejected.session.store.ss_diagnostics || {};
+    assert('IMP-07: a rejected body is reported on the diagnostics channel',
+      typeof rejectedDiag.lastWorkerError === 'string' &&
+      rejectedDiag.lastWorkerError.indexOf('IMP-07-probe') !== -1,
+      JSON.stringify(rejectedDiag.lastWorkerError));
+    assert('IMP-07: the reported failure carries a timestamp',
+      typeof rejectedDiag.lastWorkerErrorAt === 'string',
+      JSON.stringify(rejectedDiag.lastWorkerErrorAt));
+
+    const thrown = loadWorker({ local: {}, session: {} });
+    await settle();
+    thrown.api('guardListener')('IMP-07-throw', function () {
+      throw new Error('probe throw');
+    });
+    await settle();
+    const thrownDiag = thrown.session.store.ss_diagnostics || {};
+    assert('IMP-07: a body that throws synchronously is caught and reported',
+      typeof thrownDiag.lastWorkerError === 'string' &&
+      thrownDiag.lastWorkerError.indexOf('IMP-07-throw') !== -1,
+      JSON.stringify(thrownDiag.lastWorkerError));
+    // An event without waitUntil (tabs.onRemoved, tabs.onActivated) keeps the
+    // old contract: nothing is held open and nothing is returned.
+    assert('IMP-07: an event without waitUntil returns nothing',
+      thrown.api('guardListener')('IMP-07-plain', function () { return 1; }) === undefined,
+      'a listener without waitUntil returned a value');
   }
 
   // =====================================================================
