@@ -337,6 +337,60 @@ function buildRealm (origin) {
   defineNav(Navigator.prototype, 'permissions', () => ({ query: () => Promise.resolve({ state: 'prompt' }) }));
   defineNav(Navigator.prototype, 'connection', () => ({ effectiveType: '4g', downlink: 10 }));
 
+  // --- BatteryManager ------------------------------------------------------
+  // IMP-03: the battery proxy can only be as honest as the object it wraps. The
+  // real interface keeps all four readings behind PROTOTYPE accessors backed by
+  // internal slots, so a get trap that forwards with `this` = the Proxy throws
+  // `TypeError: Illegal invocation` - the exact break the assertion below pins.
+  // The brand check is the slot lookup a real implementation performs, and the
+  // instance owns no property, so `getOwnPropertyNames` stays empty natively.
+  const batterySlots = new WeakMap();
+  const batterySlot = (self) => {
+    const slot = batterySlots.get(self);
+    if (!slot) throw new TypeError('Illegal invocation');
+    return slot;
+  };
+  function BatteryManager (charging) {
+    batterySlots.set(this, { charging: charging === true, level: 0.62 });
+  }
+  // EventTarget.prototype carries the listener members in a browser, so the
+  // prototype chain - not the instance - is where `addEventListener` lives.
+  BatteryManager.prototype = Object.create(EventTarget.prototype);
+  Object.defineProperty(BatteryManager.prototype, 'constructor', {
+    value: BatteryManager, writable: true, enumerable: false, configurable: true
+  });
+  Object.defineProperties(BatteryManager.prototype, {
+    charging: {
+      get: function () { return batterySlot(this).charging; },
+      enumerable: true, configurable: true
+    },
+    chargingTime: {
+      get: function () {
+        return batterySlot(this).charging ? 0 : Infinity;
+      },
+      enumerable: true, configurable: true
+    },
+    dischargingTime: {
+      get: function () {
+        return batterySlot(this).charging ? Infinity : 21600;
+      },
+      enumerable: true, configurable: true
+    },
+    level: {
+      get: function () { return batterySlot(this).level; },
+      enumerable: true, configurable: true
+    }
+  });
+  const batteryManager = new BatteryManager(true);
+  // `getBattery` is a WebIDL OPERATION, not an accessor: the prototype owns a
+  // writable, enumerable, configurable METHOD. Declaring it as a getter that
+  // returns the promise made `navigator.getBattery` a Promise, so the injector
+  // captured a non-callable and its wrapper threw on the first read.
+  Object.defineProperty(Navigator.prototype, 'getBattery', {
+    value: function () { return Promise.resolve(batteryManager); },
+    writable: true, enumerable: true, configurable: true
+  });
+
   // --- Screen --------------------------------------------------------------
   function Screen () {}
   const screen = Object.create(Screen.prototype);
@@ -644,6 +698,7 @@ function buildRealm (origin) {
     },
     Navigator, Geolocation, GeolocationCoordinates, GeolocationPosition,
     Keyboard, MediaCapabilities, DeprecatedStorageQuota, MediaDeviceInfo, MediaDevices,
+    BatteryManager,
     MemoryInfo, Performance, SpeechSynthesis, EventTarget, RTCPeerConnection,
     RTCPeerConnectionIceEvent,
     RTCIceCandidate, RTCSessionDescription, Document, AudioBuffer, AudioContext,
@@ -1084,6 +1139,41 @@ export async function run (h) {
     JSON.parse(JSON.stringify(maskedDevices[0])).deviceId === maskedDevices[0].deviceId &&
     maskedDevices[0].kind === 'audioinput',
     'device ids: ' + JSON.stringify(maskedDevices.map((d) => d.deviceId + '/' + d.groupId)));
+
+  // =========================================================================
+  // IMP-03 - the battery proxy must answer like the native BatteryManager.
+  // The get trap forwarded with `Reflect.get(target, prop, receiver)`, so
+  // `receiver` = the Proxy handed a BatteryManager.prototype accessor `this` =
+  // the Proxy: every name outside the level/chargingTime/dischargingTime
+  // allowlist threw `TypeError: Illegal invocation`, and
+  // `navigator.getBattery().then(b => b.charging)` rejected where native
+  // resolves.
+  // =========================================================================
+  const battery = await w.navigator.getBattery();
+  let chargingRead = null;
+  let chargingError = null;
+  try {
+    chargingRead = battery.charging;
+  } catch (e) {
+    chargingError = e;
+  }
+  h.assert('IMP-03: a proxied BatteryManager answers charging without throwing',
+    chargingError === null && typeof chargingRead === 'boolean',
+    'charging=' + JSON.stringify(chargingRead) +
+    ' threw=' + JSON.stringify(chargingError && String(chargingError)));
+  h.assert('IMP-03: a proxied BatteryManager keeps a stable member identity',
+    typeof battery.addEventListener === 'function' &&
+    battery.addEventListener === battery.addEventListener,
+    'addEventListener stable=' +
+    (typeof battery.addEventListener === 'function' &&
+      battery.addEventListener === battery.addEventListener));
+  const batteryLevel = battery.level;
+  const secondBattery = await w.navigator.getBattery();
+  h.assert('IMP-03: the spoofed battery level is in range and stable across reads',
+    typeof batteryLevel === 'number' && batteryLevel >= 0.5 && batteryLevel <= 1.0 &&
+    secondBattery.level === batteryLevel,
+    'level=' + JSON.stringify(batteryLevel) +
+    ' second=' + JSON.stringify(secondBattery.level));
 
   // SHAPE-09: an omitted locales argument must resolve to the persona locale, so
   // the FORMATTING agrees with the locale resolvedOptions() reports.
