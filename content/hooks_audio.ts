@@ -46,6 +46,33 @@
       return st;
     }
 
+    // IMP-37: the MAIN world derives 256 noise points from the channel prefix
+    // once and picks a slot with a fixed integer mix, instead of hashing a
+    // string per sample. This mirror MUST use the same table and the same mix,
+    // or the two worlds answer different samples for one buffer.
+    const noiseTables = new Map();
+
+    function channelNoiseTable (channel, prefix) {
+      let table = noiseTables.get(channel);
+      if (table === undefined) {
+        const upd = globalThis.ssFnvUpdate;
+        table = new Float64Array(256);
+        for (let i = 0; i < 256; i++) {
+          table[i] = ((upd(prefix, i + '') / 4294967296) - 0.5) * strength;
+        }
+        noiseTables.set(channel, table);
+      }
+      return table;
+    }
+
+    function tableNoise (table, index) {
+      let x = index | 0;
+      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+      x = Math.imul(x ^ (x >>> 13), 0x45d9f3b);
+      x = (x ^ (x >>> 16)) >>> 0;
+      return table[x & 0xff];
+    }
+
     function sampleNoise (channel, index) {
       const upd = globalThis.ssFnvUpdate;
       const prefix = upd ? channelPrefix(channel) : null;
@@ -58,8 +85,7 @@
       // getChannelData(1) shared one noise stream. Key on (seed, channel,
       // index) so each channel stays deterministic and distinct, matching
       // the MAIN world formula (seed:audio:ch:<ch>:<i>).
-      const h = upd(prefix, index);
-      return ((h / 4294967296) - 0.5) * strength;
+      return tableNoise(channelNoiseTable(channel, prefix), index);
     }
 
     // Report an audio-hook installation failure so it is visible instead of
@@ -280,6 +306,14 @@
             return origCopyFromChannel.apply(this, arguments);
           }
           const startInChannel = arguments[2];
+          // IMP-55: a negative offset is a call the native REJECTS (RangeError
+          // from the Web IDL range check), so it must reach the original
+          // instead of being clamped to 0 - clamping turned a rejected call
+          // into a successful copy, which is a behaviour a page can observe.
+          // The same rule is already used by the MAIN-world copy.
+          if (typeof startInChannel === 'number' && startInChannel < 0) {
+            return origCopyFromChannel.apply(this, arguments);
+          }
           const view = AudioBufferProto.getChannelData.call(this, channelNumber || 0);
           const start = startInChannel > 0 ? startInChannel | 0 : 0;
           const count = Math.max(0, Math.min(destination.length, view.length - start));

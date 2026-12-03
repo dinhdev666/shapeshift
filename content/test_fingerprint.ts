@@ -197,6 +197,16 @@
   // detection, webgpu or keyboard sampler answered success with a digest and no
   // warning at all. One table now drives all four, and `<id>-error` text is
   // derived, so a new surface cannot be added without a label.
+  //
+  // IMP-85: `world: 'MAIN'` marks a surface with NO ISOLATED installer - the page
+  // observes it directly, so content/page_world_injector.js patches it in the MAIN
+  // world. The ISOLATED sample below still reads this world's own copy of
+  // `navigator.gpu` / `navigator.keyboard` / `visualViewport`, which is NOT the
+  // value a page sees after the patch. Folding those samples into the composite
+  // without saying so implied an ISOLATED coverage this world does not have, so the
+  // report returns their ids as `mainWorldOnly`. The rows stay in the table on
+  // purpose: dropping them would change the composite digest, which is compared
+  // across versions.
   const SURFACES = [
     { id: 'canvas', letter: 'C', error: 'canvas-error', sample: sampleCanvas, raw: true,
       unavailable: { 'noctx': 'Canvas 2D context is not available in this tab' } },
@@ -216,9 +226,9 @@
     { id: 'media', letter: 'M', error: 'media-error', sample: sampleMedia },
     { id: 'geolocation', letter: 'G', error: 'geolocation-error', sample: sampleGeolocation },
     { id: 'detection', letter: 'D', error: 'detection-error', sample: sampleDetection },
-    { id: 'webgpu', letter: 'P', error: 'webgpu-error', sample: sampleWebGPU },
-    { id: 'keyboard', letter: 'K', error: 'keyboard-error', sample: sampleKeyboard },
-    { id: 'viewport', letter: 'V', error: 'viewport-error', sample: sampleViewport,
+    { id: 'webgpu', letter: 'P', error: 'webgpu-error', sample: sampleWebGPU, world: 'MAIN' },
+    { id: 'keyboard', letter: 'K', error: 'keyboard-error', sample: sampleKeyboard, world: 'MAIN' },
+    { id: 'viewport', letter: 'V', error: 'viewport-error', sample: sampleViewport, world: 'MAIN',
       unavailable: { 'no-viewport': 'visualViewport is not available in this tab' } }
   ];
 
@@ -240,11 +250,15 @@
     const samples: Record<string, unknown> = {};
     const parts: Record<string, string> = {};
     const warnings = [];
+    // IMP-85: the ids whose sample came from a MAIN-world-patched surface, so the
+    // reader can tell an ISOLATED digest part from a page-world one.
+    const mainWorldOnly = [];
     let composite = '';
     for (let i = 0; i < SURFACES.length; i++) {
       const surface = SURFACES[i];
       const sample = safe(surface.sample, surface.error);
       samples[surface.id] = sample;
+      if (surface.world === 'MAIN') mainWorldOnly.push(surface.id);
       // Canvas is hashed as its raw data URL; the others as JSON, exactly as
       // before - the composite digest is compared across versions, so the
       // refactor must not change a single byte of it.
@@ -266,7 +280,8 @@
     return {
       composite: composite,
       parts: parts,
-      warnings: warnings
+      warnings: warnings,
+      mainWorldOnly: mainWorldOnly
     };
   }
 

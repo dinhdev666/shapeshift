@@ -70,6 +70,15 @@
     }
 
     // Prevent FileSystem API quota checks (incognito detection)
+    //
+    // IMP-87 (deferred, deliberately): this branch is NOT a pass-through. It
+    // rewrites the (used, granted) pair the callback receives, and that pair is
+    // pinned by scripts/tests/hooks-detection.ts ORACLE-19 - the deprecated API
+    // and `navigator.storage.estimate()` must report one set of numbers. The
+    // block is dead in current Chrome (the API was removed), so deleting it
+    // would be invisible to a page, but it would silently drop a gate assertion
+    // that lives outside this file's write scope. Keep it until that assertion
+    // moves with it.
     safeWrap(() => {
       if (!navigator.webkitTemporaryStorage && !navigator.webkitPersistentStorage) return;
 
@@ -158,36 +167,13 @@
       }
     });
 
-    // Hook permissions API (extension/privacy tool detection)
-    safeWrap(() => {
-      if (!navigator.permissions || !navigator.permissions.query) return;
-
-      const origQuery = navigator.permissions.query;
-      // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.permissions.query)) {
-        const installedQuery = defineInterfaceMethod(
-          navigator.permissions, 'query', async function (permissionDesc) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
-
-            log(`[shapeshift][detection] permissions.query called for ${JSON.stringify(permissionDesc)}`);
-
-            // Call original
-            const result = await origQuery.call(this, permissionDesc);
-
-            // Add timing jitter
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.executionJitter();
-            }
-
-            return result;
-          });
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedQuery);
-
-        log('[shapeshift][detection] navigator.permissions.query hooked');
-      }
-    });
+    // IMP-87: the `navigator.permissions.query` block that used to live here is
+    // gone. It awaited the native answer and returned it unchanged - the timing
+    // jitter was its only effect, in a realm page script cannot observe - while
+    // replacing an ENUMERABLE prototype method with a wrapper identity and a
+    // patch registration. The prototype keeps the native method, so
+    // `Object.keys(navigator.permissions)` is still [] and
+    // `navigator.permissions.query` is still the value the realm started with.
 
     // P1 2.12: the chrome.runtime object visible here belongs to the ISOLATED
     // content-script world. A page script cannot observe it, so wrapping
@@ -238,29 +224,11 @@
     // gain. Extension URLs are never exposed to the page world in the first
     // place, so there was nothing to redact from a page-visible stack.
 
-    // Prevent resource timing detection (ad blocker detection via blocked requests)
-    safeWrap(() => {
-      if (!window.performance || !window.performance.getEntriesByType) return;
-
-      const origGetEntriesByType = window.performance.getEntriesByType;
-      // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(window.performance.getEntriesByType)) {
-        window.performance.getEntriesByType = function(type) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
-
-          const entries = origGetEntriesByType.call(this, type);
-
-          // Sites check for missing resources to detect ad blockers
-          // We don't modify this (would be complex), just add timing resistance
-          return entries;
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(window.performance.getEntriesByType);
-
-        log('[shapeshift][detection] performance.getEntriesByType hooked');
-      }
-    });
+    // IMP-87: the `performance.getEntriesByType` block that used to live here is
+    // gone. It called the native method and returned its array unchanged, so the
+    // timing jitter was again the whole effect - in the ISOLATED realm, where the
+    // page has its own `Performance` and can never see the wrapper. The native
+    // method keeps its identity and its arity.
 
     // P-9: the `document.hidden` / `visibilityState` redefinitions that used
     // to live here are gone. They were pass-through wrappers - the returned

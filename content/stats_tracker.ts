@@ -202,18 +202,24 @@
 
   // P2 (§7.1): the MAIN world cannot call ssStatsTracker directly - it is a
   // different world with its own global object - so page_world_injector.js
-  // reports its reads as SS_STAT window messages. Fold them into the same
+  // reports its reads as SS_STAT messages. Fold them into the same
   // counters the ISOLATED hooks use, so a canvas read performed by a page
   // script that only ever touches the MAIN-world patched prototype is still
   // counted. Only the fixed category label crosses the boundary, and it is
   // validated against localStats before it is applied.
-  window.addEventListener('message', function (event) {
-    if (event.source !== window) return;
-    if (event.origin !== location.origin) return;
-    const data = event.data;
+  //
+  // IMP-16: the fold itself is unchanged; what changed is the WIRE. The MAIN
+  // world now sends on a transferred `MessagePort` (see openMainBridge below),
+  // whose other end is this closure - so no page `message` listener can read a
+  // count, a seed or the list of failed surfaces any more. The window
+  // `message` listener is kept ONLY as the fallback for a realm where no port
+  // could be established, and it is disarmed the moment one is: that ordering
+  // is what closes the page-writable variant of this channel too (PROP-10 /
+  // SHAPE-16 hardening still applies, because a page can always post).
+  function foldMainMessage (data) {
     // GAP-89: a frozen prototype silently disables a whole surface in the MAIN
     // world while the popup still reports the site as protected. The MAIN world
-    // has no chrome.runtime of its own, so it reports through the same window
+    // has no chrome.runtime of its own, so it reports through the same private
     // bridge the SS_STAT channel uses, and the worker's reportHookStatus
     // already merges the `failedSurfaces` list. This is a different message
     // type on purpose: SS_STAT carries counters, HOOK_STATUS carries a report,
@@ -221,23 +227,24 @@
     if (data && data.type === 'HOOK_STATUS' && data.protocol === 1) {
       // GAP-89: a frozen prototype silently disables a whole surface in the MAIN
       // world while the popup still reports the site as protected. The MAIN world
-      // has no chrome.runtime of its own, so the report crosses the same window
+      // has no chrome.runtime of its own, so the report crosses the same private
       // bridge the SS_STAT channel uses and is forwarded here to the worker,
       // whose reportHookStatus merges the `failedSurfaces` list.
       //
       // PROP-10: the comment that used to sit here claimed "a page cannot
-      // inflate the failure count" - false. Both guards above (`event.source ===
-      // window`, `event.origin === location.origin`) are satisfied by page
-      // script, and the old forward passed the page's own `failed`/`total`
-      // straight through, so `postMessage({type:'HOOK_STATUS', protocol:1,
-      // failed:18, total:18})` raised the badge and `{failed:0}` erased a
-      // genuine MAIN-world failure. Nothing here can authenticate a same-origin
-      // post, so the payload is no longer forwarded as a report at all: only the
-      // surface NAMES cross, sanitised and deduped, and the worker merges them
-      // as an ADDITIVE union whose count it derives from the names it admits.
-      // The page can therefore never clear or numerically inflate a count; it
-      // can at worst claim a named surface failed, which the worker records as
-      // one more visible failure and never as a wash.
+      // inflate the failure count" - false while the bridge was a window
+      // message. Both guards (`event.source === window`, `event.origin ===
+      // location.origin`) were satisfied by page script, and the old forward
+      // passed the page's own `failed`/`total` straight through, so
+      // `postMessage({type:'HOOK_STATUS', protocol:1, failed:18, total:18})`
+      // raised the badge and `{failed:0}` erased a genuine MAIN-world failure.
+      // Nothing here can authenticate a same-origin post, so the payload is no
+      // longer forwarded as a report at all: only the surface NAMES cross,
+      // sanitised and deduped, and the worker merges them as an ADDITIVE union
+      // whose count it derives from the names it admits. The page can therefore
+      // never clear or numerically inflate a count; it can at worst claim a
+      // named surface failed, which the worker records as one more visible
+      // failure and never as a wash.
       const labels = sanitizeHookLabels(data.failedSurfaces);
       if (labels.length === 0) return;
       try {
@@ -245,8 +252,10 @@
           type: 'HOOK_STATUS',
           protocol: 1,
           // The worker's discriminator: `protocol: 1` means the payload came
-          // through this page-writable bridge (the ISOLATED install report in
-          // content_main.js sends no protocol and stays authoritative).
+          // through the MAIN-world bridge rather than the ISOLATED install
+          // report in content_main.js, which sends no protocol and stays
+          // authoritative. IMP-16 changed the wire (a private port, not a
+          // window message) but not this contract.
           pageDerived: true,
           failedSurfaces: labels,
           top: window === window.top,
@@ -267,12 +276,13 @@
       Object.keys(data.counts).forEach(function (category) {
         if (Object.prototype.hasOwnProperty.call(localStats, category)) {
           const n = Number(data.counts[category]);
-          // A6: both guards above (`event.source === window` and
-          // `event.origin === location.origin`) are satisfied by page script, so
-          // this channel is not a security boundary. Unbounded values let any
-          // page post { canvasReads: 1e15 } and permanently inflate the counters
-          // the popup and the About pane display. Clamp every message to a
-          // plausible per-flush maximum instead.
+          // A6: while this was a window message both guards (`event.source ===
+          // window` and `event.origin === location.origin`) were satisfied by
+          // page script, so the channel was not a security boundary.
+          // Unbounded values let any page post { canvasReads: 1e15 } and
+          // permanently inflate the counters the popup and the About pane
+          // display. Clamp every message to a plausible per-flush maximum
+          // instead.
           // SHAPE-16: one message is capped at MAX_COUNTS_PER_MESSAGE, but the
           // window is capped too - a page that posts the same batch 50 times
           // used to add 50x the ceiling.
@@ -297,11 +307,59 @@
         if (clampToWindowBudget(data.category, 1) > 0) increment(data.category);
       }
     }
+  }
+
+  // IMP-16: this world's end of the private MAIN bridge. `null` until
+  // openMainBridge() runs, and never a `globalThis` member, so the page cannot
+  // name it - only the accessor published on ssStatsTracker can hand out the far
+  // end, and it hands it to content/bootstrap.js exactly once.
+  let mainPort = null;
+
+  /**
+   * Open the private MAIN bridge and return the end meant for the page world.
+   *
+   * content/bootstrap.ts calls this at document_start and TRANSFERS the returned
+   * port in the `SS_INIT_PAGE_HOOKS` handshake. A transferred port is the only
+   * channel between the two worlds the page holds no end of: it cannot read the
+   * config, the seed, the counters or the failed-surface list, and it cannot post
+   * into it either.
+   *
+   * Every call installs a FRESH bridge and disarms the window fallback for good.
+   * That is what the opaque-frame retry needs: a transferred port is dead on the
+   * sender, so the retry must re-arm this end instead of re-posting a neutered
+   * one. Returns `null` where `MessageChannel` does not exist.
+   *
+   * The payload is posted on THIS end, because a channel delivers to the far
+   * end: posting on the returned port would hand the config back to this world.
+   * The message queues until the transferred end has a listener, which is what
+   * lets the handshake follow this call and still be heard.
+   * @param {unknown} payload - The `SS_CONFIG` message for the MAIN world.
+   * @returns {MessagePort|null} The MAIN world's end of the bridge.
+   */
+  function openMainBridge (payload) {
+    if (typeof MessageChannel === 'undefined') return null;
+    const channel = new MessageChannel();
+    mainPort = channel.port1;
+    mainPort.onmessage = (event) => {
+      foldMainMessage(event.data);
+    };
+    mainPort.postMessage(payload);
+    return channel.port2;
+  }
+
+  window.addEventListener('message', function (event) {
+    // IMP-16: once the private port exists it is the ONLY ingress. A window
+    // message after that point is page traffic, not MAIN-world traffic.
+    if (mainPort) return;
+    if (event.source !== window) return;
+    if (event.origin !== location.origin) return;
+    foldMainMessage(event.data);
   });
 
   // Export to global scope
   globalThis.ssStatsTracker = {
     increment,
-    flush: flushStats
+    flush: flushStats,
+    openMainBridge
   } as typeof globalThis.ssStatsTracker;
 })();
