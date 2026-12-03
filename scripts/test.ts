@@ -1754,7 +1754,7 @@ assert('every suite ran', suiteResult.failed.length === 0, suiteResult.failed.jo
 // list, which is the one place that says what the suite set is.
 const EXPECTED_SUITES = [
   'antibot', 'audio', 'commits', 'config', 'determinism', 'hooks-detection', 'hooks-mirrors',
-  'mainworld', 'meta', 'options', 'persona', 'rotation', 'selftest', 'sensors',
+  'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'selftest', 'sensors',
   'stats', 'ui-contract', 'worker-state'
 ];
 const missingSuites = EXPECTED_SUITES.filter((name) => suiteResult.names.indexOf(name) === -1);

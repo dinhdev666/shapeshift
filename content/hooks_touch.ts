@@ -237,22 +237,43 @@
             return wrapped;
           };
 
+          // IMP-23: the wrapper functions used to be built inside the `get`
+          // trap, so `mql.addEventListener === mql.addEventListener` was false
+          // where it is true natively (methods are stable IDL operations) - a
+          // one-line oracle. One cache per proxy, keyed by property, keeps the
+          // identity stable for the lifetime of that MediaQueryList.
+          const boundCache = new Map();
           const handler = {
             get(target, prop) {
               if (prop === 'matches') return spoofedMatches();
               if (prop === 'addEventListener' || prop === 'addListener') {
-                return function (listener, rest) {
-                  return target[prop](wrapListener(listener), rest);
-                };
+                let fn = boundCache.get(prop);
+                if (!fn) {
+                  fn = function (listener, rest) {
+                    return target[prop](wrapListener(listener), rest);
+                  };
+                  boundCache.set(prop, fn);
+                }
+                return fn;
               }
               if (prop === 'removeEventListener' || prop === 'removeListener') {
-                return function (listener, rest) {
-                  return target[prop](listenerMap.get(listener) || listener, rest);
-                };
+                let fn = boundCache.get(prop);
+                if (!fn) {
+                  fn = function (listener, rest) {
+                    return target[prop](listenerMap.get(listener) || listener, rest);
+                  };
+                  boundCache.set(prop, fn);
+                }
+                return fn;
               }
               const value = target[prop];
-              if (typeof value === 'function') return value.bind(target);
-              return value;
+              if (typeof value !== 'function') return value;
+              let fn = boundCache.get(prop);
+              if (!fn) {
+                fn = value.bind(target);
+                boundCache.set(prop, fn);
+              }
+              return fn;
             }
           };
 
@@ -292,7 +313,12 @@
           globalThis.ssStealth.markPatched(origAddEventListener);
           globalThis.ssStealth.markPatched(origRemoveEventListener);
 
-          EventTarget.prototype.addEventListener = function(type, listener, options) {
+          // IMP-28: the native pair is declared `(type, callback)` - length 2.
+          // The old `(type, listener, options)` signature reported length 3,
+          // and the third argument was captured by name instead of read from
+          // `arguments`, so the arity was a one-descriptor tell.
+          EventTarget.prototype.addEventListener = function(type, listener) {
+            const options = arguments[2];
             // P0: `type` is caller-controlled; .startsWith on a non-string threw
             // where the native addEventListener would have coerced it.
             const typeStr = typeof type === 'string' ? type : String(type);
@@ -317,7 +343,8 @@
             return origAddEventListener.call(this, type, listener, options);
           };
 
-          EventTarget.prototype.removeEventListener = function(type, listener, options) {
+          EventTarget.prototype.removeEventListener = function(type, listener) {
+            const options = arguments[2];
             const typeStr = typeof type === 'string' ? type : String(type);
             if ((typeStr.startsWith('pointer') || typeStr.startsWith('touch')) && typeof listener === 'function') {
               const perTarget = listenerMap.get(listener);

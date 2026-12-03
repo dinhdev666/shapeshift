@@ -128,27 +128,45 @@
       const baseUsed = origMemory.usedJSHeapSize || 10000000;
       const baseLimit = origMemory.jsHeapSizeLimit || 2172649472;
 
-      // Add noise to memory values
-      const noisedMemory = {
-        get jsHeapSizeLimit() {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
+      // Add noise to memory values.
+      //
+      // IMP-21: a Proxy over the NATIVE object, not a fresh literal. The
+      // literal owned three enumerable accessors where a real PerformanceMemory
+      // owns nothing, so `Object.keys(performance.memory)` answered
+      // ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize'] and
+      // `getOwnPropertyNames` answered the same three - two one-line tells on
+      // top of a prototype that was Object.prototype instead of
+      // PerformanceMemory.prototype. The target keeps the native prototype and
+      // the native own-property list (empty); `ownKeys` answers [] so both
+      // `Object.keys` and `Object.getOwnPropertyNames` stay empty, and `get`
+      // answers the noised triple.
+      const noisedMemory = new Proxy(origMemory, {
+        get (target, prop) {
+          if (prop === 'jsHeapSizeLimit') {
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+            }
+            return Math.floor(baseLimit + fieldNoise('ml', baseLimit * 0.05));
           }
-          return Math.floor(baseLimit + fieldNoise('ml', baseLimit * 0.05));
+          if (prop === 'totalJSHeapSize') {
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+            }
+            return Math.floor(baseUsed * 1.5 + fieldNoise('mt', baseUsed * 0.1));
+          }
+          if (prop === 'usedJSHeapSize') {
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+            }
+            return Math.floor(baseUsed + fieldNoise('mu', baseUsed * 0.1));
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
         },
-        get totalJSHeapSize() {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
-          return Math.floor(baseUsed * 1.5 + fieldNoise('mt', baseUsed * 0.1));
-        },
-        get usedJSHeapSize() {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
-          return Math.floor(baseUsed + fieldNoise('mu', baseUsed * 0.1));
+        ownKeys () {
+          return [];
         }
-      };
+      });
 
       // GAP-06: `memory` is an enumerable accessor on Performance.prototype
       // natively, not an own property of `performance`. Defining it on the
@@ -551,11 +569,17 @@
         const navTarget = Object.getPrototypeOf(navigator) || navigator;
         const nativePlugins = Object.getOwnPropertyDescriptor(navTarget, 'plugins');
         const nativeMimeTypes = Object.getOwnPropertyDescriptor(navTarget, 'mimeTypes');
+        // IMP-34: this block was guarded by try/catch alone, so a second
+        // content-script run redefined both accessors and stacked another pair
+        // of proxies. Guard on the object that is actually patched - the
+        // installed `plugins` view - and mark it, so the second run is a no-op.
+        if (globalThis.ssStealth && globalThis.ssStealth.isPatched(navTarget.plugins)) return;
         Object.defineProperty(navTarget, 'plugins', {
           get: () => emptyPlugins,
           enumerable: nativePlugins ? nativePlugins.enumerable : false,
           configurable: true
         });
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(emptyPlugins);
         Object.defineProperty(navTarget, 'mimeTypes', {
           get: () => emptyMimeTypes,
           enumerable: nativeMimeTypes ? nativeMimeTypes.enumerable : false,
