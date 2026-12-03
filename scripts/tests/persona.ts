@@ -25,6 +25,10 @@ import { loadInjectorRealm } from '../lib/injector-realm.ts';
 import { defineNav } from '../lib/vm-realm.ts';
 import { stripJsComments } from '../lib/source-scan.ts';
 import { HOSTS, SEED } from '../lib/fixtures.ts';
+// IMP-16: the MAIN<->ISOLATED bridge is a transferred port, so this suite drives
+// the same handshake mainworld.ts does and reuses its port stub rather than
+// keeping a second spelling of it.
+import { makePortPair } from './mainworld.ts';
 
 export const name = 'shared persona record';
 
@@ -239,12 +243,24 @@ function buildInjectorRealm (root, config, host?, seed?) {
   };
   sandbox.window = sandbox;
   const { innerGlobal } = loadInjectorRealm(root, sandbox, sandbox.__handlerProto);
+  // IMP-16: the config crosses a transferred port, so the realm hands one over
+  // and posts the payload on it exactly as content/bootstrap.js does. The stub
+  // delivers synchronously, which is what lets the suite assert on the install
+  // in the same tick.
   const dispatch = () => {
     if (typeof sandbox.__onmessage !== 'function') return;
+    const pair = makePortPair();
     sandbox.__onmessage({
       source: innerGlobal,
       origin: sandbox.location.origin,
-      data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config: config, seed: handshakeSeed }
+      data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 },
+      ports: [pair.remote]
+    });
+    pair.local.postMessage({
+      type: 'SS_CONFIG',
+      protocol: 1,
+      config: config,
+      seed: handshakeSeed
     });
   };
   return { sandbox, dispatch, logs };

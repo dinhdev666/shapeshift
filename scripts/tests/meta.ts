@@ -889,9 +889,13 @@ export function run (h) {
     privacy.indexOf('Settings are stored locally; nothing leaves the device unless you turn on') !== -1);
   h.assert('PRIVACY.md no longer claims every key lives in local storage',
     privacy.indexOf('ss_salt_generation` | local') !== -1);
-  h.assert('SECURITY.md admits the handshake cannot authenticate its sender',
-    security.indexOf('cannot authenticate its sender') !== -1 &&
-      security.indexOf('SS_INIT_PAGE_HOOKS') !== -1);
+  // IMP-16: the handshake no longer carries the config, so the old "cannot
+  // authenticate its sender" limitation is gone; what the page can and cannot
+  // reach is the port transfer.
+  h.assert('SECURITY.md states the handshake is a port transfer the page holds no end of',
+    security.indexOf('the page holds no end') !== -1 &&
+      security.indexOf('SS_INIT_PAGE_HOOKS') !== -1 &&
+      security.indexOf('cannot authenticate its sender') === -1);
   h.assert('SECURITY.md ties the blast radius to the per-origin seed',
     security.indexOf('install salt, origin') !== -1);
   h.assert('SECURITY.md documents the strict completeness check',
@@ -961,6 +965,25 @@ export function run (h) {
   const guardNames = ['isSafeOutName', 'isDeletableOut'];
   const guardParts = guardNames.map((n) => extractFunction(buildSrc, n));
   const missingGuards = guardNames.filter((_n, i) => guardParts[i] === null);
+  // ---------------------------------------------------------------------
+  // IMP-74 - the ambient declarations have to match the runtime shape
+  // ---------------------------------------------------------------------
+  {
+    const globals = h.read('core/global-types.d.ts');
+    const tracker = /var ssStatsTracker: \{([\s\S]*?)\};/.exec(globals);
+    const fingerprint = /var ssTestFingerprint: ([^;]+);/.exec(globals);
+    const report = /var ssTestFingerprintReport: ([^;]+);/.exec(globals);
+    h.assert('IMP-74 the declared ssStatsTracker carries flush',
+      !!tracker && /flush: \(\) => void/.test(tracker[1]),
+      'content/stats_tracker.js publishes flush, the declaration does not');
+    h.assert('IMP-74 both self-test globals are declared async',
+      !!fingerprint && !!report &&
+      fingerprint[1].indexOf('() => Promise<') === 0 &&
+      report[1].indexOf('() => Promise<') === 0,
+      JSON.stringify({ fingerprint: fingerprint && fingerprint[1],
+        report: report && report[1] }));
+  }
+
   h.assert('IMP-01 the --out guards can be loaded from scripts/build.ts',
     missingGuards.length === 0, 'missing: ' + missingGuards.join(', '));
   if (missingGuards.length === 0) {
@@ -1079,6 +1102,23 @@ export function run (h) {
   h.assert('manifest keeps host access for the injected frames',
     hostPermissions.indexOf('<all_urls>') !== -1);
 
+  // IMP-52: the diagnostic sampler is ~280 lines that build canvases and
+  // AudioContexts when called, and it was parsed and executed at document_start
+  // in EVERY frame although only the Options self-test ever calls it. It is
+  // loaded on demand now, so no content_scripts entry may list it - and the
+  // source has to stay on disk, because the on-demand loader injects it by path.
+  const listedContentScripts = [];
+  (frameManifest.content_scripts || []).forEach((cs) => {
+    (cs.js || []).forEach((rel) => listedContentScripts.push(rel));
+  });
+  h.assert('no content script loads the diagnostic sampler at document_start',
+    listedContentScripts.indexOf('content/test_fingerprint.js') === -1,
+    'content/test_fingerprint.js is listed in manifest.json content_scripts');
+  let samplerOnDisk = false;
+  try { h.read('content/test_fingerprint.ts'); samplerOnDisk = true; } catch (e) { samplerOnDisk = false; }
+  h.assert('the diagnostic sampler is still on disk for the on-demand loader',
+    samplerOnDisk, 'content/test_fingerprint.ts is gone');
+
   const injector = h.read('content/page_world_injector.js');
   const bootstrap = h.read('content/bootstrap.js');
   const worker = h.read('background/service-worker.js');
@@ -1158,8 +1198,24 @@ export function run (h) {
   // because a table ahead of the pin is stale data, not a fabricated entry.
   // Inventing a build number to turn this green is what CORE-12 forbids, so the
   // shape of every entry is pinned here too.
+  //
+  // The pin alone still let the table rot: it only moves when a human raises it.
+  // The second bound is the host. A release refresh knows which stable major it
+  // was made against and declares it in SHAPESHIFT_HOST_CHROME_MAJOR; the gate
+  // then fails when the newest entry trails that major by more than
+  // MAX_RELEASES_BEHIND, which is the "the table is more than about two releases
+  // old" case. Unset - the normal `pnpm test` run, where no browser is present -
+  // the pin stands in for the host, so the check degrades to the pin comparison
+  // and nothing that passes today starts failing.
   // ---------------------------------------------------------------------
-  const EXPECTED_NEWEST_CHROME_MAJOR = 141;
+  const EXPECTED_NEWEST_CHROME_MAJOR = 159;
+  // How far the newest entry may trail the host major before the table counts as
+  // stale. Two releases is roughly a month of stable shipping.
+  const MAX_RELEASES_BEHIND = 2;
+  const declaredHost = Number(process.env.SHAPESHIFT_HOST_CHROME_MAJOR);
+  const hostMajor = Number.isInteger(declaredHost) && declaredHost > 0
+    ? declaredHost
+    : EXPECTED_NEWEST_CHROME_MAJOR;
   const versionTarget: Record<string, any> = {};
   new Function('globalThis', h.read('core/chrome-versions.js'))(versionTarget);
   const versionTable = versionTarget.ssChromeStableVersions || [];
@@ -1169,6 +1225,12 @@ export function run (h) {
     newestMajor >= EXPECTED_NEWEST_CHROME_MAJOR,
     'core/chrome-versions.js ends at Chrome ' + newestMajor + ' but the pin is ' +
       EXPECTED_NEWEST_CHROME_MAJOR + ' - refresh the table from real stable releases and raise the pin in the same commit');
+  h.assert('PROP-24: the newest table entry is not more than ' + MAX_RELEASES_BEHIND +
+    ' releases behind the host major ' + hostMajor,
+    newestMajor >= hostMajor - MAX_RELEASES_BEHIND,
+    'core/chrome-versions.js ends at Chrome ' + newestMajor + ', the host is Chrome ' + hostMajor +
+      ' - refresh the table from real stable releases (' + MAX_RELEASES_BEHIND +
+      ' releases of grace, set SHAPESHIFT_HOST_CHROME_MAJOR to the major you refreshed against)');
 
   const malformed = versionTable.filter((release) =>
     !/^\d+\.\d+\.\d+\.\d+$/.test(String(release)));
@@ -1214,7 +1276,7 @@ export function run (h) {
       return !got || got.major !== String(newestMajor) || versionTable.indexOf(got.full) === -1;
     });
   h.assert('PROP-24: a host newer than the table keeps its own version, never an invented build',
-    typecheckUncovered.length === 0 && atNewest.length === 0,
+    uncovered.length === 0 && atNewest.length === 0,
     'the fallback answered a release for a host major past the table (' +
       uncovered.join(',') + ') or not from the table (' + atNewest.join(',') + ')');
 }

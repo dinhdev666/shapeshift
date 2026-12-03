@@ -39,6 +39,7 @@ function loadServiceWorker (seed) {
   const badgeTexts = [];
   // Tab ids the worker asked to reload, in call order (GATE-04).
   const reloads = [];
+  let cryptoCounter = 0;
   // Every chrome.browsingData.remove call, in call order (IMP-02).
   const wipes = [];
   const sandbox: Record<string, any> = {
@@ -46,6 +47,17 @@ function loadServiceWorker (seed) {
     setTimeout: setTimeout,
     clearTimeout: clearTimeout,
     URL: URL,
+    // IMP-89: a salt is minted from the CSPRNG only, so the realm needs one.
+    // The bytes are deterministic - a counter, not the clock - so a rotation
+    // stays reproducible while `randomSaltHex` still refuses a worker with no
+    // CSPRNG at all.
+    crypto: {
+      getRandomValues: function (buffer) {
+        cryptoCounter += 1;
+        for (let i = 0; i < buffer.length; i++) buffer[i] = (cryptoCounter * 7 + i * 13) & 0xff;
+        return buffer;
+      }
+    },
     chrome: {
       runtime: {
         onInstalled: { addListener: function () { } },
