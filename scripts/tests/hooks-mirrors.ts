@@ -15,6 +15,13 @@
 // the CAPTURED native instead of the INSTALLED wrapper, so a second injection
 // wrapped the first wrapper. hooks_media.js is the reference shape: guard on, and
 // mark, the value that is actually in place.
+//
+// IMP-04 (hooks_useragent.js): the UA-CH brand triple indexed the persona brands
+// with `brands.length`, which counts the grease entry too, so `greaseSlot === 1`
+// advertised [Chromium, <grease>, Chromium] - one brand twice and no
+// 'Google Chrome' at all. The suite forces all three grease slots and asserts
+// the shape a real Chrome emits: both brands, exactly one grease entry, no
+// duplicate.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
@@ -75,6 +82,20 @@ const NATIVES = `(function () {
   });
   Object.defineProperty(Navigator.prototype, 'userAgent', {
     get: function () { return 'Mozilla/5.0 (Macintosh) Chrome/120.0.0.0 Safari/537.36'; },
+    enumerable: true, configurable: true
+  });
+  // IMP-04: the useragent hook rebuilds the whole UA-CH hint set, so the realm
+  // has to carry the object it replaces. The shape is Chromium's: an ENUMERABLE
+  // accessor on the prototype, and a fresh object per read.
+  Object.defineProperty(Navigator.prototype, 'userAgentData', {
+    get: function () {
+      return {
+        brands: [{ brand: 'Chromium', version: '120' }],
+        mobile: false,
+        platform: 'macOS',
+        getHighEntropyValues: function () { return Promise.resolve({}); }
+      };
+    },
     enumerable: true, configurable: true
   });
   function Screen () {}
@@ -139,12 +160,38 @@ function install (sandbox, envLiteral, times) {
 }
 
 /**
- * Run the PROP-14 / PROP-15 assertions.
+ * Read the UA-CH values a page sees once the useragent hook ran with `seed`.
+ *
+ * A realm per read, like every other block here: the hook replaces a prototype
+ * accessor, so two reads in one realm would measure the second install rather
+ * than the value the first one produced.
+ * @param {object} h - Host harness (`h.read`, `h.BUILD`).
+ * @param {number} seed - Seed the installer derives the grease entry from.
+ * @returns {Promise<{brands: Array<object>, fullVersionList: Array<object>,
+ *   ua: string}>} The page-visible hint set.
+ */
+async function uaChRead (h, seed) {
+  const realm = buildRealm();
+  loadInto(h, realm, ['core/hash.js', 'content/hooks_useragent.js']);
+  const env = '{ seed: ' + seed + ', config: { debug: false, ' +
+    'enableUserAgentProtection: true } }';
+  install(realm, env, 1);
+  return {
+    brands: runInContext('navigator.userAgentData.brands', realm),
+    fullVersionList: await runInContext(
+      'navigator.userAgentData.getHighEntropyValues([]).then(function (v) {' +
+      ' return v.fullVersionList; })', realm),
+    ua: runInContext('navigator.userAgent', realm)
+  };
+}
+
+/**
+ * Run the PROP-14 / PROP-15 / IMP-04 assertions.
  * @param {{assert: Function, section: Function, read: Function, ROOT: string}} h
  *   Host harness.
- * @returns {void}
+ * @returns {Promise<void>}
  */
-export function run (h) {
+export async function run (h) {
   h.section(name);
 
   // ======================================================================
@@ -248,5 +295,76 @@ export function run (h) {
     h.assert('PROP-15: the second injection records no hook failure',
       runInContext('(globalThis.ssHookFailures || []).length', tzRealm) === 0,
       'the second injection threw inside the timezone hook');
+  }
+
+  // ======================================================================
+  // IMP-04 - useragent: the brand triple is one real Chrome's, at every slot
+  // ======================================================================
+  {
+    // The grease slot is `(hashString(seed + ':uagrease') >>> 8) % 3`, so the
+    // only way to force one is a seed that lands on it. Scan with the realm's
+    // own hash rather than restating the formula here - a second copy of the
+    // derivation is exactly what this suite exists to catch.
+    const probe = buildRealm();
+    loadInto(h, probe, ['core/hash.js']);
+    const seedsBySlot = [null, null, null];
+    for (let seed = 1; seedsBySlot.indexOf(null) !== -1 && seed < 5000; seed++) {
+      const slot = runInContext(
+        '(ssHashString(' + seed + ' + \':uagrease\') >>> 8) % 3', probe);
+      if (seedsBySlot[slot] === null) seedsBySlot[slot] = seed;
+    }
+    const reachable = seedsBySlot.map((s) => (s === null ? 'none' : String(s))).join(',');
+    h.assert('IMP-04: every grease slot has a seed that forces it',
+      seedsBySlot.indexOf(null) === -1,
+      'seeds by slot (0,1,2): ' + reachable);
+
+    for (let slot = 0; slot < 3; slot++) {
+      const seed = seedsBySlot[slot];
+      if (seed === null) continue;
+      const label = 'IMP-04 (greaseSlot ' + slot + ', seed ' + seed + ')';
+      const first = await uaChRead(h, seed);
+      const second = await uaChRead(h, seed);
+      const brands = first.brands;
+      const names = brands.map((b) => b.brand);
+      const versions = brands.map((b) => b.version).join(',');
+      const uaMatch = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(first.ua);
+      // The brand entries carry the MAJOR only; the full release is what the
+      // UA string and `fullVersionList` carry. Comparing a brand version to
+      // the whole release made every brand look like a grease entry.
+      const major = uaMatch ? uaMatch[1] : '';
+      const release = uaMatch
+        ? uaMatch[1] + '.' + uaMatch[2] + '.' + uaMatch[3] + '.' + uaMatch[4]
+        : '';
+      const grease = brands.filter((b) => b.version !== major);
+      const greaseVersion = grease.length === 1 ? grease[0].version : '';
+
+      h.assert(label + ': the list holds three brands',
+        brands.length === 3,
+        'got ' + brands.length + ' - ' + names.join(','));
+      h.assert(label + ': exactly one grease entry, in the forced slot',
+        grease.length === 1 && brands[slot].version === greaseVersion,
+        'versions: ' + versions + ', grease version: ' + greaseVersion);
+      h.assert(label + ': both Chromium and Google Chrome are advertised',
+        names.indexOf('Chromium') !== -1 && names.indexOf('Google Chrome') !== -1,
+        'brands: ' + names.join(','));
+      h.assert(label + ': no brand appears twice',
+        names.filter((n, i) => names.indexOf(n) === i).length === 3,
+        'brands: ' + names.join(','));
+      h.assert(label + ': the grease version sits on the grease entry only',
+        greaseVersion !== '' &&
+        brands.filter((b) => b.version === greaseVersion).length === 1,
+        'versions: ' + versions);
+      h.assert(label + ': the full version list matches that same shape',
+        first.fullVersionList.length === brands.length &&
+        first.fullVersionList.every((v, i) =>
+          v.brand === brands[i].brand &&
+          v.version === (brands[i].version === major
+            ? release
+            : brands[i].version + '.0.0.0')),
+        JSON.stringify(first.fullVersionList));
+      h.assert(label + ': the same seed answers the same list twice',
+        JSON.stringify(first) === JSON.stringify(second),
+        'two loads of one seed disagreed');
+    }
   }
 }
