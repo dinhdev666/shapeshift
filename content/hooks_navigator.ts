@@ -44,6 +44,15 @@
           return getter.call(this);
         };
 
+        // IMP-19: a native accessor is named 'get <prop>' (`get
+        // hardwareConcurrency`), so an anonymous wrapper - or one that keeps
+        // the inferred name of the variable it was assigned to - is a
+        // one-descriptor tell. `name` is configurable, so it is restamped
+        // here rather than spelled into the function expression.
+        Object.defineProperty(resistantGetter, 'name', {
+          value: 'get ' + prop
+        });
+
         // configurable: true so a later stage (re-init, another surface) can
         // redefine the property. A non-configurable descriptor here permanently
         // blocked every other hook from touching the same navigator field.
@@ -145,7 +154,12 @@
       // `shuffleLanguages` gate the MAIN world applies to BOTH the navigator and
       // the Intl surface - a `null` locale means the host's DST rules matched no
       // zone we could offer, and then the real locale is the only coherent one.
-      if (config.enableUserAgentProtection &&
+      // IMP-30: the language list is part of the zone+locale bundle, so it
+      // reads the same toggle the Intl mirror does. Gating it on
+      // `enableUserAgentProtection` (false by default) while the zone was
+      // spoofed by default is what let `navigator.language` answer the host
+      // locale next to a persona `Intl` zone.
+      if (config.enableTimezoneProtection &&
           navCfg.shuffleLanguages !== false &&
           persona && persona.languages) {
         const languages = persona.languages as string[];

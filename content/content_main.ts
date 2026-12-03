@@ -15,6 +15,12 @@
   // 'ss-fonts'); an anonymous installer with neither reports no id rather than a
   // made-up one. scripts/tests/hooks-detection.ts drives the REAL hook files and
   // asserts that both rules agree for every surface.
+  // IMP-88: surfaces this ISOLATED file does not actually patch, because the
+  // page observes them through the MAIN-world injector. Their installers still
+  // run (they publish values the bootstrap reads), but they must not be counted
+  // as installed surfaces, or Diagnostics claims a coverage this realm lacks.
+  const MAIN_WORLD_SURFACES = ['ss-geolocation'];
+
   const surfaceId = function (fn) {
     if (!fn) return '';
     const attached = typeof fn.surface === 'string' ? fn.surface : '';
@@ -146,6 +152,10 @@
       if (!installedFlag[i]) continue;
       const id = surfaceId(installers[i]);
       if (!id || installedSurfaces.indexOf(id) !== -1 || reportedSurfaceIds.indexOf(id) !== -1) continue;
+      // IMP-88: the geolocation installer is a no-op in this world - the page
+      // observes the MAIN-world patch - so counting it as an installed surface
+      // implied a coverage this realm does not have.
+      if (MAIN_WORLD_SURFACES.indexOf(id) !== -1) continue;
       installedSurfaces.push(id);
     }
 

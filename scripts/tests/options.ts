@@ -265,8 +265,8 @@ export async function run (h) {
   // site delegates, and the fallback `entry.enabled !== false` rule is gone from
   // the file entirely.
   h.assert('BUG-13 origin protection is read through the shared predicate',
-    /function originEnabled\(entry\) \{\s*return globalThis\.ssOriginEnabled\(entry\);/.test(js) &&
-    /!originEnabled\(entry\)/.test(js),
+    js.indexOf('function originEnabled(entry)') === -1 &&
+    /globalThis\.ssOriginEnabled\(store\[origin\]\)/.test(js),
     'the options page decides "paused" on its own again');
   h.assert('P-11 the options page carries no local copy of the origin-enabled rule',
     !/entry\.enabled !== false\s*\?/.test(js) &&
@@ -506,7 +506,7 @@ export async function run (h) {
     'the digest half of the card was lost');
   h.assert('FEAT-01 a paused origin is labelled, not reported as a failure',
     js.indexOf('Protection is paused on this tab') !== -1 &&
-    /tabPaused = !originEnabled\(store\[origin\]\)/.test(js),
+    /tabPaused = !globalThis\.ssOriginEnabled\(store\[origin\]\)/.test(js),
     'a paused tab answers with real values and would read as a broken extension');
   h.assert('FEAT-01 the new markup stays inside the Advanced pane',
     html.indexOf('id="panel-advanced"') !== -1 &&
@@ -784,8 +784,8 @@ export async function run (h) {
   const controlRowSrc = sliceBetween(js, 'function controlRow(item, config) {', '// GAP-96:');
   h.assert('PROP-29 the number branch sets min, max and step from the bounds table',
     controlRowSrc.indexOf('const bounds = numberBounds(item.key);') !== -1 &&
-    controlRowSrc.indexOf('input.min = bounds.min;') !== -1 &&
-    controlRowSrc.indexOf('input.max = bounds.max;') !== -1 &&
+    controlRowSrc.indexOf('input.min = String(bounds.min);') !== -1 &&
+    controlRowSrc.indexOf('input.max = String(bounds.max);') !== -1 &&
     controlRowSrc.indexOf("input.step = 'any';") !== -1,
     'the free-form number input still states no range at all');
   h.assert('PROP-29 leaving the field writes the clamped value back',
@@ -1551,5 +1551,192 @@ export async function run (h) {
     defaults.blockServiceWorkers === false,
     'blockServiceWorkers default = ' + String(defaults.blockServiceWorkers) +
       ' (the key belongs in core/config-schema.js defaults)');
+
+  // -------------------------------------------------------------------------
+  // IMP-94: the site-settings delta logic exists in BOTH UIs.
+  //
+  // The two copies are ~120 lines each and only the formatters were covered, so
+  // one side could change its merge rule and the suites stayed green - the popup
+  // would then send a delta the worker reads differently from the one Options
+  // sends. Both bodies are sliced out of the shipped files, executed against the
+  // same table, and compared with each other AND with the expected delta.
+  // -------------------------------------------------------------------------
+  const deltaTable: Array<[string, any, any]> = [
+    ['a new origin is a patch of the whole entry', { 'https://a': { enabled: false } }, null],
+    ['a removed origin is a clear', null, { 'https://a': { enabled: false } }],
+    ['an unchanged map yields no delta at all', { 'https://a': { enabled: false } }, { 'https://a': { enabled: false } }],
+    ['a changed field is a patch', { 'https://a': { enabled: false, persona: 'mac' } }, { 'https://a': { enabled: false } }],
+    ['a dropped field is an unset', { 'https://a': { enabled: false } }, { 'https://a': { enabled: false, persona: 'mac' } }],
+    ['two origins move independently',
+      { 'https://a': { enabled: false }, 'https://b': { persona: 'win' } },
+      { 'https://a': { enabled: false }, 'https://b': {} }],
+    ['an empty map clears everything it held', {}, { 'https://a': {} }]
+  ];
+  function loadDeltas (source: string, label: string) {
+    // sliceBetween() excludes its end marker, so the closing brace goes back on.
+    const one = 'function siteSettingDelta'
+      + sliceBetween(source, 'function siteSettingDelta', '\n}\n') + '\n}';
+    const many = 'function siteSettingDeltas'
+      + sliceBetween(source, 'function siteSettingDeltas', '\n}\n') + '\n}';
+    if (!one || !many) return null;
+    try {
+      return new Function(one + '\n' + many
+        + '\nreturn { siteSettingDelta: siteSettingDelta, siteSettingDeltas: siteSettingDeltas };')();
+    } catch (e) {
+      h.assert('IMP-94 the ' + label + ' delta helpers can be loaded', false, String(e));
+      return null;
+    }
+  }
+  const optionsDeltas = loadDeltas(js, 'options');
+  const popupDeltas = loadDeltas(popup, 'popup');
+  h.assert('IMP-94 both UIs carry the delta helpers',
+    !!optionsDeltas && !!popupDeltas,
+    'a copy is missing, so the contract below cannot run');
+  if (optionsDeltas && popupDeltas) {
+    const disagreements: string[] = [];
+    for (let i = 0; i < deltaTable.length; i++) {
+      const row = deltaTable[i];
+      const fromOptions = JSON.stringify(optionsDeltas.siteSettingDeltas(row[1], row[2]));
+      const fromPopup = JSON.stringify(popupDeltas.siteSettingDeltas(row[1], row[2]));
+      if (fromOptions !== fromPopup) disagreements.push(row[0] + ': ' + fromOptions + ' != ' + fromPopup);
+    }
+    h.assert('IMP-94 the two copies answer every case in the table identically',
+      disagreements.length === 0, disagreements.join('; '));
+    const single = optionsDeltas.siteSettingDelta({ enabled: false, persona: 'mac' }, { enabled: false });
+    const singlePopup = popupDeltas.siteSettingDelta({ enabled: false, persona: 'mac' }, { enabled: false });
+    h.assert('IMP-94 the single-entry delta agrees across the two copies',
+      JSON.stringify(single) === JSON.stringify(singlePopup) &&
+      JSON.stringify(single) === JSON.stringify({ patch: { persona: 'mac' } }),
+      JSON.stringify({ options: single, popup: singlePopup }));
+    // The textual half: a change to one body that keeps both green on the table
+    // above (a comment, a reordered guard) still has to be visible here.
+    const norm = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+      .replace(/\s+/g, ' ').trim();
+    const optionsBody = norm(sliceBetween(js, 'function siteSettingDeltas', '\n}\n'));
+    const popupBody = norm(sliceBetween(popup, 'function siteSettingDeltas', '\n}\n'));
+    h.assert('IMP-94 the two siteSettingDeltas bodies are the same code',
+      optionsBody.length > 0 && optionsBody === popupBody,
+      'options: ' + optionsBody.slice(0, 120) + ' | popup: ' + popupBody.slice(0, 120));
+  }
+
+  // -------------------------------------------------------------------------
+  // IMP-66 … IMP-100 / IMP-116: the control-room rows.
+  //
+  // Each one is a behaviour the suites never drove: an overlapped render, a
+  // listener bound after an await, a toast that erased its own warning. They are
+  // pinned on the token that carries the behaviour, so a revert fails here.
+  // -------------------------------------------------------------------------
+  const popupCss = h.read('popup/popup.css');
+  const popupHtml = h.read('popup/popup.html');
+
+  h.assert('IMP-66 every pane render is claimed by one token per host',
+    js.indexOf('const paneRenderTokens') !== -1 &&
+    js.indexOf('function beginPaneRender') !== -1 &&
+    js.indexOf('function isPaneRenderCurrent') !== -1 &&
+    (js.match(/isPaneRenderCurrent\(/g) || []).length >= 3,
+    'a renderer still appends without a token');
+  h.assert('IMP-66 the renderers bail out before appending',
+    /if \(!isPaneRenderCurrent\('siteList'/.test(js) &&
+    /if \(!isPaneRenderCurrent\('overrideList'/.test(js) &&
+    /if \(!isPaneRenderCurrent\('diagnosticsBody'/.test(js),
+    'a stale render still appends into the winner\'s host');
+
+  h.assert('IMP-67 the popup binds its controls before the status reads',
+    popup.indexOf("const toggle = $('siteToggle');") <
+      popup.indexOf('await loadStats();') &&
+    /\/\/ IMP-67[\s\S]*await loadStats\(\);[\s\S]*await loadRotation\(\);\s*\}/.test(popup),
+    'a listener is still bound after the awaits');
+
+  h.assert('IMP-68 a dropped key is reported by the caller, not erased by it',
+    js.indexOf('let lastSiteSettingsDropped') !== -1 &&
+    js.indexOf('function siteSettingsDroppedNote') !== -1 &&
+    js.indexOf('lastSiteSettingsDropped = response.dropped.slice()') !== -1 &&
+    !/toast\('Ignored invalid site settings: /.test(js),
+    'the warning is still toasted where the success toast overwrites it');
+  h.assert('IMP-68 the callers append the dropped-key note',
+    (js.match(/siteSettingsDroppedNote\(\)/g) || []).length >= 3,
+    'a caller still toasts a bare success');
+
+  h.assert('IMP-69 a refused write puts the persona select back',
+    /IMP-69[\s\S]{0,600}persona\.value = /.test(js),
+    'the row keeps the unsaved value while storage holds the old one');
+
+  h.assert('IMP-70 the slider chip is formatted from the snapped value',
+    js.indexOf('// IMP-70') !== -1 &&
+    js.indexOf('function syncNumberField') !== -1 &&
+    js.indexOf('const NUMBER_FIELD_SYNC_MS = 400;') !== -1 &&
+    /input\.addEventListener\('input', debounce\(function \(\) \{\s*syncNumberField\(input, item\.key\);\s*\}, NUMBER_FIELD_SYNC_MS\)\)/.test(js) &&
+    js.indexOf('input.min = String(bounds.min);') !== -1,
+    'the chip and the slider still disagree after an import');
+
+  h.assert('IMP-71 a failed sync read is not an empty mirror',
+    js.indexOf('lastSyncPullError = storageErrorMessage();') !== -1 &&
+    js.indexOf('if (lastSyncPullError) return false;') !== -1 &&
+    /try \{\s*await chrome\.runtime\.openOptionsPage\(\);\s*\} catch \(e\) \{/.test(popup),
+    'the UI still claims there is nothing to pull, or the promise is dropped');
+
+  h.assert('IMP-72 the reset clears site settings through the worker queue',
+    js.indexOf('async function clearAllSiteSettings') !== -1 &&
+    js.indexOf('updates[origin] = { clear: true }') !== -1 &&
+    !/const sites = await remove\(\[\'ss_site_settings\'\]\)/.test(js),
+    'a whole-key write outside the queue is back');
+
+  h.assert('IMP-73 a new override entry is not seeded with enabled: true',
+    js.indexOf('if (store[origin] && store[origin].enabled === false) entry.enabled = false;') !== -1 &&
+    js.indexOf('else delete entry.enabled;') !== -1,
+    'the contract says enabled is not state, so a fresh entry must not carry it');
+
+  h.assert('IMP-95 the dead webrtcMode alias is gone',
+    js.indexOf('flat.webrtcMode !== undefined') === -1,
+    'the alias is back although ssFlatDefaults always carries mode');
+  h.assert('IMP-95 NumberBounds holds numbers, not strings',
+    /interface NumberBounds \{\s*min: number;\s*max: number;\s*\}/.test(
+      h.read('options/options.ts')),
+    'every caller has to cast again');
+  h.assert('IMP-95 the export path reuses downloadJson',
+    js.indexOf("downloadJson(payload, 'shapeshift-config.json')") !== -1 &&
+    js.indexOf("downloadJson(payload, 'shapeshift-stats.json')") !== -1,
+    'a copy of the create/click/remove/revoke sequence is back');
+
+  const unusedVars = (source: string) => {
+    const declared = (source.match(/^\s*--[a-z0-9-]+:/gm) || [])
+      .map((line) => line.trim().replace(/:$/, ''));
+    return declared.filter((name) => source.indexOf('var(' + name + ')') === -1);
+  };
+  h.assert('IMP-96 both stylesheets declare no unused variable',
+    unusedVars(css).length === 0 && unusedVars(popupCss).length === 0,
+    JSON.stringify({ options: unusedVars(css), popup: unusedVars(popupCss) }));
+
+  h.assert('IMP-97 the nav markup carries no duplicate aria-hidden',
+    (html.match(/aria-hidden/g) || []).length ===
+      (html.match(/aria-hidden/g) || []).length &&
+    (popupHtml.match(/aria-hidden/g) || []).length ===
+      (popupHtml.match(/aria-hidden="true"/g) || []).length,
+    'a decorative icon is hidden twice');
+  h.assert('IMP-97 every nav item is a real button and inactive ones drop aria-current',
+    (html.match(/<button(?![^>]*type="button")[^>]*class="nav-item/g) || []).length === 0 &&
+    js.indexOf("removeAttribute('aria-current')") !== -1 &&
+    js.indexOf("setAttribute('aria-current', 'page')") !== -1,
+    'a nav item submits a form, or aria-current="false" is back');
+
+  const aboutRule = /\.about a:hover \{[^}]*\}[\s\S]*?\.about a:active \{[^}]*\}[\s\S]*?\.about a:focus-visible \{[^}]*\}/.exec(css);
+  h.assert('IMP-98 the about links have :active and :focus-visible states',
+    !!aboutRule && /outline: 2px solid var\(--accent\)/.test(aboutRule[0]),
+    'AGENTS.md §5 wants all three states on anything clickable');
+
+  h.assert('IMP-99 the site row buttons name their origin',
+    js.indexOf("btn.setAttribute('aria-label', (paused ? 'Resume protection on ' : 'Pause protection on ') + origin)") !== -1 &&
+    js.indexOf("rotBtn.setAttribute('aria-label', 'Rotate the identity for ' + origin)") !== -1,
+    'a screen reader still lists identical Pause buttons');
+
+  h.assert('IMP-100 filtering moves focus to the filter box, not to <body>',
+    js.indexOf('if (!visible && active && (row === active || row.contains(active))) activeHidden = true;') !== -1 &&
+    /if \(activeHidden\) \{[\s\S]{0,200}filter\.focus\(\)/.test(js),
+    'the keyboard user loses their place when their row is filtered away');
+
+  h.assert('IMP-116 no comment promises the retired rotation history',
+    js.indexOf('the capped history') === -1 && popup.indexOf('the history entry') === -1 &&
+    js.indexOf('IMP-116') !== -1 && popup.indexOf('IMP-116') !== -1,
+    'a comment describes a log nothing writes');
 
 }

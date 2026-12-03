@@ -9,9 +9,15 @@
 // call process.exit. The two helpers below are therefore lifted out of its
 // source and executed, which still exercises the real implementation instead of
 // grepping for it.
+//
+// scripts/build.ts is a top-level script for the same reason - importing it
+// would compile the runtime tree and rewrite dist/ - so the IMP-01 --out guards
+// are lifted from its source exactly the same way. A real build is never run
+// from this suite.
 import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { releaseChangelog } from '../bump-version.ts';
+import { validateMessage } from '../commit-msg.ts';
 
 export const name = 'project gates (WS-E)';
 
@@ -79,7 +85,15 @@ export function run (h) {
     'storageAreaMap',
     'documentedStorageAreas',
     'mismatchedStorageAreas',
-    'installWiringDiff'
+    'installWiringDiff',
+    // IMP-77 / IMP-78 / IMP-80 / IMP-83: the helpers the new rules run. Each
+    // one is driven on seeded input below, so a rule that stops discriminating
+    // fails this suite instead of quietly passing the gate.
+    'packagedDocs',
+    'distExtraFiles',
+    'wallClockHitsIn',
+    'manifestFloorBreachesIn',
+    'staleExemptionsIn'
   ];
   const loaded = loadVerifyHelpers(h, wanted);
   h.assert(
@@ -602,6 +616,192 @@ export function run (h) {
   h.assert('the installer-wiring diff only sees top-level install*() definitions',
     nestedDefinition.defined.length === 0, JSON.stringify(nestedDefinition));
 
+  // ---------------------------------------------------------------------
+  // IMP-77: dist/ freshness covers the docs and every copied asset
+  //
+  // The walk compared runtime .js/.css/.html/.json, images/*.png,
+  // _locales/*.json and manifest.json, while scripts/build.ts step 3 also
+  // copies README.md, LICENSE and CHANGELOG.md - so a dist/ carrying last
+  // month's CHANGELOG compared equal to a fresh build. The doc list is
+  // pinned against build.ts's own DOCS array, and the residue direction
+  // (a file in dist/ that build/ never produced) is driven on seeded lists.
+  // ---------------------------------------------------------------------
+  const gateSrc = h.read('scripts/verify.ts');
+  const distBuildSrc = h.read('scripts/build.ts');
+  const docsArray = /const DOCS = \[([^\]]*)\]/.exec(distBuildSrc);
+  const buildDocs = docsArray
+    ? (docsArray[1].match(/'[^']+'/g) || []).map((m) => m.slice(1, -1))
+    : [];
+  h.assert('IMP-77: the packaged doc list matches scripts/build.ts DOCS',
+    buildDocs.length === 3 && vh.packagedDocs().join() === buildDocs.join(),
+    'verify=' + vh.packagedDocs().join() + ' build=' + buildDocs.join());
+  h.assert('IMP-77: the doc list names the three shipped documents',
+    vh.packagedDocs().join() === 'README.md,LICENSE,CHANGELOG.md',
+    JSON.stringify(vh.packagedDocs()));
+  // A stale doc and a stale logo are the same comparison as a stale .js: the
+  // file is present in both trees and the bytes differ. That comparison is
+  // `compareDist`, so pin that the docs and the asset walk both reach it -
+  // a doc list nothing compares is a doc list that cannot go stale.
+  h.assert('IMP-77: every packaged doc goes through compareDist',
+    /packagedDocs\(\)\.forEach\(\(rel\) => compareDist\(rel, join\(ROOT, rel\)\)\)/.test(gateSrc),
+    'the doc list is no longer compared');
+  h.assert('IMP-77: the asset walk reaches compareDist for every file',
+    /compareDist\(dir \+ '\/' \+ entry\)/.test(gateSrc),
+    'the images walk no longer compares its entries');
+  const extraDist = vh.distExtraFiles(
+    ['README.md', 'core/config.js', 'content/hooks_canvas.js'],
+    ['README.md', 'core/config.js']
+  );
+  h.assert('IMP-77: a file only dist/ has is reported as residue',
+    extraDist.join() === 'content/hooks_canvas.js', JSON.stringify(extraDist));
+  h.assert('IMP-77: a dist/ that matches build/ has no residue',
+    vh.distExtraFiles(['README.md', 'core/config.js'],
+      ['README.md', 'core/config.js', 'LICENSE']).length === 0);
+  // The images walk must not filter to .png any more, or logo.svg is the one
+  // asset a stale dist/ keeps forever.
+  h.assert('IMP-77: the images walk compares every file, not just .png',
+    !/extname\(entry\) !== '\.png'/.test(gateSrc),
+    'the .png filter is back in the dist/ images walk');
+
+  // ---------------------------------------------------------------------
+  // IMP-78: the wall-clock rule bans new Date() as well as Date.now()
+  //
+  // core/persona.ts states the contract as "no Math.random, no Date.now, no
+  // new Date() with no argument"; the rule matched the first spelling only.
+  // The seeded cases pin all three behaviours: code fires, a comment does
+  // not, and the `ss-lint-allow: wall-clock` opt-out silences a line.
+  // ---------------------------------------------------------------------
+  const clockCode = 'const a = Date.now();' + EOL + 'const b = new Date();';
+  const clockHits = vh.wallClockHitsIn('core/probe.js', clockCode);
+  h.assert('IMP-78: the rule fires on Date.now() and on new Date()',
+    clockHits.length === 2 &&
+      clockHits[0].indexOf('Date.now()') !== -1 &&
+      clockHits[1].indexOf('new Date()') !== -1,
+    JSON.stringify(clockHits));
+  h.assert('IMP-78: the rule ignores a clock read named in a comment',
+    vh.wallClockHitsIn('core/probe.js',
+      '// no new Date() with no argument here' + EOL +
+      '/* Date.now() is banned */' + EOL +
+      'const a = 1; // new Date()').length === 0);
+  const allowedClock = vh.wallClockHitsIn('core/probe.js',
+    'const a = new Date(); // ss-lint-allow: wall-clock' + EOL +
+    '// ss-lint-allow: wall-clock' + EOL +
+    'const b = new Date();');
+  h.assert('IMP-78: the wall-clock opt-out silences the annotated line',
+    allowedClock.length === 0, JSON.stringify(allowedClock));
+  // And the opt-out is per line: a marker on line 1 must not reach a read two
+  // lines down, or one annotation would hide a whole derivation path.
+  const neighbour = vh.wallClockHitsIn('core/probe.js',
+    'const a = new Date(); // ss-lint-allow: wall-clock' + EOL +
+    'const b = 1;' + EOL +
+    'const c = new Date();');
+  h.assert('IMP-78: the opt-out covers one line, not the one after next',
+    neighbour.length === 1 && neighbour[0].indexOf(':3') !== -1,
+    JSON.stringify(neighbour));
+
+  // ---------------------------------------------------------------------
+  // IMP-79: both legal BREAKING CHANGE footer forms are accepted
+  //
+  // CONTRIBUTING.md §5.6 prints the token on its own line with the paragraph
+  // below it; the pattern demanded a trailing space and rejected that form.
+  // The hyphen spelling is the other legal one.
+  // ---------------------------------------------------------------------
+  const sameLine = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'BREAKING CHANGE: the key is gone.';
+  const nextLine = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'BREAKING CHANGE:' + EOL + 'the key is gone.';
+  const hyphen = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'BREAKING-CHANGE: the key is gone.';
+  const okOf = (msg) => validateMessage(msg).ok;
+  const whyOf = (msg) => JSON.stringify(validateMessage(msg).errors);
+  h.assert('IMP-79: a same-line BREAKING CHANGE footer passes',
+    okOf(sameLine), whyOf(sameLine));
+  h.assert('IMP-79: a next-line BREAKING CHANGE footer passes',
+    okOf(nextLine), whyOf(nextLine));
+  h.assert('IMP-79: the BREAKING-CHANGE hyphen spelling passes',
+    okOf(hyphen), whyOf(hyphen));
+  // The other half: prose that merely names the token mid-paragraph is still
+  // not a footer, so the widened pattern cannot be satisfied by a sentence -
+  // a header carrying "!" with only prose behind it must fail.
+  const proseOnly = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'the watcher no longer reads a stale' + EOL +
+    'BREAKING CHANGE: token out of a wrapped paragraph.';
+  h.assert('IMP-79: prose naming the token is still not a footer',
+    !validateMessage(proseOnly).ok,
+    'a wrapped paragraph was read as a footer');
+
+  // ---------------------------------------------------------------------
+  // IMP-80: the manifest-key floor table is consulted
+  //
+  // API_FLOORS scans JavaScript tokens, so a content_scripts key newer than
+  // minimum_chrome_version was invisible. The table below is the real
+  // Chromium floors; the seeded manifest proves the scan reads the keys the
+  // manifest really sets and ignores the ones it does not.
+  // ---------------------------------------------------------------------
+  const floorTable = [
+    ['match_about_blank', 102],
+    ['world', 111],
+    ['match_origin_as_fallback', 121]
+  ];
+  const at = (mcv, entry) => ({
+    minimum_chrome_version: mcv, content_scripts: [entry]
+  });
+  const fallback = { match_origin_as_fallback: true };
+  const breach = vh.manifestFloorBreachesIn(at('114', fallback), floorTable);
+  h.assert('IMP-80: a manifest key newer than the floor is reported',
+    breach.join() === 'match_origin_as_fallback needs 121',
+    JSON.stringify(breach));
+  h.assert('IMP-80: a key the manifest does not set never raises the floor',
+    vh.manifestFloorBreachesIn(at('114', { world: 'ISOLATED' }), floorTable)
+      .length === 0);
+  h.assert('IMP-80: a floor the manifest already covers is silent',
+    vh.manifestFloorBreachesIn(at('121', fallback), floorTable).length === 0);
+  // The table in verify.ts must be the documented one, not a narrower copy.
+  const floorBlock = /MANIFEST_KEY_FLOORS[^=]*= \[([\s\S]*?)\];/.exec(gateSrc);
+  const floorRows = [];
+  if (floorBlock) {
+    (floorBlock[1].match(/\['[a-z_]+', \d+\]/g) || []).forEach((row) => {
+      floorRows.push(row.replace(/[\[\]'\s]/g, ''));
+    });
+  }
+  const wantRows = 'match_about_blank,102,world,111,match_origin_as_fallback,121';
+  h.assert('IMP-80: verify.ts carries all three manifest-key floor rows',
+    floorRows.join() === wantRows, JSON.stringify(floorRows));
+
+  // ---------------------------------------------------------------------
+  // IMP-82: one stripLineComments, imported from scripts/lib/source-scan.ts
+  //
+  // verify.ts declared a second copy with DIFFERENT semantics (it truncated
+  // trailing comments and normalised CRLF, the shared one drops whole-line
+  // comments only), so two checks could read different residues.
+  // ---------------------------------------------------------------------
+  const sharedImport = /import \{ stripJsComments, stripLineComments \}/.test(gateSrc);
+  const localCopy = /const stripLineComments = \(src\) =>/.test(gateSrc);
+  h.assert('IMP-82: verify.ts imports the shared stripLineComments',
+    sharedImport && !localCopy,
+    'a second stripLineComments is declared in verify.ts again');
+
+  // ---------------------------------------------------------------------
+  // IMP-83: the stale-exemption check covers ADVANCED_ONLY
+  //
+  // ADVANCED_ONLY still exempted `noiseOverrides` after the key left the
+  // schema, which is the class the boolean whitelist already guarded. The
+  // helper is shared by both checks and driven here on a seeded list.
+  // ---------------------------------------------------------------------
+  const liveExempt = ['mode', 'blockIPLeak'];
+  h.assert('IMP-83: a stale exemption is reported',
+    vh.staleExemptionsIn(['mode', 'noiseOverrides'], liveExempt).join() ===
+      'noiseOverrides');
+  h.assert('IMP-83: a live exemption is not reported',
+    vh.staleExemptionsIn(liveExempt, liveExempt).length === 0);
+  h.assert('IMP-83: ADVANCED_ONLY no longer exempts noiseOverrides',
+    !/const ADVANCED_ONLY = new Set\(\[[^\]]*'noiseOverrides'/.test(gateSrc),
+    'the dead noiseOverrides exemption is back');
+  h.assert('IMP-83: the coverage section checks ADVANCED_ONLY for stale entries',
+    /staleAdvancedOnly\s*=\s*staleExemptionsIn\(/.test(gateSrc) &&
+      /staleExemptionsIn\(Array\.from\(ADVANCED_ONLY\)/.test(gateSrc),
+    'ADVANCED_ONLY is no longer checked');
+
   // GAP-23: the documented SHAPE, not just the key.
   const shapeRow = '| `ss_rotation_info` | `{ lastRotation: ISO, rotationCount: number }` | worker |';
   const shapeFields = vh.documentedShapeFields(shapeRow, 'ss_rotation_info');
@@ -689,9 +889,13 @@ export function run (h) {
     privacy.indexOf('Settings are stored locally; nothing leaves the device unless you turn on') !== -1);
   h.assert('PRIVACY.md no longer claims every key lives in local storage',
     privacy.indexOf('ss_salt_generation` | local') !== -1);
-  h.assert('SECURITY.md admits the handshake cannot authenticate its sender',
-    security.indexOf('cannot authenticate its sender') !== -1 &&
-      security.indexOf('SS_INIT_PAGE_HOOKS') !== -1);
+  // IMP-16: the handshake no longer carries the config, so the old "cannot
+  // authenticate its sender" limitation is gone; what the page can and cannot
+  // reach is the port transfer.
+  h.assert('SECURITY.md states the handshake is a port transfer the page holds no end of',
+    security.indexOf('the page holds no end') !== -1 &&
+      security.indexOf('SS_INIT_PAGE_HOOKS') !== -1 &&
+      security.indexOf('cannot authenticate its sender') === -1);
   h.assert('SECURITY.md ties the blast radius to the per-origin seed',
     security.indexOf('install salt, origin') !== -1);
   h.assert('SECURITY.md documents the strict completeness check',
@@ -745,6 +949,82 @@ export function run (h) {
   h.assert('BUILD.md names every typechecked module in its typecheck section',
     typecheckUndocumented.length === 0,
     'missing: ' + typecheckUndocumented.join(', '));
+
+  // ---------------------------------------------------------------------
+  // Packaging --out guard (IMP-01)
+  //
+  // `node --import tsx scripts/build.ts --out .` used to delete the working
+  // tree: the name guard rejected `..`, absolute and drive-letter paths, but
+  // `join(ROOT, '.') === ROOT`, so the recursive rmSync in step 3 ran on the
+  // repository itself before the self-copy failed. Both halves are pinned here
+  // on the real lifted text - the name predicate, and the resolved-path
+  // invariant that still refuses ROOT/BUILD if the name list is ever widened -
+  // because a green gate is what let this reach a branch in the first place.
+  // ---------------------------------------------------------------------
+  const buildSrc = h.read('scripts/build.ts');
+  const guardNames = ['isSafeOutName', 'isDeletableOut'];
+  const guardParts = guardNames.map((n) => extractFunction(buildSrc, n));
+  const missingGuards = guardNames.filter((_n, i) => guardParts[i] === null);
+  // ---------------------------------------------------------------------
+  // IMP-74 - the ambient declarations have to match the runtime shape
+  // ---------------------------------------------------------------------
+  {
+    const globals = h.read('core/global-types.d.ts');
+    const tracker = /var ssStatsTracker: \{([\s\S]*?)\};/.exec(globals);
+    const fingerprint = /var ssTestFingerprint: ([^;]+);/.exec(globals);
+    const report = /var ssTestFingerprintReport: ([^;]+);/.exec(globals);
+    h.assert('IMP-74 the declared ssStatsTracker carries flush',
+      !!tracker && /flush: \(\) => void/.test(tracker[1]),
+      'content/stats_tracker.js publishes flush, the declaration does not');
+    h.assert('IMP-74 both self-test globals are declared async',
+      !!fingerprint && !!report &&
+      fingerprint[1].indexOf('() => Promise<') === 0 &&
+      report[1].indexOf('() => Promise<') === 0,
+      JSON.stringify({ fingerprint: fingerprint && fingerprint[1],
+        report: report && report[1] }));
+  }
+
+  h.assert('IMP-01 the --out guards can be loaded from scripts/build.ts',
+    missingGuards.length === 0, 'missing: ' + missingGuards.join(', '));
+  if (missingGuards.length === 0) {
+    const bg = new Function(guardParts.join(EOL) + EOL +
+      'return {' + guardNames.join(', ') + '};')();
+    const refusedOuts = ['.', './', '', '..', '../x', '/abs', '\\abs', 'C:\\x'];
+    const acceptedOuts = ['dist', 'dist2', 'out/x'];
+    const stillAccepted = refusedOuts.filter((n) => bg.isSafeOutName(n));
+    const nowRefused = acceptedOuts.filter((n) => !bg.isSafeOutName(n));
+    h.assert('IMP-01 the --out guard refuses . and an empty name',
+      !bg.isSafeOutName('.') && !bg.isSafeOutName('./') &&
+        !bg.isSafeOutName(''),
+      '`.` resolves to ROOT, so the delete would target the working tree');
+    h.assert('IMP-01 the --out guard still refuses traversal and absolute paths',
+      stillAccepted.length === 0, 'accepted: ' + stillAccepted.join(', '));
+    h.assert('IMP-01 the --out guard keeps accepting legitimate names',
+      nowRefused.length === 0, 'refused: ' + nowRefused.join(', '));
+
+    const root = resolve(h.ROOT);
+    const build = resolve(h.BUILD);
+    const dotOut = resolve(join(h.ROOT, '.'));
+    h.assert('IMP-01 the ROOT/BUILD invariant refuses the . case',
+      dotOut === root && !bg.isDeletableOut(dotOut, root, build),
+      'OUT resolves to ' + dotOut + ' and was still deletable');
+    h.assert('IMP-01 the ROOT/BUILD invariant refuses build/ and accepts dist/',
+      !bg.isDeletableOut(build, root, build) &&
+        bg.isDeletableOut(resolve(join(h.ROOT, 'dist')), root, build) &&
+        bg.isDeletableOut(resolve(join(h.ROOT, 'out', 'x')), root, build),
+      'a recursive delete of build/ takes the tree the copy reads from');
+    // Not a prefix test: `<root>-old` is a sibling, not the tree itself.
+    h.assert('IMP-01 the ROOT/BUILD invariant is equality, not a prefix match',
+      bg.isDeletableOut(root + '-old', root, build),
+      'a sibling directory of ROOT was refused');
+    // The invariant is only worth anything if it runs before the delete, so the
+    // call site is pinned too: a predicate nothing calls protects nothing.
+    const guardAt = buildSrc.indexOf('isDeletableOut(resolve(OUT)');
+    const rmAt = buildSrc.indexOf('rmSync(OUT');
+    h.assert('IMP-01 the invariant runs before the recursive delete',
+      guardAt !== -1 && rmAt !== -1 && guardAt < rmAt,
+      'guardAt=' + guardAt + ' rmAt=' + rmAt);
+  }
 
   // ---------------------------------------------------------------------
   // Documentation claims (IMP-16)
@@ -821,6 +1101,23 @@ export function run (h) {
     permissions.indexOf('scripting') !== -1);
   h.assert('manifest keeps host access for the injected frames',
     hostPermissions.indexOf('<all_urls>') !== -1);
+
+  // IMP-52: the diagnostic sampler is ~280 lines that build canvases and
+  // AudioContexts when called, and it was parsed and executed at document_start
+  // in EVERY frame although only the Options self-test ever calls it. It is
+  // loaded on demand now, so no content_scripts entry may list it - and the
+  // source has to stay on disk, because the on-demand loader injects it by path.
+  const listedContentScripts = [];
+  (frameManifest.content_scripts || []).forEach((cs) => {
+    (cs.js || []).forEach((rel) => listedContentScripts.push(rel));
+  });
+  h.assert('no content script loads the diagnostic sampler at document_start',
+    listedContentScripts.indexOf('content/test_fingerprint.js') === -1,
+    'content/test_fingerprint.js is listed in manifest.json content_scripts');
+  let samplerOnDisk = false;
+  try { h.read('content/test_fingerprint.ts'); samplerOnDisk = true; } catch (e) { samplerOnDisk = false; }
+  h.assert('the diagnostic sampler is still on disk for the on-demand loader',
+    samplerOnDisk, 'content/test_fingerprint.ts is gone');
 
   const injector = h.read('content/page_world_injector.js');
   const bootstrap = h.read('content/bootstrap.js');
@@ -901,8 +1198,24 @@ export function run (h) {
   // because a table ahead of the pin is stale data, not a fabricated entry.
   // Inventing a build number to turn this green is what CORE-12 forbids, so the
   // shape of every entry is pinned here too.
+  //
+  // The pin alone still let the table rot: it only moves when a human raises it.
+  // The second bound is the host. A release refresh knows which stable major it
+  // was made against and declares it in SHAPESHIFT_HOST_CHROME_MAJOR; the gate
+  // then fails when the newest entry trails that major by more than
+  // MAX_RELEASES_BEHIND, which is the "the table is more than about two releases
+  // old" case. Unset - the normal `pnpm test` run, where no browser is present -
+  // the pin stands in for the host, so the check degrades to the pin comparison
+  // and nothing that passes today starts failing.
   // ---------------------------------------------------------------------
-  const EXPECTED_NEWEST_CHROME_MAJOR = 141;
+  const EXPECTED_NEWEST_CHROME_MAJOR = 159;
+  // How far the newest entry may trail the host major before the table counts as
+  // stale. Two releases is roughly a month of stable shipping.
+  const MAX_RELEASES_BEHIND = 2;
+  const declaredHost = Number(process.env.SHAPESHIFT_HOST_CHROME_MAJOR);
+  const hostMajor = Number.isInteger(declaredHost) && declaredHost > 0
+    ? declaredHost
+    : EXPECTED_NEWEST_CHROME_MAJOR;
   const versionTarget: Record<string, any> = {};
   new Function('globalThis', h.read('core/chrome-versions.js'))(versionTarget);
   const versionTable = versionTarget.ssChromeStableVersions || [];
@@ -912,6 +1225,12 @@ export function run (h) {
     newestMajor >= EXPECTED_NEWEST_CHROME_MAJOR,
     'core/chrome-versions.js ends at Chrome ' + newestMajor + ' but the pin is ' +
       EXPECTED_NEWEST_CHROME_MAJOR + ' - refresh the table from real stable releases and raise the pin in the same commit');
+  h.assert('PROP-24: the newest table entry is not more than ' + MAX_RELEASES_BEHIND +
+    ' releases behind the host major ' + hostMajor,
+    newestMajor >= hostMajor - MAX_RELEASES_BEHIND,
+    'core/chrome-versions.js ends at Chrome ' + newestMajor + ', the host is Chrome ' + hostMajor +
+      ' - refresh the table from real stable releases (' + MAX_RELEASES_BEHIND +
+      ' releases of grace, set SHAPESHIFT_HOST_CHROME_MAJOR to the major you refreshed against)');
 
   const malformed = versionTable.filter((release) =>
     !/^\d+\.\d+\.\d+\.\d+$/.test(String(release)));
@@ -957,7 +1276,7 @@ export function run (h) {
       return !got || got.major !== String(newestMajor) || versionTable.indexOf(got.full) === -1;
     });
   h.assert('PROP-24: a host newer than the table keeps its own version, never an invented build',
-    typecheckUncovered.length === 0 && atNewest.length === 0,
+    uncovered.length === 0 && atNewest.length === 0,
     'the fallback answered a release for a host major past the table (' +
       uncovered.join(',') + ') or not from the table (' + atNewest.join(',') + ')');
 }

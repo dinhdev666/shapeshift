@@ -1,0 +1,1069 @@
+// Page-observable SHAPE of the ISOLATED hooks: function `name` / `length`,
+// descriptor `enumerable` flags, own-property lists, `fn === fn` identity and
+// prototype identity. Every assertion here is one line of page script away from
+// a detector, and every assertion fails on the unfixed file.
+//
+// IMP-19 (hooks_navigator / hooks_screen / hooks_webgl / hooks_useragent): a
+// replaced accessor kept the wrapper's own name - '' for an anonymous
+// expression, 'get' for an inline `get:` property, or the variable's inferred
+// name - where Chromium names a prototype accessor `get <prop>`.
+//
+// IMP-20 (hooks_detection / hooks_media): `storage.estimate`,
+// `permissions.query` and `mediaCapabilities.decodingInfo` were assigned onto
+// the INSTANCE, so `Object.keys(navigator.permissions)` answered ['query']
+// where the native answer is [] - the method belongs to the interface
+// prototype.
+//
+// IMP-21 (hooks_sensors): `performance.memory` was a fresh literal with three
+// own accessors and Object.prototype as its prototype, where a real
+// PerformanceMemory owns nothing.
+//
+// IMP-22 (hooks_webrtc): each `enumerateDevices()` entry was
+// `Object.create(proto)` plus four own accessors, so `getOwnPropertyNames`
+// answered four names on every device where a native MediaDeviceInfo owns
+// nothing.
+//
+// IMP-23 (hooks_audio / hooks_touch): typed-array methods and the matchMedia
+// proxy were rebuilt per access, so `view.fill === view.fill` was false.
+//
+// IMP-24 (hooks_fonts): `FontFaceSet.prototype[Symbol.iterator]` was redefined
+// with a hard-coded `enumerable: false`, deleting the Symbol from the
+// prototype's enumerable keys.
+//
+// IMP-25 / IMP-26 (hooks_webgl): the persona limit was substituted for a
+// parameter the native call answered with null, a 0 could be jittered negative,
+// and `getExtension()` handed back a live object for a name the filtered
+// `getSupportedExtensions()` list no longer advertised.
+//
+// IMP-27 (hooks_webrtc): the RTCPeerConnection wrapper reported `length` 2 and
+// inherited from the native constructor.
+//
+// IMP-28 (hooks_touch): the EventTarget pair reported `length` 3.
+//
+// IMP-34 (hooks_useragent / hooks_sensors): neither block had a reversibility
+// guard, so a second injection redefined the accessors.
+//
+// IMP-35 (hooks_detection): the `Atomics.wait` pass-through deleted an
+// ENUMERABLE native and was marked as an installed patch.
+//
+// IMP-38 (hooks_canvas): `globalThis.ssFnvUpdate` was resolved per byte, and the
+// per-pixel noise still has to be byte-identical after the hoist.
+//
+// IMP-39 (hooks_fonts): the allowed-family lookup is a Set built at install and
+// `measureText` parses the shorthand once.
+//
+// IMP-55 (hooks_audio): a negative `startInChannel` must reach the native call
+// so the native RangeError stands.
+//
+// IMP-56 (hooks_fonts): `measureText()` with no argument forwards `arguments`
+// verbatim, so the native TypeError stands.
+//
+// IMP-87 (hooks_detection / hooks_fonts): the `permissions.query`,
+// `performance.getEntriesByType` and font-iterator pass-throughs are deleted and
+// the three natives keep their identity.
+//
+// IMP-88 (hooks_touch): the ISOLATED-only `EventTarget` / `ontouchstart` blocks
+// are deleted, so the prototype method keeps its identity.
+//
+// IMP-93 (hooks_fonts / hooks_webrtc vs page_world_injector): the hand-copied
+// FONT_FAMILIES / GENERIC_FAMILIES tables and the `effectiveWebrtcMode`
+// derivation must not drift between the two worlds.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import { loadHookSupport } from '../lib/hook-support.ts';
+import { loadPatchTracker } from '../lib/vm-realm.ts';
+import { SEED } from '../lib/fixtures.ts';
+
+export const name = 'ISOLATED hook shapes';
+
+/**
+ * Build one ISOLATED-shaped realm.
+ *
+ * Every fixture is defined INSIDE the context, for the reason spelled out in
+ * hooks-mirrors.ts: a realm seeded with host-realm prototypes hands the hooks
+ * the host's own `Object.prototype`, and every later suite in the same process
+ * then shares the patched getters.
+ * @returns {object} The vm sandbox, ready for `createContext`.
+ */
+function buildRealm () {
+  return {
+    console: { log: function () { }, error: function () { }, warn: function () { } },
+    setTimeout,
+    clearTimeout,
+    queueMicrotask
+  };
+}
+
+/**
+ * Evaluate the given runtime files into a realm.
+ * @param {object} h - Host harness (`h.BUILD`).
+ * @param {object} sandbox - Realm from `buildRealm()`.
+ * @param {Array<string>} files - Repo-relative paths, in load order.
+ * @param {string} natives - Source of the realm's native fixtures.
+ * @returns {object} The realm.
+ */
+function loadInto (h, sandbox, files, natives) {
+  createContext(sandbox);
+  runInContext(natives, sandbox, { filename: 'natives.js' });
+  // content/hook_support.js is a manifest dependency of every hook file, so the
+  // realm has to carry it before any hook is evaluated.
+  loadHookSupport(sandbox);
+  runInContext('globalThis.ssHookInstallers = [];', sandbox);
+  loadPatchTracker(sandbox);
+  runInContext('globalThis.ssStatsTracker = { increment: function () {} };', sandbox);
+  for (const file of files) {
+    runInContext(readFileSync(join(h.BUILD, file), 'utf8'), sandbox, { filename: file });
+  }
+  return sandbox;
+}
+
+/**
+ * Run the registered installers N times, the way a double injection would.
+ * @param {object} sandbox - Realm holding `ssHookInstallers`.
+ * @param {string} envLiteral - Source of the `env` object.
+ * @param {number} times - How many injections to simulate.
+ * @returns {void}
+ */
+function install (sandbox, envLiteral, times) {
+  const script = 'globalThis.ssHookInstallers.slice().forEach(function (installer) {' +
+    ' installer(' + envLiteral + '); });';
+  for (let i = 0; i < times; i++) {
+    runInContext(script, sandbox, { filename: 'drive-installers.js' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Realm A - navigator / screen / useragent / webgl
+// ---------------------------------------------------------------------------
+const NATIVES_A = `(function () {
+  function Navigator () {}
+  var nav = {
+    hardwareConcurrency: 4,
+    deviceMemory: 8,
+    platform: 'MacIntel',
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' +
+      ' AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    appVersion: '5.0 (Macintosh; Intel Mac OS X 10_15_7)' +
+      ' AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    vendor: 'Google Inc.',
+    language: 'en-US',
+    languages: ['en-US', 'en'],
+    userAgentData: {
+      brands: [{ brand: 'Chromium', version: '120' }],
+      mobile: false,
+      platform: 'macOS',
+      getHighEntropyValues: function () { return Promise.resolve({}); }
+    }
+  };
+  Object.keys(nav).forEach(function (key) {
+    Object.defineProperty(Navigator.prototype, key, {
+      get: function () { return nav[key]; },
+      enumerable: true, configurable: true
+    });
+  });
+  function Screen () {}
+  ['width', 'height', 'availWidth', 'availHeight'].forEach(function (key) {
+    Object.defineProperty(Screen.prototype, key, {
+      get: function () { return 1080; },
+      enumerable: true, configurable: true
+    });
+  });
+  function WebGLShaderPrecisionFormat () {}
+  ['rangeMin', 'rangeMax', 'precision'].forEach(function (key) {
+    Object.defineProperty(WebGLShaderPrecisionFormat.prototype, key, {
+      get: function () { return 23; },
+      enumerable: true, configurable: true
+    });
+  });
+  function WebGLRenderingContext () {}
+  WebGLRenderingContext.prototype.VENDOR = 0x1F00;
+  WebGLRenderingContext.prototype.RENDERER = 0x1F01;
+  WebGLRenderingContext.prototype.getParameter = function (p) {
+    // A context WITHOUT EXT_texture_filter_anisotropic answers null.
+    if (p === 0x84E8) return null;
+    // A host that cannot answer MAX_VIEWPORT_DIMS answers null.
+    if (p === 0x0D3A) return null;
+    // A host GPU limit the persona table replaces.
+    if (p === 0x0D33) return 8192;
+    // A non-integer, non-positive answer no jitter may touch.
+    if (p === 0x9999) return -0.5;
+    if (p === 0x1F00) return 'WebKit';
+    if (p === 0x1F01) return 'WebKit WebGL';
+    return 0;
+  };
+  WebGLRenderingContext.prototype.getSupportedExtensions = function () {
+    return ['ANGLE_instanced_arrays', 'EXT_texture_filter_anisotropic',
+      'EXT_disjoint_timer_query_webgl2'];
+  };
+  WebGLRenderingContext.prototype.getExtension = function (name) {
+    return { name: name };
+  };
+  WebGLRenderingContext.prototype.getShaderPrecisionFormat = function () {
+    return new WebGLShaderPrecisionFormat();
+  };
+  var g = globalThis;
+  g.Navigator = Navigator;
+  g.Screen = Screen;
+  g.WebGLShaderPrecisionFormat = WebGLShaderPrecisionFormat;
+  g.WebGLRenderingContext = WebGLRenderingContext;
+  g.navigator = new Navigator();
+  g.screen = new Screen();
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm B - detection / media
+// ---------------------------------------------------------------------------
+const NATIVES_B = `(function () {
+  function Navigator () {}
+  function StorageManager () {}
+  StorageManager.prototype.estimate = function () {
+    return Promise.resolve({ quota: 1000000000, usage: 500000 });
+  };
+  function Permissions () {}
+  Permissions.prototype.query = function () {
+    return Promise.resolve({ state: 'granted' });
+  };
+  function MediaCapabilities () {}
+  MediaCapabilities.prototype.decodingInfo = function () {
+    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true });
+  };
+  function Performance () {}
+  // Native arity 1, so the IMP-87 assertion can tell the native method from a
+  // wrapper that re-declared the parameter.
+  Performance.prototype.getEntriesByType = function (type) { return []; };
+  // The realm's own Atomics, with the shape Chromium ships: wait is an
+  // ENUMERABLE data property of length 3. Node's own Atomics.wait is
+  // non-enumerable with length 4, which would make the IMP-35 assertion
+  // measure the host instead of the hook.
+  var atomics = {
+    wait: function (ta, index, value) { return 'ok'; },
+    notify: function () { return 0; }
+  };
+  var g = globalThis;
+  g.Atomics = atomics;
+  g.Navigator = Navigator;
+  g.StorageManager = StorageManager;
+  g.Permissions = Permissions;
+  g.MediaCapabilities = MediaCapabilities;
+  g.Performance = Performance;
+  // Chromium carries these as ENUMERABLE prototype accessors and the instance
+  // owns nothing, so that is the shape the realm reproduces.
+  var holders = {
+    storage: new StorageManager(),
+    permissions: new Permissions(),
+    mediaCapabilities: new MediaCapabilities()
+  };
+  Object.keys(holders).forEach(function (key) {
+    Object.defineProperty(Navigator.prototype, key, {
+      get: function () { return holders[key]; },
+      enumerable: true, configurable: true
+    });
+  });
+  g.navigator = new Navigator();
+  g.performance = new Performance();
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm C - sensors
+// ---------------------------------------------------------------------------
+const NATIVES_C = `(function () {
+  function Navigator () {}
+  function PluginArray () {}
+  function MimeTypeArray () {}
+  var holders = { plugins: new PluginArray(), mimeTypes: new MimeTypeArray() };
+  Object.keys(holders).forEach(function (key) {
+    Object.defineProperty(Navigator.prototype, key, {
+      get: function () { return holders[key]; },
+      enumerable: true, configurable: true
+    });
+  });
+  function PerformanceMemory () {}
+  ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize'].forEach(function (key) {
+    Object.defineProperty(PerformanceMemory.prototype, key, {
+      get: function () { return 10000000; },
+      enumerable: true, configurable: true
+    });
+  });
+  function Performance () {}
+  Object.defineProperty(Performance.prototype, 'memory', {
+    get: function () { return new PerformanceMemory(); },
+    enumerable: true, configurable: true
+  });
+  var g = globalThis;
+  g.Navigator = Navigator;
+  g.PluginArray = PluginArray;
+  g.MimeTypeArray = MimeTypeArray;
+  g.PerformanceMemory = PerformanceMemory;
+  g.Performance = Performance;
+  g.navigator = new Navigator();
+  g.performance = new Performance();
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm D - fonts
+// ---------------------------------------------------------------------------
+const NATIVES_D = `(function () {
+  function FontFaceSet () {}
+  FontFaceSet.prototype[Symbol.iterator] = function () { return [][Symbol.iterator](); };
+  FontFaceSet.prototype.check = function () { return true; };
+  function CanvasRenderingContext2D () {}
+  // Chromium's measureText(text) has a REQUIRED argument, so the zero-argument
+  // call throws a TypeError. The fixture reproduces that (and reports the text it
+  // was handed) so IMP-56 can tell a forwarded undefined from a forwarded
+  // argument list.
+  CanvasRenderingContext2D.prototype.measureText = function (text) {
+    if (arguments.length === 0) throw new TypeError('measureText requires an argument');
+    // A monospace measurement is one unit wider, so a substituted family is
+    // distinguishable from the real one.
+    var mono = String(this.font).indexOf('monospace') !== -1;
+    return { width: String(text).length + (mono ? 1 : 0) };
+  };
+  function Document () {}
+  var g = globalThis;
+  g.FontFaceSet = FontFaceSet;
+  g.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  g.document = new Document();
+  g.document.fonts = new FontFaceSet();
+  g.document.createElement = function () {
+    return { getContext: function () { return new CanvasRenderingContext2D(); } };
+  };
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm E - audio
+// ---------------------------------------------------------------------------
+const NATIVES_E = `(function () {
+  function AudioBuffer (length) {
+    this.length = length;
+    this._data = new Float32Array(length);
+  }
+  AudioBuffer.prototype.getChannelData = function () { return this._data; };
+  // The IDL shape: copyFromChannel(destination, channelNumber, startInChannel)
+  // rejects a bad destination and a missing channel with a TypeError, and a
+  // negative startInChannel with a RangeError. IMP-55 is only observable
+  // against a native that rejects.
+  AudioBuffer.prototype.copyFromChannel = function (destination, channelNumber, startInChannel) {
+    if (arguments.length < 2 || !(destination instanceof Float32Array)) {
+      throw new TypeError('bad copyFromChannel arguments');
+    }
+    var start = startInChannel === undefined ? 0 : startInChannel;
+    if (typeof start !== 'number' || start < 0) throw new RangeError('negative offset');
+    for (var i = 0; i < destination.length; i++) destination[i] = this._data[start + i];
+  };
+  AudioBuffer.prototype.copyToChannel = function () { };
+  var g = globalThis;
+  g.AudioBuffer = AudioBuffer;
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm F - touch
+// ---------------------------------------------------------------------------
+const NATIVES_F = `(function () {
+  function MediaQueryList (query) {
+    this._query = query;
+    this._calls = [];
+  }
+  MediaQueryList.prototype.addEventListener = function (type, listener, options) {
+    this._calls.push([type, listener, options, arguments.length]);
+  };
+  MediaQueryList.prototype.removeEventListener = function (type, listener, options) {
+    this._calls.push([type, listener, options, arguments.length]);
+  };
+  ['matches', 'media'].forEach(function (key) {
+    Object.defineProperty(MediaQueryList.prototype, key, {
+      get: function () { return key === 'media' ? this._query : false; },
+      enumerable: true, configurable: true
+    });
+  });
+  function PointerEvent () {}
+  function EventTarget () {}
+  // Chromium declares the pair (type, callback) - length 2 - and reads the
+  // options from arguments. IMP-28 used to be asserted against a hook that
+  // re-declared the third parameter; IMP-88 deletes that hook, so the fixture
+  // now carries the real native shape and the assertion pins "left alone".
+  EventTarget.prototype.addEventListener = function (type, listener) {
+    this._last = [type, listener, arguments[2], arguments.length];
+  };
+  EventTarget.prototype.removeEventListener = function (type, listener) {
+    this._last = [type, listener, arguments[2], arguments.length];
+  };
+  function Navigator () {}
+  Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {
+    get: function () { return 0; },
+    enumerable: true, configurable: true
+  });
+  var g = globalThis;
+  g.MediaQueryList = MediaQueryList;
+  g.PointerEvent = PointerEvent;
+  g.EventTarget = EventTarget;
+  g.Navigator = Navigator;
+  g.navigator = new Navigator();
+  g.document = { ontouchstart: null };
+  g.matchMedia = function (query) { return new MediaQueryList(query); };
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm G - webrtc
+// ---------------------------------------------------------------------------
+const NATIVES_G = `(function () {
+  function MediaDeviceInfo (deviceId, groupId, kind, label) {
+    this._fields = [deviceId, groupId, kind, label];
+  }
+  ['deviceId', 'groupId', 'kind', 'label'].forEach(function (key, index) {
+    Object.defineProperty(MediaDeviceInfo.prototype, key, {
+      get: function () { return this._fields[index]; },
+      enumerable: true, configurable: true
+    });
+  });
+  MediaDeviceInfo.prototype.toJSON = function () { return {}; };
+  function RTCPeerConnection () {}
+  RTCPeerConnection.prototype.createOffer = function () { return Promise.resolve({}); };
+  RTCPeerConnection.prototype.createAnswer = function () { return Promise.resolve({}); };
+  RTCPeerConnection.prototype.setLocalDescription = function () { return Promise.resolve(); };
+  RTCPeerConnection.prototype.setRemoteDescription = function () { return Promise.resolve(); };
+  RTCPeerConnection.prototype.addIceCandidate = function () { return Promise.resolve(); };
+  RTCPeerConnection.prototype.close = function () { };
+  function MediaDevices () {}
+  MediaDevices.prototype.enumerateDevices = function () {
+    return Promise.resolve([
+      new MediaDeviceInfo('device-1', 'group-1', 'videoinput', 'FaceTime HD Camera')
+    ]);
+  };
+  MediaDevices.prototype.getUserMedia = function () { return Promise.resolve({}); };
+  var g = globalThis;
+  g.MediaDeviceInfo = MediaDeviceInfo;
+  g.RTCPeerConnection = RTCPeerConnection;
+  g.MediaDevices = MediaDevices;
+  g.navigator = { mediaDevices: new MediaDevices() };
+  g.window = g;
+  g.self = g;
+})();`;
+
+// ---------------------------------------------------------------------------
+// Realm H - canvas
+// ---------------------------------------------------------------------------
+const NATIVES_H = `(function () {
+  function CanvasRenderingContext2D () {}
+  CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+    var data = new Uint8ClampedArray(w * h * 4);
+    for (var i = 0; i < data.length; i++) data[i] = (i * 7) & 0xff;
+    return { data: data, width: w, height: h };
+  };
+  CanvasRenderingContext2D.prototype.createImageData = function (w, h) {
+    return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+  };
+  CanvasRenderingContext2D.prototype.putImageData = function () { };
+  function HTMLCanvasElement () {}
+  HTMLCanvasElement.prototype.getContext = function () {
+    return new CanvasRenderingContext2D();
+  };
+  HTMLCanvasElement.prototype.toDataURL = function () { return 'data:,'; };
+  HTMLCanvasElement.prototype.toBlob = function () { };
+  var g = globalThis;
+  g.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  g.HTMLCanvasElement = HTMLCanvasElement;
+  g.window = g;
+  g.self = g;
+})();`;
+
+/**
+ * Return the text of one balanced block, starting at `start` and ending after
+ * `end` (which must be the block's closing text).
+ * @param {string} src - File text.
+ * @param {string} start - Opening marker.
+ * @param {string} end - Closing marker.
+ * @returns {string} The slice, or '' when either marker is missing.
+ */
+function extractBlock (src, start, end) {
+  const at = src.indexOf(start);
+  if (at === -1) return '';
+  const close = src.indexOf(end, at + start.length);
+  return close === -1 ? '' : src.slice(at, close + end.length);
+}
+
+/**
+ * Collapse every whitespace run so two hand-copied blocks compare equal even
+ * when the surrounding indentation differs.
+ * @param {string} text - Block text.
+ * @returns {string} The text without whitespace.
+ */
+function squash (text) {
+  return text.replace(/\s+/g, '');
+}
+
+/**
+ * Run the shape assertions.
+ * @param {{assert: Function, section: Function, BUILD: string}} h - Host harness.
+ * @returns {Promise<void>}
+ */
+export async function run (h) {
+  h.section(name);
+
+  // ======================================================================
+  // Realm A - IMP-19 / IMP-25 / IMP-26 / IMP-34 (useragent)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, [
+      'core/hash.js', 'core/persona.js', 'core/chrome-versions.js',
+      'content/hooks_navigator.js', 'content/hooks_screen.js',
+      'content/hooks_useragent.js', 'content/hooks_webgl.js'
+    ], NATIVES_A);
+    const env = '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableNavigatorFuzz: true, enableScreenProtection: true, ' +
+      'enableUserAgentProtection: true, enableWebGlProtection: true, ' +
+      'webglJitter: 2 } }';
+    install(realm, env, 1);
+
+    const getterNames = runInContext(`(function () {
+      function nameOf (proto, prop) {
+        var desc = Object.getOwnPropertyDescriptor(proto, prop);
+        return desc && typeof desc.get === 'function' ? desc.get.name : '<missing>';
+      }
+      return {
+        hardwareConcurrency: nameOf(Navigator.prototype, 'hardwareConcurrency'),
+        deviceMemory: nameOf(Navigator.prototype, 'deviceMemory'),
+        width: nameOf(Screen.prototype, 'width'),
+        rangeMin: nameOf(WebGLShaderPrecisionFormat.prototype, 'rangeMin'),
+        precision: nameOf(WebGLShaderPrecisionFormat.prototype, 'precision'),
+        platform: nameOf(Navigator.prototype, 'platform'),
+        userAgent: nameOf(Navigator.prototype, 'userAgent'),
+        appVersion: nameOf(Navigator.prototype, 'appVersion'),
+        vendor: nameOf(Navigator.prototype, 'vendor'),
+        userAgentData: nameOf(Navigator.prototype, 'userAgentData')
+      };
+    })()`, realm);
+
+    const expectedNames = {
+      hardwareConcurrency: 'get hardwareConcurrency',
+      deviceMemory: 'get deviceMemory',
+      width: 'get width',
+      rangeMin: 'get rangeMin',
+      precision: 'get precision',
+      platform: 'get platform',
+      userAgent: 'get userAgent',
+      appVersion: 'get appVersion',
+      vendor: 'get vendor',
+      userAgentData: 'get userAgentData'
+    };
+    Object.keys(expectedNames).forEach((key) => {
+      h.assert('IMP-19: the ' + key + ' accessor is named "' + expectedNames[key] + '"',
+        getterNames[key] === expectedNames[key],
+        'got "' + getterNames[key] + '"');
+    });
+
+    // IMP-25: a limit is substituted only for a value the native call answered.
+    // The same assertion pins the other direction - a numeric host limit is
+    // still replaced - so a "fix" that drops the substitution cannot pass.
+    const limits = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      return {
+        noExtension: gl.getParameter(0x84E8),
+        noViewport: gl.getParameter(0x0D3A),
+        hostLimit: gl.getParameter(0x0D33)
+      };
+    })()`, realm);
+    h.assert('IMP-25: a limit is substituted only for a value the native call answered',
+      limits.noExtension === null && limits.noViewport === null &&
+      limits.hostLimit === 16384,
+      '0x84E8 ' + JSON.stringify(limits.noExtension) + ', 0x0D3A ' +
+      JSON.stringify(limits.noViewport) + ', 0x0D33 ' + limits.hostLimit);
+    h.assert('IMP-25: a non-positive value is never jittered',
+      runInContext('new WebGLRenderingContext().getParameter(0x9999)', realm) === -0.5,
+      'got ' + runInContext('new WebGLRenderingContext().getParameter(0x9999)', realm) +
+      ' - a 0 or negative value must come back unchanged');
+
+    // IMP-26: getExtension agrees with the filtered getSupportedExtensions().
+    const ext = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      return {
+        filteredOut: gl.getExtension('EXT_disjoint_timer_query_webgl2'),
+        allowed: gl.getExtension('ANGLE_instanced_arrays')
+      };
+    })()`, realm);
+    h.assert('IMP-26: getExtension() answers null for a name the filtered list drops',
+      ext.filteredOut === null && ext.allowed !== null,
+      'filtered-out name answered ' + JSON.stringify(ext.filteredOut));
+
+    // IMP-34: a second injection does not redefine the useragent accessors.
+    const platformAfterOne = runInContext(
+      "Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get", realm);
+    const userAgentAfterOne = runInContext(
+      "Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get", realm);
+    h.assert('IMP-34: the useragent hook marks the target it patched',
+      runInContext('ssStealth.isPatched(Object.getPrototypeOf(navigator))', realm) === true,
+      'Navigator.prototype is not the marked value');
+    install(realm, env, 1);
+    h.assert('IMP-34: a second injection does not redefine navigator.platform',
+      runInContext("Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get",
+        realm) === platformAfterOne,
+      'the second injection installed a different accessor');
+    h.assert('IMP-34: a second injection does not redefine navigator.userAgent',
+      runInContext("Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get",
+        realm) === userAgentAfterOne,
+      'the second injection installed a different accessor');
+  }
+
+  // ======================================================================
+  // Realm B - IMP-20 / IMP-35
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js',
+      'content/hooks_media.js'], NATIVES_B);
+    const nativeWait = runInContext('Atomics.wait', realm);
+    // IMP-87: the values the two deleted pass-throughs must keep.
+    const nativePermissionsQuery = runInContext('navigator.permissions.query', realm);
+    const nativeEntriesByType = runInContext('performance.getEntriesByType', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true, enableMediaProtection: true } }', 1);
+
+    const storage = runInContext(`(function () {
+      return {
+        instanceKeys: Object.keys(navigator.storage).length,
+        protoKeys: Object.keys(StorageManager.prototype).indexOf('estimate'),
+        marked: ssStealth.isPatched(StorageManager.prototype.estimate)
+      };
+    })()`, realm);
+    h.assert('IMP-20: navigator.storage owns no estimate key, and the prototype does',
+      storage.instanceKeys === 0 && storage.protoKeys !== -1 && storage.marked === true,
+      'own keys ' + storage.instanceKeys + ', prototype index ' + storage.protoKeys +
+      ', marked ' + storage.marked);
+
+    const permissions = runInContext(`(function () {
+      return {
+        instanceKeys: Object.keys(navigator.permissions).length,
+        protoKeys: Object.keys(Permissions.prototype).indexOf('query'),
+        marked: ssStealth.isPatched(Permissions.prototype.query)
+      };
+    })()`, realm);
+    // IMP-87: the block that defined `query` on the prototype is gone, so the
+    // prototype keeps the value the realm started with. The shape half of
+    // IMP-20 still holds - the instance owns nothing and the prototype does.
+    h.assert('IMP-20: navigator.permissions owns no query key, and the prototype does',
+      permissions.instanceKeys === 0 && permissions.protoKeys !== -1,
+      'own keys ' + permissions.instanceKeys + ', prototype index ' +
+      permissions.protoKeys);
+    h.assert('IMP-87: navigator.permissions.query is the value the realm started with',
+      permissions.marked === false &&
+      runInContext('navigator.permissions.query', realm) === nativePermissionsQuery,
+      'marked ' + permissions.marked + ' - the pass-through was re-installed');
+
+    const entriesByType = runInContext(`(function () {
+      return {
+        marked: ssStealth.isPatched(performance.getEntriesByType),
+        length: performance.getEntriesByType.length,
+        entries: performance.getEntriesByType('resource').length
+      };
+    })()`, realm);
+    h.assert('IMP-87: performance.getEntriesByType is the value the realm started with',
+      entriesByType.marked === false && entriesByType.length === 1 &&
+      entriesByType.entries === 0 &&
+      runInContext('performance.getEntriesByType', realm) === nativeEntriesByType,
+      'marked ' + entriesByType.marked + ', length ' + entriesByType.length +
+      ', entries ' + entriesByType.entries);
+
+    const capabilities = runInContext(`(function () {
+      return {
+        instanceKeys: Object.keys(navigator.mediaCapabilities).length,
+        protoKeys: Object.keys(MediaCapabilities.prototype).indexOf('decodingInfo'),
+        marked: ssStealth.isPatched(MediaCapabilities.prototype.decodingInfo)
+      };
+    })()`, realm);
+    h.assert('IMP-20: navigator.mediaCapabilities owns no decodingInfo key',
+      capabilities.instanceKeys === 0 && capabilities.protoKeys !== -1 &&
+      capabilities.marked === true,
+      'own keys ' + capabilities.instanceKeys + ', prototype index ' +
+      capabilities.protoKeys + ', marked ' + capabilities.marked);
+
+    // IMP-35: Atomics.wait is left completely alone.
+    const atomics = runInContext(`(function () {
+      return {
+        length: Atomics.wait.length,
+        enumerable: Object.keys(Atomics).indexOf('wait') !== -1,
+        marked: ssStealth.isPatched(Atomics.wait)
+      };
+    })()`, realm);
+    h.assert('IMP-35: Atomics.wait keeps its native arity, key and identity',
+      atomics.length === 3 && atomics.enumerable === true && atomics.marked === false &&
+      runInContext('Atomics.wait', realm) === nativeWait,
+      'length ' + atomics.length + ', enumerable ' + atomics.enumerable +
+      ', marked ' + atomics.marked);
+  }
+
+  // ======================================================================
+  // Realm C - IMP-21 / IMP-34 (sensors)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_sensors.js'], NATIVES_C);
+    const env = '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableSensorProtection: true } }';
+    install(realm, env, 1);
+
+    const memory = runInContext(`(function () {
+      var memory = performance.memory;
+      return {
+        ownNames: Object.getOwnPropertyNames(memory).length,
+        keys: Object.keys(memory).length,
+        proto: Object.getPrototypeOf(memory) === PerformanceMemory.prototype,
+        used: memory.usedJSHeapSize
+      };
+    })()`, realm);
+    h.assert('IMP-21: performance.memory owns nothing, keeps the native prototype ' +
+      'and still answers a noised triple',
+      memory.ownNames === 0 && memory.keys === 0 && memory.proto === true &&
+      memory.used !== 10000000,
+      'own names ' + memory.ownNames + ', keys ' + memory.keys +
+      ', native prototype ' + memory.proto + ', used ' + memory.used);
+
+    const pluginsAfterOne = runInContext('navigator.plugins', realm);
+    h.assert('IMP-34: the sensors hook marks the plugins view it installed',
+      runInContext('ssStealth.isPatched(navigator.plugins)', realm) === true,
+      'the installed plugins view is not the marked value');
+    install(realm, env, 1);
+    h.assert('IMP-34: a second injection does not rebuild navigator.plugins',
+      runInContext('navigator.plugins', realm) === pluginsAfterOne,
+      'the second injection installed a different plugins view');
+  }
+
+  // ======================================================================
+  // Realm D - IMP-24 / IMP-39 / IMP-56 / IMP-87 (fonts)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_fonts.js'], NATIVES_D);
+    const nativeIterator = runInContext(
+      'Object.getPrototypeOf(document.fonts)[Symbol.iterator]', realm);
+    // Pinned persona: the IMP-39 assertion needs a family the persona does NOT
+    // ship, and the persona pick is otherwise hash-derived from the seed.
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableFontProtection: true, persona: \'windows\' } }', 1);
+
+    const iterator = runInContext(`(function () {
+      var proto = Object.getPrototypeOf(document.fonts);
+      return {
+        enumerable: Object.prototype.propertyIsEnumerable.call(proto, Symbol.iterator),
+        symbols: Object.getOwnPropertySymbols(proto).length,
+        iterated: Array.from(document.fonts).length
+      };
+    })()`, realm);
+    h.assert('IMP-24: FontFaceSet.prototype keeps Symbol.iterator enumerable',
+      iterator.enumerable === true && iterator.iterated === 0,
+      'enumerable ' + iterator.enumerable + ', iterated ' + iterator.iterated);
+
+    // IMP-87: the iterator block is gone, so the prototype keeps the native
+    // method - same identity, nothing marked.
+    h.assert('IMP-87: the FontFaceSet iterator is the value the realm started with',
+      runInContext('Object.getPrototypeOf(document.fonts)[Symbol.iterator]',
+        realm) === nativeIterator &&
+      runInContext('ssStealth.isPatched(document.fonts)', realm) === false,
+      'the pass-through was re-installed');
+
+    // IMP-56: `measureText()` with no argument must reach the native call and
+    // the native TypeError must stand; a real argument is measured verbatim.
+    const measure = runInContext(`(function () {
+      var ctx = document.createElement('canvas').getContext('2d');
+      var noArg = null;
+      try { ctx.measureText(); } catch (e) { noArg = e && e.name; }
+      return { noArg: noArg, three: ctx.measureText('abc').width };
+    })()`, realm);
+    h.assert('IMP-56: measureText() with no argument throws like the native',
+      measure.noArg === 'TypeError',
+      'the zero-argument call answered ' + measure.noArg);
+    h.assert('IMP-56: measureText(text) still measures the text it was given',
+      measure.three === 3,
+      'width ' + measure.three + ' for "abc" - the forwarded value was not the argument');
+
+    // IMP-39: a masked family is still measured through the substitute, so a
+    // "fix" that drops the mask cannot pass.
+    const masked = runInContext(`(function () {
+      var ctx = document.createElement('canvas').getContext('2d');
+      ctx.font = '12px "Helvetica"';
+      var maskedWidth = ctx.measureText('fingerprint').width;
+      ctx.font = '12px monospace';
+      return { masked: maskedWidth, mono: ctx.measureText('fingerprint').width };
+    })()`, realm);
+    h.assert('IMP-39: a masked family still measures as monospace',
+      masked.masked === masked.mono,
+      'masked ' + masked.masked + ' vs monospace ' + masked.mono);
+  }
+
+  // ======================================================================
+  // Realm E - IMP-23 / IMP-55 (audio)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_audio.js'], NATIVES_E);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableAudioProtection: true } }', 1);
+
+    const stable = runInContext(`(function () {
+      var view = new AudioBuffer(8).getChannelData(0);
+      return {
+        fill: view.fill === view.fill,
+        set: view.set === view.set,
+        map: view.map === view.map,
+        join: view.join === view.join
+      };
+    })()`, realm);
+    h.assert('IMP-23: typed-array methods keep a stable identity and the view ' +
+      'still reads and writes samples',
+      stable.fill === true && stable.set === true && stable.map === true &&
+      stable.join === true &&
+      runInContext("(function () { var v = new AudioBuffer(4).getChannelData(0);" +
+        ' v[0] = 0.5; return v[0] === 0.5 && v.length === 4; })()', realm) === true,
+      'fill ' + stable.fill + ', set ' + stable.set + ', map ' + stable.map +
+      ', join ' + stable.join);
+
+    // IMP-55: a negative `startInChannel` must reach the native call, so the
+    // native RangeError stands instead of a clamped successful copy.
+    const negative = runInContext(`(function () {
+      var buffer = new AudioBuffer(8);
+      var name = null;
+      try { buffer.copyFromChannel(new Float32Array(2), 0, -1); }
+      catch (e) { name = e && e.name; }
+      return name;
+    })()`, realm);
+    h.assert('IMP-55: a negative copyFromChannel offset reaches the native call',
+      negative === 'RangeError',
+      'the call answered ' + negative + ' - a negative offset was clamped to 0');
+    const positive = runInContext(`(function () {
+      var buffer = new AudioBuffer(8);
+      var view = buffer.getChannelData(0);
+      var out = new Float32Array(2);
+      buffer.copyFromChannel(out, 0, 3);
+      return Math.abs(out[0] - view[3]) < 1e-6 && Math.abs(out[1] - view[4]) < 1e-6;
+    })()`, realm);
+    h.assert('IMP-55: a non-negative offset still copies the noised samples',
+      positive === true,
+      'copyFromChannel(dest, 0, 3) disagreed with getChannelData');
+  }
+
+  // ======================================================================
+  // Realm F - IMP-23 (touch) / IMP-28 / IMP-88
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_touch.js'], NATIVES_F);
+    const nativeAdd = runInContext('EventTarget.prototype.addEventListener', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableTouchProtection: true } }', 1);
+
+    h.assert('IMP-28: the EventTarget pair keeps arity 2 and still forwards ' +
+      'the third argument',
+      runInContext('EventTarget.prototype.addEventListener.length', realm) === 2 &&
+      runInContext('EventTarget.prototype.removeEventListener.length', realm) === 2 &&
+      runInContext("(function () { var t = new EventTarget();" +
+        " var listener = function () {}; var options = { once: true };" +
+        " t.addEventListener('pointerdown', listener, options);" +
+        ' var added = t._last;' +
+        " t.removeEventListener('pointerdown', listener, options);" +
+        ' var removed = t._last;' +
+        ' return added[2] === options && added[3] === 3 && removed[2] === options; })()',
+      realm) === true,
+      'arity ' + runInContext('EventTarget.prototype.addEventListener.length', realm) +
+      '/' + runInContext('EventTarget.prototype.removeEventListener.length', realm));
+
+    // IMP-88: the ISOLATED-only block is gone, so the prototype method is the
+    // value the realm started with and nothing was marked.
+    h.assert('IMP-88: the touch hook leaves EventTarget.prototype alone',
+      runInContext('EventTarget.prototype.addEventListener', realm) === nativeAdd &&
+      runInContext('ssStealth.isPatched(EventTarget.prototype.addEventListener)',
+        realm) === false,
+      'the ISOLATED-only wrapper was re-installed');
+
+    const mql = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: coarse)');
+      return {
+        add: list.addEventListener === list.addEventListener,
+        remove: list.removeEventListener === list.removeEventListener,
+        matches: list.matches
+      };
+    })()`, realm);
+    h.assert('IMP-23: the matchMedia proxy keeps a stable method identity',
+      mql.add === true && mql.remove === true,
+      'addEventListener stable ' + mql.add + ', removeEventListener stable ' +
+      mql.remove);
+  }
+
+  // ======================================================================
+  // Realm G - IMP-22 / IMP-27
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_webrtc.js'], NATIVES_G);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableWebRTCProtection: true, enableMediaDeviceProtection: true } }', 1);
+
+    h.assert('IMP-27: the wrapper keeps native arity 0, does not inherit from ' +
+      'the native constructor and still shares the native prototype',
+      runInContext('RTCPeerConnection.length', realm) === 0 &&
+      runInContext('Object.getPrototypeOf(RTCPeerConnection) === Function.prototype',
+        realm) === true &&
+      runInContext('RTCPeerConnection.prototype === ' +
+        'Object.getPrototypeOf(new RTCPeerConnection())', realm) === true,
+      'length ' + runInContext('RTCPeerConnection.length', realm));
+
+    const device = await runInContext(`navigator.mediaDevices.enumerateDevices()
+      .then(function (devices) {
+        var first = devices[0];
+        return {
+          ownNames: Object.getOwnPropertyNames(first).length,
+          keys: Object.keys(first).length,
+          isInfo: first instanceof MediaDeviceInfo,
+          id: first.deviceId
+        };
+      })`, realm);
+    h.assert('IMP-22: an enumerateDevices entry owns nothing, stays a ' +
+      'MediaDeviceInfo and still carries a spoofed id',
+      device.ownNames === 0 && device.keys === 0 && device.isInfo === true &&
+      device.id !== 'device-1',
+      'own names ' + device.ownNames + ', keys ' + device.keys +
+      ', instanceof ' + device.isInfo + ', id ' + device.id);
+  }
+
+  // ======================================================================
+  // Realm H - IMP-38 (canvas noise is byte-identical after the hoist)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_canvas.js'], NATIVES_H);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableCanvasProtection: true, canvasNoiseStrength: 2 }, ' +
+      'noise: function () { return 0; } }', 1);
+
+    const readback = runInContext(`(function () {
+      var ctx = new HTMLCanvasElement().getContext('2d');
+      var image = ctx.getImageData(0, 0, 2, 2);
+      var out = [];
+      for (var i = 0; i < image.data.length; i++) out.push(image.data[i]);
+      var again = ctx.getImageData(0, 0, 2, 2);
+      var stable = true;
+      for (var j = 0; j < again.data.length; j++) {
+        if (again.data[j] !== out[j]) stable = false;
+      }
+      return { bytes: out, stable: stable };
+    })()`, realm);
+    // The golden vector, derived from the FNV contract the hook itself uses:
+    // prefix = fold(seed + ':'), then fold(index) per byte, scaled to the
+    // strength and added to the fixture's raw byte. The alpha byte of every
+    // pixel is left untouched, exactly as the hook leaves it.
+    const golden = runInContext(`(function () {
+      var prefix = ssFnvUpdate(ssFnvInit(), ${SEED} + ':');
+      var out = [];
+      for (var i = 0; i < 16; i++) {
+        var raw = (i * 7) & 0xff;
+        if (i % 4 === 3) { out.push(raw); continue; }
+        var noise = ((ssFnvUpdate(prefix, i) / 4294967296) - 0.5) * 2;
+        var byte = new Uint8ClampedArray(1);
+        byte[0] = raw + noise;
+        out.push(byte[0]);
+      }
+      return out;
+    })()`, realm);
+    h.assert('IMP-38: the per-pixel noise is byte-identical to the FNV golden ' +
+      'vector and stable across reads',
+      readback.stable === true &&
+      readback.bytes.length === golden.length &&
+      readback.bytes.every(function (value, index) {
+        return value === golden[index];
+      }),
+      'readback ' + readback.bytes.join(',') + ' vs golden ' + golden.join(','));
+  }
+
+  // ======================================================================
+  // Source scans - IMP-38 / IMP-39 / IMP-87 / IMP-88 / IMP-93
+  //
+  // The suites above pin behaviour; these pin the shape the behaviour rests
+  // on, because a per-call resolver or a hand-copied table is invisible from
+  // the outside until it drifts.
+  // ======================================================================
+  {
+    const read = (file) => readFileSync(join(h.BUILD, file), 'utf8');
+    const canvasSrc = read('content/hooks_canvas.js');
+    const fontsSrc = read('content/hooks_fonts.js');
+    const touchSrc = read('content/hooks_touch.js');
+    const detectionSrc = read('content/hooks_detection.js');
+    const injectorSrc = read('content/page_world_injector.js');
+    const webrtcSrc = read('content/hooks_webrtc.js');
+
+    const fnvLookups = canvasSrc.split('globalThis.ssFnvUpdate').length - 1;
+    h.assert('IMP-38: hooks_canvas resolves ssFnvUpdate once per install',
+      fnvLookups === 1,
+      'ssFnvUpdate is resolved ' + fnvLookups + ' times - the per-byte lookup is back');
+
+    const allowedSet = fontsSrc.includes('const ALLOWED_FONTS = new Set()') &&
+      fontsSrc.includes('ALLOWED_FONTS.add(');
+    const measureBody = extractBlock(fontsSrc,
+      'CanvasProto.measureText = function', 'origMeasureText.apply(this, arguments);');
+    const maskedBody = extractBlock(fontsSrc, 'function isMaskedFontRequest (',
+      'return false;\n    }');
+    h.assert('IMP-39: the allowed-family lookup is a Set built once at install',
+      allowedSet && maskedBody !== '' && maskedBody.indexOf('.indexOf(') === -1,
+      'set at install ' + allowedSet + ', no per-call indexOf ' +
+      (maskedBody !== '' && maskedBody.indexOf('.indexOf(') === -1));
+    h.assert('IMP-39: measureText parses the font shorthand once per call',
+      measureBody !== '' &&
+      measureBody.indexOf('isMaskedFontRequest(this.font, parsed)') !== -1,
+      'the wrapper does not hand the parsed list to the mask check');
+
+    h.assert('IMP-87: hooks_detection keeps the storage pair and drops the two ' +
+      'pass-throughs',
+      detectionSrc.includes("const SURFACE = 'detection';") &&
+      !detectionSrc.includes('permissions.query hooked') &&
+      !detectionSrc.includes('getEntriesByType hooked') &&
+      detectionSrc.includes('IMP-87'),
+      'a deleted pass-through is back, or the deferral note is gone');
+    h.assert('IMP-87: hooks_fonts drops the iterator pass-through',
+      !fontsSrc.includes('FontFaceSetProto') && fontsSrc.includes('IMP-87'),
+      'the iterator block is back');
+    // IMP-88 drops the ISOLATED-only `EventTarget` wrapper. The `ontouchstart`
+    // half STAYS: SHAPE-07 pins that a touch-free persona hides the inherited
+    // handler in BOTH worlds, and the self-test samples this realm.
+    h.assert('IMP-88: hooks_touch drops the EventTarget block and keeps the handler parity',
+      !touchSrc.includes('EventTarget.prototype.addEventListener =') &&
+      touchSrc.includes('hideTouchHandler') && touchSrc.includes('IMP-88'),
+      'the EventTarget block is back, or the SHAPE-07 parity half went with it');
+
+    // IMP-93: the two worlds hand-copy these tables, so drift is a one-line
+    // difference here instead of two contradictory answers in the page.
+    const fontTable = (src) =>
+      extractBlock(src, 'const FONT_FAMILIES = {', '};');
+    const genericTable = (src) =>
+      extractBlock(src, 'const GENERIC_FAMILIES = new Set([', ']);');
+    const modeTable = (src) =>
+      extractBlock(src, 'const WEBRTC_MODES = [', '];');
+    const modeFn = (src) =>
+      extractBlock(src, 'function effectiveWebrtcMode', "return 'block-host-srflx';");
+    h.assert('IMP-93: both worlds carry the identical FONT_FAMILIES table',
+      squash(fontTable(fontsSrc)) === squash(fontTable(injectorSrc)) &&
+      squash(fontTable(fontsSrc)) !== '',
+      'the two font tables differ');
+    h.assert('IMP-93: both worlds carry the identical GENERIC_FAMILIES table',
+      squash(genericTable(fontsSrc)) === squash(genericTable(injectorSrc)) &&
+      squash(genericTable(fontsSrc)) !== '',
+      'the two generic-family tables differ');
+    h.assert('IMP-93: both worlds derive the same effectiveWebrtcMode',
+      squash(modeFn(webrtcSrc)) === squash(modeFn(injectorSrc)) &&
+      squash(modeTable(webrtcSrc)) === squash(modeTable(injectorSrc)) &&
+      squash(modeFn(webrtcSrc)) !== '',
+      'the two mode derivations differ');
+  }
+}

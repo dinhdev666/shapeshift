@@ -9,11 +9,37 @@
 // body runs through guardListener(), which logs the failure and records it on the
 // same diagnostics channel the Diagnostics pane already renders. Registration
 // itself stays synchronous at module top level (MV3 requirement).
-function guardListener (where: string, task: () => unknown): void {
-  Promise.resolve().then(task).catch(function (error) {
+//
+// IMP-07: the body also started one microtask late
+// (`Promise.resolve().then(task)`) and nothing held the event open - the tree
+// had zero waitUntil calls - so a worker Chrome evicted mid-chain lost whatever
+// the chain had not written yet: a rotation, or the ss_tab_gen_* stamp that
+// makes a bfcache restore detectable. The task now starts in the listener's own
+// tick, so the first chrome.* call is issued before the listener returns, and
+// the events that can hold a worker open (runtime.onInstalled,
+// runtime.onStartup, alarms.onAlarm) hand the pending work to
+// event.waitUntil(). Events without waitUntil - tabs.onRemoved,
+// tabs.onActivated, and the message channel that answers `return true` - keep
+// the old contract: report the failure, return nothing.
+function guardListener (where: string, task: () => unknown, event?: any): any {
+  const report = function (error) {
     console.error('[ShapeShift] ' + where + ' failed:', error);
     reportWorkerError(where, error).catch(function () { /* the reporter itself failed */ });
-  });
+  };
+  let pending;
+  try {
+    pending = task();
+  } catch (error) {
+    // A task that throws before its first await never reaches a `.catch`.
+    report(error);
+    return undefined;
+  }
+  // `guarded` never rejects: the failure is reported once, here, and the
+  // promise handed to waitUntil settles normally instead of surfacing as an
+  // uncaught rejection in a console nobody has open.
+  const guarded = Promise.resolve(pending).catch(report);
+  if (event && typeof event.waitUntil === 'function') return event.waitUntil(guarded);
+  return undefined;
 }
 
 // One serialised promise chain, as a factory. Four paths in this file need the
@@ -39,25 +65,32 @@ function makeSerialQueue () {
   };
 }
 
+// IMP-63: the message a failed branch answers with. Ten branches carried their
+// own `function (error) { return error.message; }`, which is `undefined` for a
+// handler that threw a string - the reply then arrived as
+// `{ success: false, error: undefined }`, JSON dropped the field and the UI's
+// failure toast rendered empty, so a branch that had failed looked like one that
+// had answered nothing. One expression, shared by every branch.
+function errorText (error) {
+  return error && error.message ? error.message : String(error);
+}
+
 /**
  * Answer one asynchronous branch of the message router. Every branch that does
  * real work repeated the same three lines - `then` the success payload into
  * `sendResponse`, `catch` the rejection into `{ success: false, error }` - and
- * the copies had already drifted: ten of them read `error.message`, which is
- * `undefined` for a thrown string, while the others used the defensive
- * `error && error.message ? error.message : String(error)`. `ok` builds the
- * success payload from the resolved value and `errorText` builds the message
- * from the rejection, so each call site keeps the exact expression it had.
+ * the copies had already drifted on the error text (IMP-63). `ok` builds the
+ * success payload from the resolved value and the rejection goes through
+ * errorText(), so each call site states only what is specific to it.
  * @param {Promise<any>} promise - The branch's work.
  * @param {Function} sendResponse - The channel's reply function.
  * @param {string|null} label - Console prefix for a failure, or null for a
  *   branch that has never logged one (SS_INJECT_MAIN answers with the
  *   injector's own result).
  * @param {Function} ok - Builds the success payload from the resolved value.
- * @param {Function} errorText - Builds the error message from the rejection.
  * @returns {undefined} The caller keeps its own `return true`.
  */
-function respond (promise, sendResponse, label, ok, errorText) {
+function respond (promise, sendResponse, label, ok) {
   promise.then(function (value) {
     sendResponse(ok(value));
   }).catch(function (error) {
@@ -79,27 +112,27 @@ function respond (promise, sendResponse, label, ok, errorText) {
 // trusted. Re-open it only with a consumer that genuinely needs it.
 
 // Initialize on install or startup
-chrome.runtime.onInstalled.addListener(() => {
-  guardListener('onInstalled', async () => {
-    await initializeStorage();
-    await sweepExpiredPauses();
-    await checkAndRotateFingerprint();
-    await setupRotationAlarm();
-    await setupSaltGuardAlarm();
-  });
-});
+//
+// IMP-07: the event is read off the argument list rather than declared as a
+// parameter - the API's typings fix the arity of these listeners (onStartup is
+// declared with no argument at all) and do not carry the lifetime handle.
+chrome.runtime.onInstalled.addListener((...args: any[]) => guardListener('onInstalled', async () => {
+  await initializeStorage();
+  await sweepExpiredPauses();
+  await checkAndRotateFingerprint();
+  await setupRotationAlarm();
+  await setupSaltGuardAlarm();
+}, args[0]));
 
-chrome.runtime.onStartup.addListener(() => {
+chrome.runtime.onStartup.addListener((...args: any[]) => guardListener('onStartup', async () => {
   // Re-assert the storage contract on every browser start: a cleared profile,
   // a partial sync, or a manual wipe must not leave the UI with undefined keys.
-  guardListener('onStartup', async () => {
-    await initializeStorage();
-    await sweepExpiredPauses();
-    await checkRotateOnStartup();
-    await setupRotationAlarm();
-    await setupSaltGuardAlarm();
-  });
-});
+  await initializeStorage();
+  await sweepExpiredPauses();
+  await checkRotateOnStartup();
+  await setupRotationAlarm();
+  await setupSaltGuardAlarm();
+}, args[0]));
 
 // Initialize statistics storage
 //
@@ -137,17 +170,27 @@ function emptyStats() {
 }
 
 async function initializeStorageInner() {
-  const result = await chrome.storage.local.get(['ss_stats', 'ss_rotation_info']);
+  const result = await chrome.storage.local.get([
+    'ss_stats', 'ss_rotation_info', 'ss_rotation_history'
+  ]);
 
   // The rotation log (`ss_rotation_history`) is retired: this extension runs with
   // high privileges, so it keeps the least it can and a per-rotation timeline is
   // not needed to debug anything `ss_diagnostics` does not already carry. A
   // profile that still holds the old array drops it here, once, instead of
   // leaving a log behind that nothing reads or clears.
-  try {
-    await chrome.storage.local.remove('ss_rotation_history');
-  } catch (e) {
-    // A profile without the key is the normal case; nothing to report.
+  //
+  // IMP-89: the removal used to be issued on EVERY startup although the comment
+  // promised "once" - a profile that had already dropped the key paid a storage
+  // round trip for a key it did not have, and the failed removal was swallowed
+  // by a catch that read as "the normal case". The key is read with the rest and
+  // removed only when it is actually still there.
+  if (Object.prototype.hasOwnProperty.call(result, 'ss_rotation_history')) {
+    try {
+      await chrome.storage.local.remove('ss_rotation_history');
+    } catch (e) {
+      // A profile without the key is the normal case; nothing to report.
+    }
   }
 
   if (!result.ss_stats) {
@@ -182,27 +225,108 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
+// IMP-47: write the pending counter window before the worker is evicted. MV3
+// does not guarantee onSuspend fires (a crash or a hard eviction skips it),
+// which is exactly why the window is 5 s and not the content script's 15 s
+// cadence - what a missed suspend costs is bounded by one window.
+const runtimeApi: any = chrome.runtime;
+if (runtimeApi && typeof runtimeApi.onSuspend === 'function') {
+  runtimeApi.onSuspend.addListener(function () {
+    flushStatistics().catch(function () { /* reported by applyStatistics */ });
+  });
+}
+
+// IMP-08: sender authorization for the message router.
+//
+// `handleMessage` used to run every branch for every caller, so any extension
+// context could ROTATE_NOW, ROTATE_ORIGIN for an origin it is not on,
+// SS_UPDATE_SITE_SETTING { origin: 'https://bank.example', patch:
+// { enabled: false } } or RESET_STATS. The ISOLATED bridge is type-gated today,
+// so this is defence in depth - but the manifest was the only thing standing
+// between a page and those branches, and that is one edit away from nothing.
+//
+// The model, per message:
+//   * `sender.id`, when the context reports one, must be this extension. A
+//     message from another extension is refused before any branch runs.
+//   * an ORIGIN-SCOPED request (SS_UPDATE_SITE_SETTING, ROTATE_ORIGIN) from a tab
+//     must name the origin of that tab - `normalizeOrigin(sender.tab.url)`,
+//     http/https only - so a frame can never reach another site's entry. A
+//     content script may still rotate or configure its OWN origin: that is the
+//     documented origin-scoped rule, and refusing even that would leave the rule
+//     with no caller it exists for.
+//   * a GLOBAL request (ROTATE_NOW, RESET_STATS, UPDATE_ROTATION_CONFIG) is
+//     refused for a tab sender: those are control-room actions, and the popup and
+//     the Options page have no `sender.tab` and keep working.
+//   * everything else (reads, statistics, hook reports, the salt handshake, the
+//     injector request) stays available to every context of this extension.
+//
+// A refusal answers `{ success: false, error, code }` and writes nothing. The
+// error text is a constant here: a value the sender chose is never echoed into a
+// response or a console line.
+const AUTH_ERROR = 'not authorized';
+
+function isTabSender (sender) {
+  return !!sender && !!sender.tab;
+}
+
+// IMP-08: a tab is only a WEB tab for the origin-scoped rules. The popup and the
+// Options page are extension pages that also happen to be reachable at their own
+// chrome-extension:// URL - and that is how the e2e suite drives them - so they
+// carry a `sender.tab` with no web origin. Treating those as tabs refused the
+// control room's own writes ("not authorized", "extension-page-only") while the
+// real attack the rule exists for, a page reaching another origin's entry, was
+// unaffected.
+function isWebTabSender (sender) {
+  return isTabSender(sender) && senderOrigin(sender) !== '';
+}
+
+// The http(s) origin of the tab a message came from, or '' for an extension page
+// (no tab) and for a tab whose URL is not a real web origin.
+function senderOrigin (sender) {
+  return isTabSender(sender) ? normalizeOrigin(sender.tab.url) : '';
+}
+
+function isSenderThisExtension (sender) {
+  // No `id` at all is a harness or a context that predates the field, not a
+  // foreign extension: the check is "when present", as IMP-08 states.
+  if (!sender || sender.id === undefined || sender.id === null) return true;
+  return sender.id === chrome.runtime.id;
+}
+
+// Answer a refusal and close the channel. Always `false`: nothing is queued, so
+// there is no async reply to wait for.
+function refuseMessage (sendResponse, code) {
+  sendResponse({ success: false, error: AUTH_ERROR, code: code });
+  return false;
+}
+
 function handleMessage (message, sender, sendResponse) {
   if (!message || typeof message.type !== 'string') return false;
+  if (!isSenderThisExtension(sender)) {
+    return refuseMessage(sendResponse, 'unauthorized-sender');
+  }
 
   if (message.type === 'UPDATE_STATS') {
     respond(updateStatistics(message.data, sender.tab?.url, sender.url), sendResponse,
-      'Failed to update statistics:', function () { return { success: true }; },
-      function (error) { return error.message; });
+      'Failed to update statistics:', function () { return { success: true }; });
     return true; // Keep channel open for async response
   }
 
   if (message.type === 'GET_STATS') {
     respond(getStatistics(), sendResponse, 'Failed to get statistics:',
-      function (stats) { return { success: true, stats }; },
-      function (error) { return error.message; });
+      function (stats) { return { success: true, stats }; });
     return true;
   }
 
   if (message.type === 'RESET_STATS') {
+    // IMP-08: global and destructive, so extension pages only - a tab that
+    // could reset the counters would also be able to erase the record of what
+    // it had read.
+    if (isWebTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
     respond(resetStatistics(), sendResponse, 'Failed to reset statistics:',
-      function () { return { success: true }; },
-      function (error) { return error.message; });
+      function () { return { success: true }; });
     return true;
   }
 
@@ -213,8 +337,7 @@ function handleMessage (message, sender, sendResponse) {
     // the only report that may describe what was installed or clear a failure.
     respond(reportHookStatus(message.failed, message.total, message.origin, message.top, message.surfaces, message.failedSurfaces, message.pageDerived === true || message.protocol === 1), sendResponse,
       'Failed to record hook status:',
-      function (diagnostics) { return { success: true, diagnostics }; },
-      function (error) { return error.message; });
+      function (diagnostics) { return { success: true, diagnostics }; });
     return true;
   }
 
@@ -224,17 +347,19 @@ function handleMessage (message, sender, sendResponse) {
   // that. They now arrive here as a patch, so this worker stays the only writer
   // and the merge happens under its critical section.
   if (message.type === 'SS_DIAGNOSTIC') {
-    respond(reportPageDiagnostics(message.patch), sendResponse,
+    // IMP-12: the text fields in this patch are rendered verbatim by the
+    // Diagnostics pane, so a tab's copy is reduced to a fixed vocabulary or a
+    // hex digest before the merge. An extension page (and the worker's own
+    // corrupt-map report, which has no sender at all) is trusted as before.
+    respond(reportPageDiagnostics(message.patch, isTabSender(sender)), sendResponse,
       'Failed to record a page diagnostic:',
-      function (diagnostics) { return { success: true, diagnostics }; },
-      function (error) { return error.message; });
+      function (diagnostics) { return { success: true, diagnostics }; });
     return true;
   }
 
   if (message.type === 'GET_DIAGNOSTICS') {
     respond(getDiagnostics(), sendResponse, 'Failed to read diagnostics:',
-      function (diagnostics) { return { success: true, diagnostics }; },
-      function (error) { return error.message; });
+      function (diagnostics) { return { success: true, diagnostics }; });
     return true;
   }
 
@@ -246,8 +371,7 @@ function handleMessage (message, sender, sendResponse) {
   if (message.type === 'SS_BOOTSTRAP_FAILED') {
     respond(reportBootstrapFailure(message.reason, reportedOrigin(message.origin, sender)), sendResponse,
       'Failed to record bootstrap failure:',
-      function (diagnostics) { return { success: true, diagnostics }; },
-      function (error) { return error.message; });
+      function (diagnostics) { return { success: true, diagnostics }; });
     return true;
   }
 
@@ -283,73 +407,57 @@ function handleMessage (message, sender, sendResponse) {
     // No log label: this branch has always answered with the injector's own
     // result and never written to the console.
     respond(injectMainWorld(sender), sendResponse, null,
-      function (result) { return result; },
-      function (error) { return error && error.message ? error.message : String(error); });
+      function (result) { return result; });
     return true;
   }
 
   // CORE-14b: the install-wide salt has ONE writer. A content script that does
   // not find `ss_salt` asks here instead of generating its own, so the first
   // load of a fresh install cannot end up with two frames deriving from two
-  // different roots. Serialised through the same rotation queue: reading and
-  // creating the salt is the same critical section a rotation touches.
+  // different roots.
+  //
+  // IMP-65: this used to take a slot in the ROTATION queue, so every frame that
+  // asked for the salt stood behind whatever rotation was running - and a
+  // rotation reloads tabs, which makes every waiting frame ask again. The read
+  // is single-flight instead (one promise per worker lifetime, shared by every
+  // caller); the CREATE still runs inside the rotation queue, which is the only
+  // critical section that removes salt keys.
   if (message.type === 'SS_GET_SALT') {
-    enqueueRotation(async function () {
-      const stored = await chrome.storage.local.get(['ss_salt']);
-      // CORE-14b (round 6): this used to hand back any truthy string, and
-      // core/salts.js rejects an answer that is not 32+ hex digits and falls
-      // back to createSalt() - a page-context write. A corrupt or legacy salt
-      // (a hand-edited store, a partially restored profile, the one-shot
-      // migrate) therefore became one salt PER FRAME: the top document and its
-      // iframes derived from different roots inside a single page, which is the
-      // parent/child contradiction the single-writer rule above exists to
-      // prevent. Validate here, regenerate here, and record the corruption so a
-      // silently replaced identity is visible instead of looking like a
-      // first-run install.
-      if (isValidSaltHex(stored && stored.ss_salt)) {
-        return { success: true, salt: stored.ss_salt };
-      }
-      const corrupt = stored ? stored.ss_salt : undefined;
-      const salt = randomSaltHex('');
-      await chrome.storage.local.set({ ss_salt: salt });
-      if (corrupt !== undefined && corrupt !== null) {
-        const label = typeof corrupt === 'string' ? corrupt.slice(0, 80) : typeof corrupt;
-        await updateDiagnostics(function (current) {
-          if (!current.corruptSalt) {
-            current.corruptSalt = label;
-            current.corruptSaltAt = new Date().toISOString();
-          }
-          return current;
-        });
-      }
-      return { success: true, salt: salt };
-    }).then((result) => {
+    getInstallSalt().then((result) => {
       sendResponse(result);
     }).catch((error) => {
-      sendResponse({ success: false, error: error && error.message ? error.message : String(error), code: 'salt-unavailable' });
+      sendResponse({ success: false, error: errorText(error), code: 'salt-unavailable' });
     });
     return true;
   }
 
   if (message.type === 'GET_ROTATION_STATUS') {
     respond(getRotationStatus(), sendResponse, 'Failed to get rotation status:',
-      function (status) { return { success: true, status }; },
-      function (error) { return error.message; });
+      function (status) { return { success: true, status }; });
     return true;
   }
 
   if (message.type === 'ROTATE_NOW') {
+    // IMP-08: a global rotation replaces every identity at once, so it is an
+    // extension-page action. A tab that could trigger it would also be able to
+    // reload every other tab the user has open.
+    if (isWebTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
     respond(rotateFingerprintNow(), sendResponse, 'Failed to rotate fingerprint:',
-      function () { return { success: true }; },
-      function (error) { return error.message; });
+      function () { return { success: true }; });
     return true;
   }
 
   if (message.type === 'UPDATE_ROTATION_CONFIG') {
+    // IMP-08: global for the same reason - it re-arms the alarms that drive
+    // every schedule in the profile, so it is not a tab's call.
+    if (isWebTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
     respond(Promise.all([setupRotationAlarm(), setupSaltGuardAlarm()]), sendResponse,
       'Failed to update rotation config:',
-      function () { return { success: true }; },
-      function (error) { return error.message; });
+      function () { return { success: true }; });
     return true;
   }
 
@@ -369,6 +477,23 @@ function handleMessage (message, sender, sendResponse) {
   //   response { success: true, entry, applied, dropped }
   //            { success: false, error, code }
   if (message.type === 'SS_UPDATE_SITE_SETTING') {
+    // IMP-08: origin-scoped. A tab may only write the origin it is on, so its
+    // batch may name exactly one origin and that origin has to be the tab's own -
+    // `updates` can name any number of origins, which is the whole point of the
+    // form and the reason a tab cannot use it to reach another site.
+    const tabOrigin = senderOrigin(sender);
+    // An extension page opened in a TAB (the popup is also reachable at its own
+    // chrome-extension:// URL, and that is how the e2e suite drives it) has a
+    // `sender.tab` but no web origin. senderOrigin() answers '' for it, and the
+    // rule is about web origins - so only a real http(s) tab is scoped.
+    if (tabOrigin) {
+      const targets = isPlainObject(message.updates)
+        ? Object.keys(message.updates)
+        : [message.origin];
+      if (targets.length !== 1 || normalizeOrigin(targets[0]) !== tabOrigin) {
+        return refuseMessage(sendResponse, 'origin-mismatch');
+      }
+    }
     handleSiteSettingUpdate(message).then((result) => {
       sendResponse(result);
     }).catch((error) => {
@@ -386,6 +511,14 @@ function handleMessage (message, sender, sendResponse) {
     if (!parsedOrigin) {
       sendResponse({ success: false, error: 'invalid origin', code: 'invalid-origin' });
       return true;
+    }
+    // IMP-08: origin-scoped - a tab may rotate the origin it is on and no other.
+    // Rotating one's own origin is the documented case (the per-site control in
+    // the popup is the usual caller, but a frame asking for itself is the same
+    // request about the same origin); reaching across to another site is not.
+    const rotationTabOrigin = senderOrigin(sender);
+    if (rotationTabOrigin && rotationTabOrigin !== parsedOrigin) {
+      return refuseMessage(sendResponse, 'origin-mismatch');
     }
     rotateOriginSalt(parsedOrigin).then(async () => {
       // Record the rotation time on the site settings entry so the next
@@ -445,7 +578,7 @@ chrome.commands.onCommand.addListener((command) => {
 
         // CORE-02: the toggle is a merge inside the site-settings queue, so it
         // cannot revert a popup/Options save that lands at the same moment.
-        await mutateSiteSetting(origin, function (current) {
+        const entry = await mutateSiteSetting(origin, function (current) {
           // PROP-12: `current.enabled !== false` ignored `pausedUntil`, so a
           // pause whose deadline had lapsed was still read as "paused" and the
           // shortcut RESUMED a site the user had asked to pause. The single
@@ -476,23 +609,30 @@ chrome.commands.onCommand.addListener((command) => {
           delete paused.pausedUntil;
           return paused;
         });
-        // PROP-12: same predicate as the decision above - the notification used
-        // to answer `enabled === false` on its own and tell the user the
-        // opposite of what the merge had just written.
-        const nextEnabled = await isOriginEnabled(origin);
+        // IMP-61: the notification reads the entry that SURVIVED the merge
+        // (mutateSiteSetting returns it) instead of re-reading the whole map
+        // afterwards. The re-read was a second storage round trip whose answer
+        // could differ from what the merge had just written - a concurrent
+        // popup save landing in between made the worker tell the user the
+        // opposite of what it had done. Same predicate (originEnabled), one
+        // read.
+        const nowEnabled = originEnabled(entry);
 
         try {
           await chrome.notifications.create({
             type: 'basic',
             iconUrl: 'images/icon48.png',
             title: 'ShapeShift',
-            message: nextEnabled ? 'Protection resumed for this site' : 'Protection paused for this site',
+            message: nowEnabled ? 'Protection resumed for this site' : 'Protection paused for this site',
             priority: 0
           });
         } catch (e) { /* notifications are best-effort */ }
 
         if (typeof tab.id === 'number') {
-          try { chrome.tabs.reload(tab.id); } catch (e) { }
+          // IMP-62: the reload is awaited and its rejection absorbed. A bare
+          // call left a rejected promise unhandled when the tab had already
+          // navigated away, which the worker cannot report anywhere.
+          try { await chrome.tabs.reload(tab.id); } catch (e) { /* tab gone */ }
         }
       } catch (e) {
         console.error('[ShapeShift Commands] toggle failed:', e);
@@ -513,14 +653,9 @@ chrome.commands.onCommand.addListener((command) => {
 function originEnabled (entry: any, now?: number): boolean {
   if (!entry || typeof entry !== 'object') return true;
   if (entry.enabled !== false) return true;
-  const until = entry.pausedUntil;
-  let untilMs = null;
-  if (typeof until === 'number' && Number.isFinite(until)) {
-    untilMs = until;
-  } else if (typeof until === 'string' && until !== '') {
-    const parsed = Date.parse(until);
-    if (Number.isFinite(parsed)) untilMs = parsed;
-  }
+  // IMP-58: the deadline parse lives in parsePauseDeadline() so the sweep and
+  // this predicate cannot disagree about a numeric or unparseable value.
+  const untilMs = parsePauseDeadline(entry);
   if (untilMs === null) return false;
   const reference = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
   return untilMs <= reference;
@@ -591,9 +726,15 @@ function updateDiagnostics (mutator) {
   });
 }
 
-async function getDiagnostics() {
-  const result = await chrome.storage.session.get([DIAGNOSTICS_KEY]);
-  return result[DIAGNOSTICS_KEY] || {
+// IMP-89: the record a session that has no `ss_diagnostics` yet reads as. This
+// used to be an inline literal inside getDiagnostics(), and it had drifted from
+// the fields the merge paths actually write: `failedSurfaceCount`,
+// `lastWorkerError` and `lastWorkerErrorAt` were missing, so a fresh session
+// answered a record with three fewer keys than the one the first report stored -
+// a reader (or a test) comparing the two shapes saw a field appear out of
+// nowhere. One factory now seeds both the read and, through it, every merge.
+function emptyDiagnostics () {
+  return {
     failedInstallers: 0,
     totalInstallers: 0,
     lastFailureAt: null,
@@ -605,8 +746,16 @@ async function getDiagnostics() {
     // GAP-56: the surfaces that did NOT install, by the label the hook file
     // pushed onto ssHookFailures ('fonts', 'sensors', ...), so Diagnostics can
     // name the broken surface instead of only counting failures.
-    failedSurfaces: []
+    failedSurfaces: [],
+    failedSurfaceCount: 0,
+    lastWorkerError: null,
+    lastWorkerErrorAt: null
   };
+}
+
+async function getDiagnostics() {
+  const result = await chrome.storage.session.get([DIAGNOSTICS_KEY]);
+  return result[DIAGNOSTICS_KEY] || emptyDiagnostics();
 }
 
 // GAP-25/GAP-56: `surfaces` and `failedSurfaces` arrive from a content script,
@@ -653,60 +802,123 @@ function sanitizeSurfaceLabels (value: unknown): string[] | null {
 // diagnostics shape is what the Options pane renders and what
 // `failedInstallers` drives the badge from, so a frame must not be able to write
 // a field it does not own.
+//
+// IMP-12: every field now carries TWO reductions. `page` is the trusted one -
+// an extension page (the popup, the Options page) and this worker's own
+// corrupt-map report, which has no sender at all. `tab` is what a content script
+// gets: the pane renders these values verbatim and a frame is not a source the
+// user should be asked to trust, so page text becomes a fixed vocabulary or a
+// hex digest instead of being stored as typed. What core/config.js and
+// core/salts.js genuinely need still lands - a config key survives the
+// conservative pattern below, every timestamp is normalised, and the corrupt
+// salt becomes a digest that still tells two corruptions apart.
+// The fixed vocabulary a tab's page text is reduced to: one of 'string',
+// 'number', 'boolean', 'object', 'array', 'null', 'undefined', 'other'. The
+// pane gets the SHAPE of what was stored, never the value itself.
+function describeDiagnosticValue (value) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean' || kind === 'undefined') return kind;
+  if (kind === 'object') return 'object';
+  return 'other';
+}
+
+// FNV-1a twice over the text, 16 hex digits: stable across worker lifetimes,
+// different for two different corruptions, and no page text survives it.
+function diagnosticDigest (value) {
+  const text = String(value);
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    first = Math.imul(first ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    second = Math.imul(second ^ text.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  const hex = function (n) { return ('00000000' + n.toString(16)).slice(-8); };
+  return hex(first) + hex(second);
+}
+
+// A timestamp is the one page-supplied value with a real grammar: keep it only
+// when it parses, and store the canonical ISO form so two spellings of one
+// instant cannot both reach the pane.
+function diagnosticTimestamp (value) {
+  if (typeof value !== 'string' || value === '') return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+// Config keys are camelCase identifiers. A name outside that shape is not a key
+// this extension could have dropped, so a tab's list is FILTERED rather than
+// clamped: the pane still names the setting without carrying the frame's text.
+const CONFIG_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
+const CONFIG_KEY_BLOCKED = ['__proto__', 'constructor', 'prototype'];
+function diagnosticConfigKeys (value) {
+  if (!Array.isArray(value)) return null;
+  const keys = [];
+  for (let i = 0; i < value.length && keys.length < 50; i++) {
+    const raw = value[i];
+    if (typeof raw !== 'string' || !CONFIG_KEY_RE.test(raw)) continue;
+    if (CONFIG_KEY_BLOCKED.indexOf(raw) !== -1 || keys.indexOf(raw) !== -1) continue;
+    keys.push(raw);
+  }
+  return keys;
+}
+
 const PAGE_DIAGNOSTIC_FIELDS = {
-  invalidConfigKeys: function (value) {
-    if (!Array.isArray(value)) return null;
-    return value.filter(function (key) { return typeof key === 'string'; })
-      .slice(0, 50)
-      .map(function (key) { return key.slice(0, 60); });
+  invalidConfigKeys: {
+    page: function (value) {
+      if (!Array.isArray(value)) return null;
+      return value.filter(function (key) { return typeof key === 'string'; })
+        .slice(0, 50)
+        .map(function (key) { return key.slice(0, 60); });
+    },
+    tab: diagnosticConfigKeys
   },
-  invalidConfigAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
+  invalidConfigAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
+  corruptPauseUntil: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 80) : null; },
+    tab: function (value) { return describeDiagnosticValue(value); }
   },
-  corruptPauseUntil: function (value) {
-    return typeof value === 'string' ? value.slice(0, 80) : null;
-  },
-  corruptPauseAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
-  },
+  corruptPauseAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
   // PROP-13: core/salts.js has been sending these two since GAP-79, but a patch
   // field the whitelist does not name is dropped by the merge below - so a
   // stored salt that is not 32+ hex digits was repaired silently and the
-  // "reported once" record never reached the UI. Same clamps as the pause pair:
-  // the salt label is page-derived text (the sender slices to 80) and the
-  // timestamp is an ISO string.
-  corruptSalt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 80) : null;
+  // "reported once" record never reached the UI. A tab's copy is the page's own
+  // text, so it is reduced to a digest; the timestamp beside it is normalised.
+  corruptSalt: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 80) : null; },
+    tab: function (value) { return diagnosticDigest(value); }
   },
-  corruptSaltAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
-  },
+  corruptSaltAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
   // GAP-86: `ss_site_settings` is read by every path that touches it, and a
   // corrupt value (a string, a number, an array) used to be spread by
   // `Object.assign({}, value)` into index-keyed junk origins ("0".."6" for a
   // 7-character string) and written back, where it survived for the life of the
   // profile. The map is now rebuilt from a plain object only, and the first
   // corrupt read is recorded here so Diagnostics can show it instead of the
-  // seven fake sites.
-  corruptSiteSettings: function (value) {
-    return typeof value === 'string' ? value.slice(0, 120) : null;
+  // seven fake sites. Only this worker reports it, so a tab's value is reduced
+  // to the type it found rather than stored.
+  corruptSiteSettings: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 120) : null; },
+    tab: function (value) { return describeDiagnosticValue(value); }
   },
-  corruptSiteSettingsAt: function (value) {
-    return typeof value === 'string' ? value.slice(0, 40) : null;
-  }
+  corruptSiteSettingsAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp }
 };
 
 /**
  * Merge a page-context diagnostics patch through the one diagnostics queue.
  * @param {object} patch - Whitelisted fields reported by core/config.js.
+ * @param {boolean} [fromTab] - The sender is a content script, so its text is
+ *   reduced to the fixed vocabulary/digest instead of being stored as typed.
  * @returns {Promise<object>} The merged diagnostics record.
  */
-async function reportPageDiagnostics (patch) {
+async function reportPageDiagnostics (patch, fromTab?) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return getDiagnostics();
+  const profile = fromTab === true ? 'tab' : 'page';
   return updateDiagnostics(function (current) {
     for (const field in PAGE_DIAGNOSTIC_FIELDS) {
       if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
-      const cleaned = PAGE_DIAGNOSTIC_FIELDS[field](patch[field]);
+      const cleaned = PAGE_DIAGNOSTIC_FIELDS[field][profile](patch[field]);
       // `null` is "unusable value", not "clear the field": a diagnostic that
       // arrives garbled must not wipe a good one recorded a moment earlier.
       if (cleaned !== null) current[field] = cleaned;
@@ -932,6 +1144,9 @@ async function reportBootstrapFailure(reason, origin) {
 const MAIN_INJECT_STAMP_PREFIX = 'ss_inject_';
 const MAIN_INJECT_WINDOW_MS = 5000;
 let mainInjectStampsWritten = 0;
+// IMP-49: the marker keys this worker has written, so the periodic prune reads
+// exactly those instead of the whole session area.
+const mainInjectStampKeys = new Set<string>();
 // GAP-98: the storage stamp alone is a read-then-write, and the two handshakes
 // that an `about:blank` frame produces arrive together - both read "no stamp",
 // both injected, and the second install derived its persona from the ALREADY
@@ -954,11 +1169,14 @@ function collapseMainInject (key, run) {
 
 function mainInjectStampKey (sender) {
   const documentId = sender && typeof sender.documentId === 'string' ? sender.documentId : '';
+  // IMP-89: the pre-106 fallback (tab id + frameId) is gone. It keyed the stamp
+  // on the FRAME, so a same-document handshake that arrived without a
+  // documentId could be answered `skipped: true` for a frame that had already
+  // navigated - and the manifest floor is above the version that stopped
+  // reporting documentId. No documentId means no dedupe key, which is the
+  // pre-existing behaviour for a sender that is not a document at all.
   if (documentId) return MAIN_INJECT_STAMP_PREFIX + documentId;
-  // Chrome before 106 does not report documentId. Fall back to the frame, which
-  // is the pre-existing granularity, rather than skipping the dedupe entirely.
-  if (!sender || !sender.tab || typeof sender.frameId !== 'number') return '';
-  return MAIN_INJECT_STAMP_PREFIX + sender.tab.id + ':' + sender.frameId;
+  return '';
 }
 
 async function mainInjectAlreadyRan (key) {
@@ -977,25 +1195,38 @@ async function recordMainInject (key) {
   if (!key) return;
   try {
     await chrome.storage.session.set({ [key]: Date.now() });
+    mainInjectStampKeys.add(key);
     mainInjectStampsWritten += 1;
     // Stamps are per document, so they accumulate across a long session and a
     // session area is not free. Drop the expired ones every so often instead of
-    // on every call (the read-all is the expensive half).
+    // on every call (the read is the expensive half).
     if (mainInjectStampsWritten % 32 === 0) await pruneMainInjectStamps();
   } catch (e) {
     // Best effort: a failed stamp only costs one dedupe round trip.
   }
 }
 
+// IMP-49: the prune read the WHOLE session area (`get(null)`) every 32nd
+// injection - every `ss_tab_gen_*` stamp, `ss_diagnostics` and every other
+// frame's marker came back with it, for a key set this worker had written
+// itself moments earlier. The keys are tracked in memory now, so the read is
+// scoped to them and a worker that has stamped nothing prunes nothing. A marker
+// written by a previous worker lifetime is not in the set; it expires on its own
+// within MAIN_INJECT_WINDOW_MS and the session area drops it with the session.
 async function pruneMainInjectStamps () {
+  if (mainInjectStampKeys.size === 0) return;
   try {
-    const all = await chrome.storage.session.get(null);
+    const keys: string[] = Array.from(mainInjectStampKeys);
+    const stored = await chrome.storage.session.get(keys);
     const stale = [];
     const now = Date.now();
-    for (const key in all || {}) {
-      if (key.indexOf(MAIN_INJECT_STAMP_PREFIX) !== 0) continue;
-      const at = all[key];
-      if (typeof at !== 'number' || (now - at) > MAIN_INJECT_WINDOW_MS) stale.push(key);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const at = stored ? stored[key] : undefined;
+      if (typeof at !== 'number' || (now - at) > MAIN_INJECT_WINDOW_MS) {
+        stale.push(key);
+        mainInjectStampKeys.delete(key);
+      }
     }
     if (stale.length > 0) await chrome.storage.session.remove(stale);
   } catch (e) {
@@ -1058,11 +1289,81 @@ function enqueueStats (task) {
   return statsQueue(task);
 }
 
+// IMP-47: the counters are accumulated in memory and written once per window.
+//
+// Every content script flushes on its own 15 s timer, and every flush used to be
+// a full read-modify-write of `ss_stats`: the whole record read, rebuilt and
+// written back for a handful of increments, on the worker's single thread, with
+// one turn of the stats queue per page. The deltas are merged into one pending
+// record and flushed together instead.
+//
+// The trade-off is durability, and it is deliberate: a worker evicted between
+// two flushes loses the pending window. `ss_stats` is a diagnostic counter, not
+// user state - a lost window is a slightly low count, never a wrong one - and
+// the pagehide flush plus onSuspend cover the ordinary cases. The window is
+// short (5 s, against the content script's 15 s cadence) so what is lost is
+// bounded by one window.
+const STATS_FLUSH_WINDOW_MS = 5000;
+let pendingStats = null;
+let statsFlushTimer = null;
+
 function updateStatistics(data, tabUrl, senderUrl) {
-  return enqueueStats(() => applyStatistics(data, tabUrl, senderUrl));
+  return enqueueStats(() => accumulateStatistics(data, tabUrl, senderUrl));
 }
 
-async function applyStatistics(data, tabUrl, senderUrl) {
+// Clamp ONE message's contribution. A content script is not a trustworthy
+// counter source (A6): its channel is page-writable, so one message carrying
+// { canvasReads: 1e15 } would pin the total forever. The ceiling belongs to the
+// delta (GAP-63) - it is applied here, per message, and never to the stored
+// total or to the accumulated window.
+function statsDelta (value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(n, 100000);
+}
+
+function accumulateStatistics (data, tabUrl, senderUrl) {
+  if (!pendingStats) pendingStats = { deltas: {}, origins: [] };
+  const pending = pendingStats;
+  if (data && typeof data === 'object') {
+    for (const key in data) {
+      const add = statsDelta(data[key]);
+      if (add === 0) continue;
+      pending.deltas[key] = (Number(pending.deltas[key]) || 0) + add;
+    }
+  }
+  // P2: sender.tab is undefined for messages from the popup/options pages, so
+  // a future UI-originated UPDATE_STATS would silently skip this. Fall back to
+  // sender.url, and only count http(s) origins: a chrome-extension:// URL is
+  // the extension talking to itself, not a protected site. The origin is
+  // resolved at flush time, where the pause check is a single read per
+  // distinct origin instead of one per message.
+  const sourceUrl = tabUrl || senderUrl;
+  if (sourceUrl && pending.origins.indexOf(sourceUrl) === -1) {
+    pending.origins.push(sourceUrl);
+  }
+  if (statsFlushTimer === null) {
+    statsFlushTimer = setTimeout(function () {
+      statsFlushTimer = null;
+      flushStatistics().catch(function () { /* reported by applyStatistics */ });
+    }, STATS_FLUSH_WINDOW_MS);
+  }
+}
+
+// Write the pending window, if any. Every caller goes through the stats queue,
+// so the read-modify-write stays atomic against a concurrent reset or boot.
+function flushStatistics () {
+  const pending = pendingStats;
+  pendingStats = null;
+  if (statsFlushTimer !== null) {
+    clearTimeout(statsFlushTimer);
+    statsFlushTimer = null;
+  }
+  if (!pending) return Promise.resolve();
+  return enqueueStats(() => applyStatistics(pending.deltas, pending.origins));
+}
+
+async function applyStatistics(deltas, origins) {
   try {
     const result = await chrome.storage.local.get(['ss_stats']);
     let stats: Record<string, any> = result.ss_stats || {};
@@ -1070,21 +1371,27 @@ async function applyStatistics(data, tabUrl, senderUrl) {
     // Convert Set to Array for storage, then back to Set
     let sitesProtected = new Set(stats.sitesProtectedArray || []);
 
-    // Add current origin to sites protected.
-    // P2: sender.tab is undefined for messages from the popup/options pages, so
-    // a future UI-originated UPDATE_STATS would silently skip this. Fall back
-    // to sender.url, and only count http(s) origins: a chrome-extension:// URL
-    // is the extension talking to itself, not a protected site.
-    const sourceUrl = tabUrl || senderUrl;
-    if (sourceUrl) {
+    // Add the current origins to sites protected, one read per DISTINCT origin.
+    // IMP-02: this used to add the origin unconditionally, and
+    // getProtectedOrigins() then handed every entry of
+    // ss_stats.sitesProtectedArray to chrome.browsingData.remove - so a
+    // single flush from a site the user had PAUSED put that site on the
+    // rotation wipe list and signed them out of it. The array is a record of
+    // "origins this profile has visited", not of "origins to wipe", so the
+    // pause is honoured here: one definition of the question
+    // (isOriginEnabled -> originEnabled, the worker's mirror of
+    // ssOriginEnabled) decides, and a paused origin never enters the array.
+    for (let i = 0; i < (origins || []).length; i++) {
+      let origin = '';
       try {
-        const parsed = new URL(sourceUrl);
+        const parsed = new URL(origins[i]);
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          sitesProtected.add(parsed.origin);
+          origin = parsed.origin;
         }
       } catch (e) {
         // Invalid URL, skip
       }
+      if (origin && await isOriginEnabled(origin)) sitesProtected.add(origin);
     }
 
     // P2 BUG-4: cap the visited-origins array so a power user does not bloat
@@ -1098,50 +1405,34 @@ async function applyStatistics(data, tabUrl, senderUrl) {
       sitesProtected = new Set(sitesArray);
     }
 
-    // Update counters
-    // Coerce every incoming counter: a forged or corrupted payload must not
-    // poison the totals with NaN or a string, which would then be re-read as
-    // NaN on every subsequent update.
-    //
-    // A6: a content script is not a trustworthy counter source. Its message
-    // channel is page-writable (the MAIN-world injector posts the same SS_STAT
-    // shape, and both guards on that channel are satisfiable by page script), so
-    // one message carrying { canvasReads: 1e15 } would pin the total forever.
-    // Clamp each update to a plausible maximum for a single flush window.
-    //
-    // GAP-63: the ceiling belongs to the DELTA only. It used to be applied to
-    // the stored total as well, so the first flush that pushed a counter past
-    // 100000 rewrote it to 100000-from-zero and then pinned it at 100001 for the
-    // life of the profile (500 000 canvas reads fell to 100 007 after a 7-read
-    // flush). `delta()` bounds what one message may add; `total()` only rejects
-    // a corrupt stored value and never caps a real one.
-    const MAX_COUNTS_PER_UPDATE = 100000;
-    const delta = function (v) {
-      const n = Number(v);
-      if (!Number.isFinite(n) || n <= 0) return 0;
-      return Math.min(n, MAX_COUNTS_PER_UPDATE);
-    };
+    // Update counters. `total()` only rejects a corrupt stored value and never
+    // caps a real one (GAP-63); the per-message ceiling was applied when the
+    // delta was accumulated.
     const total = function (v) {
       const n = Number(v);
       return Number.isFinite(n) && n > 0 ? n : 0;
     };
-    if (!data || typeof data !== 'object') data = {};
+    const add = function (v) {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const source = deltas || {};
     stats = {
       sitesProtectedArray: sitesArray,
       sitesProtected: sitesProtected.size,
-      totalCanvasReads: total(stats.totalCanvasReads) + delta(data.canvasReads),
-      totalWebGLCalls: total(stats.totalWebGLCalls) + delta(data.webglCalls),
-      totalAudioCalls: total(stats.totalAudioCalls) + delta(data.audioCalls),
-      totalNavigatorReads: total(stats.totalNavigatorReads) + delta(data.navigatorReads),
-      totalWebRTCCalls: total(stats.totalWebRTCCalls) + delta(data.webrtcCalls),
-      totalScreenReads: total(stats.totalScreenReads) + delta(data.screenReads),
-      totalFontReads: total(stats.totalFontReads) + delta(data.fontReads),
-      totalTimezoneReads: total(stats.totalTimezoneReads) + delta(data.timezoneReads),
-      totalSensorReads: total(stats.totalSensorReads) + delta(data.sensorReads),
-      totalMediaCodecReads: total(stats.totalMediaCodecReads) + delta(data.mediaCodecReads),
-      totalDrmReads: total(stats.totalDrmReads) + delta(data.drmReads),
-      totalGeolocationReads: total(stats.totalGeolocationReads) + delta(data.geolocationReads),
-      totalTouchReads: total(stats.totalTouchReads) + delta(data.touchReads),
+      totalCanvasReads: total(stats.totalCanvasReads) + add(source.canvasReads),
+      totalWebGLCalls: total(stats.totalWebGLCalls) + add(source.webglCalls),
+      totalAudioCalls: total(stats.totalAudioCalls) + add(source.audioCalls),
+      totalNavigatorReads: total(stats.totalNavigatorReads) + add(source.navigatorReads),
+      totalWebRTCCalls: total(stats.totalWebRTCCalls) + add(source.webrtcCalls),
+      totalScreenReads: total(stats.totalScreenReads) + add(source.screenReads),
+      totalFontReads: total(stats.totalFontReads) + add(source.fontReads),
+      totalTimezoneReads: total(stats.totalTimezoneReads) + add(source.timezoneReads),
+      totalSensorReads: total(stats.totalSensorReads) + add(source.sensorReads),
+      totalMediaCodecReads: total(stats.totalMediaCodecReads) + add(source.mediaCodecReads),
+      totalDrmReads: total(stats.totalDrmReads) + add(source.drmReads),
+      totalGeolocationReads: total(stats.totalGeolocationReads) + add(source.geolocationReads),
+      totalTouchReads: total(stats.totalTouchReads) + add(source.touchReads),
       lastUpdate: new Date().toISOString(),
       lastReset: stats.lastReset || new Date().toISOString()
     };
@@ -1154,6 +1445,9 @@ async function applyStatistics(data, tabUrl, senderUrl) {
 }
 
 async function getStatistics() {
+  // IMP-47: the UI reads the record, so the pending window is written first -
+  // otherwise the popup could be up to one window behind the pages.
+  await flushStatistics();
   const result = await chrome.storage.local.get(['ss_stats']);
   const stats: Record<string, any> = result.ss_stats || {};
 
@@ -1170,6 +1464,13 @@ async function resetStatistics() {
 }
 
 async function resetStatisticsInner() {
+  // IMP-47: a reset drops the pending window with the stored record, or the
+  // next flush would resurrect counts from before the reset.
+  pendingStats = null;
+  if (statsFlushTimer !== null) {
+    clearTimeout(statsFlushTimer);
+    statsFlushTimer = null;
+  }
   await chrome.storage.local.set({
     ss_stats: emptyStats()
   });
@@ -1258,6 +1559,50 @@ async function readSiteSettingsMap (): Promise<Record<string, any>> {
 // message is accepted from any extension page. Validate every field the storage
 // contract in AGENTS.md §6 declares, drop anything else and report what was
 // dropped, exactly like ssValidateConfig does for ssConfig.
+//
+// IMP-11: `noiseOverrides` is the one field with an open key set, and its copy
+// used to take every key it was handed and `Object.assign` a nested object
+// whole. A message could therefore bloat ss_site_settings without end, or write
+// `__proto__` into the clone and set a prototype there - the config path has
+// refused those three names since core/config.ts (isSafeConfigKey). The same
+// three names are refused here, the key count is capped, and a nested object is
+// copied one level deep with the same rules instead of being taken whole.
+const UNSAFE_CONFIG_KEYS = ['__proto__', 'constructor', 'prototype'];
+const MAX_NOISE_OVERRIDE_KEYS = 32;
+
+// Copy one level of a noiseOverrides container. Scalars are kept, a nested
+// object is copied one level with the same rules, and every key refused by
+// UNSAFE_CONFIG_KEYS or by the budget is named in `dropped` so the UI can say
+// what it discarded instead of silently storing less than it was given.
+// `depth` 0 is the container the message named; depth 1 is the one nested level
+// a real override uses (`noiseOverrides.geolocation.noiseLevel`), and anything
+// object-shaped below that is dropped rather than copied.
+function copyNoiseOverrides (value: any, prefix: string, dropped: string[], depth: number) {
+  const cleaned: Record<string, any> = {};
+  let taken = 0;
+  for (const noiseKey in value) {
+    const path = prefix + noiseKey;
+    if (UNSAFE_CONFIG_KEYS.indexOf(noiseKey) !== -1 || taken >= MAX_NOISE_OVERRIDE_KEYS) {
+      dropped.push(path);
+      continue;
+    }
+    const noiseValue = value[noiseKey];
+    if (typeof noiseValue === 'number' && Number.isFinite(noiseValue)) {
+      cleaned[noiseKey] = noiseValue;
+      taken++;
+    } else if (typeof noiseValue === 'boolean') {
+      cleaned[noiseKey] = noiseValue;
+      taken++;
+    } else if (isPlainObject(noiseValue) && depth === 0) {
+      cleaned[noiseKey] = copyNoiseOverrides(noiseValue, path + '.', dropped, 1);
+      taken++;
+    } else {
+      dropped.push(path);
+    }
+  }
+  return cleaned;
+}
+
 function sanitizeSiteSettingUpdate (raw: any) {
   const update: { patch: Record<string, any>; unset: string[]; clear: boolean; dropped: string[] } = { patch: {}, unset: [], clear: false, dropped: [] };
   if (!isPlainObject(raw)) return update;
@@ -1287,15 +1632,7 @@ function sanitizeSiteSettingUpdate (raw: any) {
       }
     } else if (key === 'noiseOverrides') {
       if (!isPlainObject(value)) { update.dropped.push(key); continue; }
-      const cleaned: Record<string, any> = {};
-      for (const noiseKey in value) {
-        const noiseValue = value[noiseKey];
-        if (typeof noiseValue === 'number' && Number.isFinite(noiseValue)) cleaned[noiseKey] = noiseValue;
-        else if (typeof noiseValue === 'boolean') cleaned[noiseKey] = noiseValue;
-        else if (isPlainObject(noiseValue)) cleaned[noiseKey] = Object.assign({}, noiseValue);
-        else update.dropped.push(key + '.' + noiseKey);
-      }
-      update.patch.noiseOverrides = cleaned;
+      update.patch.noiseOverrides = copyNoiseOverrides(value, key + '.', update.dropped, 0);
     } else {
       update.dropped.push(key);
     }
@@ -1352,12 +1689,30 @@ async function applySiteSettingUpdates (updates: Record<string, any>): Promise<{
     // origins by Object.assign({}, 'garbage') and written back.
     const store = await readSiteSettingsMap();
     const applied: Record<string, any> = {};
+    let changed = false;
     for (const origin in normalized) {
+      const previous = store[origin];
       applied[origin] = mergeSiteSetting(store, origin, normalized[origin]);
+      // IMP-49: a merge that changes nothing does not write. The queue used to
+      // re-write the whole map on every request - a toggle that set the value
+      // the entry already had, a `clear` for an origin that was not there - so
+      // the most common UI action cost a full read-modify-write of a map that
+      // can hold 500 origins. The read inside the critical section stays: that
+      // is what keeps a concurrent popup/Options edit from being reverted
+      // (CORE-02), so it is not replaceable by a snapshot taken earlier.
+      if (!sameSiteEntry(previous, applied[origin])) changed = true;
     }
-    await chrome.storage.local.set({ [SITE_SETTINGS_KEY]: store });
+    if (changed) await chrome.storage.local.set({ [SITE_SETTINGS_KEY]: store });
     return { applied, dropped };
   });
+}
+
+// IMP-49: two entries are the same when their stored shape is. Used to skip a
+// write that would store exactly what is already there.
+function sameSiteEntry (a: any, b: any) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 // The single-origin form used by the worker's own paths (rotation timestamps,
@@ -1366,9 +1721,12 @@ async function applySiteSettingUpdates (updates: Record<string, any>): Promise<{
 function mutateSiteSetting (origin: string, mutator: (current: any, store: Record<string, any>) => any) {
   return enqueueSiteSettingsWrite(async function () {
     const store = await readSiteSettingsMap();
-    const next = mutator(store[origin], store);
+    const previous = store[origin];
+    const next = mutator(previous, store);
     if (next === null || typeof next === 'undefined') delete store[origin];
     else store[origin] = next;
+    // IMP-49: same rule as the batch form - no change, no write.
+    if (sameSiteEntry(previous, store[origin])) return store[origin] || null;
     await chrome.storage.local.set({ [SITE_SETTINGS_KEY]: store });
     return store[origin] || null;
   });
@@ -1410,6 +1768,32 @@ async function handleSiteSettingUpdate (message: any) {
 // does not linger as enabled:false forever and confuse the Sites pane. It is
 // deliberately opportunistic (install, startup, salt-guard alarm) rather than a
 // dedicated one-minute alarm: a pause must never be enforced by a timer.
+// IMP-58: the ONE parser for a pause deadline. `originEnabled()` below and both
+// halves of sweepExpiredPauses() each carried their own inline parse, and the
+// sweep's copy only accepted a STRING - a pause recorded as a number (which
+// core/config.js `ssOriginEnabled` has always understood, and which the
+// PROP-12 table test pins) was therefore never swept: the entry stayed
+// `enabled: false` for the life of the profile while the predicate that decides
+// protection called the site resumed. One parser, three callers, one rule.
+//
+// Returns the deadline in epoch ms, or null when this entry is not a pause with
+// a usable deadline - which covers "no entry", "protection on", and a pause
+// whose `pausedUntil` cannot be read (an unparseable deadline stays indefinite
+// on purpose: a pause the user asked for is never lifted because a timestamp
+// failed to parse).
+function parsePauseDeadline (entry: any): number | null {
+  if (!entry || typeof entry !== 'object' || entry.enabled !== false) return null;
+  const until = entry.pausedUntil;
+  let untilMs = null;
+  if (typeof until === 'number' && Number.isFinite(until)) {
+    untilMs = until;
+  } else if (typeof until === 'string' && until !== '') {
+    const parsed = Date.parse(until);
+    if (Number.isFinite(parsed)) untilMs = parsed;
+  }
+  return untilMs;
+}
+
 async function sweepExpiredPauses() {
   // GAP-86: a corrupt map is read as empty here - iterating a string would give
   // it seven fake index-keyed origins to consider (and, on the write half below,
@@ -1421,10 +1805,8 @@ async function sweepExpiredPauses() {
   // edit or a rotation that landed during the sweep was silently reverted.
   const expired = [];
   Object.keys(store).forEach(function (origin) {
-    const entry = store[origin];
-    if (!entry || entry.enabled !== false || typeof entry.pausedUntil !== 'string') return;
-    const until = Date.parse(entry.pausedUntil);
-    if (!Number.isFinite(until) || until > now) return;
+    const until = parsePauseDeadline(store[origin]);
+    if (until === null || until > now) return;
     expired.push(origin);
   });
   if (expired.length === 0) return false;
@@ -1437,12 +1819,11 @@ async function sweepExpiredPauses() {
     const latest = await readSiteSettingsMap();
     let changed = false;
     expired.forEach(function (origin) {
-      const entry = latest[origin];
       // Re-check against the fresh value: the user may have resumed the site or
       // set a new deadline while this sweep was awaiting storage.
-      if (!entry || entry.enabled !== false || typeof entry.pausedUntil !== 'string') return;
-      const until = Date.parse(entry.pausedUntil);
-      if (!Number.isFinite(until) || until > Date.now()) return;
+      const until = parsePauseDeadline(latest[origin]);
+      if (until === null || until > Date.now()) return;
+      const entry = latest[origin];
       // Build a new object rather than deleting in place, so nothing else that
       // holds a reference to the old entry observes a half-swept pause.
       const next = Object.assign({}, entry);
@@ -1477,6 +1858,13 @@ async function checkAndRotateFingerprint(): Promise<void> {
   const result = await chrome.storage.local.get(['ssConfig', 'ss_rotation_info']);
   const config: Record<string, any> = result.ssConfig || {};
   const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+  // IMP-48: the config and the map are read ONCE per tick and handed down. The
+  // per-origin path used to read `ssConfig` again for every origin and
+  // `ss_site_settings` twice more, all on the worker's single thread, on an
+  // alarm that can fire every minute. Nothing is cached ACROSS operations: a
+  // config the options page has just written has to be seen by the next tick,
+  // so the context lives for one operation only.
+  const context = { config: config, siteSettings: {} as Record<string, any> };
 
   // Global scheduled rotation only. Per-origin rotation is independent and
   // must still run when global auto-rotation is off, so it is not gated by
@@ -1491,7 +1879,7 @@ async function checkAndRotateFingerprint(): Promise<void> {
     const timeSinceRotation = now - lastRotation;
 
     if (timeSinceRotation >= intervalMs) {
-      await rotateFingerprintNow();
+      await rotateFingerprintNow(context);
     }
   }
 
@@ -1501,6 +1889,7 @@ async function checkAndRotateFingerprint(): Promise<void> {
   // removed, the tab generation is bumped, and the bfcache guard reloads the
   // tab on next activation). This is independent of the global rotation above.
   const siteSettings = await readSiteSettingsMap();
+  context.siteSettings = siteSettings;
   const origins = Object.keys(siteSettings);
   const nowMs = Date.now();
   for (let i = 0; i < origins.length; i++) {
@@ -1528,7 +1917,7 @@ async function checkAndRotateFingerprint(): Promise<void> {
 
     let rotationError = null;
     try {
-      await rotateOriginSalt(origin);
+      await rotateOriginSalt(origin, context);
       // CORE-02: the timestamp write happens inside the site-settings queue, so
       // it cannot interleave with a UI-driven merge (and vice versa).
       // BUG-10: `entry` was captured before the awaited rotation, so merging it
@@ -1616,22 +2005,30 @@ async function setupRotationAlarm(): Promise<void> {
 }
 
 // Listen for alarm
-chrome.alarms.onAlarm.addListener((alarm) => {
-  guardListener('onAlarm', async () => {
-    if (alarm.name === 'fingerprint-rotation-check') {
-      await checkAndRotateFingerprint();
-    } else if (alarm.name === SALT_GUARD_ALARM) {
-      await sweepExpiredPauses();
-      await reloadStaleTabs();
-    }
-  });
-});
+chrome.alarms.onAlarm.addListener((alarm) => guardListener('onAlarm', async () => {
+  if (alarm.name === 'fingerprint-rotation-check') {
+    await checkAndRotateFingerprint();
+  } else if (alarm.name === SALT_GUARD_ALARM) {
+    await sweepExpiredPauses();
+    await reloadStaleTabs();
+  }
+}, alarm));
 
 // A1: the http(s) origins the extension actually protects. Used to scope
 // chrome.browsingData.remove (a call with no `origins` filter wipes the entire
 // profile) and to keep a per-origin wipe from touching anything else. Only
 // web origins are returned: an entry can be a bare origin string written by the
 // UI, so each candidate is re-parsed and normalized.
+//
+// IMP-02: "protected" is a property of the origin, not of the list it came
+// from. This used to union every key of ss_site_settings with
+// ss_stats.sitesProtectedArray and wipe all of them, so an origin the user had
+// explicitly paused (`{ enabled: false }`) lost its cookies, localStorage and
+// IndexedDB on the next rotation - the opposite of what the pause asks for.
+// Every candidate is now filtered through originEnabled(), the worker's mirror
+// of ssOriginEnabled, which is the one definition of the question (AGENTS.md
+// §6: absence of an entry means protected, a pause is explicit, and a pause
+// whose `pausedUntil` has lapsed counts as resumed).
 async function getProtectedOrigins(): Promise<string[]> {
   const result = await chrome.storage.local.get(['ss_stats']);
   const stats: Record<string, any> = result.ss_stats || {};
@@ -1646,7 +2043,17 @@ async function getProtectedOrigins(): Promise<string[]> {
   candidates.forEach(function (candidate) {
     try {
       const parsed = new URL(candidate);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origins.push(parsed.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const origin = parsed.origin;
+        // The map is keyed by origin, but a hand-edited or legacy entry can be
+        // keyed by the un-normalized string the candidate came from, so both
+        // spellings are consulted before the origin is called protected.
+        const entry = siteSettings[origin] === undefined
+          ? siteSettings[candidate]
+          : siteSettings[origin];
+        if (!originEnabled(entry)) return;
+        origins.push(origin);
+      }
     } catch (e) {
       // Not a parseable URL: never hand it to browsingData.
     }
@@ -1666,19 +2073,67 @@ function enqueueRotation(task: () => Promise<any>): Promise<any> {
   return rotationQueue(task);
 }
 
-// Perform fingerprint rotation
-async function rotateFingerprintNow() {
-  return enqueueRotation(rotateFingerprintNowInner);
+// IMP-46: the salt keys a rotation has to drop, without reading the whole of
+// chrome.storage.local. `get(null)` came back with the config, every counter and
+// every salt so the caller could pick out a few key names; the set is derivable
+// from the origins the profile itself records:
+//
+//   * `ss_salt` - the install-wide salt, always present;
+//   * one `ss_salt:<origin>` per entry of ss_site_settings (a pause or an
+//     override is written for an origin the user has touched);
+//   * one per origin in ss_stats.sitesProtectedArray - the record of origins
+//     that reported reads, which is where a per-origin salt exists for a site
+//     that has no settings row.
+//
+// The trade-off is explicit: a salt whose origin is in NEITHER list is left
+// alone. Reaching it needs the full read this replaces, and an origin the
+// profile has no record of is one it never recorded a visit from - the same
+// union getProtectedOrigins() scopes a wipe by.
+async function collectSaltKeys () {
+  const saltKeys = ['ss_salt'];
+  const known = { ss_salt: true };
+  const addOrigin = function (origin) {
+    if (typeof origin !== 'string' || origin === '') return;
+    const key = 'ss_salt:' + origin;
+    if (known[key]) return;
+    known[key] = true;
+    saltKeys.push(key);
+  };
+  const settings = await readSiteSettingsMap();
+  Object.keys(settings).forEach(addOrigin);
+  const statsResult = await chrome.storage.local.get(['ss_stats']);
+  const stats: Record<string, any> = statsResult.ss_stats || {};
+  const visited = Array.isArray(stats.sitesProtectedArray) ? stats.sitesProtectedArray : [];
+  visited.forEach(addOrigin);
+  return saltKeys;
 }
 
-async function rotateFingerprintNowInner() {
+// Perform fingerprint rotation
+async function rotateFingerprintNow(context?) {
+  return enqueueRotation(function () { return rotateFingerprintNowInner(context); });
+}
+
+async function rotateFingerprintNowInner(context?) {
   try {
     // Generate new salt (removes the old ones, forcing regeneration). Salts are
     // stored per origin ("ss_salt:<origin>"), so every salt key must go:
     // removing only the legacy "ss_salt" would rotate nothing at all.
-    const allSalts = await chrome.storage.local.get(null);
-    const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
-    if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
+    //
+    // IMP-46: the key list used to come from `get(null)` - the whole of
+    // chrome.storage.local, config and counters included, to find a handful of
+    // key NAMES. It is derivable from what the profile records about the origins
+    // it knows (see collectSaltKeys).
+    const saltKeys = await collectSaltKeys();
+    await chrome.storage.local.remove(saltKeys);
+    // IMP-65: a rotation used to leave storage with NO install salt at all and
+    // rely on the next SS_GET_SALT to re-mint one. Every frame that asked in
+    // between was answered from the single-flight cache - the pre-rotation salt
+    // - so the page kept the identity the user had just rotated away from, and a
+    // rotation that ran while no page was open left an empty key behind. Mint
+    // the replacement here, inside the same critical section that removed the
+    // old one, and drop the cached answer so the next ask reads it.
+    await chrome.storage.local.set({ ss_salt: randomSaltHex() });
+    invalidateInstallSalt();
 
     // Feature 5.4: advance the generation so every already-stamped tab counts
     // as stale and is reloaded once it is next activated (see the salt guard
@@ -1702,8 +2157,10 @@ async function rotateFingerprintNowInner() {
     // reload every open tab and raise an OS notification unconditionally, which
     // is invasive and impossible to decline. Read the switches here rather than
     // at the call sites so every rotation path honours them.
-    const cfgResult = await chrome.storage.local.get(['ssConfig']);
-    const cfg: Record<string, any> = cfgResult.ssConfig || {};
+    // IMP-48: the tick that called this already holds the config.
+    const cfg: Record<string, any> = context && context.config
+      ? context.config
+      : (await chrome.storage.local.get(['ssConfig'])).ssConfig || {};
 
     // Session coherence: a rotation that changes every
     // fingerprint surface but leaves the site's cookies and storage in place
@@ -1759,12 +2216,17 @@ async function rotateFingerprintNowInner() {
         ? await chrome.tabs.query({})
         : await chrome.tabs.query({ active: true });
       for (const tab of tabs) {
-        if (tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
-          try {
-            await chrome.tabs.reload(tab.id);
-          } catch (e) {
-            // Tab might not be reloadable, skip
-          }
+        // IMP-62: the worker's own reloadable predicate. The inline
+        // `startsWith('chrome://'|'chrome-extension://')` pair answered
+        // "reloadable" for `about:blank`, `devtools://`, `edge://` and a URL
+        // with no scheme at all, so an opted-in rotation reloaded surfaces the
+        // salt guard deliberately leaves alone - and the copy would keep
+        // drifting every time a privileged scheme is added to isReloadable().
+        if (!isReloadable(tab.url)) continue;
+        try {
+          await chrome.tabs.reload(tab.id);
+        } catch (e) {
+          // Tab might not be reloadable, skip
         }
       }
     }
@@ -1801,14 +2263,14 @@ async function rotateFingerprintNowInner() {
 // salt-key naming convention as salts.js ("ss_salt:<origin>") and the same
 // bumpSaltGeneration() guard as the full rotation path, but skips the global
 // salt wipe, the browsing-data clear, and the bulk tab reload.
-async function rotateOriginSalt(origin) {
+async function rotateOriginSalt(origin, context?) {
   if (!origin) throw new Error('No origin provided for rotation');
   // N (round 6): serialised through the same chain as the global rotation, so
   // the two can never interleave their read-modify-writes.
-  return enqueueRotation(function () { return rotateOriginSaltInner(origin); });
+  return enqueueRotation(function () { return rotateOriginSaltInner(origin, context); });
 }
 
-async function rotateOriginSaltInner(origin: string): Promise<void> {
+async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
 
   // CORE-06: the salt key depends on the live config. With per-origin
   // fingerprints OFF the whole profile shares ONE salt under `ss_salt`, so
@@ -1817,8 +2279,10 @@ async function rotateOriginSaltInner(origin: string): Promise<void> {
   // honest per-origin rotation in that mode (rotating this site means rotating
   // every site), so fail explicitly with a code the UI can explain instead of
   // reporting a rotation that never happened.
-  const configResult = await chrome.storage.local.get(['ssConfig']);
-  const storedConfig: Record<string, any> = configResult.ssConfig || {};
+  // IMP-48: the per-origin sweep already read the config for the whole tick.
+  const storedConfig: Record<string, any> = context && context.config
+    ? context.config
+    : (await chrome.storage.local.get(['ssConfig'])).ssConfig || {};
   if (storedConfig.perOriginFingerprint === false) {
     const error = new Error('Per-origin rotation needs per-origin fingerprints - use "Generate new identity" instead') as Error & { code: string };
     error.code = 'per-origin-disabled';
@@ -1846,15 +2310,18 @@ async function rotateOriginSaltInner(origin: string): Promise<void> {
   // rotation writes an explicit override instead; core/salts.js prefers a
   // stored salt over the derivation, so this origin - and only this origin -
   // moves to a new identity on its next load.
-  const priorSalt = (await chrome.storage.local.get([saltKey]))[saltKey];
-  await chrome.storage.local.set({ [saltKey]: randomSaltHex(priorSalt) });
+  await chrome.storage.local.set({ [saltKey]: randomSaltHex() });
   const nextGen = await bumpSaltGeneration();
   const allTabs = await chrome.tabs.query({});
   const stampKeys = allTabs
     .filter(function (t) { return typeof t.id === 'number'; })
     .map(function (t) { return TAB_STAMP_PREFIX + t.id; });
   const existingStamps = stampKeys.length > 0 ? await chrome.storage.session.get(stampKeys) : {};
-  const tabStamps = {};
+  // IMP-64: this used to be an object keyed by the stamp key whose value was the
+  // tab id, so the key was only ever a container for the id and every reader had
+  // to know that `tabStamps[key]` was a tab id rather than a stamp. The pair is
+  // kept as a pair.
+  const tabStamps = [];
   let rotatedTabs = 0;
   let preservedStale = 0;
   allTabs.forEach(function (t) {
@@ -1867,7 +2334,7 @@ async function rotateOriginSaltInner(origin: string): Promise<void> {
     // generation would silently declare a document current that never picked up
     // the earlier identity.
     if (typeof stamp === 'number' && stamp < previousGen) { preservedStale++; return; }
-    tabStamps[TAB_STAMP_PREFIX + t.id] = t.id;
+    tabStamps.push({ key: TAB_STAMP_PREFIX + t.id, tabId: t.id });
   });
   // PROP-11: these stamps used to go out as one bare
   // `chrome.storage.session.set(tabStamps)` - outside the per-tab queueTabStamp
@@ -1879,16 +2346,15 @@ async function rotateOriginSaltInner(origin: string): Promise<void> {
   // it writes is re-read inside the critical section so a report that queued
   // AHEAD of this write is honoured instead of overwritten.
   const stampWrites = [];
-  Object.keys(tabStamps).forEach(function (key) {
-    const tabId = tabStamps[key];
-    stampWrites.push(queueTabStamp(tabId, async function () {
-      const fresh = await chrome.storage.session.get([key]);
-      const stamp = fresh ? fresh[key] : undefined;
+  tabStamps.forEach(function (target) {
+    stampWrites.push(queueTabStamp(target.tabId, async function () {
+      const fresh = await chrome.storage.session.get([target.key]);
+      const current = fresh ? fresh[target.key] : undefined;
       // PROP-11 (same rule as the snapshot above): a tab that is already stale
       // from an earlier rotation must stay stale - stamping it here would
       // cancel the identity change it never picked up.
-      if (typeof stamp === 'number' && stamp < previousGen) return;
-      await chrome.storage.session.set({ [key]: nextGen });
+      if (typeof current === 'number' && current < previousGen) return;
+      await chrome.storage.session.set({ [target.key]: nextGen });
     }));
   });
   if (stampWrites.length > 0) {
@@ -2010,34 +2476,85 @@ function isValidSaltHex (value) {
   return typeof value === 'string' && SALT_HEX_RE.test(value);
 }
 
-// 128 bits of hex from the platform CSPRNG. The same source core/salts.js uses
-// for a fresh install salt, called only from the per-origin rotation path.
-function randomSaltHex (previous) {
-  const webCrypto = globalThis.crypto;
-  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
-    const arr = new Uint32Array(4);
-    webCrypto.getRandomValues(arr);
-    return Array.from(arr, (n) => n.toString(16).padStart(8, '0')).join('');
-  }
-  // A host without a CSPRNG is a unit harness, never Chrome. Deliberately no
-  // unseeded randomness: the lint gate that guards the seed chain cannot tell a
-  // rotation from a derivation, and a rotation only has to produce a value that
-  // differs from the previous one. Folding the old salt with the wall clock and
-  // a counter is enough, and it cannot repeat.
-  const seedText = String(previous || '') + ':' + Date.now() + ':' + (randomSaltCounter++);
-  let out = '';
-  let state = 0x811c9dc5;
-  for (let i = 0; i < seedText.length; i++) {
-    state = (state ^ seedText.charCodeAt(i)) >>> 0;
-    state = Math.imul(state, 0x01000193) >>> 0;
-  }
-  for (let i = 0; i < 4; i++) {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    out += state.toString(16).padStart(8, '0');
-  }
-  return out;
+// IMP-65: the single-flight answer to "what is the install salt?".
+//
+// Every frame of every page asks on load, so this is the hottest message the
+// router takes. It used to be queued behind the rotation chain: a rotation that
+// is reloading tabs made every frame that was waiting ask again, and each of
+// those waits started another turn of the same queue. One promise per worker
+// lifetime collapses the burst into one storage read; a failed attempt is
+// dropped from the cache so the next frame retries instead of inheriting a
+// rejected promise forever.
+let installSaltRequest = null;
+
+// Called whenever a rotation changes the stored salt, so the next
+// SS_GET_SALT re-reads storage instead of replaying the cached promise.
+function invalidateInstallSalt () {
+  installSaltRequest = null;
 }
-let randomSaltCounter = 0;
+
+function getInstallSalt () {
+  if (!installSaltRequest) {
+    installSaltRequest = enqueueRotation(readOrCreateInstallSalt).catch(function (error) {
+      installSaltRequest = null;
+      throw error;
+    });
+  }
+  return installSaltRequest;
+}
+
+async function readOrCreateInstallSalt () {
+  const stored = await chrome.storage.local.get(['ss_salt']);
+  // CORE-14b (round 6): this used to hand back any truthy string, and
+  // core/salts.js rejects an answer that is not 32+ hex digits and falls
+  // back to createSalt() - a page-context write. A corrupt or legacy salt
+  // (a hand-edited store, a partially restored profile, the one-shot
+  // migrate) therefore became one salt PER FRAME: the top document and its
+  // iframes derived from different roots inside a single page, which is the
+  // parent/child contradiction the single-writer rule above exists to
+  // prevent. Validate here, regenerate here, and record the corruption so a
+  // silently replaced identity is visible instead of looking like a
+  // first-run install.
+  if (isValidSaltHex(stored && stored.ss_salt)) {
+    return { success: true, salt: stored.ss_salt };
+  }
+  const corrupt = stored ? stored.ss_salt : undefined;
+  const salt = randomSaltHex();
+  await chrome.storage.local.set({ ss_salt: salt });
+  if (corrupt !== undefined && corrupt !== null) {
+    const label = typeof corrupt === 'string' ? corrupt.slice(0, 80) : typeof corrupt;
+    await updateDiagnostics(function (current) {
+      if (!current.corruptSalt) {
+        current.corruptSalt = label;
+        current.corruptSaltAt = new Date().toISOString();
+      }
+      return current;
+    });
+  }
+  return { success: true, salt: salt };
+}
+
+// 128 bits of hex from the platform CSPRNG. The same source core/salts.js uses
+// for a fresh install salt, called by the one writer of `ss_salt` and by the
+// per-origin rotation path.
+//
+// IMP-89: a second, non-CSPRNG branch used to run when `globalThis.crypto` was
+// missing. It folded the PREVIOUS salt together with `Date.now()` and a counter,
+// which is a wall-clock read on the path that mints an identity and a value
+// anyone who already knows the old salt can predict - the new identity was
+// derived from the identity it was supposed to replace. A Chrome service worker
+// always has getRandomValues; a host that does not cannot mint a salt, so it
+// fails with a clear error and the rotation reports the failure instead of
+// quietly changing nothing.
+function randomSaltHex () {
+  const webCrypto = globalThis.crypto;
+  if (!webCrypto || typeof webCrypto.getRandomValues !== 'function') {
+    throw new Error('No CSPRNG available to mint a salt');
+  }
+  const arr = new Uint32Array(4);
+  webCrypto.getRandomValues(arr);
+  return Array.from(arr, (n) => n.toString(16).padStart(8, '0')).join('');
+}
 
 const SALT_GENERATION_KEY = 'ss_salt_generation';
 const TAB_STAMP_PREFIX = 'ss_tab_gen_';

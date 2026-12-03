@@ -688,8 +688,10 @@ async function main (): Promise<void> {
     setHero(enabled, config, protectable);
     setPersona(config, siteEntry);
   }
-  await loadStats();
-  await loadRotation();
+  // IMP-67: loadStats() and loadRotation() used to be awaited HERE, before any
+  // listener was attached, so every control was dead for as long as two storage
+  // reads took - and a click that landed in that window was silently dropped.
+  // The listeners are bound first; the two reads are the last thing main() does.
 
   const toggle = $('siteToggle');
   if (toggle) {
@@ -773,9 +775,10 @@ async function main (): Promise<void> {
         rotated = !!(res && res.success);
       } catch (e) { /* fall through to the local path */ }
       if (!rotated) {
-        // SHAPE-18: one helper performs the wipe, the generation bump, the
-        // history entry and a scope-aware reload, so the fallback can no longer
-        // differ from what the worker would have done.
+        // SHAPE-18 / IMP-116: one helper performs the wipe, the generation bump
+        // and a scope-aware reload, so the fallback can no longer differ from
+        // what the worker would have done. It used to claim a history entry too;
+        // `ss_rotation_history` is retired and nothing writes it (AGENTS.md §6).
         const fallback = await runFallbackRotation(config);
         // GAP-50: the failure toast was written here and then immediately
         // overwritten by the reload-count toast below, so a rotation whose log
@@ -821,7 +824,18 @@ async function main (): Promise<void> {
 
   ['optionsBtn'].forEach(function (id) {
     const btn = $(id);
-    if (btn) btn.addEventListener('click', function () { chrome.runtime.openOptionsPage(); });
+    if (!btn) return;
+    btn.addEventListener('click', async function () {
+      // IMP-71: openOptionsPage() returns a promise and this call site ignored
+      // it, so a rejected open (no options page in this build, a browser that
+      // refuses the call) surfaced as an unhandled rejection and a button that
+      // looked broken. Report it the way every other failure here is reported.
+      try {
+        await chrome.runtime.openOptionsPage();
+      } catch (e) {
+        toast('Could not open the settings page');
+      }
+    });
   });
 
   // P2 IMP-4: per-origin identity rotation - reset only the active tab's salt
@@ -861,6 +875,11 @@ async function main (): Promise<void> {
       }
     });
   }
+
+  // IMP-67: the status cards are the slowest thing on the page and nothing binds
+  // to them, so they load after every control is already listening.
+  await loadStats();
+  await loadRotation();
 }
 
 if (document.readyState === 'loading') {

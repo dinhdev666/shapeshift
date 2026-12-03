@@ -44,7 +44,14 @@ function loadWorker (options) {
   const opts = options || {};
   const runtime = {
     lastError: undefined,
-    onInstalled: { addListener () {} },
+    // IMP-08: the router refuses a message whose `sender.id` is present and is
+    // not this extension, so the stub has to answer the question the way Chrome
+    // does - with the extension's own id.
+    id: 'unit-test',
+    // IMP-07: the install path holds the worker open through the event it is
+    // handed, so the harness records the listener and fires it with an event
+    // the way Chrome does.
+    onInstalled: { addListener (fn) { listeners.installed.push(fn); } },
     // IMP-17: onStartup re-asserts the whole storage contract (salt, stats,
     // alarms, expired pauses) and its body was never executed by a test - the
     // stub accepted the listener and threw it away. Record it like the rest.
@@ -54,7 +61,10 @@ function loadWorker (options) {
   };
   // PROP-12: the keyboard shortcut is a listener like any other, so the harness
   // records it and the suite fires it the way Chrome does.
-  const listeners = { message: [], updated: [], activated: [], removed: [], alarm: [], commands: [], startup: [] };
+  const listeners = {
+    message: [], updated: [], activated: [], removed: [], alarm: [], commands: [],
+    startup: [], installed: []
+  };
   const local = makeArea(opts.local, runtime);
   const session = makeArea(opts.session, runtime);
   const alarms = new Map();
@@ -65,6 +75,11 @@ function loadWorker (options) {
   const reloads = [];
   const notifications = [];
   const warns = [];
+  // IMP-02: every chrome.browsingData.remove call, in call order. The wipe is
+  // the destructive half of a rotation, so the origins it is handed are
+  // recorded rather than discarded - an assertion that the stub was called
+  // would pass with the wrong origin list.
+  const wipes = [];
   let tabs = opts.tabs || [];
 
   const alarmsApi: Record<string, any> = {
@@ -89,7 +104,20 @@ function loadWorker (options) {
     };
   }
 
+  // IMP-89: the worker mints a salt with the platform CSPRNG and nothing else,
+  // so the harness provides one the way Chrome does - deterministic, but a
+  // different value on every call, which is what a rotation needs. `noCrypto`
+  // omits it: that is the case a rotation must refuse rather than answer with a
+  // value derived from the salt it was replacing.
+  let cryptoCounter = 0;
   const sandbox: Record<string, any> = {
+    crypto: opts.noCrypto ? undefined : {
+      getRandomValues (buffer) {
+        cryptoCounter += 1;
+        for (let i = 0; i < buffer.length; i++) buffer[i] = (cryptoCounter * 7 + i * 13) & 0xff;
+        return buffer;
+      }
+    },
     console: {
       log () {},
       info () {},
@@ -129,7 +157,12 @@ function loadWorker (options) {
       notifications: {
         create (options) { notifications.push(options); return Promise.resolve('id'); }
       },
-      browsingData: { remove () { return Promise.resolve(); } },
+      browsingData: {
+        remove (options, dataTypes) {
+          wipes.push({ options: clone(options), dataTypes: clone(dataTypes) });
+          return Promise.resolve();
+        }
+      },
       scripting: {
         executeScript (injection) { injections.push(injection); return Promise.resolve([{ result: null }]); }
       }
@@ -160,6 +193,7 @@ function loadWorker (options) {
     reloads: reloads,
     notifications: notifications,
     warns: warns,
+    wipes: wipes,
     setTabs (next) { tabs = next; },
     // Top-level function declarations land on the context's global object.
     api (fnName) { return sandbox[fnName]; },
@@ -974,9 +1008,15 @@ export async function run (h) {
   // =====================================================================
   h.section('CORE-13: the page-world seed exposure is documented');
   {
-    assert('CORE-13: the payload still carries the seed the injector requires',
-      /type: 'SS_INIT_PAGE_HOOKS',[\s\S]{0,200}seed: seed/.test(bootstrapSrc),
-      'the handshake no longer sends the seed the MAIN world derives from');
+    // IMP-16: the seed and the config used to cross the page's own window in the
+    // cleartext handshake. They cross a transferred MessagePort now, so the
+    // handshake itself carries neither - the assertion is the opposite of what it
+    // was, and a regression to the window payload fails here.
+    assert('CORE-13: the seed crosses on the port, not in the handshake',
+      /type: 'SS_CONFIG',\s*protocol: 1,\s*config: config,\s*seed: seed/.test(bootstrapSrc) &&
+      /window\.postMessage\(initMessage, postTarget, mainPort \? \[mainPort\] : \[\]\)/.test(bootstrapSrc) &&
+      !/type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config/.test(bootstrapSrc),
+      'the handshake carries the config/seed in the clear again');
     assert('CORE-13: the limitation is stated in the file, not just in SECURITY.md',
       bootstrapSrc.indexOf('accepted limitation') !== -1,
       'content/bootstrap.js has no "accepted limitation" note');
@@ -1599,6 +1639,7 @@ export async function run (h) {
     await settle();
     const reply = await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 5 } }, {});
     await settle();
+    await w.api('flushStatistics')?.();
     assert('GAP-63: a stored total above the ceiling is preserved',
       w.local.store.ss_stats.totalCanvasReads === 150005,
       JSON.stringify({ stored: w.local.store.ss_stats.totalCanvasReads, reply }));
@@ -1607,6 +1648,7 @@ export async function run (h) {
     await settle();
     await big.send({ type: 'UPDATE_STATS', data: { canvasReads: 7 } }, {});
     await settle();
+    await big.api('flushStatistics')?.();
     assert('GAP-63: 500 000 reads plus 7 stay 500 007',
       big.local.store.ss_stats.totalCanvasReads === 500007,
       JSON.stringify(big.local.store.ss_stats.totalCanvasReads));
@@ -1619,6 +1661,7 @@ export async function run (h) {
       await seq.send({ type: 'UPDATE_STATS', data: { canvasReads: add } }, {});
       await settle();
     }
+    await seq.api('flushStatistics')?.();
     assert('GAP-63: a flush sequence across the ceiling only grows',
       seq.local.store.ss_stats.totalCanvasReads === 120002,
       JSON.stringify(seq.local.store.ss_stats.totalCanvasReads));
@@ -1628,6 +1671,7 @@ export async function run (h) {
     await settle();
     await forged.send({ type: 'UPDATE_STATS', data: { canvasReads: 1e15, webglCalls: '7' } }, {});
     await settle();
+    await forged.api('flushStatistics')?.();
     const forgedStats = forged.local.store.ss_stats || {};
     assert('GAP-63: the per-message delta clamp still holds',
       forgedStats.totalCanvasReads === 100000 && forgedStats.totalWebGLCalls === 7,
@@ -1636,6 +1680,7 @@ export async function run (h) {
     await settle();
     await bad.send({ type: 'UPDATE_STATS', data: { canvasReads: 2 } }, {});
     await settle();
+    await bad.api('flushStatistics')?.();
     assert('GAP-63: a corrupt stored total is still coerced to zero',
       bad.local.store.ss_stats.totalCanvasReads === 2,
       JSON.stringify(bad.local.store.ss_stats.totalCanvasReads));
@@ -1960,6 +2005,215 @@ export async function run (h) {
     assert('PROP-12: the worker mirror answers exactly what ssOriginEnabled answers',
       disagreements.length === 0,
       'these entries disagreed: ' + disagreements.join(', '));
+  }
+
+  // =====================================================================
+  // IMP-02 - a paused origin is not a wipe target
+  // =====================================================================
+  h.section('IMP-02: a paused origin is never wiped by a rotation');
+  {
+    // The wipe list used to be "every origin we have ever seen" union "every
+    // key of ss_site_settings", so pausing a site from the popup put it on the
+    // list of origins whose cookies, localStorage and IndexedDB a rotation
+    // deletes - the user asked for the opposite.
+    const past = new Date(Date.now() - 60000).toISOString();
+    const future = new Date(Date.now() + 3600000).toISOString();
+    const w = loadWorker({
+      local: {
+        ssConfig: {
+          clearSiteDataOnRotation: true,
+          notifyOnRotation: false,
+          reloadTabsOnRotation: false
+        },
+        ss_stats: {
+          sitesProtectedArray: [
+            'https://paused.example',
+            'https://timed.example',
+            'https://lapsed.example',
+            'https://live.example',
+            'https://absent.example'
+          ],
+          sitesProtected: 5
+        },
+        ss_site_settings: {
+          'https://paused.example': { enabled: false, reason: 'Paused from popup' },
+          'https://timed.example': { enabled: false, pausedUntil: future },
+          'https://lapsed.example': { enabled: false, pausedUntil: past },
+          'https://live.example': { enabled: true }
+        }
+      }
+    });
+    await settle();
+    const listed = await w.api('getProtectedOrigins')();
+    assert('IMP-02: an indefinitely paused origin is not protected',
+      listed.indexOf('https://paused.example') === -1, JSON.stringify(listed));
+    assert('IMP-02: a pause whose deadline has not passed is not protected',
+      listed.indexOf('https://timed.example') === -1, JSON.stringify(listed));
+    // A lapsed pause is RESUMED, not paused (AGENTS.md §6, ssOriginEnabled):
+    // the origin is protected again, so it belongs on the wipe list.
+    assert('IMP-02: a lapsed pause counts as protected again',
+      listed.indexOf('https://lapsed.example') !== -1, JSON.stringify(listed));
+    assert('IMP-02: an enabled origin is still protected',
+      listed.indexOf('https://live.example') !== -1, JSON.stringify(listed));
+    assert('IMP-02: an origin with no entry at all is still protected',
+      listed.indexOf('https://absent.example') !== -1, JSON.stringify(listed));
+
+    // The list is only half the story: the rotation is what calls
+    // chrome.browsingData.remove, so the origins it is actually handed are
+    // what the assertion above has to agree with.
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    const wiped = (w.wipes || []).map(function (call) {
+      return (call.options && call.options.origins) || [];
+    });
+    assert('IMP-02: the rotation wipes the origins it protects',
+      wiped.length === 1, JSON.stringify(w.wipes));
+    const origins = wiped[0] || [];
+    assert('IMP-02: the wipe skips every paused origin',
+      origins.indexOf('https://paused.example') === -1 &&
+      origins.indexOf('https://timed.example') === -1,
+      JSON.stringify(origins));
+    assert('IMP-02: the wipe still covers the enabled and the absent origin',
+      origins.indexOf('https://live.example') !== -1 &&
+      origins.indexOf('https://absent.example') !== -1,
+      JSON.stringify(origins));
+    assert('IMP-02: the wipe never covers the whole profile',
+      !!w.wipes[0] && w.wipes[0].options.origins !== undefined,
+      JSON.stringify(w.wipes[0] && w.wipes[0].options));
+    assert('IMP-02: the wipe leaves the shared HTTP cache alone',
+      !!w.wipes[0] && w.wipes[0].dataTypes.cache !== true,
+      JSON.stringify(w.wipes[0] && w.wipes[0].dataTypes));
+
+    // The array itself is a "visited" record, not a wipe list: a flush from a
+    // paused site must not put that site on it in the first place.
+    const pausedFlush = loadWorker({
+      local: {
+        ss_stats: { sitesProtectedArray: [], sitesProtected: 0 },
+        ss_site_settings: {
+          'https://paused.example': { enabled: false, reason: 'Paused from popup' }
+        }
+      }
+    });
+    await settle();
+    await pausedFlush.api('updateStatistics')(
+      { canvasReads: 1 }, 'https://paused.example/', null);
+    await settle();
+    // IMP-47: the counters land on the window's write, not on the message.
+    await pausedFlush.api('flushStatistics')?.();
+    await settle();
+    const pausedStats = pausedFlush.local.store.ss_stats || {};
+    assert('IMP-02: a flush from a paused site does not record the origin',
+      (pausedStats.sitesProtectedArray || []).length === 0 && pausedStats.sitesProtected === 0,
+      JSON.stringify(pausedStats.sitesProtectedArray));
+    assert('IMP-02: the counters from that flush still land',
+      pausedStats.totalCanvasReads === 1, JSON.stringify(pausedStats.totalCanvasReads));
+
+    // The cap is what keeps the array bounded, and skipping paused origins must
+    // not disturb it: the oldest entry is still the one evicted.
+    const capped = loadWorker({
+      local: {
+        ss_stats: {
+          sitesProtectedArray: Array.from({ length: 500 }, function (unused, i) {
+            return 'https://h' + i + '.example';
+          }),
+          sitesProtected: 500
+        }
+      }
+    });
+    await settle();
+    await capped.api('updateStatistics')({}, 'https://new.example/', null);
+    await settle();
+    await capped.api('flushStatistics')?.();
+    await settle();
+    const cappedArray = (capped.local.store.ss_stats || {}).sitesProtectedArray || [];
+    assert('IMP-02: the 500-origin cap still evicts the oldest entry',
+      cappedArray.length === 500 && cappedArray[0] === 'https://h1.example' &&
+      cappedArray[499] === 'https://new.example',
+      'len=' + cappedArray.length + ' first=' + cappedArray[0] +
+      ' last=' + cappedArray[499]);
+  }
+
+  // =====================================================================
+  // IMP-07 - a listener holds the worker open for its body
+  // =====================================================================
+  h.section('IMP-07: a listener holds the worker open for its body');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const held = [];
+    const sentinel = { held: true };
+    const returned = w.listeners.installed[0]({
+      waitUntil (pending) { held.push(pending); return sentinel; }
+    });
+    assert('IMP-07: the install listener returns what waitUntil returns',
+      returned === sentinel, String(returned));
+    assert('IMP-07: the pending work reaches waitUntil in the same tick',
+      held.length === 1 && !!held[0] && typeof held[0].then === 'function',
+      'held=' + held.length);
+    await settle();
+    assert('IMP-07: the held work still runs to completion',
+      !!w.local.store.ss_stats, JSON.stringify(Object.keys(w.local.store)));
+
+    // IMP-07: the body starts in the listener's own tick. A body deferred by a
+    // microtask issues its first chrome.* call after the listener has already
+    // returned, which is exactly the gap an eviction falls into.
+    const alarmWorker = loadWorker({
+      local: {
+        ssConfig: {
+          autoRotateFingerprint: true,
+          rotationIntervalHours: 6,
+          notifyOnRotation: false
+        }
+      },
+      session: {}
+    });
+    await settle();
+    let reads = 0;
+    alarmWorker.local.onCall = function (op) { if (op === 'get') reads += 1; };
+    const alarmHeld = [];
+    alarmWorker.listeners.alarm[0]({
+      name: 'fingerprint-rotation-check',
+      waitUntil (pending) { alarmHeld.push(pending); return 'held'; }
+    });
+    assert('IMP-07: the first storage read is issued in the listener’s own tick',
+      reads > 0, 'reads=' + reads);
+    assert('IMP-07: the alarm listener hands its work to waitUntil',
+      alarmHeld.length === 1, 'held=' + alarmHeld.length);
+    await settle();
+
+    // A rejection is still reported, and a task that throws before its first
+    // await is caught instead of escaping into Chrome's event dispatch.
+    const rejected = loadWorker({ local: {}, session: {} });
+    await settle();
+    rejected.api('guardListener')('IMP-07-probe', function () {
+      return Promise.reject(new Error('probe rejection'));
+    }, { waitUntil () { return 'held'; } });
+    await settle();
+    const rejectedDiag = rejected.session.store.ss_diagnostics || {};
+    assert('IMP-07: a rejected body is reported on the diagnostics channel',
+      typeof rejectedDiag.lastWorkerError === 'string' &&
+      rejectedDiag.lastWorkerError.indexOf('IMP-07-probe') !== -1,
+      JSON.stringify(rejectedDiag.lastWorkerError));
+    assert('IMP-07: the reported failure carries a timestamp',
+      typeof rejectedDiag.lastWorkerErrorAt === 'string',
+      JSON.stringify(rejectedDiag.lastWorkerErrorAt));
+
+    const thrown = loadWorker({ local: {}, session: {} });
+    await settle();
+    thrown.api('guardListener')('IMP-07-throw', function () {
+      throw new Error('probe throw');
+    });
+    await settle();
+    const thrownDiag = thrown.session.store.ss_diagnostics || {};
+    assert('IMP-07: a body that throws synchronously is caught and reported',
+      typeof thrownDiag.lastWorkerError === 'string' &&
+      thrownDiag.lastWorkerError.indexOf('IMP-07-throw') !== -1,
+      JSON.stringify(thrownDiag.lastWorkerError));
+    // An event without waitUntil (tabs.onRemoved, tabs.onActivated) keeps the
+    // old contract: nothing is held open and nothing is returned.
+    assert('IMP-07: an event without waitUntil returns nothing',
+      thrown.api('guardListener')('IMP-07-plain', function () { return 1; }) === undefined,
+      'a listener without waitUntil returned a value');
   }
 
   // =====================================================================
@@ -2364,5 +2618,904 @@ export async function run (h) {
     assert('GAP-46: a document that cannot be interrogated keeps the builder',
       throwing.run('typeof ssBuildWorkerShim') === 'function',
       'an unreadable document was treated as positive evidence');
+  }
+
+  // =====================================================================
+  // IMP-08 - the router authorizes the sender of every message
+  // =====================================================================
+  h.section('IMP-08: only this extension, and only the origin a tab is on');
+  {
+    // A content script's sender: it has a tab, and the tab has a URL. The popup
+    // and the Options page have no `tab` at all, which is what makes them
+    // extension pages for the rules below.
+    const TAB_URL = 'https://tab.example/page';
+    const tabSender = { id: 'unit-test', tab: { id: 11, url: TAB_URL }, frameId: 0, url: TAB_URL };
+    const popupSender = { id: 'unit-test', url: 'chrome-extension://unit-test/popup.html' };
+    const w = loadWorker({
+      local: { ssConfig: { perOriginFingerprint: true }, ss_site_settings: {} },
+      session: {}
+    });
+    await settle();
+
+    // A frame on tab.example reaching for another site's identity.
+    const cross = await w.send({ type: 'ROTATE_ORIGIN', origin: 'https://bank.example' }, tabSender);
+    await settle();
+    assert('IMP-08: a content script cannot rotate another origin',
+      !!cross && cross.success === false && cross.code === 'origin-mismatch',
+      JSON.stringify(cross));
+    assert('IMP-08: a refusal never echoes the sender’s text',
+      !!cross && cross.error === 'not authorized' &&
+      cross.error.indexOf('bank') === -1,
+      JSON.stringify(cross && cross.error));
+    assert('IMP-08: the refused rotation writes no salt',
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_salt:https://bank.example') &&
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_salt_generation'),
+      JSON.stringify(Object.keys(w.local.store)));
+
+    // The same frame pausing a site the user never asked it to touch.
+    const crossPause = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://bank.example',
+      patch: { enabled: false }
+    }, tabSender);
+    await settle();
+    assert('IMP-08: a content script cannot pause another origin',
+      !!crossPause && crossPause.success === false && crossPause.code === 'origin-mismatch',
+      JSON.stringify(crossPause));
+    assert('IMP-08: the refused write leaves ss_site_settings empty',
+      Object.keys(w.local.store.ss_site_settings || {}).length === 0,
+      JSON.stringify(w.local.store.ss_site_settings));
+
+    // Global actions are control-room actions: a tab gets none of them.
+    const now = await w.send({ type: 'ROTATE_NOW' }, tabSender);
+    const reset = await w.send({ type: 'RESET_STATS' }, tabSender);
+    const rearm = await w.send({ type: 'UPDATE_ROTATION_CONFIG' }, tabSender);
+    await settle();
+    assert('IMP-08: a content script cannot rotate the whole profile',
+      !!now && now.success === false && now.code === 'extension-page-only', JSON.stringify(now));
+    assert('IMP-08: a content script cannot reset the statistics',
+      !!reset && reset.success === false && reset.code === 'extension-page-only', JSON.stringify(reset));
+    assert('IMP-08: a content script cannot re-arm the rotation alarms',
+      !!rearm && rearm.success === false && rearm.code === 'extension-page-only', JSON.stringify(rearm));
+    assert('IMP-08: the refused global requests write nothing at all',
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_stats') &&
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_rotation_info') &&
+      !Object.prototype.hasOwnProperty.call(w.session.store, 'ss_diagnostics'),
+      JSON.stringify({ local: Object.keys(w.local.store), session: Object.keys(w.session.store) }));
+
+    // IMP-08: the popup and the Options page are extension pages that carry a
+    // `sender.tab` when they are open in a tab - the control room's own writes
+    // were refused as if a web page had sent them, which is the "not authorized"
+    // toast on the per-site switch and a rotation that never ran.
+    const roomUrl = 'chrome-extension://ours/options/options.html';
+    const roomInTab = { tab: { id: 13, url: roomUrl }, url: roomUrl };
+    const roomRotate = await w.send({ type: 'ROTATE_NOW' }, roomInTab);
+    const roomPause = await w.send({ type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://room.example', patch: { enabled: false } }, roomInTab);
+    await settle();
+    assert('IMP-08: an extension page in a tab may rotate the profile',
+      !!roomRotate && roomRotate.success === true, JSON.stringify(roomRotate));
+    assert('IMP-08: an extension page in a tab may write a site setting',
+      !!roomPause && roomPause.success === true, JSON.stringify(roomPause));
+
+    // `sender.id` is checked before any branch, reads included.
+    const foreign = await w.send({ type: 'GET_STATS' }, { id: 'another-extension' });
+    const foreignRotate = await w.send({ type: 'ROTATE_NOW' },
+      { id: 'another-extension', url: 'chrome-extension://another/popup.html' });
+    await settle();
+    assert('IMP-08: a message from another extension is refused before every branch',
+      !!foreign && foreign.success === false && foreign.code === 'unauthorized-sender' &&
+      !!foreignRotate && foreignRotate.success === false &&
+      foreignRotate.code === 'unauthorized-sender',
+      JSON.stringify([foreign, foreignRotate]));
+
+    // The documented origin-scoped rule keeps the frame's own origin reachable:
+    // rotating or configuring the site it is on is the same request about the
+    // same origin, and refusing it would leave the rule with no caller.
+    const own = await w.send({ type: 'ROTATE_ORIGIN', origin: 'https://tab.example' }, tabSender);
+    await settle();
+    assert('IMP-08: a content script may still rotate its own origin',
+      !!own && own.success === true &&
+      typeof w.local.store['ss_salt:https://tab.example'] === 'string',
+      JSON.stringify({ reply: own, keys: Object.keys(w.local.store) }));
+    const ownSetting = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://tab.example',
+      patch: { persona: 'mac' }
+    }, tabSender);
+    await settle();
+    assert('IMP-08: a content script may still configure its own origin',
+      !!ownSetting && ownSetting.success === true &&
+      (w.local.store.ss_site_settings['https://tab.example'] || {}).persona === 'mac',
+      JSON.stringify(ownSetting));
+
+    // The batch form can name any origin, so a tab may not use it to reach one.
+    const batchCross = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: {
+        'https://tab.example': { patch: { persona: 'linux' } },
+        'https://bank.example': { patch: { enabled: false } }
+      }
+    }, tabSender);
+    await settle();
+    assert('IMP-08: a tab cannot batch an origin it is not on',
+      !!batchCross && batchCross.success === false && batchCross.code === 'origin-mismatch',
+      JSON.stringify(batchCross));
+    assert('IMP-08: the refused batch changes nothing',
+      (w.local.store.ss_site_settings['https://tab.example'] || {}).persona === 'mac' &&
+      !Object.prototype.hasOwnProperty.call(w.local.store.ss_site_settings, 'https://bank.example'),
+      JSON.stringify(w.local.store.ss_site_settings));
+
+    // The popup and the Options page have no tab: everything they do today still
+    // works, including the global actions a tab is refused.
+    const ui = loadWorker({
+      local: { ssConfig: { perOriginFingerprint: true }, ss_site_settings: {} },
+      session: {}
+    });
+    await settle();
+    const uiRotate = await ui.send({ type: 'ROTATE_ORIGIN', origin: 'https://bank.example' }, popupSender);
+    const uiNow = await ui.send({ type: 'ROTATE_NOW' }, popupSender);
+    const uiReset = await ui.send({ type: 'RESET_STATS' }, popupSender);
+    const uiPause = await ui.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://bank.example',
+      patch: { enabled: false }
+    }, popupSender);
+    const uiRearm = await ui.send({ type: 'UPDATE_ROTATION_CONFIG' }, popupSender);
+    const uiStats = await ui.send({ type: 'GET_STATS' }, popupSender);
+    const uiBatch = await ui.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: { 'https://one.example': { patch: { persona: 'linux' } } }
+    }, popupSender);
+    await settle();
+    assert('IMP-08: the extension pages can still rotate, pause, reset and read',
+      [uiRotate, uiNow, uiReset, uiPause, uiRearm, uiStats, uiBatch]
+        .every((reply) => !!reply && reply.success === true),
+      JSON.stringify([uiRotate, uiNow, uiReset, uiPause, uiRearm, uiStats, uiBatch]));
+    assert('IMP-08: the extension page batch and global writes land',
+      !!ui.local.store.ss_stats &&
+      (ui.local.store.ss_site_settings['https://bank.example'] || {}).enabled === false &&
+      (ui.local.store.ss_site_settings['https://one.example'] || {}).persona === 'linux',
+      JSON.stringify(ui.local.store));
+  }
+
+  // =====================================================================
+  // IMP-11 - the noiseOverrides copy is bounded and refuses prototype names
+  // =====================================================================
+  h.section('IMP-11: noiseOverrides is capped and drops unsafe keys');
+  {
+    const w = loadWorker({ local: { ss_site_settings: {} } });
+    await settle();
+    // An own `__proto__` key, not a prototype assignment: defineProperty is the
+    // only way to put one on a literal-shaped object, and JSON.parse (which is
+    // how a real message arrives) produces exactly this.
+    const noise: Record<string, any> = {
+      geolocation: { noiseLevel: 2, deeper: { nope: 1 } }
+    };
+    Object.defineProperty(noise, '__proto__', {
+      value: { enabled: false }, enumerable: true, writable: true, configurable: true
+    });
+    Object.defineProperty(noise, 'constructor', {
+      value: { enabled: false }, enumerable: true, writable: true, configurable: true
+    });
+    noise.prototype = 1;
+    for (let i = 0; i < 40; i++) noise['k' + i] = i;
+
+    const reply = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://noise.example',
+      patch: { noiseOverrides: noise }
+    });
+    await settle();
+    const entry = (w.local.store.ss_site_settings || {})['https://noise.example'] || {};
+    const stored: Record<string, any> = entry.noiseOverrides || {};
+    assert('IMP-11: the prototype names are dropped and reported',
+      !!reply && reply.success === true &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.__proto__')) &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.constructor')) &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.prototype')),
+      JSON.stringify(reply));
+    assert('IMP-11: the stored overrides carry no prototype name',
+      !Object.prototype.hasOwnProperty.call(stored, '__proto__') &&
+      !Object.prototype.hasOwnProperty.call(stored, 'constructor') &&
+      Object.getPrototypeOf(stored) === Object.prototype,
+      JSON.stringify(Object.keys(stored)));
+    assert('IMP-11: no Object.prototype was touched',
+      ({} as Record<string, any>).enabled === undefined,
+      'a prototype name reached a prototype');
+    assert('IMP-11: the key count is capped and the overflow is reported',
+      Object.keys(stored).length === 32 &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.k39')),
+      JSON.stringify({ keys: Object.keys(stored).length, dropped: reply.dropped }));
+    assert('IMP-11: a nested object is copied one level only',
+      !!stored.geolocation && stored.geolocation.noiseLevel === 2 &&
+      !Object.prototype.hasOwnProperty.call(stored.geolocation, 'deeper') &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.geolocation.deeper')),
+      JSON.stringify(stored.geolocation));
+    assert('IMP-11: a real override still lands',
+      stored.geolocation.noiseLevel === 2, JSON.stringify(stored));
+  }
+
+  // =====================================================================
+  // IMP-12 - page text never reaches the Diagnostics pane as typed
+  // =====================================================================
+  h.section('IMP-12: a tab’s diagnostics text is reduced, the worker’s is not');
+  {
+    const TAB_URL = 'https://tab.example/page';
+    const tabSender = { id: 'unit-test', tab: { id: 12, url: TAB_URL }, frameId: 0, url: TAB_URL };
+    const hostile = '<img src=x onerror=alert(1)>'.repeat(6);
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const reply = await w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: {
+        corruptSiteSettings: hostile,
+        corruptPauseUntil: hostile,
+        corruptSalt: hostile,
+        invalidConfigKeys: ['canvasNoiseStrength', hostile, '__proto__', 7],
+        invalidConfigAt: '2026-01-01T00:00:00.000Z',
+        corruptPauseAt: 'not-a-time',
+        corruptSaltAt: '2026-01-02T03:04:05.000Z'
+      }
+    }, tabSender);
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('IMP-12: a tab’s report is answered, not refused',
+      !!reply && reply.success === true, JSON.stringify(reply));
+    assert('IMP-12: page text is reduced to a fixed vocabulary',
+      diagnostics.corruptSiteSettings === 'string' && diagnostics.corruptPauseUntil === 'string',
+      JSON.stringify({ site: diagnostics.corruptSiteSettings, pause: diagnostics.corruptPauseUntil }));
+    assert('IMP-12: the corrupt salt becomes a hex digest',
+      typeof diagnostics.corruptSalt === 'string' &&
+      /^[0-9a-f]{16}$/.test(diagnostics.corruptSalt),
+      String(diagnostics.corruptSalt));
+    assert('IMP-12: the config keys are filtered to real names',
+      Array.isArray(diagnostics.invalidConfigKeys) &&
+      diagnostics.invalidConfigKeys.join(',') === 'canvasNoiseStrength',
+      JSON.stringify(diagnostics.invalidConfigKeys));
+    assert('IMP-12: no stored field carries the frame’s text',
+      JSON.stringify(diagnostics).indexOf('onerror') === -1 &&
+      JSON.stringify(diagnostics).indexOf('<img') === -1,
+      JSON.stringify(diagnostics));
+    assert('IMP-12: a timestamp is normalised and a garbled one is refused',
+      diagnostics.invalidConfigAt === '2026-01-01T00:00:00.000Z' &&
+      diagnostics.corruptSaltAt === '2026-01-02T03:04:05.000Z' &&
+      !Object.prototype.hasOwnProperty.call(diagnostics, 'corruptPauseAt'),
+      JSON.stringify({
+        at: diagnostics.invalidConfigAt,
+        saltAt: diagnostics.corruptSaltAt,
+        pauseAt: diagnostics.corruptPauseAt
+      }));
+
+    // The two page-context reports the extension genuinely needs still land:
+    // core/config.js sends the dropped config keys, core/salts.js the salt label.
+    const page = loadWorker({ local: {}, session: {} });
+    await settle();
+    await page.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { invalidConfigKeys: ['canvasNoiseStrengthX'], invalidConfigAt: '2026-02-02T00:00:00.000Z' }
+    }, tabSender);
+    await page.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { corruptSalt: 'not-hex-at-all', corruptSaltAt: '2026-02-03T00:00:00.000Z' }
+    }, tabSender);
+    await settle();
+    const fromPage = page.session.store.ss_diagnostics || {};
+    assert('IMP-12: the config and salt reports a content script sends still land',
+      Array.isArray(fromPage.invalidConfigKeys) &&
+      fromPage.invalidConfigKeys.indexOf('canvasNoiseStrengthX') !== -1 &&
+      typeof fromPage.corruptSalt === 'string' && fromPage.corruptSalt.length === 16 &&
+      fromPage.invalidConfigAt === '2026-02-02T00:00:00.000Z' &&
+      fromPage.corruptSaltAt === '2026-02-03T00:00:00.000Z',
+      JSON.stringify(fromPage));
+
+    // The worker is the only writer of the key, and its own corrupt-map report
+    // has no sender at all: it must keep storing what it read verbatim.
+    const corrupt = loadWorker({ local: { ss_site_settings: 'garbage' }, session: {} });
+    await settle();
+    await corrupt.api('readSiteSettingsMap')();
+    await settle();
+    const own = corrupt.session.store.ss_diagnostics || {};
+    assert('IMP-12: the worker’s own corrupt-map report still lands verbatim',
+      own.corruptSiteSettings === 'garbage' && typeof own.corruptSiteSettingsAt === 'string',
+      JSON.stringify(own));
+
+    // An extension page is trusted, so its text is clamped as it always was.
+    const ui = loadWorker({ local: {}, session: {} });
+    await settle();
+    await ui.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { corruptPauseUntil: hostile, corruptSalt: 'not-hex-at-all' }
+    }, { id: 'unit-test' });
+    await settle();
+    const trusted = ui.session.store.ss_diagnostics || {};
+    assert('IMP-12: an extension page still reports the text it read',
+      trusted.corruptPauseUntil === hostile.slice(0, 80) &&
+      trusted.corruptSalt === 'not-hex-at-all',
+      JSON.stringify({ pause: trusted.corruptPauseUntil, salt: trusted.corruptSalt }));
+  }
+
+  // =====================================================================
+  // IMP-50 - normalise/validate memoised on the stored value, sync probe local-first
+  // =====================================================================
+  h.section('IMP-50: the normalised config is memoised on the stored value');
+  {
+    let seed: Record<string, unknown> = { canvasNoiseStrength: 3 };
+    const counts = { reads: 0, normalizes: 0, validates: 0 };
+    const chrome = {
+      runtime: { lastError: undefined, sendMessage () { return Promise.resolve({}); } },
+      storage: {
+        local: {
+          // A real storage read returns a FRESH object every time, so the memo
+          // cannot be keyed on identity.
+          get (keys, callback) {
+            counts.reads += 1;
+            callback({ ssConfig: JSON.parse(JSON.stringify(seed)) });
+          },
+          set (items, callback) { if (callback) callback(); }
+        },
+        sync: {
+          get (keys, callback) { callback({}); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        onChanged: { addListener () {} }
+      }
+    };
+    const sandbox = newSandbox({ chrome, location: { protocol: 'https:' } });
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    const normalize = sandbox.ssNormalizeConfig;
+    const validate = sandbox.ssValidateConfig;
+    sandbox.ssNormalizeConfig = function (value) {
+      counts.normalizes += 1;
+      return normalize(value);
+    };
+    sandbox.ssValidateConfig = function (value) {
+      counts.validates += 1;
+      return validate(value);
+    };
+    await sandbox.ssLoadConfig();
+    await sandbox.ssLoadConfig();
+    assert('IMP-50: an unchanged stored config is normalised and validated once',
+      counts.normalizes === 1 && counts.validates === 1,
+      JSON.stringify(counts));
+    assert('IMP-50: the memoised load still publishes the stored values',
+      sandbox.ssConfig.canvasNoiseStrength === 3,
+      'canvasNoiseStrength=' + String(sandbox.ssConfig.canvasNoiseStrength));
+    seed = { canvasNoiseStrength: 5 };
+    const changed = await sandbox.ssLoadConfig();
+    assert('IMP-50: a changed stored value is normalised again',
+      counts.normalizes === 2 && changed.canvasNoiseStrength === 5,
+      JSON.stringify(counts) + ' canvasNoiseStrength=' + String(changed.canvasNoiseStrength));
+  }
+
+  h.section('IMP-50: the sync-adopt probe is local-first');
+  {
+    // This device already has a config, so the synced replica can never be
+    // adopted. The probe used to read chrome.storage.sync first and paid for a
+    // synced read on every extension-page load.
+    let syncReads = 0;
+    const chrome = {
+      runtime: { lastError: undefined },
+      storage: {
+        local: {
+          get (keys, callback) { callback({ ssConfig: { debug: true } }); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        sync: {
+          get (keys, callback) { syncReads += 1; callback({ ssConfig: { syncConfig: true } }); },
+          set (items, callback) { if (callback) callback(); }
+        },
+        onChanged: { addListener () {} }
+      }
+    };
+    const sandbox = newSandbox({ chrome, location: { protocol: 'chrome-extension:' } });
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    assert('IMP-50: a device with a local config never reads the synced store',
+      syncReads === 0, 'sync reads: ' + String(syncReads));
+  }
+
+  // =====================================================================
+  // IMP-57 - the override debug line snapshots the pre-merge values
+  // =====================================================================
+  h.section('IMP-57: the override debug line prints the pre-merge value');
+  {
+    const logs: string[] = [];
+    const bootSandbox = newSandbox({
+      console: {
+        log () { logs.push(Array.prototype.join.call(arguments, ' ')); },
+        warn () {}, error () {}, info () {}
+      },
+      crypto: { getRandomValues (buffer) { return buffer; } },
+      location: { origin: 'https://overrides.example' },
+      document: { referrer: '' },
+      postMessage () {},
+      chrome: {
+        runtime: { lastError: undefined, sendMessage () { return Promise.resolve({}); } },
+        storage: {
+          local: {
+            get (keys, callback) {
+              callback({
+                ssConfig: { debug: true },
+                ss_site_settings: {
+                  'https://overrides.example': {
+                    noiseOverrides: { canvasNoiseStrength: 7 }
+                  }
+                },
+                ss_salt_generation: 1
+              });
+            }
+          }
+        }
+      },
+      ssGetSalt: async function () { return 'unit-salt'; },
+      ssHashString: function () { return 1; },
+      ssDeriveSeed: function () { return 2; },
+      ssCreatePRNG: function () { return function () { return 0.5; }; },
+      ssDeriveSurfaceSeed: function () { return 3; }
+    });
+    bootSandbox.window = bootSandbox;
+    loadInto(bootSandbox, 'core/config-schema.js');
+    loadInto(bootSandbox, 'core/config.js');
+    loadInto(bootSandbox, 'content/bootstrap.js');
+    const env = await bootSandbox.ssReady;
+    const line = logs.filter((entry) => entry.indexOf('Per-origin noise overrides') !== -1)[0] || '';
+    assert('IMP-57: the debug line shows the default on the left of the arrow',
+      !!env && line.indexOf('canvasNoiseStrength:2 → canvasNoiseStrength:7') !== -1,
+      'line: ' + line);
+  }
+
+  // =====================================================================
+  // IMP-59 - the schema version is inside the pristine defaults
+  // =====================================================================
+  h.section('IMP-59: a fresh profile publishes the schema version');
+  {
+    const sandbox = newSandbox();
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    const version = sandbox.ssConfigSchema.version;
+    assert('IMP-59: the live config carries ssConfigVersion before any load',
+      sandbox.ssConfig.ssConfigVersion === version,
+      'live=' + String(sandbox.ssConfig.ssConfigVersion) + ' schema=' + String(version));
+    const fresh = await sandbox.ssLoadConfig();
+    assert('IMP-59: a load with no stored config keeps ssConfigVersion',
+      !!fresh && fresh.ssConfigVersion === version &&
+      sandbox.ssConfig.ssConfigVersion === version,
+      'fresh=' + String(fresh && fresh.ssConfigVersion) +
+      ' live=' + String(sandbox.ssConfig.ssConfigVersion));
+  }
+
+  // =====================================================================
+  // IMP-60 - the adoption echo is consumed by the listener, not by a timer
+  // =====================================================================
+  h.section('IMP-60: the adoption echo never reaches storage.sync');
+  {
+    const log: { sync: any[]; writes: any[]; listeners: Function[] } = {
+      sync: [], writes: [], listeners: []
+    };
+    const chrome = {
+      runtime: { lastError: undefined },
+      storage: {
+        local: {
+          get (keys, callback) {
+            if (log.writes.length === 0) { callback({}); return; }
+            callback({ ssConfig: log.writes[log.writes.length - 1].ssConfig });
+          },
+          set (items, callback) {
+            log.writes.push(items);
+            if (callback) callback();
+            // The change event lands a task later, exactly like a real storage
+            // event - and therefore AFTER the setTimeout(…, 0) the old code used
+            // to clear the flag. The listener gets a structured clone, never the
+            // object that was written.
+            setTimeout(function () {
+              log.listeners.forEach(function (fn) {
+                fn({
+                  ssConfig: {
+                    newValue: JSON.parse(JSON.stringify(items.ssConfig))
+                  }
+                }, 'local');
+              });
+            }, 0);
+          }
+        },
+        sync: {
+          get (keys, callback) {
+            callback({ ssConfig: { syncConfig: true, canvasNoiseStrength: 4 } });
+          },
+          set (items, callback) { log.sync.push(items); if (callback) callback(); }
+        },
+        onChanged: { addListener (fn) { log.listeners.push(fn); } }
+      }
+    };
+    const sandbox = newSandbox({ chrome, location: { protocol: 'chrome-extension:' } });
+    loadInto(sandbox, 'core/config-schema.js');
+    loadInto(sandbox, 'core/config.js');
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    assert('IMP-60: the adopted config is not mirrored back into storage.sync',
+      log.sync.length === 0, 'sync writes: ' + String(log.sync.length));
+    assert('IMP-60: the adopted config is still published locally',
+      sandbox.ssConfig.canvasNoiseStrength === 4,
+      'canvasNoiseStrength=' + String(sandbox.ssConfig.canvasNoiseStrength));
+
+    // The suppression must not outlive its echo: a later, genuine edit mirrors.
+    log.listeners.forEach(function (fn) {
+      fn({ ssConfig: { newValue: { syncConfig: true, canvasNoiseStrength: 6 } } }, 'local');
+    });
+    assert('IMP-60: a later genuine edit is mirrored again',
+      log.sync.length === 1 && log.sync[0].ssConfig.canvasNoiseStrength === 6,
+      'sync writes: ' + JSON.stringify(log.sync));
+  }
+
+  // =====================================================================
+  // IMP-46 - a rotation names the salt keys instead of reading everything
+  // =====================================================================
+  h.section('IMP-46: the rotation drops the salts it can name');
+  {
+    // The whole of chrome.storage.local used to be read to find a few key
+    // NAMES. The set is derivable from the origins the profile records, so the
+    // assertion is both halves: the full read is gone, and every salt the
+    // profile can name is still dropped.
+    assert('IMP-46: the rotation no longer reads the whole local area',
+      workerSrc.indexOf('storage.local.get(null)') === -1 &&
+      workerSrc.indexOf('async function collectSaltKeys') !== -1,
+      'the full local read is still present: ' +
+      String(workerSrc.indexOf('storage.local.get(null)') !== -1));
+    const w = loadWorker({
+      local: {
+        ss_salt: GLOBAL_SALT,
+        'ss_salt:https://set.example': EXISTING_SALT,
+        'ss_salt:https://seen.example': EXPLICIT_SALT,
+        ss_site_settings: { 'https://set.example': { persona: 'mac' } },
+        ss_stats: { sitesProtectedArray: ['https://seen.example'] }
+      }
+    });
+    await settle();
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    const keys = Object.keys(w.local.store);
+    // IMP-65: the rotation now leaves a FRESH install salt behind instead of an
+    // empty key, so the assertion is "replaced", not "absent" - an unchanged
+    // salt is the regression this row exists for.
+    assert('IMP-46: the install salt is replaced and every named origin salt is dropped',
+      typeof w.local.store.ss_salt === 'string' &&
+      w.local.store.ss_salt !== GLOBAL_SALT &&
+      keys.indexOf('ss_salt:https://set.example') === -1 &&
+      keys.indexOf('ss_salt:https://seen.example') === -1,
+      JSON.stringify(keys));
+  }
+
+  // =====================================================================
+  // IMP-47 - the counters are accumulated and written once per window
+  // =====================================================================
+  h.section('IMP-47: the counters are written once per window');
+  {
+    const w = loadWorker({ local: {} });
+    await settle();
+    let statsWrites = 0;
+    const originalSet = w.local.set;
+    w.local.set = function (items, callback) {
+      if (items && Object.prototype.hasOwnProperty.call(items, 'ss_stats')) statsWrites += 1;
+      return originalSet.call(w.local, items, callback);
+    };
+    await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 3 } }, {});
+    await w.send({ type: 'UPDATE_STATS', data: { canvasReads: 4 } }, {});
+    await settle();
+    assert('IMP-47: two flushes inside one window write nothing yet',
+      statsWrites === 0, 'writes: ' + String(statsWrites));
+    await w.api('flushStatistics')?.();
+    await settle();
+    assert('IMP-47: the window is written once, with both deltas',
+      statsWrites === 1 && w.local.store.ss_stats.totalCanvasReads === 7,
+      JSON.stringify({ writes: statsWrites, stored: w.local.store.ss_stats }));
+    assert('IMP-47: the window length is a named constant',
+      workerSrc.indexOf('const STATS_FLUSH_WINDOW_MS = 5000;') !== -1,
+      'constant missing');
+  }
+
+  // =====================================================================
+  // IMP-48 - one config read per rotation tick
+  // =====================================================================
+  h.section('IMP-48: a rotation tick reads the config once');
+  {
+    const w = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: true },
+        ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 },
+        ss_site_settings: {
+          'https://a.example': { rotationHours: 0.5, lastRotation: new Date(0).toISOString() },
+          'https://b.example': { rotationHours: 0.5, lastRotation: new Date(0).toISOString() }
+        }
+      }
+    });
+    await settle();
+    let configReads = 0;
+    const originalGet = w.local.get;
+    w.local.get = async function (keys) {
+      if (keys === 'ssConfig' || (Array.isArray(keys) && keys.indexOf('ssConfig') !== -1)) {
+        configReads += 1;
+      }
+      return originalGet.call(w.local, keys);
+    };
+    await w.api('checkAndRotateFingerprint')();
+    await settle();
+    // Two origins were due, so the old path read ssConfig three times: once for
+    // the tick and once per per-origin rotation.
+    assert('IMP-48: a two-origin tick reads ssConfig once',
+      configReads === 1, 'reads: ' + String(configReads));
+    assert('IMP-48: both origins were still rotated',
+      typeof w.local.store['ss_salt:https://a.example'] === 'string' &&
+      typeof w.local.store['ss_salt:https://b.example'] === 'string',
+      JSON.stringify(Object.keys(w.local.store)));
+  }
+
+  // =====================================================================
+  // IMP-49 - an unchanged site setting is not re-written
+  // =====================================================================
+  h.section('IMP-49: an unchanged site setting is not re-written');
+  {
+    const w = loadWorker({ local: { ss_site_settings: {} } });
+    await settle();
+    let mapWrites = 0;
+    const originalSet = w.local.set;
+    w.local.set = function (items, callback) {
+      if (items && Object.prototype.hasOwnProperty.call(items, 'ss_site_settings')) mapWrites += 1;
+      return originalSet.call(w.local, items, callback);
+    };
+    const first = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING', origin: 'https://a.example', patch: { persona: 'mac' }
+    }, {});
+    await settle();
+    const afterFirst = mapWrites;
+    const again = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING', origin: 'https://a.example', patch: { persona: 'mac' }
+    }, {});
+    await settle();
+    assert('IMP-49: the first save writes the map',
+      afterFirst === 1 && !!first && first.success === true,
+      JSON.stringify({ writes: afterFirst, first }));
+    assert('IMP-49: the identical save writes nothing',
+      mapWrites === afterFirst && !!again && again.success === true,
+      JSON.stringify({ writes: mapWrites, again }));
+    assert('IMP-49: the inject prune reads only the keys it wrote',
+      !/async function pruneMainInjectStamps[\s\S]{0,600}session\.get\(null\)/.test(workerSrc),
+      'prune still reads the whole session area');
+  }
+
+  // =====================================================================
+  // IMP-58 - one parser for a pause deadline
+  // =====================================================================
+  h.section('IMP-58: a numeric pause deadline is swept');
+  {
+    const w = loadWorker({
+      local: {
+        ss_site_settings: {
+          'https://numeric.example': { enabled: false, pausedUntil: Date.now() - 60000 },
+          'https://string.example': { enabled: false, pausedUntil: new Date(Date.now() - 60000).toISOString() },
+          'https://future.example': { enabled: false, pausedUntil: Date.now() + 600000 }
+        }
+      }
+    });
+    await settle();
+    await w.api('sweepExpiredPauses')();
+    await settle();
+    const store = w.local.store.ss_site_settings || {};
+    assert('IMP-58: a lapsed numeric deadline is swept like a lapsed string one',
+      store['https://numeric.example'] === undefined &&
+      store['https://string.example'] === undefined,
+      JSON.stringify(store));
+    assert('IMP-58: a deadline that has not passed is kept',
+      !!store['https://future.example'], JSON.stringify(store));
+  }
+
+  // =====================================================================
+  // IMP-61 - the toggle answers from the entry that survived the merge
+  // =====================================================================
+  h.section('IMP-61: the toggle answers from the merged entry');
+  {
+    const w = loadWorker({
+      local: { ss_site_settings: { 'https://t.example': { enabled: false, reason: 'manual' } } },
+      tabs: [{ id: 5, url: 'https://t.example/page' }]
+    });
+    await settle();
+    let mapReads = 0;
+    const originalGet = w.local.get;
+    w.local.get = async function (keys) {
+      if (Array.isArray(keys) && keys.indexOf('ss_site_settings') !== -1) mapReads += 1;
+      return originalGet.call(w.local, keys);
+    };
+    w.listeners.commands[0]('toggle-protection');
+    await settle();
+    assert('IMP-61: the merge is the only map read',
+      mapReads === 1, 'reads: ' + String(mapReads));
+    assert('IMP-61: the notification says what the merge wrote',
+      w.notifications.length === 1 &&
+      String(w.notifications[0].message).indexOf('resumed') !== -1,
+      JSON.stringify(w.notifications));
+    assert('IMP-61: the origin is protected again',
+      (w.local.store.ss_site_settings['https://t.example'] || {}).enabled !== false,
+      JSON.stringify(w.local.store.ss_site_settings));
+  }
+
+  // =====================================================================
+  // IMP-62 - an opted-in rotation reloads only reloadable tabs
+  // =====================================================================
+  h.section('IMP-62: an opted-in rotation reloads only reloadable tabs');
+  {
+    const w = loadWorker({
+      local: {
+        ssConfig: {
+          reloadTabsOnRotation: true, rotationReloadScope: 'all', notifyOnRotation: false
+        }
+      },
+      tabs: [
+        { id: 1, url: 'https://page.example/' },
+        { id: 2, url: 'about:blank' },
+        { id: 3, url: 'chrome://settings' },
+        { id: 4, url: 'devtools://devtools/bundled/inspector.html' }
+      ]
+    });
+    await settle();
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    // The inline `startsWith('chrome://'|'chrome-extension://')` pair reloaded
+    // the about:blank and the devtools tab as well.
+    assert('IMP-62: only the http(s) tab is reloaded',
+      JSON.stringify(w.reloads) === '[1]', JSON.stringify(w.reloads));
+  }
+
+  // =====================================================================
+  // IMP-63 - one error text for every router branch
+  // =====================================================================
+  h.section('IMP-63: a failed branch answers its error text');
+  {
+    assert('IMP-63: no branch keeps its own error.message copy',
+      workerSrc.indexOf(', function (error) { return error.message; }') === -1,
+      'a drifted copy is still passed to a call');
+    assert('IMP-63: one expression builds the text',
+      workerSrc.indexOf('function errorText (error)') !== -1,
+      'errorText() missing');
+    const w = loadWorker({ local: { ss_stats: {} } });
+    await settle();
+    // A handler that rejects with a STRING: `error.message` is undefined, the
+    // reply lost its `error` field and the UI's toast rendered empty.
+    w.sandbox.getStatistics = function () { return Promise.reject('plain string failure'); };
+    const reply = await w.send({ type: 'GET_STATS' }, {});
+    await settle();
+    assert('IMP-63: a thrown string reaches the caller as itself',
+      !!reply && reply.success === false && reply.error === 'plain string failure',
+      JSON.stringify(reply));
+  }
+
+  // =====================================================================
+  // IMP-64 - the re-stamp keeps the pair it needs
+  // =====================================================================
+  h.section('IMP-64: the re-stamp keeps { key, tabId } pairs');
+  {
+    assert('IMP-64: the stamp list carries both halves of the pair',
+      workerSrc.indexOf('tabStamps.push({ key:') !== -1 &&
+      workerSrc.indexOf('tabStamps[key] = t.id') === -1,
+      'the id-as-value map is still there');
+  }
+
+  // =====================================================================
+  // IMP-65 - the salt read is single-flight, not a queue slot
+  // =====================================================================
+  h.section('IMP-65: the install salt is read single-flight');
+  {
+    assert('IMP-65: the salt path no longer takes the rotation queue',
+      workerSrc.indexOf('function getInstallSalt ()') !== -1 &&
+      workerSrc.indexOf('let installSaltRequest = null;') !== -1,
+      'single-flight promise missing');
+    const w = loadWorker({ local: {} });
+    await settle();
+    if (typeof w.api('getInstallSalt') === 'function') {
+      let saltSets = 0;
+      const originalSet = w.local.set;
+      w.local.set = function (items, callback) {
+        if (items && Object.prototype.hasOwnProperty.call(items, 'ss_salt')) saltSets += 1;
+        return originalSet.call(w.local, items, callback);
+      };
+      const asked = await Promise.all([w.api('getInstallSalt')(), w.api('getInstallSalt')()]);
+      await settle();
+      assert('IMP-65: concurrent asks share one read and one write',
+        saltSets === 1 && asked[0].salt === asked[1].salt,
+        JSON.stringify({ writes: saltSets, asked }));
+
+      // IMP-65: the cache is per worker lifetime, so a rotation that removes
+      // ss_salt must drop it - otherwise the page keeps the identity the user
+      // just rotated away from (the e2e rotation spec caught exactly that).
+      const rotated = loadWorker({
+        local: {
+          ssConfig: { autoRotateFingerprint: false },
+          ss_salt: '00112233445566778899aabbccddeeff',
+          ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 }
+        }
+      });
+      await settle();
+      const beforeRotation = await rotated.api('getInstallSalt')();
+      await rotated.api('rotateFingerprintNow')();
+      await settle();
+      const afterRotation = await rotated.api('getInstallSalt')();
+      assert('IMP-65: a rotation drops the cached install salt',
+        !!beforeRotation && !!afterRotation &&
+        beforeRotation.salt !== afterRotation.salt &&
+        rotated.local.store.ss_salt === afterRotation.salt,
+        JSON.stringify({ before: beforeRotation, after: afterRotation,
+          stored: rotated.local.store.ss_salt }));
+    }
+  }
+
+  // =====================================================================
+  // IMP-84 - the two hand-synced salt patterns are the same
+  // =====================================================================
+  h.section('IMP-84: the hand-synced salt patterns are identical');
+  {
+    // core/salts.js and background/service-worker.js each spell the rule out,
+    // because the worker is a standalone file that cannot import core/. Nothing
+    // made the two copies equal - a change to one was a silent divergence, and
+    // the worker would have regenerated a salt core/ then rejected (or the
+    // other way round). Pin the text AND the behaviour on one table.
+    const saltsSrc = h.read('core/salts.js');
+    const workerHex = /const SALT_HEX_RE = (\/\^[\s\S]*?\/[a-z]*);/.exec(workerSrc);
+    const coreHex = /const HEX_SALT_RE = (\/\^[\s\S]*?\/[a-z]*);/.exec(saltsSrc);
+    const same = !!workerHex && !!coreHex && workerHex[1] === coreHex[1];
+    assert('IMP-84: the worker and core salt patterns are the same literal',
+      same, JSON.stringify({ worker: workerHex && workerHex[1], core: coreHex && coreHex[1] }));
+    if (same) {
+      const toRegExp = function (literal) {
+        const end = literal.lastIndexOf('/');
+        return new RegExp(literal.slice(1, end), literal.slice(end + 1));
+      };
+      const workerRe = toRegExp(workerHex[1]);
+      const coreRe = toRegExp(coreHex[1]);
+      const table: Array<[string, boolean]> = [
+        ['00112233445566778899aabbccddeeff', true],
+        ['0123456789ABCDEF0123456789ABCDEF', true],
+        ['0123456789abcdef0123456789abcde', false],
+        ['0123456789abcdef0123456789abcdeff', true],
+        ['not-a-salt-at-all', false]
+      ];
+      const disagreements = table.filter(function (row) {
+        return workerRe.test(row[0]) !== coreRe.test(row[0]) || workerRe.test(row[0]) !== row[1];
+      });
+      assert('IMP-84: both copies agree on every value in the table',
+        disagreements.length === 0, JSON.stringify(disagreements));
+    }
+  }
+
+  // =====================================================================
+  // IMP-89 - the dead leftovers are gone
+  // =====================================================================
+  h.section('IMP-89: no dead leftovers in the worker');
+  {
+    assert('IMP-89: a salt is minted from the CSPRNG only',
+      workerSrc.indexOf('randomSaltCounter') === -1 &&
+      /function randomSaltHex[\s\S]{0,400}No CSPRNG available/.test(workerSrc),
+      'the wall-clock fallback is still there');
+    assert('IMP-89: the inject key has no pre-106 frame fallback',
+      workerSrc.indexOf("sender.tab.id + ':' + sender.frameId") === -1,
+      'the frame fallback is still there');
+    assert('IMP-89: the retired history key is removed only when present',
+      /hasOwnProperty\.call\(result, 'ss_rotation_history'\)/.test(workerSrc),
+      'the unconditional removal is still there');
+    assert('IMP-89: one factory seeds the diagnostics record',
+      workerSrc.indexOf('function emptyDiagnostics ()') !== -1 &&
+      workerSrc.indexOf('|| emptyDiagnostics()') !== -1,
+      'the drifting literal is still there');
+    const w = loadWorker({ local: {}, noCrypto: true });
+    await settle();
+    const fresh = await w.api('getDiagnostics')();
+    assert('IMP-89: the default record carries the fields the merge writes',
+      !!fresh && fresh.failedSurfaceCount === 0 && fresh.lastWorkerError === null,
+      JSON.stringify(fresh));
+    const reply = await w.send({ type: 'SS_GET_SALT' }, {});
+    await settle();
+    assert('IMP-89: a host without a CSPRNG refuses to mint a salt',
+      !!reply && reply.success === false && reply.code === 'salt-unavailable' &&
+      String(reply.error).indexOf('CSPRNG') !== -1,
+      JSON.stringify(reply));
   }
 }

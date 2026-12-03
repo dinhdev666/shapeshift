@@ -5,7 +5,7 @@ import { join, extname, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
-import { stripJsComments } from './lib/source-scan.ts';
+import { stripJsComments, stripLineComments } from './lib/source-scan.ts';
 import { RUNTIME_DIRS } from './lib/emit.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -42,9 +42,9 @@ const rtRel = (file) => (file.indexOf(BUILD + sep) === 0 ? file.slice(BUILD.leng
 // A source `.ts` path and the runtime `.js` path it compiles to.
 const toJs = (rel) => rel.replace(/\.ts$/, '.js');
 // Comments out of a source file, for the checks that read declarations rather
-// than prose. `stripLineComments` further down is the same job for the sections
-// that only need line comments gone; this one also drops block comments and is
-// usable from the top of the file.
+// than prose. `stripLineComments` (scripts/lib/source-scan.ts) is the same job
+// for the sections that only need line comments gone; this one also drops block
+// comments and is usable from the top of the file.
 // It is a function declaration, not an arrow, so scripts/tests/meta.ts can lift
 // it out of this file together with the helpers that call it and exercise the
 // real implementation instead of a copy (GAP-19).
@@ -80,11 +80,17 @@ function unlistedConfigReads (reads, whitelist) {
   const booleanKeys = new Set(w.booleanKeys || []);
   const boundsKeys = w.boundsKeys || [];
   const personaKeys = new Set(w.personaKeys || []);
+  // IMP-81: the opt-in top-level booleans (CONFIG_OPT_IN_BOOLEAN_KEYS). They are
+  // copied by sanitizeConfig only when the payload says `true` and they stay out
+  // of CONFIG_BOOLEAN_KEYS on purpose, so they need their own coverage here or
+  // the diff would report a read the injector really does handle.
+  const optInKeys = new Set(w.optInKeys || []);
   const groupSubKeys = w.groupSubKeys || {};
   // `persona` is whitelisted by VALUE (PERSONA_MODES) rather than by name, so it
   // counts as covered as long as that list parsed.
   const unlistedTop = topReads.filter((key) => {
     if (key === 'persona') return personaKeys.size === 0;
+    if (optInKeys.has(key)) return false;
     return !booleanKeys.has(key) && boundsKeys.indexOf(key) === -1;
   });
   const unlistedGroups = groupReads.filter((pair) => {
@@ -102,10 +108,6 @@ const NON_PAGE_BOOLEAN_KEYS = {
   // The chrome.storage.sync mirror. A page has no sync engine, and the worker
   // owns every read of .sync.
   syncConfig: true,
-  // Opt-in, and read on its own path in sanitizeConfig (`=== true`, absent means
-  // off), so it must NOT join CONFIG_BOOLEAN_KEYS: the completeness loop would
-  // then refuse every payload from a realm whose config predates it.
-  blockServiceWorkers: true,
   // Rotation behaviour. The service worker acts on these while the page is
   // simply reloaded; no hook reads any of them.
   notifyOnRotation: true,
@@ -115,10 +117,11 @@ const NON_PAGE_BOOLEAN_KEYS = {
 
 // P-6: the schema-to-whitelist direction. `schemaKeys` is every top-level
 // boolean core/config-schema.js declares; `mainKeys` is the injector's
-// CONFIG_BOOLEAN_KEYS; `nonPageKeys` is the documented set it deliberately does
-// not copy. A key in none of the three is a toggle the page silently ignores -
-// dropped by sanitizeConfig, then the completeness loop refuses the payload and
-// installs nothing at all.
+// CONFIG_BOOLEAN_KEYS plus its CONFIG_OPT_IN_BOOLEAN_KEYS (IMP-81 - both are
+// copied by sanitizeConfig, one required and one opt-in); `nonPageKeys` is the
+// documented set it deliberately does not copy. A key in none of the three is a
+// toggle the page silently ignores - dropped by sanitizeConfig, then the
+// completeness loop refuses the payload and installs nothing at all.
 function unhandledSchemaBooleans (schemaKeys, mainKeys, nonPageKeys) {
   const main = new Set(mainKeys || []);
   const nonPage = new Set(nonPageKeys || []);
@@ -126,10 +129,11 @@ function unhandledSchemaBooleans (schemaKeys, mainKeys, nonPageKeys) {
 }
 
 // P-5: the extension's page-reachable surface, as the manifest states it. The
-// router hands every message to handleMessage() without a `sender.id` check, so
-// what keeps a web page out of it is two manifest lines and nothing else:
-// `web_accessible_resources: []` (nothing of ours can be fetched by URL) and the
-// absence of `externally_connectable` (no site may post into the router at all).
+// router authorises every message (IMP-08: `sender.id`, plus the origin match
+// for origin-scoped ops and extension-page-only for the global ones), so what
+// keeps a web page out of it is that check plus two manifest lines:
+// `web_accessible_resources` absent (nothing of ours can be fetched by URL) and
+// no `externally_connectable` (no site may post into the router at all).
 // A path LISTED in WAR merely has to exist on disk - see the check at the
 // referenced-path block - which an added entry satisfies by definition. Return
 // every published resource plus the connect matches, so both lists can be
@@ -822,9 +826,31 @@ function diagnosticsFieldsWritten (src) {
   }
   (code.match(/\bcurrent\.([A-Za-z0-9_]+)\s*=/g) || [])
     .forEach((match) => add(match.replace(/^current\./, '').replace(/\s*=$/, '')));
-  const defaults = /return result\[DIAGNOSTICS_KEY\] \|\| \{([\s\S]*?)\};/.exec(code);
-  if (defaults) {
-    (defaults[1].match(/([A-Za-z0-9_]+)\s*:/g) || []).forEach((match) => add(match.replace(/\s*:$/, '')));
+  // IMP-89: the default record is a factory now, so the seed literal has to be
+  // read from `emptyDiagnostics()` as well - otherwise the gate reports the
+  // fields the merge paths write as undocumented. The factory body is located by
+  // name and brace counting: a regex with literal braces here would unbalance
+  // the brace count `scripts/tests/meta.ts` uses to lift this function.
+  const OPEN = String.fromCharCode(123);
+  const CLOSE = String.fromCharCode(125);
+  const factoryAt = code.indexOf('function emptyDiagnostics ()');
+  const returnAt = factoryAt === -1 ? -1 : code.indexOf('return ' + OPEN, factoryAt);
+  let body = null;
+  if (returnAt !== -1) {
+    let depth = 0;
+    for (let i = returnAt; i < code.length; i++) {
+      if (code[i] === OPEN) depth++;
+      else if (code[i] === CLOSE) {
+        depth--;
+        if (depth === 0) { body = code.slice(returnAt, i + 1); break; }
+      }
+    }
+  } else {
+    const defaults = /return result\[DIAGNOSTICS_KEY\] \|\| \{([\s\S]*?)\};/.exec(code);
+    if (defaults) body = defaults[1];
+  }
+  if (body) {
+    (body.match(/([A-Za-z0-9_]+)\s*:/g) || []).forEach((match) => add(match.replace(/\s*:$/, '')));
   }
   return fields.sort();
 }
@@ -1057,8 +1083,8 @@ function surfaceLabelKey (label) {
 // hides the type it thinks it is serving. ADR: two exceptions are structural and
 // documented - a handler may exist for a caller that does not exist yet
 // (GET_STATS/RESET_STATS), and the MAIN-world stats bridge (SS_STAT) travels
-// over window.postMessage, not chrome.runtime, so it is handled by
-// content/stats_tracker.js rather than the service worker.
+// over a transferred MessagePort (IMP-16), not chrome.runtime, so it is handled
+// by content/stats_tracker.js rather than the service worker.
 const MESSAGE_HANDLED_WITHOUT_SENDER = ['GET_STATS', 'RESET_STATS'];
 // PROP-33: the ghost-type scan now reads every backticked UPPER_SNAKE token out of
 // the documents, so the few that are not message types are named here instead of
@@ -1147,7 +1173,7 @@ if (manifest) {
   // stayed unprotected until the worker could reach them with executeScript.
   // Both grant no network access, and the content scripts already match
   // `<all_urls>`, so the install warning is unchanged.
-  const allowed = new Set(['storage', 'tabs', 'alarms', 'notifications', 'browsingData', 'scripting']);
+  const allowed = new Set(['storage', 'alarms', 'notifications', 'browsingData', 'scripting']);
   const extra = (manifest.permissions || []).filter((p) => !allowed.has(p));
   extra.length === 0 ? ok('no unexpected permissions') : fail('no unexpected permissions', extra.join(', '));
   // The two halves of BUG-16 are pinned together: the permission is worthless
@@ -1242,9 +1268,9 @@ if (manifest) {
 
   // P-5: the check above only proves that paths LISTED in WAR exist on disk, and
   // an added entry satisfies it by definition - so nothing protected the surface
-  // itself. The router passes every message to handleMessage() without ever
-  // looking at `sender.id`, so the only thing standing between a web page and
-  // ROTATE_NOW / SS_UPDATE_SITE_SETTING is this manifest. Publishing
+  // itself. The router's `sender.id` gate (IMP-08) only trusts extension
+  // contexts, so what a WAR entry would add is the fetchable URL, not a message
+  // path; publishing
   // content/page_world_injector.js to WAR hands any page the whole MAIN-world
   // persona derivation; one `externally_connectable` match lets a listed site
   // drive the router outright. Pin all three halves: the key must still be
@@ -1306,15 +1332,18 @@ if (manifest) {
     mainIdx > bootIdx ? ok('content_main.js loads last') : fail('content_main.js loads last');
 
     // P0 1.2/1.3: the debug self-test reads globalThis.ssTestFingerprint, which
-    // only content/test_fingerprint.js defines. The file existed in the tree but
-    // was never listed in the manifest, so the sampler was always undefined and
-    // the debug Before/After pair silently degraded to a no-op - the diagnostic
-    // looked wired while measuring nothing. It must ship, and load before the
-    // consumer that reads the global.
+    // only content/test_fingerprint.js defines. The file used to be listed here,
+    // so ~280 lines that build canvases and AudioContexts were parsed and
+    // executed at document_start in EVERY frame (IMP-52). It is loaded on demand
+    // by the Diagnostics pane instead, so the manifest must NOT list it and the
+    // Options page must be the thing that injects it.
     const testIdx = js.indexOf('content/test_fingerprint.js');
-    testIdx >= 0 && testIdx < mainIdx
-      ? ok('test_fingerprint.js loads before its consumer')
-      : fail('test_fingerprint.js loads before its consumer', 'test=' + testIdx + ' main=' + mainIdx);
+    const injectsSampler = text(rt('options/options.js')).indexOf("files: ['content/test_fingerprint.js']") !== -1;
+    testIdx === -1 && injectsSampler
+      ? ok('test_fingerprint.js loads on demand, not at document_start')
+      : fail('test_fingerprint.js loads on demand, not at document_start',
+        (testIdx === -1 ? '' : 'still listed at ' + testIdx) +
+        (injectsSampler ? '' : 'options does not inject it'));
 
     // Architecture §4: core/config.js builds its defaults from the schema, so
     // the schema has to be loaded first. Leaving it out silently gave every
@@ -1348,6 +1377,9 @@ if (manifest) {
       return m ? m[1] : '';
     };
     const booleanKeys = new Set(literalsOf('CONFIG_BOOLEAN_KEYS'));
+    // IMP-81: the opt-in list is a second whitelist, not an exemption - a read it
+    // names really is copied by sanitizeConfig, so it must count as covered.
+    const optInKeys = literalsOf('CONFIG_OPT_IN_BOOLEAN_KEYS');
     const personaKeys = new Set(literalsOf('PERSONA_MODES'));
     const groupNames = new Set(literalsOf('CONFIG_GROUP_KEYS'));
     const boundsKeys = (objectLiteralOf('CONFIG_BOUNDS').match(/^\s{4}([a-zA-Z0-9_]+)\s*:/gm) || [])
@@ -1382,13 +1414,29 @@ if (manifest) {
     }
     const unlisted = unlistedConfigReads(
       { top: Array.from(topReads), groups: Array.from(groupReads) },
-      { booleanKeys: Array.from(booleanKeys), boundsKeys: boundsKeys, personaKeys: Array.from(personaKeys), groupSubKeys: groupSubKeys }
+      { booleanKeys: Array.from(booleanKeys), boundsKeys: boundsKeys, personaKeys: Array.from(personaKeys), optInKeys: optInKeys, groupSubKeys: groupSubKeys }
     );
     booleanKeys.size > 20 && boundsKeys.length > 0 && groupNames.size > 0 &&
       unlisted.top.length === 0 && unlisted.groups.length === 0
       ? ok('the MAIN-world whitelist covers every config key the injector reads')
       : fail('the MAIN-world whitelist covers every config key the injector reads',
         unlisted.top.concat(unlisted.groups).join(', ') || 'the whitelist itself was not parsed');
+    // IMP-81: positive control for the opt-in half of that whitelist. The same
+    // read is reported when no list names it and accepted when the opt-in list
+    // does, so a filter that ignores `optInKeys` fails its own control instead
+    // of passing as a filter that found nothing.
+    const optInCovered = unlistedConfigReads(
+      { top: ['blockServiceWorkers'], groups: [] },
+      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: [], optInKeys: ['blockServiceWorkers'], groupSubKeys: {} }
+    );
+    const optInUncovered = unlistedConfigReads(
+      { top: ['blockServiceWorkers'], groups: [] },
+      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: [], optInKeys: [], groupSubKeys: {} }
+    );
+    optInCovered.top.length === 0 && optInUncovered.top.join(',') === 'blockServiceWorkers'
+      ? ok('the whitelist check accepts a read the opt-in list names')
+      : fail('the whitelist check accepts a read the opt-in list names',
+        JSON.stringify({ covered: optInCovered, uncovered: optInUncovered }));
     // Positive control: the same filter runs on a read the whitelist does not
     // name and on two it does, so a stubbed filter fails its own control
     // (GAP-18 - the control used to compare two literals and stayed green even
@@ -1432,13 +1480,32 @@ if (manifest) {
     const schemaBooleans = schemaDefaults
       ? Object.keys(schemaDefaults).filter((k) => typeof schemaDefaults[k] === 'boolean')
       : [];
-    const missingInMain = unhandledSchemaBooleans(schemaBooleans, Array.from(booleanKeys), Object.keys(NON_PAGE_BOOLEAN_KEYS));
-    const staleExemptions = Object.keys(NON_PAGE_BOOLEAN_KEYS).filter((k) => schemaBooleans.indexOf(k) === -1);
+    const missingInMain = unhandledSchemaBooleans(schemaBooleans, Array.from(booleanKeys).concat(optInKeys), Object.keys(NON_PAGE_BOOLEAN_KEYS));
+    // IMP-83: the same "exemption outlives the key" question, asked of both
+    // exemption lists in this file. `staleExemptionsIn` is shared with the
+    // ADVANCED_ONLY check below so the two cannot drift apart.
+    const staleExemptions = staleExemptionsIn(
+      Object.keys(NON_PAGE_BOOLEAN_KEYS), schemaBooleans);
     schemaBooleans.length > 20 && missingInMain.length === 0 && staleExemptions.length === 0
       ? ok('every schema boolean is a MAIN-world whitelist entry or a declared non-page key')
       : fail('every schema boolean is a MAIN-world whitelist entry or a declared non-page key',
         (missingInMain.length ? 'unhandled: ' + missingInMain.join(', ') + ' ' : '') +
         (staleExemptions.length ? 'stale exemption: ' + staleExemptions.join(', ') : '') ||
+        'the schema was not loaded');
+    // IMP-81: the opt-in list is a whitelist, so it is held to the schema the
+    // same way CONFIG_BOOLEAN_KEYS is - and to one rule the required list does
+    // not have: the two must be DISJOINT. A key in both would be simultaneously
+    // required by the completeness loop and optional, which is a contradiction
+    // no comment can resolve.
+    const optInOverlap = optInKeys.filter((key) => booleanKeys.has(key));
+    const undeclaredOptIn = optInKeys.filter((key) => schemaBooleans.indexOf(key) === -1);
+    optInKeys.length > 0 && schemaBooleans.length > 0 &&
+      optInOverlap.length === 0 && undeclaredOptIn.length === 0
+      ? ok('every opt-in MAIN-world boolean is a schema key and not a required one')
+      : fail('every opt-in MAIN-world boolean is a schema key and not a required one',
+        (optInOverlap.length ? 'in both lists: ' + optInOverlap.join(', ') + ' ' : '') +
+        (undeclaredOptIn.length ? 'not in the schema: ' + undeclaredOptIn.join(', ') + ' ' : '') +
+        (optInKeys.length === 0 ? 'CONFIG_OPT_IN_BOOLEAN_KEYS did not parse' : '') ||
         'the schema was not loaded');
     // Positive control (GAP-18): the same function, run on a key neither list
     // declares and on one each list covers, so a filter that returns nothing
@@ -1514,6 +1581,9 @@ section('hook coverage');
       if (!entry.endsWith('.ts') || entry.endsWith('.d.ts')) return;
       const rel = toJs(dir + '/' + entry);
       if (mainWorldFiles.indexOf(rel) !== -1) return;
+      // IMP-52: the sampler is injected on demand by the Diagnostics pane, so
+      // its absence from the manifest is the intended state, not a dead file.
+      if (rel === 'content/test_fingerprint.js') return;
       expectedIsolated.push(rel);
     });
   });
@@ -1719,8 +1789,10 @@ injectorCode.includes("event.data.protocol !== 1") && bootstrapSrc.includes('pro
 
 // The latch must be flipped AFTER sanitizeConfig() and the seed check, else a
 // malformed first message locks out the genuine one (P0 1.6).
+// IMP-16: the payload arrives on the transferred port, so the sanitize call
+// reads `data.config` rather than `event.data.config`.
 const latchAt = injectorCode.indexOf('ssInitialized = true;');
-const sanitizeAt = injectorCode.indexOf('sanitizeConfig(event.data.config)');
+const sanitizeAt = injectorCode.indexOf('sanitizeConfig(data.config)');
 latchAt > sanitizeAt && sanitizeAt !== -1
   ? ok('the one-shot latch flips only after the payload validates')
   : fail('the one-shot latch flips only after the payload validates', 'ssInitialized is set before validation');
@@ -2205,8 +2277,8 @@ fnvOk ? ok('FNV constants match between core and injector') : fail('FNV constant
 section('MAIN-world statistics bridge');
 // P2 7.1: the counters used to be ISOLATED-only, so a page that only ever read
 // the MAIN-world patched prototypes showed zero in the popup. The injector now
-// reports each read as an SS_STAT message and stats_tracker.js folds it into the
-// same counter the ISOLATED hooks use. Pin both halves plus the validating
+// reports each read as an SS_STAT message on the private port and
+// stats_tracker.js folds it into the same counter the ISOLATED hooks use. Pin both halves plus the validating
 // receiver: dropping either side leaves every gate green while the popup
 // silently reports nothing for page-visible reads.
 const trackerSrc = text(rt('content/stats_tracker.js'));
@@ -2563,6 +2635,72 @@ unusedFloorEntries.length === 0
   : fail('every API floor entry names an API the runtime calls',
     unusedFloorEntries.map(([t]) => t).join(', ') + ' - drop the entry or restore the call');
 
+// IMP-80: the table above scans JavaScript API tokens, so a manifest key newer
+// than `minimum_chrome_version` was invisible - Chromium rejects the whole
+// content_scripts entry, or silently ignores the key, on a browser that is too
+// old, and the gate said nothing. These are the keys THIS manifest sets whose
+// introduction is newer than the floor it declares; each row is the key name in
+// `content_scripts[]` and the Chrome release that first honoured it.
+//
+// The floors are the real Chromium ones, not guesses:
+//   match_about_blank        102 - crbug.com/1332004, shipped in M102
+//   world                    111 - the `world: "MAIN"` content-script key, M111
+//   match_origin_as_fallback 121 - the fallback-match key, M121
+// An entry has to name a key the manifest really sets, which the check below
+// enforces, so a row cannot survive as dead weight the way the GAP-19 API rows
+// did.
+const MANIFEST_KEY_FLOORS: Array<[string, number]> = [
+  ['match_about_blank', 102],
+  ['world', 111],
+  ['match_origin_as_fallback', 121]
+];
+/**
+ * Manifest content_scripts keys that need a newer Chrome than the declared floor.
+ *
+ * IMP-80: kept as a function so scripts/tests/meta.ts can drive the real table on
+ * a seeded manifest instead of a copy - a floor table nothing exercises is a
+ * table that can be edited into vacuity.
+ * @param {Record<string, any>} manifest - The parsed manifest.
+ * @param {Array<[string, number]>} table - Key -> Chrome floor rows.
+ * @returns {string[]} One `<key> needs <floor>` entry per breach.
+ */
+function manifestFloorBreachesIn (manifest, table) {
+  const scripts = (manifest && manifest.content_scripts) || [];
+  const mcvNum = Number(String((manifest && manifest.minimum_chrome_version) || '0')) || 0;
+  const breaches = [];
+  (table || []).forEach(([key, floor]) => {
+    const used = scripts.some((entry) => entry && entry[key] !== undefined);
+    if (used && mcvNum < floor) breaches.push(key + ' needs ' + floor);
+  });
+  return breaches;
+}
+const manifestFloorBreaches = manifestFloorBreachesIn(manifest, MANIFEST_KEY_FLOORS);
+manifestFloorBreaches.length === 0
+  ? ok('minimum_chrome_version covers every manifest key the runtime sets')
+  : fail('minimum_chrome_version covers every manifest key the runtime sets',
+    manifestFloorBreaches.join(', '));
+// Both directions, or the table is decorative: a key the manifest does not set
+// must not raise the floor, and one it does must.
+const floorProbeManifest = { minimum_chrome_version: '100', content_scripts: [{ world: 'MAIN' }] };
+manifestFloorBreachesIn(floorProbeManifest, [['world', 111]]).join(',') === 'world needs 111' &&
+  manifestFloorBreachesIn(
+    { minimum_chrome_version: '114', content_scripts: [{ world: 'ISOLATED' }] },
+    [['match_origin_as_fallback', 121]]
+  ).length === 0
+  ? ok('the manifest-key floor scan reads the keys the manifest really sets')
+  : fail('the manifest-key floor scan reads the keys the manifest really sets',
+    manifestFloorBreachesIn(floorProbeManifest, [['world', 111]]).join(', '));
+// And every row must name a key this manifest actually sets (the GAP-19 rule):
+// a row for a key nobody uses can never fire.
+const unusedManifestFloorRows = MANIFEST_KEY_FLOORS
+  .filter(([key]) => !((manifest && manifest.content_scripts) || [])
+    .some((entry) => entry && entry[key] !== undefined))
+  .map(([key]) => key);
+unusedManifestFloorRows.length === 0
+  ? ok('every manifest-key floor row names a key the manifest sets (' + MANIFEST_KEY_FLOORS.length + ')')
+  : fail('every manifest-key floor row names a key the manifest sets',
+    unusedManifestFloorRows.join(', ') + ' - drop the row or set the key');
+
 section('namespace discipline');
 // P2: this only listed five exact tokens (fpConfig, fp_, fpHook, fpPRNG, __fp),
 // so a bare `fp` identifier - or any other prefixed name such as fpSeed - slipped
@@ -2616,15 +2754,14 @@ section('network guard');
 // The rule table below is the same shape used by the lint pass; the URLs in
 // comments are ignored by stripping line comments first.
 const NETWORK_API = /(^|[^.\w])(fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon\s*\(|navigator\.serviceWorker\s*\.register)/;
-// CRLF matters here too: there is no `m` flag, so a trailing \r defeats the
-// end-anchor and a `// ...` comment survives the strip, looking like live code.
-// On a Windows checkout that turned the URL.pathname note in
-// scripts/rename-namespace.ts into a reported violation while the same tree
-// passed on Linux. Normalise the endings before splitting.
-const stripLineComments = (src) => src.replace(/\r\n?/g, String.fromCharCode(10))
-  .split(String.fromCharCode(10))
-  .map((l) => l.replace(/\/\/.*$/, ''))
-  .join(String.fromCharCode(10));
+// IMP-82: this section used to declare its own `stripLineComments`, a second
+// implementation of the helper scripts/lib/source-scan.ts exports - and a
+// DIFFERENT one: it truncated trailing comments and normalised CRLF, while the
+// shared one drops whole-line comments and keeps the body byte-for-byte. Two
+// spellings of "comments are gone" is how one check reads a residue another one
+// does not, so the shared helper is the only one left. CRLF still matters (there
+// is no `m` flag, so a trailing \r defeats an end-anchor), and the shared helper
+// normalises the endings for the whole-line form it drops.
 const networkHits = [];
 jsFiles.forEach((file) => {
   const src = stripLineComments(text(file));
@@ -2687,12 +2824,16 @@ const renderedKeys = new Set((groupsBlock.match(/key:\s*'([A-Za-z0-9_]+)'/g) || 
 //   mode           - schema's flat alias for webrtc.mode; the UI renders webrtcMode
 //   blockIPLeak    - legacy WebRTC boolean, superseded by the webrtcMode tri-state
 //   forceRelay     - legacy WebRTC boolean, superseded by the webrtcMode tri-state
-//   noiseOverrides - per-origin container edited in the Sites/overrides panes
 //   enableCanvasNoise / enableWebGLMasking / enableAudioNoise
 //                  - legacy per-surface flags, superseded by the
 //                    enable<X>Protection masters they duplicated; the hooks
 //                    still honour an explicit `false` so old configs work
-const ADVANCED_ONLY = new Set(['mode', 'blockIPLeak', 'forceRelay', 'noiseOverrides',
+// IMP-83: `noiseOverrides` used to be listed here. The key left the schema in
+// IMP-17(b) - it lives at ss_site_settings[origin].noiseOverrides now - and the
+// exemption outlived it, which is the exact class the stale-exemption check
+// below exists for. The per-origin container is edited in the Sites/overrides
+// panes, so it needs no exemption from a FLAT-key coverage check at all.
+const ADVANCED_ONLY = new Set(['mode', 'blockIPLeak', 'forceRelay',
   'enableCanvasNoise', 'enableWebGLMasking', 'enableAudioNoise']);
 const schemaSandbox: any = {};
 try {
@@ -2712,6 +2853,15 @@ renderedKeys.size >= 25
 unrenderedKeys.length === 0
   ? ok('every schema setting is rendered in Options or explicitly excluded')
   : fail('every schema setting is rendered in Options or explicitly excluded', unrenderedKeys.join(', '));
+// IMP-83: and the exemption list itself must not outlive the keys it excuses. A
+// stale ADVANCED_ONLY entry reads as a reviewed decision while widening the set
+// of keys the coverage check refuses to look at, so it is a failure - the same
+// rule the MAIN-world boolean whitelist above already enforces.
+const staleAdvancedOnly = staleExemptionsIn(Array.from(ADVANCED_ONLY), schemaFlatKeys);
+staleAdvancedOnly.length === 0
+  ? ok('every ADVANCED_ONLY entry still names a schema key (' + ADVANCED_ONLY.size + ')')
+  : fail('every ADVANCED_ONLY entry still names a schema key',
+    staleAdvancedOnly.join(', ') + ' - drop the entry or restore the key');
 
 section('statistics contract');
 // IMP-4: the ordered counter list lives in core/config-schema.js so the popup,
@@ -2818,8 +2968,16 @@ const initBody = initStart === -1
   : serviceWorkerSrc.slice(initStart, initStart + 1200);
 const historyChecks = [
   ['the worker no longer declares the history key', !serviceWorkerSrc.includes('ss_rotation_history') || serviceWorkerSrc.includes("remove('ss_rotation_history')")],
-  ['no rotation history is recorded', !serviceWorkerSrc.includes('recordRotationHistory') && !popupSrc.includes('ss_rotation_history')],
-  ['the options page neither reads nor renders the log', !pauseOptionsSrc.includes('ss_rotation_history') && !pauseOptionsSrc.includes('rotationHistoryBody')],
+  // IMP-116: both UIs name the retired key once, in a comment saying nothing
+  // writes it, so the check is for a write rather than for the word.
+  ['no rotation history is recorded',
+    !serviceWorkerSrc.includes('recordRotationHistory') &&
+    !/set\(\s*\{[\s\S]{0,40}ss_rotation_history/.test(popupSrc)],
+  // IMP-116: the options page mentions the retired key once, in the comment that
+  // says nothing writes it - so the check is for a READ, not for the word.
+  ['the options page neither reads nor renders the log',
+    !/storage\.local\.get\(\[?\s*'ss_rotation_history'/.test(pauseOptionsSrc) &&
+    !pauseOptionsSrc.includes('rotationHistoryBody')],
   ['the retired key is swept on startup', initBody.indexOf("remove('ss_rotation_history')") !== -1],
   ['the history card styles are gone', !pauseOptionsCss.includes('rotation-history')],
   ['the manual-rotation status line clears the button', /#nextRotation\s*\{[^}]*margin-top/.test(pauseOptionsCss)]
@@ -2854,7 +3012,9 @@ const syncOptionsSrc = text(rt('options/options.js'));
 const syncChecks = [
   ['options can pull the synced config', syncOptionsSrc.includes('pullConfigFromSync')],
   ['the pull normalizes then validates',
-    /pullConfigFromSync[\s\S]{0,900}ssNormalizeConfig[\s\S]{0,500}ssValidateConfig/.test(syncOptionsSrc)],
+    // IMP-71 added the lastError read inside the callback, so the normalize and
+    // validate calls sit further from the function head than they used to.
+    /pullConfigFromSync[\s\S]{0,1600}ssNormalizeConfig[\s\S]{0,900}ssValidateConfig/.test(syncOptionsSrc)],
   ['the pull writes only ssConfig', syncOptionsSrc.includes('set({ ssConfig: cleaned })')],
   ['the pull control exists and is labelled',
     syncOptionsSrc.includes("'pullSyncBtn'") && syncOptionsSrc.includes('Pull settings from sync')],
@@ -3484,6 +3644,108 @@ rootResolver.length >= 3
   ? ok('every root-resolving script uses fileURLToPath')
   : fail('every root-resolving script uses fileURLToPath', rootResolver.join(', ') || 'none found');
 
+/**
+ * Exemption keys that no longer name a live schema key.
+ *
+ * IMP-83: the "exemption outlives the key" class was only guarded for the
+ * MAIN-world boolean whitelist, while `ADVANCED_ONLY` - the list of schema
+ * defaults deliberately rendered by no Options control - still carried
+ * `noiseOverrides` two rounds after the key was removed from the schema. An
+ * exemption for a key that no longer exists is worse than no exemption: it reads
+ * as a reviewed decision and it silently widens the set of keys the coverage
+ * check refuses to see.
+ * @param {string[]} exemptKeys - Keys declared exempt by a list in this file.
+ * @param {string[]} liveKeys - Keys the schema really declares.
+ * @returns {string[]} The exempt keys that no live key justifies.
+ */
+function staleExemptionsIn (exemptKeys, liveKeys) {
+  return (exemptKeys || []).filter((k) => (liveKeys || []).indexOf(k) === -1);
+}
+
+/**
+ * The documents scripts/build.ts copies into the package beside the runtime.
+ *
+ * IMP-77: `compareDist` walked the runtime tree, `images/*.png`,
+ * `_locales/*.json` and `manifest.json`, while build.ts step 3 also copies
+ * README.md, LICENSE and CHANGELOG.md - so a dist/ holding last month's
+ * CHANGELOG, or none at all, compared equal to a fresh build. The list is a
+ * function rather than a literal so scripts/tests/meta.ts can lift this exact
+ * text and pin it against the `DOCS` array in scripts/build.ts: two spellings of
+ * "what ships" is how a doc silently stops being packaged or checked.
+ * @returns {string[]} Repo-relative document paths, in build.ts order.
+ */
+function packagedDocs () {
+  return ['README.md', 'LICENSE', 'CHANGELOG.md'];
+}
+
+/**
+ * Files present in dist/ that the build never produced.
+ *
+ * IMP-77: the freshness walk was one-way (build -> dist), so anything left behind
+ * by an older build - a renamed hook, a deleted locale catalog, a stale icon -
+ * shipped to the user and no check ever named it. `dist/` is a recursive copy of
+ * `build/` plus `packagedDocs()`, so a dist/-only file is by definition residue.
+ * @param {string[]} distFiles - Repo-relative paths found under dist/.
+ * @param {string[]} buildFiles - Repo-relative paths the build produced.
+ * @returns {string[]} The dist/-only paths, in dist/ order.
+ */
+function distExtraFiles (distFiles, buildFiles) {
+  return (distFiles || []).filter((rel) => (buildFiles || []).indexOf(rel) === -1);
+}
+
+/**
+ * Wall-clock reads in one seed-bearing source, as `rel:line label` strings.
+ *
+ * IMP-78: the rule banned `Date.now(` alone, while core/persona.ts states the
+ * contract as "no `Math.random`, no `Date.now`, no `new Date()` with no
+ * argument" - so the second spelling of "read the real clock" was invisible and
+ * a `new Date()` could enter a derivation path with every gate green. Both
+ * spellings are matched here, with the SAME `ss-lint-allow: wall-clock` opt-out
+ * the `Date.now(` rule already had.
+ *
+ * The opt-out is read off the RAW line (it is a comment, so a comment-stripped
+ * line would have deleted the marker), while the patterns are matched against
+ * the line with its comments removed - a comment is exactly where a retired
+ * clock read is most likely to be mentioned, and prose is not a clock read.
+ * Line count is preserved either way, so the reported line numbers are the
+ * reader's line numbers.
+ * @param {string} rel - Repo-relative path, for the hit label.
+ * @param {string} src - The source text.
+ * @returns {string[]} One `rel:line label` entry per unannotated read.
+ */
+function wallClockHitsIn (rel, src) {
+  const WALL_CLOCK_ALLOW = /ss-lint-allow:\s*wall-clock/;
+  // No type annotation on this local: scripts/tests/meta.ts lifts the body into
+  // `new Function`, which parses plain JavaScript only.
+  const WALL_CLOCK_READS = [
+    [/\bDate\.now\s*\(/, 'Date.now()'],
+    [/\bnew Date\s*\(\s*\)/, 'new Date()']
+  ];
+  const codeOf = (line) => {
+    if (line.trim().startsWith('//')) return '';
+    // A same-line block comment is prose too; a multi-line one is rare enough
+    // that the rule accepts it rather than tracking comment state.
+    const withoutBlock = line.replace(/\/\*[\s\S]*?\*\//g, '');
+    const idx = withoutBlock.search(/(^|[^:])\/\//);
+    return idx === -1 ? withoutBlock : withoutBlock.slice(0, idx + 1);
+  };
+  const hits = [];
+  const lines = String(src).split(String.fromCharCode(10));
+  lines.forEach((line, i) => {
+    const allowed =
+      WALL_CLOCK_ALLOW.test(line) || WALL_CLOCK_ALLOW.test(lines[i - 1] || '');
+    if (allowed) return;
+    const code = codeOf(line);
+    WALL_CLOCK_READS.forEach(([re, label]) => {
+      // `code.match(re)` rather than `re.test(code)`: the local above has no
+      // type annotation (meta.ts lifts this body into `new Function`), so `re`
+      // is inferred as string | RegExp and only `match` accepts both.
+      if (code.match(re)) hits.push(rel + ':' + (i + 1) + ' ' + label);
+    });
+  });
+  return hits;
+}
+
 section('dist freshness');
 // dist/ is local build output: it is git-ignored and untracked, and CI
 // regenerates it with `node scripts/build.ts`. Nothing compared it against
@@ -3505,10 +3767,12 @@ if (SKIP_DIST) {
     : skip('dist/ freshness', 'dist/ not built - run node scripts/build.ts to check it');
 } else {
   const drift = [];
-  const compareDist = (rel) => {
+  // IMP-77: `srcPath` is for the files that do not come from build/ - the docs
+  // are copied from the repository root, so `rt(rel)` would not exist for them.
+  const compareDist = (rel, srcPath = null) => {
     const distPath = join(ROOT, 'dist', rel);
     if (!existsSync(distPath)) { drift.push(rel + ' missing'); return; }
-    if (text(rt(rel)) !== text(distPath)) drift.push(rel + ' stale');
+    if (text(srcPath || rt(rel)) !== text(distPath)) drift.push(rel + ' stale');
   };
   RUNTIME_DIRS.forEach((dir) => {
     const abs = rt(dir);
@@ -3523,12 +3787,15 @@ if (SKIP_DIST) {
   // P13: images/ and _locales/ are non-JS assets but still ship in dist/.
   // A stale icon or a missing locale catalog in dist/ means the user sees
   // the old branding or raw __MSG_*__ tokens until someone re-runs build.ts.
+  // IMP-77: `images/` used to be filtered to `.png`, so `images/logo.svg` -
+  // which scripts/lib/assets.ts copies with the whole directory - was the one
+  // asset a stale dist/ could keep forever. Every file in the directory ships,
+  // so every file in the directory is compared.
   ['images'].forEach((dir) => {
     const abs = rt(dir);
     if (!existsSync(abs)) return;
     readdirSync(abs).forEach((entry) => {
       if (!statSync(join(abs, entry)).isFile()) return;
-      if (extname(entry) !== '.png') return;
       compareDist(dir + '/' + entry);
     });
   });
@@ -3547,6 +3814,28 @@ if (SKIP_DIST) {
     }
   }
   compareDist('manifest.json');
+  // IMP-77: the docs build.ts copies in step 3 were never compared, so a stale
+  // README or a missing LICENSE in dist/ read as a fresh package. They are read
+  // from the repository root, not from build/.
+  packagedDocs().forEach((rel) => compareDist(rel, join(ROOT, rel)));
+  // IMP-77: and the comparison was one-way. A file an older build left behind
+  // ships to the user untouched, so dist/ is walked and every path the build did
+  // not produce is reported. `dist/` is `build/` + the docs above, so the
+  // expected set is derived rather than restated.
+  const walkFiles = (abs, prefix, out) => {
+    let entries = [];
+    try { entries = readdirSync(abs, { withFileTypes: true }); } catch (e) { return out; }
+    entries.forEach((entry) => {
+      const rel = prefix + entry.name;
+      if (entry.isDirectory()) walkFiles(join(abs, entry.name), rel + '/', out);
+      else out.push(rel);
+    });
+    return out;
+  };
+  const distFiles = walkFiles(join(ROOT, 'dist'), '', []);
+  const buildFiles = walkFiles(BUILD, '', []).concat(packagedDocs());
+  const extraFiles = distExtraFiles(distFiles, buildFiles);
+  if (extraFiles.length > 0) drift.push('not in build/: ' + extraFiles.join(', '));
   drift.length === 0
     ? ok('dist/ matches the runtime sources')
     : fail('dist/ matches the runtime sources', drift.slice(0, 8).join(', '));
@@ -3577,6 +3866,17 @@ if (LINT) {
     [/\bdebugger\b/, 'debugger statement'],
     [/\bTODO\b|\bFIXME\b/, 'TODO/FIXME left in shipped code']
   ];
+  // P4: Date.now() / new Date() in the seed-derivation path would break the
+  // determinism contract (same salt + origin + config => same spoofed values).
+  //
+  // Some wall-clock reads are legitimate and provably outside derivation - the
+  // timed-pause check in bootstrap.js compares an ISO `pausedUntil` against the
+  // current time, which must be real (a deterministic clock would make a pause
+  // permanent or never expire). Such a line opts out with
+  // `ss-lint-allow: wall-clock` on itself or on the line above, so the exception
+  // is visible in review instead of hidden behind a broader regex.
+  // IMP-78: the scan itself lives in `wallClockHitsIn` so this suite can drive
+  // the real rule on seeded code instead of a copy of it.
   const lintHits = [];
   RUNTIME.forEach((file) => {
     const rel = rtRel(file);
@@ -3586,25 +3886,8 @@ if (LINT) {
       });
     });
   });
-  // P4: Date.now() in the seed-derivation path would break the determinism
-  // contract (same salt + origin + config => same spoofed values).
-  //
-  // Some wall-clock reads are legitimate and provably outside derivation - the
-  // timed-pause check in bootstrap.js compares an ISO `pausedUntil` against the
-  // current time, which must be real (a deterministic clock would make a pause
-  // permanent or never expire). Such a line opts out with
-  // `ss-lint-allow: wall-clock` on itself or on the line above, so the exception
-  // is visible in review instead of hidden behind a broader regex.
-  const WALL_CLOCK_ALLOW = /ss-lint-allow:\s*wall-clock/;
   SEED_PATH.forEach((file) => {
-    const rel = rtRel(file);
-    const lines = text(file).split(String.fromCharCode(10));
-    lines.forEach((line, i) => {
-      if (!/\bDate\.now\s*\(/.test(line)) return;
-      const allowed = WALL_CLOCK_ALLOW.test(line) || WALL_CLOCK_ALLOW.test(lines[i - 1] || '');
-      if (allowed) return;
-      lintHits.push(rel + ':' + (i + 1) + ' Date.now() in seed-bearing path');
-    });
+    wallClockHitsIn(rtRel(file), text(file)).forEach((hit) => lintHits.push(hit));
   });
   lintHits.length === 0 ? ok('no lint hazards in ' + RUNTIME.length + ' files') : fail('lint hazards', lintHits.slice(0, 10).join(' | '));
 }
