@@ -44,6 +44,10 @@ function loadWorker (options) {
   const opts = options || {};
   const runtime = {
     lastError: undefined,
+    // IMP-08: the router refuses a message whose `sender.id` is present and is
+    // not this extension, so the stub has to answer the question the way Chrome
+    // does - with the extension's own id.
+    id: 'unit-test',
     // IMP-07: the install path holds the worker open through the event it is
     // handed, so the harness records the listener and fires it with an event
     // the way Chrome does.
@@ -2585,5 +2589,305 @@ export async function run (h) {
     assert('GAP-46: a document that cannot be interrogated keeps the builder',
       throwing.run('typeof ssBuildWorkerShim') === 'function',
       'an unreadable document was treated as positive evidence');
+  }
+
+  // =====================================================================
+  // IMP-08 - the router authorizes the sender of every message
+  // =====================================================================
+  h.section('IMP-08: only this extension, and only the origin a tab is on');
+  {
+    // A content script's sender: it has a tab, and the tab has a URL. The popup
+    // and the Options page have no `tab` at all, which is what makes them
+    // extension pages for the rules below.
+    const TAB_URL = 'https://tab.example/page';
+    const tabSender = { id: 'unit-test', tab: { id: 11, url: TAB_URL }, frameId: 0, url: TAB_URL };
+    const popupSender = { id: 'unit-test', url: 'chrome-extension://unit-test/popup.html' };
+    const w = loadWorker({
+      local: { ssConfig: { perOriginFingerprint: true }, ss_site_settings: {} },
+      session: {}
+    });
+    await settle();
+
+    // A frame on tab.example reaching for another site's identity.
+    const cross = await w.send({ type: 'ROTATE_ORIGIN', origin: 'https://bank.example' }, tabSender);
+    await settle();
+    assert('IMP-08: a content script cannot rotate another origin',
+      !!cross && cross.success === false && cross.code === 'origin-mismatch',
+      JSON.stringify(cross));
+    assert('IMP-08: a refusal never echoes the sender’s text',
+      !!cross && cross.error === 'not authorized' &&
+      cross.error.indexOf('bank') === -1,
+      JSON.stringify(cross && cross.error));
+    assert('IMP-08: the refused rotation writes no salt',
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_salt:https://bank.example') &&
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_salt_generation'),
+      JSON.stringify(Object.keys(w.local.store)));
+
+    // The same frame pausing a site the user never asked it to touch.
+    const crossPause = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://bank.example',
+      patch: { enabled: false }
+    }, tabSender);
+    await settle();
+    assert('IMP-08: a content script cannot pause another origin',
+      !!crossPause && crossPause.success === false && crossPause.code === 'origin-mismatch',
+      JSON.stringify(crossPause));
+    assert('IMP-08: the refused write leaves ss_site_settings empty',
+      Object.keys(w.local.store.ss_site_settings || {}).length === 0,
+      JSON.stringify(w.local.store.ss_site_settings));
+
+    // Global actions are control-room actions: a tab gets none of them.
+    const now = await w.send({ type: 'ROTATE_NOW' }, tabSender);
+    const reset = await w.send({ type: 'RESET_STATS' }, tabSender);
+    const rearm = await w.send({ type: 'UPDATE_ROTATION_CONFIG' }, tabSender);
+    await settle();
+    assert('IMP-08: a content script cannot rotate the whole profile',
+      !!now && now.success === false && now.code === 'extension-page-only', JSON.stringify(now));
+    assert('IMP-08: a content script cannot reset the statistics',
+      !!reset && reset.success === false && reset.code === 'extension-page-only', JSON.stringify(reset));
+    assert('IMP-08: a content script cannot re-arm the rotation alarms',
+      !!rearm && rearm.success === false && rearm.code === 'extension-page-only', JSON.stringify(rearm));
+    assert('IMP-08: the refused global requests write nothing at all',
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_stats') &&
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_rotation_info') &&
+      !Object.prototype.hasOwnProperty.call(w.session.store, 'ss_diagnostics'),
+      JSON.stringify({ local: Object.keys(w.local.store), session: Object.keys(w.session.store) }));
+
+    // `sender.id` is checked before any branch, reads included.
+    const foreign = await w.send({ type: 'GET_STATS' }, { id: 'another-extension' });
+    const foreignRotate = await w.send({ type: 'ROTATE_NOW' },
+      { id: 'another-extension', url: 'chrome-extension://another/popup.html' });
+    await settle();
+    assert('IMP-08: a message from another extension is refused before every branch',
+      !!foreign && foreign.success === false && foreign.code === 'unauthorized-sender' &&
+      !!foreignRotate && foreignRotate.success === false &&
+      foreignRotate.code === 'unauthorized-sender',
+      JSON.stringify([foreign, foreignRotate]));
+
+    // The documented origin-scoped rule keeps the frame's own origin reachable:
+    // rotating or configuring the site it is on is the same request about the
+    // same origin, and refusing it would leave the rule with no caller.
+    const own = await w.send({ type: 'ROTATE_ORIGIN', origin: 'https://tab.example' }, tabSender);
+    await settle();
+    assert('IMP-08: a content script may still rotate its own origin',
+      !!own && own.success === true &&
+      typeof w.local.store['ss_salt:https://tab.example'] === 'string',
+      JSON.stringify({ reply: own, keys: Object.keys(w.local.store) }));
+    const ownSetting = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://tab.example',
+      patch: { persona: 'mac' }
+    }, tabSender);
+    await settle();
+    assert('IMP-08: a content script may still configure its own origin',
+      !!ownSetting && ownSetting.success === true &&
+      (w.local.store.ss_site_settings['https://tab.example'] || {}).persona === 'mac',
+      JSON.stringify(ownSetting));
+
+    // The batch form can name any origin, so a tab may not use it to reach one.
+    const batchCross = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: {
+        'https://tab.example': { patch: { persona: 'linux' } },
+        'https://bank.example': { patch: { enabled: false } }
+      }
+    }, tabSender);
+    await settle();
+    assert('IMP-08: a tab cannot batch an origin it is not on',
+      !!batchCross && batchCross.success === false && batchCross.code === 'origin-mismatch',
+      JSON.stringify(batchCross));
+    assert('IMP-08: the refused batch changes nothing',
+      (w.local.store.ss_site_settings['https://tab.example'] || {}).persona === 'mac' &&
+      !Object.prototype.hasOwnProperty.call(w.local.store.ss_site_settings, 'https://bank.example'),
+      JSON.stringify(w.local.store.ss_site_settings));
+
+    // The popup and the Options page have no tab: everything they do today still
+    // works, including the global actions a tab is refused.
+    const ui = loadWorker({
+      local: { ssConfig: { perOriginFingerprint: true }, ss_site_settings: {} },
+      session: {}
+    });
+    await settle();
+    const uiRotate = await ui.send({ type: 'ROTATE_ORIGIN', origin: 'https://bank.example' }, popupSender);
+    const uiNow = await ui.send({ type: 'ROTATE_NOW' }, popupSender);
+    const uiReset = await ui.send({ type: 'RESET_STATS' }, popupSender);
+    const uiPause = await ui.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://bank.example',
+      patch: { enabled: false }
+    }, popupSender);
+    const uiRearm = await ui.send({ type: 'UPDATE_ROTATION_CONFIG' }, popupSender);
+    const uiStats = await ui.send({ type: 'GET_STATS' }, popupSender);
+    const uiBatch = await ui.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      updates: { 'https://one.example': { patch: { persona: 'linux' } } }
+    }, popupSender);
+    await settle();
+    assert('IMP-08: the extension pages can still rotate, pause, reset and read',
+      [uiRotate, uiNow, uiReset, uiPause, uiRearm, uiStats, uiBatch]
+        .every((reply) => !!reply && reply.success === true),
+      JSON.stringify([uiRotate, uiNow, uiReset, uiPause, uiRearm, uiStats, uiBatch]));
+    assert('IMP-08: the extension page batch and global writes land',
+      !!ui.local.store.ss_stats &&
+      (ui.local.store.ss_site_settings['https://bank.example'] || {}).enabled === false &&
+      (ui.local.store.ss_site_settings['https://one.example'] || {}).persona === 'linux',
+      JSON.stringify(ui.local.store));
+  }
+
+  // =====================================================================
+  // IMP-11 - the noiseOverrides copy is bounded and refuses prototype names
+  // =====================================================================
+  h.section('IMP-11: noiseOverrides is capped and drops unsafe keys');
+  {
+    const w = loadWorker({ local: { ss_site_settings: {} } });
+    await settle();
+    // An own `__proto__` key, not a prototype assignment: defineProperty is the
+    // only way to put one on a literal-shaped object, and JSON.parse (which is
+    // how a real message arrives) produces exactly this.
+    const noise: Record<string, any> = {
+      geolocation: { noiseLevel: 2, deeper: { nope: 1 } }
+    };
+    Object.defineProperty(noise, '__proto__', {
+      value: { enabled: false }, enumerable: true, writable: true, configurable: true
+    });
+    Object.defineProperty(noise, 'constructor', {
+      value: { enabled: false }, enumerable: true, writable: true, configurable: true
+    });
+    noise.prototype = 1;
+    for (let i = 0; i < 40; i++) noise['k' + i] = i;
+
+    const reply = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://noise.example',
+      patch: { noiseOverrides: noise }
+    });
+    await settle();
+    const entry = (w.local.store.ss_site_settings || {})['https://noise.example'] || {};
+    const stored: Record<string, any> = entry.noiseOverrides || {};
+    assert('IMP-11: the prototype names are dropped and reported',
+      !!reply && reply.success === true &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.__proto__')) &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.constructor')) &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.prototype')),
+      JSON.stringify(reply));
+    assert('IMP-11: the stored overrides carry no prototype name',
+      !Object.prototype.hasOwnProperty.call(stored, '__proto__') &&
+      !Object.prototype.hasOwnProperty.call(stored, 'constructor') &&
+      Object.getPrototypeOf(stored) === Object.prototype,
+      JSON.stringify(Object.keys(stored)));
+    assert('IMP-11: no Object.prototype was touched',
+      ({} as Record<string, any>).enabled === undefined,
+      'a prototype name reached a prototype');
+    assert('IMP-11: the key count is capped and the overflow is reported',
+      Object.keys(stored).length === 32 &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.k39')),
+      JSON.stringify({ keys: Object.keys(stored).length, dropped: reply.dropped }));
+    assert('IMP-11: a nested object is copied one level only',
+      !!stored.geolocation && stored.geolocation.noiseLevel === 2 &&
+      !Object.prototype.hasOwnProperty.call(stored.geolocation, 'deeper') &&
+      reply.dropped.some((d: string) => d.endsWith('noiseOverrides.geolocation.deeper')),
+      JSON.stringify(stored.geolocation));
+    assert('IMP-11: a real override still lands',
+      stored.geolocation.noiseLevel === 2, JSON.stringify(stored));
+  }
+
+  // =====================================================================
+  // IMP-12 - page text never reaches the Diagnostics pane as typed
+  // =====================================================================
+  h.section('IMP-12: a tab’s diagnostics text is reduced, the worker’s is not');
+  {
+    const TAB_URL = 'https://tab.example/page';
+    const tabSender = { id: 'unit-test', tab: { id: 12, url: TAB_URL }, frameId: 0, url: TAB_URL };
+    const hostile = '<img src=x onerror=alert(1)>'.repeat(6);
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    const reply = await w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: {
+        corruptSiteSettings: hostile,
+        corruptPauseUntil: hostile,
+        corruptSalt: hostile,
+        invalidConfigKeys: ['canvasNoiseStrength', hostile, '__proto__', 7],
+        invalidConfigAt: '2026-01-01T00:00:00.000Z',
+        corruptPauseAt: 'not-a-time',
+        corruptSaltAt: '2026-01-02T03:04:05.000Z'
+      }
+    }, tabSender);
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('IMP-12: a tab’s report is answered, not refused',
+      !!reply && reply.success === true, JSON.stringify(reply));
+    assert('IMP-12: page text is reduced to a fixed vocabulary',
+      diagnostics.corruptSiteSettings === 'string' && diagnostics.corruptPauseUntil === 'string',
+      JSON.stringify({ site: diagnostics.corruptSiteSettings, pause: diagnostics.corruptPauseUntil }));
+    assert('IMP-12: the corrupt salt becomes a hex digest',
+      typeof diagnostics.corruptSalt === 'string' &&
+      /^[0-9a-f]{16}$/.test(diagnostics.corruptSalt),
+      String(diagnostics.corruptSalt));
+    assert('IMP-12: the config keys are filtered to real names',
+      Array.isArray(diagnostics.invalidConfigKeys) &&
+      diagnostics.invalidConfigKeys.join(',') === 'canvasNoiseStrength',
+      JSON.stringify(diagnostics.invalidConfigKeys));
+    assert('IMP-12: no stored field carries the frame’s text',
+      JSON.stringify(diagnostics).indexOf('onerror') === -1 &&
+      JSON.stringify(diagnostics).indexOf('<img') === -1,
+      JSON.stringify(diagnostics));
+    assert('IMP-12: a timestamp is normalised and a garbled one is refused',
+      diagnostics.invalidConfigAt === '2026-01-01T00:00:00.000Z' &&
+      diagnostics.corruptSaltAt === '2026-01-02T03:04:05.000Z' &&
+      !Object.prototype.hasOwnProperty.call(diagnostics, 'corruptPauseAt'),
+      JSON.stringify({
+        at: diagnostics.invalidConfigAt,
+        saltAt: diagnostics.corruptSaltAt,
+        pauseAt: diagnostics.corruptPauseAt
+      }));
+
+    // The two page-context reports the extension genuinely needs still land:
+    // core/config.js sends the dropped config keys, core/salts.js the salt label.
+    const page = loadWorker({ local: {}, session: {} });
+    await settle();
+    await page.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { invalidConfigKeys: ['canvasNoiseStrengthX'], invalidConfigAt: '2026-02-02T00:00:00.000Z' }
+    }, tabSender);
+    await page.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { corruptSalt: 'not-hex-at-all', corruptSaltAt: '2026-02-03T00:00:00.000Z' }
+    }, tabSender);
+    await settle();
+    const fromPage = page.session.store.ss_diagnostics || {};
+    assert('IMP-12: the config and salt reports a content script sends still land',
+      Array.isArray(fromPage.invalidConfigKeys) &&
+      fromPage.invalidConfigKeys.indexOf('canvasNoiseStrengthX') !== -1 &&
+      typeof fromPage.corruptSalt === 'string' && fromPage.corruptSalt.length === 16 &&
+      fromPage.invalidConfigAt === '2026-02-02T00:00:00.000Z' &&
+      fromPage.corruptSaltAt === '2026-02-03T00:00:00.000Z',
+      JSON.stringify(fromPage));
+
+    // The worker is the only writer of the key, and its own corrupt-map report
+    // has no sender at all: it must keep storing what it read verbatim.
+    const corrupt = loadWorker({ local: { ss_site_settings: 'garbage' }, session: {} });
+    await settle();
+    await corrupt.api('readSiteSettingsMap')();
+    await settle();
+    const own = corrupt.session.store.ss_diagnostics || {};
+    assert('IMP-12: the worker’s own corrupt-map report still lands verbatim',
+      own.corruptSiteSettings === 'garbage' && typeof own.corruptSiteSettingsAt === 'string',
+      JSON.stringify(own));
+
+    // An extension page is trusted, so its text is clamped as it always was.
+    const ui = loadWorker({ local: {}, session: {} });
+    await settle();
+    await ui.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { corruptPauseUntil: hostile, corruptSalt: 'not-hex-at-all' }
+    }, { id: 'unit-test' });
+    await settle();
+    const trusted = ui.session.store.ss_diagnostics || {};
+    assert('IMP-12: an extension page still reports the text it read',
+      trusted.corruptPauseUntil === hostile.slice(0, 80) &&
+      trusted.corruptSalt === 'not-hex-at-all',
+      JSON.stringify({ pause: trusted.corruptPauseUntil, salt: trusted.corruptSalt }));
   }
 }
