@@ -74,6 +74,10 @@
       'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
       'math', 'emoji', 'fangsong', 'inherit', 'initial', 'unset', 'revert'
     ]);
+    // IMP-39: the allowed-family lookup is a Set built ONCE per install (the
+    // O(60) `indexOf` over the persona's font list and the two array literals
+    // it used to build per call are gone), so `measureText()` - which sits in
+    // text-layout hot loops - does one Set probe per requested family.
     const ALLOWED_FONTS = new Set();
     const OS_FONTS = FONT_FAMILIES[personaOs] || FONT_FAMILIES.windows;
     for (let i = 0; i < OS_FONTS.length; i++) ALLOWED_FONTS.add(OS_FONTS[i].toLowerCase());
@@ -102,8 +106,11 @@
       return { prefix: prefix, families: families };
     }
 
-    function isMaskedFontRequest (font) {
-      const parsed = fontFamilyList(font);
+    // IMP-39: `parsed` is passed in by the caller that already split the font
+    // shorthand, so one `measureText()` parses the request once instead of
+    // twice (the second parse was the per-call cost this row is about).
+    function isMaskedFontRequest (font, parsedIn = undefined) {
+      const parsed = parsedIn || fontFamilyList(font);
       if (!parsed || parsed.families.length === 0) return false;
       for (let i = 0; i < parsed.families.length; i++) {
         const name = parsed.families[i].trim().toLowerCase();
@@ -125,7 +132,9 @@
       // ISOLATED injection (the "original" is then the previous wrapper), so one
       // measureText() read counted 2 fontReads.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(CanvasProto.measureText)) {
-        CanvasProto.measureText = function (text) {
+        // IMP-56: the wrapper forwards `arguments`, so the parameter is unused - it
+        // stays declared (arity 1) and named `_text` for the lint rule.
+        CanvasProto.measureText = function (_text) {
           // Track statistics
           globalThis.ssHookTrack('fontReads');
 
@@ -146,11 +155,16 @@
           // is shared page state.
           if (maskFontList && typeof this.font === 'string') {
             const parsed = fontFamilyList(this.font);
-            if (parsed && isMaskedFontRequest(this.font)) {
+            if (parsed && isMaskedFontRequest(this.font, parsed)) {
               const original = this.font;
               try {
                 this.font = parsed.prefix + ' monospace';
-                return origMeasureText.call(this, text);
+                // IMP-56: `arguments` is forwarded verbatim, so the no-argument
+                // call reaches the native `measureText` and the native TypeError
+                // stands. Forwarding the named `text` parameter instead measured
+                // the string "undefined" and answered a width for a call the
+                // browser rejects.
+                return origMeasureText.apply(this, arguments);
               } catch (e) {
                 /* fall through to the native measurement */
               } finally {
@@ -158,7 +172,8 @@
               }
             }
           }
-          return origMeasureText.call(this, text);
+          // IMP-56: verbatim here too - one argument stays one argument.
+          return origMeasureText.apply(this, arguments);
         };
         if (globalThis.ssStealth) globalThis.ssStealth.markPatched(CanvasProto.measureText);
 
@@ -202,54 +217,13 @@
       }
     });
 
-    // Hook document.fonts iteration
-    safeWrap(() => {
-      if (!document.fonts) return;
-
-      // P1: this hook site had no ssStealth guard at all, so a second install
-      // (or a second content-script run) re-wrapped Symbol.iterator and the
-      // page could see the wrap count change. Guard on the FontFaceSet object
-      // itself, since the patched property is a well-known Symbol.
-      if (globalThis.ssStealth && globalThis.ssStealth.isPatched(document.fonts)) return;
-      if (globalThis.ssStealth) globalThis.ssStealth.markPatched(document.fonts);
-
-      // P1: patch the PROTOTYPE, not the `document.fonts` instance. An own
-      // Symbol.iterator on the instance is a property a real page never sees
-      // (Chrome's FontFaceSet carries the iterator on its prototype).
-      const FontFaceSetProto = Object.getPrototypeOf(document.fonts);
-      const origIterator = FontFaceSetProto && FontFaceSetProto[Symbol.iterator];
-
-      // Override the prototype iterator
-      try {
-        if (origIterator) {
-          // IMP-24: `FontFaceSet.prototype[Symbol.iterator]` is ENUMERABLE in
-          // Chromium, so the hard-coded `enumerable: false` deleted the Symbol
-          // from the prototype's key list - `Object.getOwnPropertySymbols(
-          // FontFaceSet.prototype).length` and the `propertyIsEnumerable`
-          // answer both dated the shim. Copy the flag off the descriptor being
-          // replaced (AGENTS.md §3 rule 5).
-          const origDescriptor = Object.getOwnPropertyDescriptor(FontFaceSetProto, Symbol.iterator);
-          Object.defineProperty(FontFaceSetProto, Symbol.iterator, {
-            value: function () {
-              // Return fonts in the browser's natural system order. Shuffling
-              // the order made the font list disagree with a real device and is
-              // itself a fingerprinting signal. Repeat iterations agree because
-              // we read the live set through the original iterator every time.
-              // C3: `origIterator.call(document.fonts)` ignored the receiver, so
-              // any FontFaceSet other than `document.fonts` iterated the wrong
-              // set (and got a detached `this` inside the iterator). Forward the
-              // real receiver.
-              return origIterator.call(this);
-            },
-            writable: origDescriptor ? origDescriptor.writable : true,
-            enumerable: origDescriptor ? origDescriptor.enumerable : false,
-            configurable: true
-          });
-          log('[shapeshift][fonts] Font iterator passed through (system order)');
-        }
-      } catch (e) {
-        // May fail in some browsers
-      }
-    });
+    // IMP-87: the `document.fonts` iteration block that used to live here is
+    // gone. It redefined `FontFaceSet.prototype[Symbol.iterator]` with a
+    // wrapper that only called the original with the real receiver - the
+    // descriptor flip was its whole effect, so it added a patch registration
+    // and a wrapper identity without shaping a single value. The native
+    // iterator already answers in system order, which is what the block
+    // claimed to preserve, and `FontFaceSet.check()` above is the surface that
+    // actually masks the list.
   });
 })();

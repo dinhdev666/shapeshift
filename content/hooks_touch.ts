@@ -292,73 +292,11 @@
       log('[shapeshift][touch] matchMedia hooked for pointer queries');
     });
 
-    // Hook PointerEvent detection
-    safeWrap(() => {
-      if (!window.PointerEvent) return;
-
-      // Can't easily modify pointer events without breaking functionality
-      // Just add timing resistance
-      const origPointerEvent = window.PointerEvent;
-      if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origPointerEvent)) {
-        globalThis.ssStealth.markPatched(origPointerEvent);
-
-        // Add event listener wrapper to add timing jitter.
-        // Wrapped listeners are registered in a WeakMap so removeEventListener
-        // still resolves the original listener and actually detaches it.
-        const origAddEventListener = EventTarget.prototype.addEventListener;
-        const origRemoveEventListener = EventTarget.prototype.removeEventListener;
-        const listenerMap = new WeakMap();
-
-        if (!globalThis.ssStealth.isPatched(origAddEventListener)) {
-          globalThis.ssStealth.markPatched(origAddEventListener);
-          globalThis.ssStealth.markPatched(origRemoveEventListener);
-
-          // IMP-28: the native pair is declared `(type, callback)` - length 2.
-          // The old `(type, listener, options)` signature reported length 3,
-          // and the third argument was captured by name instead of read from
-          // `arguments`, so the arity was a one-descriptor tell.
-          EventTarget.prototype.addEventListener = function(type, listener) {
-            const options = arguments[2];
-            // P0: `type` is caller-controlled; .startsWith on a non-string threw
-            // where the native addEventListener would have coerced it.
-            const typeStr = typeof type === 'string' ? type : String(type);
-            if ((typeStr.startsWith('pointer') || typeStr.startsWith('touch')) && typeof listener === 'function') {
-              let perTarget = listenerMap.get(listener);
-              if (!perTarget) {
-                perTarget = new WeakMap();
-                listenerMap.set(listener, perTarget);
-              }
-              let wrappedListener = perTarget.get(this);
-              if (!wrappedListener) {
-                wrappedListener = function(event) {
-                  if (globalThis.ssTimingUtils) {
-                    globalThis.ssTimingUtils.executionJitter();
-                  }
-                  return listener.call(this, event);
-                };
-                perTarget.set(this, wrappedListener);
-              }
-              return origAddEventListener.call(this, type, wrappedListener, options);
-            }
-            return origAddEventListener.call(this, type, listener, options);
-          };
-
-          EventTarget.prototype.removeEventListener = function(type, listener) {
-            const options = arguments[2];
-            const typeStr = typeof type === 'string' ? type : String(type);
-            if ((typeStr.startsWith('pointer') || typeStr.startsWith('touch')) && typeof listener === 'function') {
-              const perTarget = listenerMap.get(listener);
-              const wrappedListener = perTarget && perTarget.get(this);
-              if (wrappedListener) {
-                return origRemoveEventListener.call(this, type, wrappedListener, options);
-              }
-            }
-            return origRemoveEventListener.call(this, type, listener, options);
-          };
-
-          log('[shapeshift][touch] Pointer/touch event listeners wrapped with timing jitter');
-        }
-      }
-    });
+    // IMP-88: the ISOLATED-only `PointerEvent` / `EventTarget` listener wrapper
+    // used to sit here. It replaced EventTarget.prototype.addEventListener in a
+    // realm the page cannot read, so it bought no protection and cost a
+    // per-listener WeakMap on every touch-capable page. The `ontouchstart` half
+    // above stays: SHAPE-07 pins that a touch-free persona hides the inherited
+    // handler in BOTH worlds, and the self-test samples this realm.
   });
 })();

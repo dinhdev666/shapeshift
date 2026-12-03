@@ -75,7 +75,7 @@ session:
 | `ss_rotation_history` | local | Retired: no rotation log is kept, and the key an earlier version wrote is deleted on startup |
 | `ss_salt_generation` | local | Integer generation counter for the bfcache staleness guard |
 | `ssConfigResetAt` | local | Timestamp of your last deliberate **Reset all** |
-| `ss_diagnostics` | session | Hook installer failure counts and the last bootstrap failure |
+| `ss_diagnostics` | session | Hook installer failure counts, the surface labels that installed or failed to install, the page-side reports (invalid config keys, a corrupt pause, a corrupt salt, unreadable site settings), the last worker error and the last bootstrap failure |
 | `ss_tab_gen_<tabId>` | session | The generation each tab was loaded under (staleness guard) |
 | `ss_inject_<documentId>` | session | Short-lived marker that stops one opaque-origin document being injected twice |
 
@@ -99,16 +99,21 @@ Removing the extension removes all of it.
 
 ## Known limitations
 
-- **The MAIN-world handshake cannot authenticate its sender.** The injector
-  installs its hooks from a `window.postMessage` payload
-  (`type: 'SS_INIT_PAGE_HOOKS'`, `protocol: 1`, `config`, `seed`), and a script
-  running in the page shares that channel. Any page script can post its own
-  `SS_INIT_PAGE_HOOKS` message carrying a config payload it chose, and the
-  injector has no way to tell it apart from the genuine one. This is inherent to
-  a page-realm injector under MV3: both worlds share one `window`, so any value
-  that crosses the boundary — a nonce, a token, a signature key — is readable by
-  the page and therefore forgeable. The extension cannot fix that with a
-  handshake, only design around it.
+- **The MAIN-world handshake is a port transfer, and the page holds no end**
+  (IMP-16). The ISOLATED bootstrap creates a `MessageChannel`, keeps `port1` in
+  a closure inside `content/stats_tracker.js` (`openMainBridge()`), and posts
+  exactly one window message — `{type: 'SS_INIT_PAGE_HOOKS', protocol: 1}` —
+  with `port2` in its transfer list. The config and the seed travel as
+  `{type: 'SS_CONFIG', protocol: 1, config, seed}` on that port. A transferred
+  port is not reachable from page script: the page never receives an end, and a
+  clone it could obtain is neutered, so a page-forged handshake installs
+  nothing (it is refused for carrying no port) and does not consume the
+  one-shot latch. The completeness check below still runs on the port payload,
+  because a truncated or corrupt config must not install a half-spoofed realm.
+  - The residual window message is the handshake alone: no config, no seed, no
+    counters, no surface names. The `message` listener in the tracker that used
+    to accept page-posted `SS_STAT` counters is disarmed once the port exists,
+    so the page can neither inject counters nor forge a hook-failure report.
   - What the injector *does* enforce (`page_world_injector.js`, message
     listener) is documented below and includes a **strict completeness check**:
     a payload is only accepted when every top-level boolean key of the real
@@ -124,12 +129,12 @@ Removing the extension removes all of it.
     self-inflicted bad payload is also strictly worse for the page than a good
     one — it can only make the reported device *less* coherent, which is exactly
     the signal a fingerprinter treats as suspicious.
-- The MAIN-world injector receives the per-origin seed through
-  `window.postMessage(..., location.origin)`. A script running in the page can
-  observe that message, so the seed is not treated as a secret: it is only an
-  input to values the page can already read back through the hooked APIs.
-  Rotating the identity (`Generate new identity`, or auto rotation) invalidates
-  any seed a page captured earlier.
+- The MAIN-world injector receives the per-origin seed on the transferred port,
+  not through the page's own channel, so page script cannot read it off the
+  handshake. The seed is still not treated as a secret — it is only an input to
+  values the page can read back through the hooked APIs — and rotating the
+  identity (`Generate new identity`, or auto rotation) invalidates any seed a
+  page captured earlier.
 - A page script cannot force the injector to adopt an attacker-chosen **seed**
   or to re-initialise the hooks. Earlier revisions of this document described a
   per-load nonce (`SS_PAGE_WORLD_READY` / `SS_PAGE_WORLD_HELLO`); no such
@@ -151,15 +156,11 @@ Removing the extension removes all of it.
      malformed first message cannot lock out the genuine one and a second
      message cannot re-install anything.
 
-  Residual, accepted limitation: hooks are installed from the first *valid*
-  message, so a page script that runs before the ISOLATED bootstrap (which is
-  the normal `document_start` ordering, but not something MV3 guarantees against
-  an already-running inline script in every case) can make the injector install
-  with attacker-chosen values of *known, clamped* fields. It cannot change the
-  seed derivation, cannot add config keys, and cannot hook anything twice. This
-  is limitation-shaped, not vulnerability-shaped — but it is a limitation, and
-  it is why the latch is documented as a value whitelist rather than a
-  cryptographic gate.
+  Residual, accepted limitation: in a realm with no `MessageChannel` (unit
+  harnesses only — Chromium always provides one) the injector installs nothing
+  rather than falling back to a page-readable channel, so a harness that models
+  the old window payload sees no hooks. That is the documented direction: the
+  fallback was the leak.
 - `web_accessible_resources` is empty. It used to expose a page-world self-test
   helper to `https://*/*`, which let any site that guessed the URL probe for the
   extension. That helper has been deleted outright: the MAIN-world injector owns

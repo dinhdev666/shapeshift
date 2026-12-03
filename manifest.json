@@ -67,6 +67,7 @@
                 "core/salts.js",
                 "core/antibot.js",
                 "content/hook_support.js",
+                "content/stats_tracker.js",
                 "content/hooks_canvas.js",
                 "content/hooks_webgl.js",
                 "content/hooks_audio.js",
@@ -82,8 +83,6 @@
                 "content/hooks_geolocation.js",
                 "content/hooks_detection.js",
                 "content/bootstrap.js",
-                "content/stats_tracker.js",
-                "content/test_fingerprint.js",
                 "content/content_main.js"
             ],
             "run_at": "document_start",

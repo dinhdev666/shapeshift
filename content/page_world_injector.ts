@@ -36,6 +36,25 @@
     return fnvUpdate(FNV_OFFSET, str);
   }
 
+  // IMP-40: regex literals hoisted to install scope. A literal written inside a
+  // function body is re-created on EVERY call - and inside a loop, on every
+  // iteration - so the handful below (the font shorthand, the CSS media
+  // queries, the plugin index keys) were compiled millions of times on a page
+  // that measures text or reads matchMedia in a frame loop. They are
+  // immutable, so one copy per document is the same regex with none of the
+  // allocation. None of them carries `g`, so none of them keeps `lastIndex`
+  // state between calls.
+  const FONT_SIZE_RE = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
+  const FONT_LINE_HEIGHT_GAP_RE = /\s+/;
+  const CSS_SPACE_RE = /\s+/g;
+  const CSS_NUMBER_RE = /-?\d+(?:\.\d+)?/;
+  const CSS_BOUNDARY_RE = /[a-z0-9-]/;
+  const CSS_MIN_FEATURE_RE = /(^|-)min-/;
+  const CSS_MAX_FEATURE_RE = /(^|-)max-/;
+  const CSS_DPCM_RE = /dpcm\b/;
+  const CSS_DPI_RE = /dpi\b/;
+  const INDEX_KEY_RE = /^\d+$/;
+
   // -------------------------------------------------------------------------
   // Config sanitation (P0 1.6 / Security 3).
   //
@@ -78,6 +97,22 @@
     'enableCanvasProtection', 'enableWebGlProtection', 'enableAudioProtection',
     'useStrongKDF', 'useGaussianNoise', 'autoRotateFingerprint', 'rotateOnStartup',
     'enableVisualViewportProtection'
+  ];
+  // IMP-81: the OPT-IN top-level booleans. `sanitizeConfig` copies these only
+  // when the sender explicitly said `true`, and they are deliberately NOT in
+  // CONFIG_BOOLEAN_KEYS: the completeness loop above refuses a payload that is
+  // missing any key from THAT list, so a new required key would kill every hook
+  // on a realm whose config predates it. Absent means "off", which is the
+  // behaviour every existing install has.
+  //
+  // The list is still authoritative here, and `scripts/verify.ts` reads it: a
+  // `config.<key>` read has to be covered by CONFIG_BOOLEAN_KEYS, CONFIG_BOUNDS,
+  // PERSONA_MODES or this list, so an opt-in switch cannot be added and then
+  // silently dropped by sanitizeConfig. `blockServiceWorkers` is the first
+  // entry - before IMP-81 it was copied here and read by nothing, so the Options
+  // row promised a block the page never performed.
+  const CONFIG_OPT_IN_BOOLEAN_KEYS = [
+    'blockServiceWorkers'
   ];
   // P-6: this list has to stay authoritative here rather than travel with the
   // handshake payload. The completeness loop below refuses a payload that is
@@ -134,13 +169,17 @@
       if (typeof raw[key] === 'boolean') out[key] = raw[key];
     }
     if (PERSONA_MODES.indexOf(raw.persona) !== -1) out.persona = raw.persona;
-    // GAP-96: `blockServiceWorkers` is an OPT-IN switch, so it is read
-    // defensively and only when the sender explicitly said `true`. It is
-    // deliberately NOT in CONFIG_BOOLEAN_KEYS: the handshake refuses a payload
-    // that is missing any key from that list, so adding a new one would kill
-    // every hook on a realm whose config predates it. Absent means "off", which
-    // is the behaviour every existing install has.
-    if (raw.blockServiceWorkers === true) out.blockServiceWorkers = true;
+    // IMP-81: `blockServiceWorkers` is an OPT-IN switch (see
+    // CONFIG_OPT_IN_BOOLEAN_KEYS), so it is read defensively and only when the
+    // sender explicitly said `true`. It is deliberately NOT in
+    // CONFIG_BOOLEAN_KEYS: the handshake refuses a payload that is missing any
+    // key from that list, so adding a new one would kill every hook on a realm
+    // whose config predates it. Absent means "off", which is the behaviour
+    // every existing install has.
+    for (let i = 0; i < CONFIG_OPT_IN_BOOLEAN_KEYS.length; i++) {
+      const optKey = CONFIG_OPT_IN_BOOLEAN_KEYS[i];
+      if (raw[optKey] === true) out[optKey] = true;
+    }
     for (const key in CONFIG_BOUNDS) {
       const value = raw[key];
       if (typeof value !== 'number' || !isFinite(value)) continue;
@@ -227,40 +266,65 @@
   // the file may publish it.
   let realNavBase = null;
 
-  // Listen for config from ISOLATED world
+  // IMP-16: the ISOLATED world's private end of the bridge. It is created at
+  // document_start and transferred in the handshake, so from here on the config,
+  // the seed, the counters and the failure list travel on a port the page holds
+  // no end of. `null` until the handshake lands.
+  let ssPort = null;
+  // IMP-16: flipped only by a config that arrived ON the port and passed every
+  // check below. A page-forged window message can no longer reach this latch.
   let ssInitialized = false;
+
+  // IMP-16: the ONE page-visible window message this realm still accepts is the
+  // handshake, and only because a port has to arrive somehow. It carries no
+  // config and no seed - just a protocol tag and the port - so a page `message`
+  // listener learns nothing about the extension from it beyond "a port arrived",
+  // which every site on the web sees. `port` is transferred, so the page cannot
+  // keep the other end: the clone it would receive is neutered.
   window.addEventListener('message', function(event) {
     if (event.source !== window) return;
     if (acceptedOrigins.indexOf(event.origin) === -1) return;
     if (!event.data) return;
     if (event.data.type !== 'SS_INIT_PAGE_HOOKS') return;
     if (event.data.protocol !== 1) return;
-    if (ssInitialized) return; // Guard against page-forged re-init
+    if (ssInitialized) return; // Guard against a replay of the handshake
     if (realmInstalled) return; // A completed install in this realm
+    // GAP-01's completeness check moves to the payload that arrives ON the port:
+    // the handshake itself has no config to validate, so a page-forged
+    // `{type:'SS_INIT_PAGE_HOOKS', protocol:1}` can no longer consume the latch
+    // and lock the genuine config out. A handshake with no port is simply
+    // ignored, and the latch stays clear.
+    if (!event.ports || !event.ports[0]) return;
+    ssPort = event.ports[0];
+    ssPort.onmessage = function(portEvent) {
+      if (ssInitialized) return; // One-shot: a second config cannot re-install
+      if (realmInstalled) return;
+      const data = portEvent.data;
+      if (!data || data.type !== 'SS_CONFIG') return;
+      if (data.protocol !== 1) return;
 
-    // Validate BEFORE flipping the one-shot guard: a malformed first message
-    // used to latch ssInitialized, so the genuine bootstrap message that
-    // followed was ignored and no MAIN-world hook ever installed.
-    const config = sanitizeConfig(event.data.config);
-    const seed = event.data.seed;
-    if (!config || typeof seed !== 'number' || !isFinite(seed)) {
-      return;
-    }
+      // Validate BEFORE flipping the one-shot guard: a malformed first message
+      // used to latch ssInitialized, so the genuine bootstrap message that
+      // followed was ignored and no MAIN-world hook ever installed.
+      const config = sanitizeConfig(data.config);
+      const seed = data.seed;
+      if (!config || typeof seed !== 'number' || !isFinite(seed)) {
+        return;
+      }
     // GAP-01: `sanitizeConfig({})` answers `{}` - every loop inside it skips an
     // absent key - and `{}` is truthy, so a page could self-post
     // `{type:'SS_INIT_PAGE_HOOKS', protocol:1, config:{}, seed:1}` and consume
     // the one-shot latch. Nothing installed (every surface is gated on a
     // boolean), `HOOK_STATUS` stayed at "0 failed", and the genuine bootstrap
-    // message - which arrives only after the PBKDF2 salt derivation - was then
+    // message - which arrived only after the PBKDF2 salt derivation - was then
     // dropped at the latch above. A complete payload carries every top-level
     // boolean the real config has, so require all of them: an empty or partial
     // object is refused WITHOUT latching and the real handshake still lands.
-    // NOTE: this cannot authenticate the sender. A page shares this realm and
-    // can post a complete, self-chosen payload; no secret can survive in a
-    // realm the page can read (see SECURITY.md "Known limitations"). What this
-    // does close is the accidental/cheap variant - `{}` or a truncated object
-    // silently winning the race - and it keeps the failing direction loud:
-    // a refused payload installs nothing and leaves the latches clear.
+    // IMP-16: this payload now arrives on the transferred port, so the page
+    // cannot reach it at all - the completeness check stays because it is what
+    // keeps a TRUNCATED or corrupt config from installing a half-spoofed realm,
+    // and it keeps the failing direction loud: a refused payload installs
+    // nothing and leaves the latches clear.
     for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
       if (typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean') return;
     }
@@ -396,12 +460,20 @@
     // ssStatsTracker, but every hook that lives in this file was invisible to
     // the counters - the page could read a canvas, a WebGL parameter or an
     // AudioBuffer a million times and the popup still reported zero. Report
-    // each MAIN-world read back over the same window.postMessage channel the
-    // handshake uses; stats_tracker.js picks these up and folds them into the
+    // each MAIN-world read back over the private port the handshake installed
+    // (IMP-16); stats_tracker.js picks these up and folds them into the
     // existing counters, so both worlds contribute to one number.
     // The category name is validated on the receiving side, and the message
     // carries no page data - only a fixed label - so nothing about the page
     // leaks through it.
+    //
+    // IMP-16: this used to be `window.postMessage({type:'SS_STAT'})`, which is
+    // the page's OWN window: one `message` listener anywhere in the page read
+    // every count, and `HOOK_STATUS` even named the surfaces that failed. The
+    // traffic now leaves on `ssPort`, a transferred `MessagePort` whose other
+    // end is a closure variable in the ISOLATED world. A page holds no end of
+    // it, so there is nothing for a listener to see - and a page that forges a
+    // window message can no longer inject counts at all.
     //
     // P2 BUG-5: every read used to postMessage immediately, so a fingerprinting
     // library reading getImageData in a tight loop forced one post + one event
@@ -411,23 +483,6 @@
     const statBuffer = new Map();
     let statFlushTimer = null;
     const STAT_FLUSH_MS = 500;
-
-    // GAP-47: postMessage's target origin has to be one the RECEIVING window can
-    // match. A `data:` document, a `srcdoc` frame and `about:blank` all report
-    // `location.origin === 'null'`, and `postMessage(data, 'null')` is not a
-    // legal target: Chromium throws `SyntaxError: Invalid target origin 'null'`,
-    // so every canvas/WebGL read inside such a frame was dropped and the
-    // counters never saw it. Posting to this frame's OWN window with `'*'` is
-    // the only legal form there. When a real origin exists it stays the target:
-    // the top-frame path is NOT weakened to `'*'`.
-    const statTargetOrigin = (function () {
-      try {
-        const origin = String(location.origin || '');
-        return origin === '' || origin === 'null' ? '*' : origin;
-      } catch (e) {
-        return '*';
-      }
-    })();
 
     function flushStatBuffer() {
       if (statFlushTimer) {
@@ -441,11 +496,11 @@
       });
       statBuffer.clear();
       try {
-        window.postMessage({
+        ssPort.postMessage({
           type: 'SS_STAT',
           protocol: 1,
           counts: counts
-        }, statTargetOrigin);
+        });
       } catch (e) { /* never break a hook over a counter */ }
     }
 
@@ -459,7 +514,7 @@
     // GAP-89: a surface whose installer threw used to be logged only, and the
     // popup still reported the site as protected - the one failure direction
     // the ISOLATED world already reports through HOOK_STATUS. Track which
-    // surfaces failed here and post the list over the same SS_STAT channel
+    // surfaces failed here and post the list over the same private port
     // (stats_tracker.js folds the counts; the failure list is a separate
     // message type so it cannot be confused with a read count). A frozen
     // prototype (e.g. `Object.defineProperty(Navigator.prototype, …, {
@@ -474,7 +529,11 @@
     const MAIN_SURFACES = [
       'canvas', 'screen', 'navigator', 'timezone', 'intl', 'webgl', 'webgpu', 'audio',
       'fonts', 'webrtc', 'mediaDevices', 'sensors', 'touch', 'ua', 'speech', 'kbd',
-      'viewport', 'css', 'media', 'geo', 'detection', 'stealth'
+      'viewport', 'css', 'media', 'geo', 'detection', 'stealth',
+      // IMP-81: the opt-in service-worker block. It is a surface of its own so a
+      // realm where `ServiceWorkerContainer.prototype` could not be patched
+      // names the failure instead of counting it.
+      'serviceWorker'
     ];
     const SURFACE_COUNT = MAIN_SURFACES.length;
     const surfaceFailures = [];
@@ -482,7 +541,7 @@
       if (surfaceFailures.indexOf(label) === -1) surfaceFailures.push(label);
       log('[shapeshift][page][' + label + '] Failed:', error);
       try {
-        window.postMessage({
+        ssPort.postMessage({
           type: 'HOOK_STATUS',
           protocol: 1,
           failed: surfaceFailures.length,
@@ -491,7 +550,7 @@
           top: window === window.top,
           surfaces: surfaceFailures.slice(),
           failedSurfaces: surfaceFailures.slice()
-        }, statTargetOrigin);
+        });
       } catch (e) { /* never break a hook over a diagnostic */ }
     }
 
@@ -522,6 +581,24 @@
         return desc ? desc.enumerable : false;
       } catch (e) {
         return false;
+      }
+    }
+
+    // IMP-81: the failure a page gets from a refused service-worker
+    // registration. Chromium answers a document whose permissions policy denies
+    // service workers with a `SecurityError` `DOMException` in that exact
+    // wording, so a blocked call is indistinguishable from the policy denial it
+    // stands in for. `DOMException` is always present in a browser realm; the
+    // fallback keeps a stripped realm (a test host, an embedded webview) from
+    // turning the refusal into a `ReferenceError` instead.
+    const SERVICE_WORKER_DENIED = 'Access to the service worker is denied by the document\'s permissions policy.';
+    function serviceWorkerPolicyError () {
+      try {
+        return new globalThis.DOMException(SERVICE_WORKER_DENIED, 'SecurityError');
+      } catch (e) {
+        const error = new Error(SERVICE_WORKER_DENIED);
+        try { error.name = 'SecurityError'; } catch (e2) { /* frozen: the message still names it */ }
+        return error;
       }
     }
 
@@ -2619,6 +2696,20 @@
         }
         const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
         const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
+        // IMP-41: the four vendor/renderer enums and the filtered parameter list
+        // used to be rebuilt inside getParameter on EVERY call - two literals, a
+        // four-element array and a `.filter` closure per read, on the surface a
+        // WebGL fingerprinter hammers. They are constants of the API, not of the
+        // context, so they are built once per install. `gl.VENDOR` / `gl.RENDERER`
+        // are the prototype constants 0x1F00 / 0x1F01 on every context, and the
+        // UNMASKED_* pair is read by literal for the reason below.
+        const GL_VENDOR = 0x1F00;
+        const GL_RENDERER = 0x1F01;
+        const GL_UNMASKED_VENDOR = 0x9245;
+        const GL_UNMASKED_RENDERER = 0x9246;
+        const GL_VENDOR_PARAMS = [
+          GL_VENDOR, GL_RENDERER, GL_UNMASKED_VENDOR, GL_UNMASKED_RENDERER
+        ].filter((v) => typeof v === 'number' && v > 0);
         // Enums whose value is a hardware limit rather than a measured number.
         function webglPersonaLimit (p) {
           return Object.prototype.hasOwnProperty.call(GL_FAMILY.limits, p)
@@ -2627,11 +2718,43 @@
         // Per-context cache so repeated getParameter calls on the same context
         // agree (stability), while the PRNG stream still varies per identity.
         const webglValueCache = new WeakMap();
+        // IMP-36: the readPixels noise table. `byteNoise()` used to build
+        // `seed + ':webgl:readPixels:' + index + ':'` and fold it from scratch
+        // for EVERY byte - ~8.3 million string builds and ~90 million character
+        // folds for one 1920x1080 RGBA read, in the page's own thread. The
+        // canvas hook (GAP-87) already solved exactly this: fold the constant
+        // prefix once, derive 256 noise points from it, and let a fixed integer
+        // mix pick the slot. The sequence stays a pure function of (seed,
+        // absolute index) - two reads of the same buffer agree and a reload
+        // reproduces them - so nothing drifts and no per-byte allocation is
+        // left. Both WebGL prototypes share the table: it is keyed on the seed
+        // alone, not on the context.
+        const readPixelsPrefixState =
+          fnvUpdate(FNV_OFFSET, String(seed) + ':webgl:readPixels:');
+        const READPIXELS_NOISE_TABLE = new Float64Array(256);
+        for (let i = 0; i < 256; i++) {
+          READPIXELS_NOISE_TABLE[i] =
+            ((fnvUpdate(readPixelsPrefixState, i + ':') / 4294967296) - 0.5) * 2;
+        }
+        function readPixelsByteNoise (index) {
+          // 32-bit avalanche (the "lowbias32" constants): consecutive byte
+          // offsets land in unrelated slots, so neighbouring bytes do not share
+          // noise.
+          let x = index | 0;
+          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+          x = (x ^ (x >>> 16)) >>> 0;
+          return READPIXELS_NOISE_TABLE[x & 0xff];
+        }
         // Prototypes whose readPixels is already patched. A WeakSet keeps
         // the guard off the prototype itself: an own enumerable property
         // like `__ss_readPixels` is page-visible state the extension should
         // never leave behind.
         const readPixelsPatchedProtos = new WeakSet();
+        // IMP-41: the filtered+permuted extension list per context, so a page
+        // that polls getSupportedExtensions() does not re-run the hash per
+        // element on every call. A WeakMap keeps the context collectable.
+        const glExtensionCache = new WeakMap();
 
         function webglJitterNumber(p, value) {
           // P0: integer-valued queries must stay integer, and the eight
@@ -2646,10 +2769,17 @@
             cache = new Map();
             webglValueCache.set(this, cache);
           }
-          if (cache.has(p)) return cache.get(p);
-          const hashVal = hashString(seed + ':wgl:' + p + ':' + value);
+          // IMP-92: the cache is keyed on (param, value) - the same pair the
+          // hash below folds - and it used to be READ with `cache.has(p)`. A
+          // second getParameter(p) whose real value had changed therefore
+          // returned the first call's shifted number, so the answer depended on
+          // read ORDER rather than on the value: a one-call oracle for a page
+          // that can make the driver report two different numbers for one enum.
+          const key = p + ':' + value;
+          if (cache.has(key)) return cache.get(key);
+          const hashVal = hashString(seed + ':wgl:' + key);
           const out = value + ((hashVal % 1000) / 1000 - 0.5) * jitter;
-          cache.set(p, out);
+          cache.set(key, out);
           return out;
         }
 
@@ -2693,23 +2823,15 @@
               return webglJitterNumber.call(this, p, value);
             }
 
-            const gl = this;
             // P1: read the UNMASKED_* params by their literal enum values.
             // `gl.UNMASKED_VENDOR_WEBGL` is only defined once the
             // WEBGL_debug_renderer_info extension has been enabled on that
             // context, so the previous `filter(Boolean)` silently dropped both
             // and left the real GPU string exposed through 0x9245 / 0x9246 -
-            // which is exactly what fingerprinters read.
-            const UNMASKED_VENDOR = 0x9245;
-            const UNMASKED_RENDERER = 0x9246;
-            const vendorParams = [
-              gl.VENDOR,
-              gl.RENDERER,
-              UNMASKED_VENDOR,
-              UNMASKED_RENDERER
-            ].filter((v) => typeof v === 'number' && v > 0);
-
-            if (maskVendors && vendorParams.includes(p) && typeof value === 'string') {
+            // which is exactly what fingerprinters read. IMP-41: the list is
+            // GL_VENDOR_PARAMS, hoisted to install scope.
+            if (maskVendors && GL_VENDOR_PARAMS.indexOf(p) !== -1 &&
+                typeof value === 'string') {
               return webglJitterString.call(this, p, value);
             }
 
@@ -2735,10 +2857,9 @@
             // noised too and a pre-filled buffer's untouched tail changed.
             // Key on the absolute pixel/component and only touch what the call
             // covers.
-            function byteNoise (index) {
-              const h = hashString(seed + ':webgl:readPixels:' + index + ':');
-              return ((h / 4294967296) - 0.5) * 2;
-            }
+            // IMP-36: one table read per byte instead of a string build and a
+            // full FNV fold. See READPIXELS_NOISE_TABLE above.
+            const byteNoise = readPixelsByteNoise;
             // Components per pixel come from the FORMAT, not from the buffer
             // length: a destination larger than the read rectangle is legal (the
             // driver only fills `w * h * components`), so dividing by the pixel
@@ -2832,21 +2953,40 @@
           // so `getExtension(name)` can never disagree with it.
           if (proto.getSupportedExtensions) {
             const origGetSupportedExtensions = proto.getSupportedExtensions;
+            // IMP-41: the permutation used to be recomputed on every call - a
+            // filter plus a hashString per element plus a Fisher-Yates pass, per
+            // read, on a list a page may poll. The native list is a property of
+            // the CONTEXT, so the filtered+permuted result is cached per context
+            // in a WeakMap and only rebuilt when the native list changes shape.
+            // A fresh array is handed back each call: returning the cached one
+            // would make `gl.getSupportedExtensions() ===
+            // gl.getSupportedExtensions()` true where a real context answers a
+            // new array every time.
             proto.getSupportedExtensions = function () {
               const list = origGetSupportedExtensions.call(this);
               if (!Array.isArray(list)) return list;
-              const out = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
-              if (!shuffleExt) return out;
-              // P0: a plain .reverse() produced the same fixed order on every
-              // machine - a strong deterministic tell no real browser emits.
-              // Deterministically permute with a seed-keyed Fisher-Yates pass
-              // so the SET stays identical to the native one and only the
-              // order varies per install.
-              for (let i = out.length - 1; i > 0; i--) {
-                const j = hashString(seed + ':wglext:' + i + ':' + out[i]) % (i + 1);
-                const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+              let cached = glExtensionCache.get(this);
+              if (cached && cached.source.length === list.length) {
+                let same = true;
+                for (let i = 0; i < list.length; i++) {
+                  if (cached.source[i] !== list[i]) { same = false; break; }
+                }
+                if (same) return cached.out.slice();
               }
-              return out;
+              const out = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
+              if (shuffleExt) {
+                // P0: a plain .reverse() produced the same fixed order on every
+                // machine - a strong deterministic tell no real browser emits.
+                // Deterministically permute with a seed-keyed Fisher-Yates pass
+                // so the SET stays identical to the native one and only the
+                // order varies per install.
+                for (let i = out.length - 1; i > 0; i--) {
+                  const j = hashString(seed + ':wglext:' + i + ':' + out[i]) % (i + 1);
+                  const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+                }
+              }
+              glExtensionCache.set(this, { source: list.slice(), out: out });
+              return out.slice();
             };
           }
         }
@@ -3123,14 +3263,38 @@
           // the parent view, native aliasing included - while every untouched
           // index stays noised.
           //
-          // The noise is still `fnvUpdate(prefixState, idx)`, one pure fold per
-          // index, so nothing here drifts between two reads of the same sample.
-          const makeChannelHandler = function (prefixState, writtenFlags, base) {
+          // The noise is still a pure per-index fold, so nothing here drifts
+          // between two reads of the same sample.
+          //
+          // IMP-37: that fold used to build `String(index)` and hash it for
+          // EVERY sample - 1024..32768 elements per analyser array, at visualiser
+          // frame rates, in the page's thread. The prefix is constant per
+          // channel, so 256 noise points are derived from it once and a fixed
+          // integer mix picks the slot: the value stays a pure function of
+          // (seed, channel, absolute index) with no per-sample allocation.
+          function audioNoiseTable (prefixState, scale, suffix) {
+            const table = new Float64Array(256);
+            for (let i = 0; i < 256; i++) {
+              table[i] =
+                ((fnvUpdate(prefixState, i + suffix) / 4294967296) - 0.5) * scale;
+            }
+            return table;
+          }
+          function audioTableNoise (table, index) {
+            // 32-bit avalanche (the "lowbias32" constants), as in the canvas and
+            // readPixels tables: consecutive indices land in unrelated slots.
+            let x = index | 0;
+            x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+            x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+            x = (x ^ (x >>> 16)) >>> 0;
+            return table[x & 0xff];
+          }
+          const makeChannelHandler = function (writtenFlags, base, noiseTable) {
             // Cached noised copy for the methods that build a new array.
             // Invalidated on every write so a read-back never sees stale noise.
             let snapshot = null;
             function noiseAt(idx) {
-              return ((fnvUpdate(prefixState, idx) / 4294967296) - 0.5) * audioNoiseStrength;
+              return audioTableNoise(noiseTable, idx);
             }
             // Methods that MUTATE the buffer: they must reach the live array
             // (generated audio is the documented use of getChannelData), so they
@@ -3255,7 +3419,8 @@
                     // A native subarray shares memory, so writes through it must
                     // reach the buffer: wrap the live sub-view with the same
                     // write bitmap and an absolute noise offset.
-                    const subHandler = makeChannelHandler(prefixState, writtenFlags, base + from);
+                    const subHandler =
+                      makeChannelHandler(writtenFlags, base + from, noiseTable);
                     const subView = new Proxy(target.subarray(from, stop), subHandler);
                     subHandler.view = subView;
                     return subView;
@@ -3311,7 +3476,11 @@
             // `x === x` native contract holds, and re-wrapping is skipped.
             if (cached && cached.source === live) return cached.view;
             const prefixState = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:ch:' + ch + ':');
-            const channelHandler = makeChannelHandler(prefixState, new Uint8Array(live.length), 0);
+            // IMP-37: the 256 noise points for this channel, derived once per
+            // view and shared with every subarray of it.
+            const noiseTable = audioNoiseTable(prefixState, audioNoiseStrength, '');
+            const channelHandler =
+              makeChannelHandler(new Uint8Array(live.length), 0, noiseTable);
             const view = new Proxy(live, channelHandler);
             channelHandler.view = view;
             perBuffer.set(ch, { source: live, view: view });
@@ -3382,23 +3551,35 @@
           if (analyserProto && analyserProto.getFloatFrequencyData) {
             const origFloatFreq = analyserProto.getFloatFrequencyData;
             const origByteFreq = analyserProto.getByteFrequencyData;
-            const floatNoise = (i) => {
-              const h = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:float:' + i + ':');
-              return ((h / 4294967296) - 0.5) * audioNoiseStrength;
-            };
+            // IMP-37: both analyser arrays are noised from a 256-entry table
+            // derived once from the constant ':audio:float:' / ':audio:byte:'
+            // prefix, so a 32768-point FFT read no longer builds a string and
+            // folds it per sample. The value stays a pure function of
+            // (seed, index) - two reads of the same array agree.
+            const floatNoiseTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:float:'),
+              audioNoiseStrength, ':'
+            );
             analyserProto.getFloatFrequencyData = function (array) {
               origFloatFreq.call(this, array);
               if (array && typeof array.length === 'number') {
-                for (let i = 0; i < array.length; i++) array[i] += floatNoise(i);
+                for (let i = 0; i < array.length; i++) {
+                  array[i] += audioTableNoise(floatNoiseTable, i);
+                }
               }
             };
+            // IMP-37: same table for the byte array; the step is rounded and
+            // clamped exactly as before, so only the noise source changed.
+            const byteNoiseTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:byte:'),
+              1.5, ':'
+            );
             if (typeof origByteFreq === 'function') {
               analyserProto.getByteFrequencyData = function (array) {
                 origByteFreq.call(this, array);
                 if (array && typeof array.length === 'number') {
                   for (let i = 0; i < array.length; i++) {
-                    const h = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:byte:' + i + ':');
-                    const step = Math.round(((h / 4294967296) - 0.5) * 1.5);
+                    const step = Math.round(audioTableNoise(byteNoiseTable, i));
                     const next = array[i] + step;
                     array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
                   }
@@ -3489,8 +3670,7 @@
         // prefix is kept verbatim so the substituted font is still valid CSS.
         function fontFamilyList (font) {
           const text = String(font || '');
-          const marker = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
-          const match = marker.exec(text);
+          const match = FONT_SIZE_RE.exec(text);
           if (!match) return null;
           const prefix = text.slice(0, match.index + match[0].length);
           const rest = text.slice(match.index + match[0].length);
@@ -3499,7 +3679,7 @@
           const slash = rest.indexOf('/');
           let familyPart = rest;
           if (slash !== -1) {
-            const afterLineHeight = /\s+/.exec(rest.slice(slash));
+            const afterLineHeight = FONT_LINE_HEIGHT_GAP_RE.exec(rest.slice(slash));
             familyPart = afterLineHeight ? rest.slice(slash + afterLineHeight.index) : '';
           }
           const families = familyPart.split(',').map((part) => {
@@ -3517,11 +3697,14 @@
         // treated as masked: the browser would silently fall back to the next
         // entry, and accepting the stack would report a font the persona does
         // not have.
-        function isMaskedFontRequest (font) {
-          const parsed = fontFamilyList(font);
-          if (!parsed || parsed.families.length === 0) return false;
-          for (let i = 0; i < parsed.families.length; i++) {
-            const name = parsed.families[i].trim().toLowerCase();
+        //
+        // IMP-40: this used to re-parse the shorthand itself, so measureText
+        // parsed `this.font` twice per call (once directly, once through here).
+        // The family list is now passed in, and the caller parses once.
+        function isMaskedFontList (families) {
+          if (!families || families.length === 0) return false;
+          for (let i = 0; i < families.length; i++) {
+            const name = families[i].trim().toLowerCase();
             if (!name) continue;
             if (GENERIC_FAMILIES.has(name)) continue;
             if (!ALLOWED_FONTS.has(name)) return true;
@@ -3547,21 +3730,21 @@
             // P2 4.4: the ISOLATED font hook counted fontReads, but measureText
             // is only ever observed here, so the counter never moved. Report it.
             bumpStat('fontReads');
-            if (maskFontList) {
-              const parsed = fontFamilyList(this.font);
-              if (parsed && isMaskedFontRequest(this.font)) {
-                // Re-measure through the fallback with the ORIGINAL font
-                // restored afterwards: the context is shared page state, so
-                // leaving the substitute in place would corrupt later draws.
-                const original = this.font;
-                try {
-                  this.font = parsed.prefix + ' monospace';
-                  return origMeasureText.call(this, text);
-                } catch (e) {
-                  /* fall through to the native measurement */
-                } finally {
-                  try { this.font = original; } catch (e) { /* ignore */ }
-                }
+            // IMP-40: the shorthand is parsed once and the family list is
+            // reused, instead of once here and once inside the mask check.
+            const parsed = maskFontList ? fontFamilyList(this.font) : null;
+            if (parsed && isMaskedFontList(parsed.families)) {
+              // Re-measure through the fallback with the ORIGINAL font
+              // restored afterwards: the context is shared page state, so
+              // leaving the substitute in place would corrupt later draws.
+              const original = this.font;
+              try {
+                this.font = parsed.prefix + ' monospace';
+                return origMeasureText.call(this, text);
+              } catch (e) {
+                /* fall through to the native measurement */
+              } finally {
+                try { this.font = original; } catch (e) { /* ignore */ }
               }
             }
             return origMeasureText.call(this, text);
@@ -3591,7 +3774,10 @@
                 // old 10 % false -> true flip is gone: it claimed a font whose
                 // width was still the fallback width, which is exactly the
                 // ORACLE-14 disagreement.
-                if (maskFontList && isMaskedFontRequest(font)) return false;
+                if (maskFontList) {
+                  const parsed = fontFamilyList(font);
+                  if (parsed && isMaskedFontList(parsed.families)) return false;
+                }
                 return origCheck.call(this, font, arguments[1]);
               },
               writable: true,
@@ -4131,8 +4317,25 @@
         // One derivation per surface, shared by enumerateDevices() and
         // MediaStreamTrack.getSettings() (ORACLE-21), so a page cannot learn
         // the real id from a live track after the list was masked.
-        const spoofDeviceIdFor = (kind, deviceId) =>
-          base64UrlFromHash(seed + ':dev:' + kind + ':' + deviceId);
+        //
+        // IMP-43: the derivation costs eight FNV folds plus a base64 encode, and
+        // it ran again for every device on every enumerateDevices() call and
+        // again per getSettings(). The result is a pure function of
+        // (seed, kind, deviceId), so it is memoised. The map is bounded: a page
+        // that can invent device ids (a fake track's settings, a forged list)
+        // must not be able to grow MAIN-world memory for the life of the
+        // document, so the memo is dropped once it passes 256 entries - which
+        // costs nothing but a re-derivation.
+        const deviceIdMemo = new Map();
+        const spoofDeviceIdFor = (kind, deviceId) => {
+          const key = kind + ':' + deviceId;
+          const held = deviceIdMemo.get(key);
+          if (held !== undefined) return held;
+          const out = base64UrlFromHash(seed + ':dev:' + kind + ':' + deviceId);
+          if (deviceIdMemo.size >= 256) deviceIdMemo.clear();
+          deviceIdMemo.set(key, out);
+          return out;
+        };
         const spoofGroupIdFor = (groupId) =>
           base64UrlFromHash(seed + ':grp:' + groupId);
 
@@ -4298,8 +4501,21 @@
           const realMemory = performance.memory;
           const baseUsed = realMemory.usedJSHeapSize || 10000000;
           const baseLimit = realMemory.jsHeapSizeLimit || 2172649472;
-          const jitter = (k, scale) =>
-            ((hashString(seed + ':' + k) / 4294967296) - 0.5) * scale;
+          // IMP-42: the three (base, spread, hash) triples are derived once at
+          // install. `jitter()` used to re-hash its key on every read of
+          // `performance.memory` - three FNV folds per property read, on a
+          // surface a page can poll in a frame loop. The hash is a pure
+          // function of (seed, key), so hoisting it changes no value.
+          const memoryNoise = {
+            ml: hashString(seed + ':ml'),
+            mt: hashString(seed + ':mt'),
+            mu: hashString(seed + ':mu')
+          };
+          const memorySpans = {
+            ml: baseLimit * 0.05,
+            mt: baseUsed * 0.1,
+            mu: baseUsed * 0.1
+          };
           // SHAPE-04: the noised values used to live on an object LITERAL with
           // three getters, and the `memory` getter handed that literal back. An
           // object literal owns its accessors, so a page read
@@ -4311,9 +4527,12 @@
           // answer the same deterministic values as before.
           const memoryProto = Object.getPrototypeOf(realMemory);
           const memoryValues = {
-            jsHeapSizeLimit: () => Math.floor(baseLimit + jitter('ml', baseLimit * 0.05)),
-            totalJSHeapSize: () => Math.floor(baseUsed * 1.5 + jitter('mt', baseUsed * 0.1)),
-            usedJSHeapSize: () => Math.floor(baseUsed + jitter('mu', baseUsed * 0.1))
+            jsHeapSizeLimit: () => Math.floor(
+              baseLimit + ((memoryNoise.ml / 4294967296) - 0.5) * memorySpans.ml),
+            totalJSHeapSize: () => Math.floor(
+              baseUsed * 1.5 + ((memoryNoise.mt / 4294967296) - 0.5) * memorySpans.mt),
+            usedJSHeapSize: () => Math.floor(
+              baseUsed + ((memoryNoise.mu / 4294967296) - 0.5) * memorySpans.mu)
           };
           let memoryPatched = 0;
           if (memoryProto && memoryProto !== Object.prototype) {
@@ -4396,6 +4615,9 @@
         if (typeof performance.measureUserAgentSpecificMemory === 'function') {
           const origMeasureMem = performance.measureUserAgentSpecificMemory;
           const memBaseBytes = performance.memory ? (performance.memory.usedJSHeapSize || 10000000) : 10000000;
+          // IMP-42: the roll key is a constant of the install, so its hash is
+          // derived once instead of once per resolution.
+          const memNoiseHash = hashString(seed + ':membytes:' + memBaseBytes);
           const memBytesNoise = Math.floor(memBaseBytes * 0.1);
           // BUG-07 (consistency): this shadow was already non-enumerable but it
           // lived on the INSTANCE, while the native method is on
@@ -4406,7 +4628,7 @@
             bumpStat('sensorReads');
             return origMeasureMem.call(this).then(function (result) {
               if (!result || typeof result !== 'object') return result;
-              const noiseHash = hashString(seed + ':membytes:' + memBaseBytes);
+              const noiseHash = memNoiseHash;
               const perturbedBytes = Math.max(0, result.bytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
               return {
                 bytes: Math.floor(perturbedBytes),
@@ -4484,8 +4706,15 @@
           const origGamepads = navigator.getGamepads;
           defineProtoMethod(navigator, 'getGamepads', function () {
             bumpStat('sensorReads');
-            const real = origGamepads.call(navigator);
-            const hidden = real && typeof real.length === 'number' ? real.slice() : [];
+            // IMP-54: the native call was `origGamepads.call(navigator)`, so a
+            // page that borrowed the method (`navigator.getGamepads.call(other,
+            // …)`) got the REAL navigator's slot count instead of the receiver's
+            // - and a receiver that is not a Navigator at all should throw the
+            // native "Illegal invocation" rather than silently succeed. Forward
+            // `this` and derive the slot count from THAT result.
+            const real = origGamepads.call(this);
+            const hidden = real && typeof real.length === 'number'
+              ? Array.prototype.slice.call(real) : [];
             for (let i = 0; i < hidden.length; i++) hidden[i] = null;
             return hidden;
           });
@@ -4581,7 +4810,7 @@
               if (prop === 'forEach') return forEach;
               if (prop === Symbol.toStringTag) return tag;
               if (typeof prop === 'string') {
-                if (/^\d+$/.test(prop)) {
+                if (INDEX_KEY_RE.test(prop)) {
                   const i = Number(prop);
                   return i < entries.length ? entries[i] : undefined;
                 }
@@ -4598,7 +4827,7 @@
             has (t, prop) {
               if (prop === 'length' || prop === 'item' || prop === 'namedItem') return true;
               if (typeof prop === 'string') {
-                if (/^\d+$/.test(prop)) return Number(prop) < entries.length;
+                if (INDEX_KEY_RE.test(prop)) return Number(prop) < entries.length;
                 if (names.indexOf(prop) !== -1) return true;
               }
               return prop in t;
@@ -4614,7 +4843,7 @@
               // extra strings into `Object.keys` - louder than the five names it
               // was hiding.
               if (typeof prop === 'string') {
-                if (/^\d+$/.test(prop) && Number(prop) < entries.length) {
+                if (INDEX_KEY_RE.test(prop) && Number(prop) < entries.length) {
                   return { value: entries[Number(prop)], writable: false, enumerable: true, configurable: true };
                 }
                 const i = names.indexOf(prop);
@@ -4663,7 +4892,7 @@
               if (prop === 'namedItem') return namedItem;
               if (prop === Symbol.iterator) return values_;
               if (prop === Symbol.toStringTag) return 'Plugin';
-              if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+              if (typeof prop === 'string' && INDEX_KEY_RE.test(prop)) {
                 const n = Number(prop);
                 if (n < pdfMimeEntries.length) return pdfMimeEntries[n];
               }
@@ -4682,7 +4911,7 @@
             },
             getOwnPropertyDescriptor (t, prop) {
               if (typeof prop === 'string') {
-                if (/^\d+$/.test(prop) && Number(prop) < pdfMimeEntries.length) {
+                if (INDEX_KEY_RE.test(prop) && Number(prop) < pdfMimeEntries.length) {
                   return { value: pdfMimeEntries[Number(prop)], writable: false, enumerable: true, configurable: true };
                 }
                 const viaName = PDF_MIME_TYPES.findIndex((m) => m.type === prop);
@@ -4984,11 +5213,16 @@
         // stay identical to core/chrome-versions.js - that file carries the
         // matching comment. Both worlds fold the SAME (seed + ':uabuild') key
         // with the SAME FNV-1a, so they always land on the same real release.
+        // IMP-76: the same 16 releases, in the same order, as
+        // core/chrome-versions.js. The table used to stop at 141 (Oct 2025),
+        // ~13 majors behind stable, so `pickChromeVersion` answered `null` by
+        // design and the ':uabuild' stream never changed the advertised
+        // version. `scripts/verify.ts` compares the two arrays.
         const CHROME_STABLE_VERSIONS = [
-          '126.0.6478.127', '127.0.6533.100', '128.0.6613.120', '129.0.6668.90',
-          '130.0.6723.119', '131.0.6778.86', '132.0.6834.84', '133.0.6943.99',
-          '134.0.6998.89', '135.0.7049.85', '136.0.7103.93', '137.0.7151.68',
-          '138.0.7204.97', '139.0.7258.66', '140.0.7339.80', '141.0.7390.55'
+          '144.0.7559.135', '145.0.7632.162', '146.0.7680.180', '147.0.7727.139',
+          '148.0.7778.218', '149.0.7827.201', '150.0.7871.189', '151.0.7922.176',
+          '152.0.7977.85', '153.0.8010.55', '154.0.8037.100', '155.0.8059.86',
+          '156.0.8078.82', '157.0.8103.81', '158.0.8127.109', '159.0.8154.59'
         ];
         const buildHash = hashString(seed + ':uabuild');
         const realMajorMatch = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(navigator.userAgent);
@@ -5003,10 +5237,18 @@
         const hostRelease = realMajorMatch
           ? { major: realMajorMatch[1], minor: realMajorMatch[2], build: realMajorMatch[3], patch: realMajorMatch[4] }
           : { major: '126', minor: '0', build: '6478', patch: '127' };
+        // IMP-75: the window used to be a bare `8` here while
+        // core/chrome-versions.js declared `CHROME_VERSION_WINDOW = 8`. Nothing
+        // compared the two, so changing the core constant silently made the
+        // worlds pick from different candidate sets - a per-seed version
+        // disagreement, which is exactly the SHAPE-11 bug this policy exists to
+        // prevent. The constant is named here and
+        // scripts/tests/mainworld.ts pins the two together.
+        const CHROME_VERSION_WINDOW = 8;
         const pickChromeVersion = function (hash, hostMajor) {
           let candidates;
           if (hostMajor === null) {
-            const start = Math.max(0, CHROME_STABLE_VERSIONS.length - 8);
+            const start = Math.max(0, CHROME_STABLE_VERSIONS.length - CHROME_VERSION_WINDOW);
             candidates = CHROME_STABLE_VERSIONS.slice(start);
           } else {
             candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
@@ -5686,11 +5928,11 @@
         // `CSS.supports('color-gamut', 'p3')` - which concatenates the two
         // arguments without a space. Before, only the spaced form matched and the
         // other two fell through to the native answer.
-        const cssNormalize = (value) => String(value).toLowerCase().replace(/\s+/g, '');
+        const cssNormalize = (value) => String(value).toLowerCase().replace(CSS_SPACE_RE, '');
         // First numeric literal in a media-feature value: `1920px` -> 1920,
         // `2dppx` -> 2, `1.5` -> 1.5. null when there is none.
         const cssNumber = (value) => {
-          const m = String(value).match(/-?\d+(?:\.\d+)?/);
+          const m = String(value).match(CSS_NUMBER_RE);
           return m ? parseFloat(m[0]) : null;
         };
         // `ssSpoofedPixelRatio` is null when the screen block did not run (screen
@@ -5774,8 +6016,8 @@
           // unprefixed feature is an exact match. The epsilon keeps a float
           // ratio (`(resolution: 2dppx)` against 2) from failing on 2.0000001.
           const eps = 0.001;
-          if (/(^|-)min-/.test(feature)) return actual >= probe - eps;
-          if (/(^|-)max-/.test(feature)) return actual <= probe + eps;
+          if (CSS_MIN_FEATURE_RE.test(feature)) return actual >= probe - eps;
+          if (CSS_MAX_FEATURE_RE.test(feature)) return actual <= probe + eps;
           return Math.abs(actual - probe) <= eps;
         };
         const panelValue = (feature, value) => {
@@ -5796,8 +6038,8 @@
             if (num === null) return null;
             // Absolute units: 1dppx == 96dpi, and dpcm is per centimetre.
             let dppx = num;
-            if (/dpcm\b/.test(value)) dppx = num * 2.54 / 96;
-            else if (/dpi\b/.test(value)) dppx = num / 96;
+            if (CSS_DPCM_RE.test(value)) dppx = num * 2.54 / 96;
+            else if (CSS_DPI_RE.test(value)) dppx = num / 96;
             return panelCompare(feature, panelDpr, dppx);
           }
           const num = cssNumber(value);
@@ -5815,7 +6057,7 @@
               // Boundary check again: `device-width` must not match inside
               // `min-device-width` (handled above anyway) and the unprefixed
               // name must never answer a min-/max- probe.
-              if (!/[a-z0-9-]/.test(prev)) {
+              if (!CSS_BOUNDARY_RE.test(prev)) {
                 return panelValue(feature, lower.slice(at + feature.length + 1).split(')')[0]);
               }
               at = lower.indexOf(feature + ':', at + 1);
@@ -5851,6 +6093,66 @@
         log('[shapeshift][page][css] Worker + CSS hooks installed');
       } catch (e) {
         failSurface('css', e);
+      }
+    }
+
+    // ========================================================================
+    // SERVICE WORKER BLOCK (IMP-81) - opt-in.
+    //
+    // A service worker is the one realm no content script can reach: a page
+    // that moves its fingerprint reads into a `register()`ed worker reads the
+    // host values there (GAP-71), and no MAIN-world patch can follow it. The
+    // gap cannot be closed by shaping that realm, only by refusing to let the
+    // protected origin create one - which is what this block does, and only
+    // when the user turned the switch on (`blockServiceWorkers`, off by
+    // default).
+    //
+    // WHAT A PAGE OBSERVES, AND WHY IT IS THIS SHAPE:
+    //  - the patch is `ServiceWorkerContainer.prototype.register`, never an own
+    //    property of `navigator.serviceWorker`: a real container owns nothing,
+    //    and an own member would be listed by `getOwnPropertyNames`;
+    //  - the replacement copies the descriptor flags it replaces (native
+    //    prototype members are ENUMERABLE), keeps the IDL arity (`register` is
+    //    `length === 1`) and answers `[native code]` through the registry tail;
+    //  - a blocked call returns a REJECTED PROMISE carrying a `SecurityError`
+    //    `DOMException`, which is exactly what Chromium hands a page when the
+    //    document's permissions policy denies service workers. It does not
+    //    throw synchronously and it does not return a promise that never
+    //    settles, so an offline-capable site fails the way it already knows how
+    //    to handle instead of hanging on `register()` or on
+    //    `navigator.serviceWorker.ready`;
+    //  - `getRegistration` / `getRegistrations` / `ready` / `controller` are
+    //    untouched: only creating a registration is refused, so a worker this
+    //    origin registered before the switch went on keeps working.
+    //
+    // REVERSIBLE: the whole block is gated on the opt-in key, so with the
+    // switch off (the default) not one descriptor is touched.
+    // ========================================================================
+    if (config.blockServiceWorkers === true) {
+      try {
+        const container = navigator.serviceWorker;
+        // An insecure context has no `serviceWorker` at all, and there is then
+        // nothing to refuse: `register` is already unreachable.
+        if (container && typeof container.register === 'function') {
+          // One formal parameter, because the IDL declares
+          // `register(scriptURL, optional options)` and `length` counts only the
+          // required one - a wrapper that declared both would report 2.
+          const refuseRegister = function (_scriptURL) {
+            return Promise.reject(serviceWorkerPolicyError());
+          };
+          if (defineProtoMethod(container, 'register', refuseRegister)) {
+            // The toString guard's registry, so `String(register)` answers the
+            // native source like every other shim in this file.
+            registerNative(container, 'register');
+            log('[shapeshift][page][serviceWorker] Service worker registration blocked');
+          } else {
+            log('[shapeshift][page][serviceWorker] ServiceWorkerContainer.prototype.register is not patchable');
+          }
+        } else {
+          log('[shapeshift][page][serviceWorker] No service worker container in this realm');
+        }
+      } catch (e) {
+        failSurface('serviceWorker', e);
       }
     }
 
@@ -5900,7 +6202,17 @@
             bumpStat('mediaCodecReads');
             const result = origCanPlayType.call(this, type);
             const record = codecRecordFor(type);
-            nativeCanPlay.set(String(type), result);
+            // IMP-44: only a message the codec table knows about is worth
+            // remembering - `isTypeSupported` consults this map only when the
+            // SAME table produced a record - so every other `String(type)` was
+            // pure growth: a page looping over unique strings grew MAIN-world
+            // memory for the life of the document. The map is bounded as well,
+            // so even a page that loops over real codec spellings cannot grow
+            // it without limit.
+            if (record) {
+              if (nativeCanPlay.size >= 256) nativeCanPlay.clear();
+              nativeCanPlay.set(String(type), result);
+            }
             // Only 'maybe' -> 'probably', never the other way round and never
             // from '' : claiming a codec the engine cannot decode breaks
             // playback, and a downgrade hides one that works.
@@ -5940,10 +6252,29 @@
           // GAP-48: `decodingInfo(MediaDecodingConfiguration)` takes one required
           // argument, so a real Chrome reports `length === 1`; the shim declared
           // none and read `arguments[0]`, reporting 0.
+          //
+          // IMP-45: the roll key is `JSON.stringify(configuration)` - the whole
+          // dictionary, re-serialised on every call - and the roll is a pure
+          // function of that string. It is memoised per configuration object in
+          // a WeakMap, so a page that reuses one dictionary (a player's config
+          // object, a probe in a frame loop) no longer re-serialises it and the
+          // derived value is unchanged. A non-object configuration keeps the
+          // string key, exactly as before.
+          const powerRollCache = new WeakMap();
+          const powerRollFor = (configuration) => {
+            if (configuration && typeof configuration === 'object') {
+              const held = powerRollCache.get(configuration);
+              if (held !== undefined) return held;
+              const out = roll('power', JSON.stringify(configuration));
+              powerRollCache.set(configuration, out);
+              return out;
+            }
+            return roll('power', JSON.stringify(configuration));
+          };
           if (!defineProtoMethod(navigator.mediaCapabilities, 'decodingInfo', function (configuration) {
             return origDecodingInfo.call(this, configuration).then((info) => {
               if (info.powerEfficient !== undefined &&
-                  roll('power', JSON.stringify(configuration)) < 0.1) {
+                  powerRollFor(configuration) < 0.1) {
                 // P0: never mutate the object the UA returned - it may be a
                 // cached/shared instance, so writing into it leaked the change
                 // to later callers. Copy first, then flip.
@@ -6770,6 +7101,7 @@
         console.error('[shapeshift][page] Hook installation failed:', installError);
       }
     }
+    };
   }); // NOTE: deliberately NOT `{ once: true }`. The ISOLATED bootstrap posts
       // SS_INIT_PAGE_HOOKS after this listener is registered, so a once-listener
       // would consume that first message and every MAIN-world hook would stay
