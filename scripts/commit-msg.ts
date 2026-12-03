@@ -286,7 +286,13 @@ export function validateMessage (raw) {
   // ("Refs #12" on its own line, then the BREAKING CHANGE paragraph) reported
   // the footer as missing.
   const breakingFooter = body.some((line, index) => {
-    if (!/^BREAKING[ -]CHANGE: /.test(line)) return false;
+    // IMP-79: the pattern used to demand a trailing SPACE, so the legal form
+    // CONTRIBUTING.md §5.6 prints - the token on its own line and the paragraph
+    // on the next one - was rejected as "no BREAKING CHANGE: footer" while the
+    // header's "!" was reported as the error. `(\s|$)` accepts both shapes and
+    // still refuses prose that merely names the token mid-paragraph, which is
+    // what the block-boundary test below is for.
+    if (!/^BREAKING[ -]CHANGE:(\s|$)/.test(line)) return false;
     if (index === 0) return true;
     const previous = body[index - 1];
     return previous.trim() === '' || looksLikeFooterLine(previous);

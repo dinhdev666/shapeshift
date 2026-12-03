@@ -423,6 +423,7 @@
     // corrupt entry would otherwise message the worker on every load.
     if (value === corruptPauseReported) return;
     corruptPauseReported = value;
+    // ss-lint-allow: wall-clock (a diagnostic timestamp, never a seed input)
     reportDiagnostic({ corruptPauseUntil: value, corruptPauseAt: new Date().toISOString() });
   };
 
@@ -452,6 +453,7 @@
     const signature = shown.map((k) => String(k)).join('\u0000');
     if (signature === invalidKeysReported) return;
     invalidKeysReported = signature;
+    // ss-lint-allow: wall-clock (a diagnostic timestamp, never a seed input)
     reportDiagnostic({ invalidConfigKeys: shown, invalidConfigAt: new Date().toISOString() });
   };
 
@@ -819,6 +821,7 @@
     }
     reportDiagnostic({
       invalidConfigKeys: ['ssConfig (unreadable: this document ran on defaults)'],
+      // ss-lint-allow: wall-clock (a diagnostic timestamp, never a seed input)
       invalidConfigAt: new Date().toISOString()
     });
   };
