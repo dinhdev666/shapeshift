@@ -325,12 +325,22 @@
       const greaseVersion = ['8', '24', '99'][Number(major) % 3];
       const greaseSlot = (greaseHash >>> 8) % 3;
       const personaBrands = ['Chromium', 'Google Chrome'];
+      // IMP-04 (P0): the persona brands used to be indexed with `brands.length`,
+      // and that length counts the grease entry too - so `greaseSlot === 1`
+      // produced [Chromium, <grease>, Chromium]: one brand twice and no
+      // 'Google Chrome' at all, an impossible list a page checks in one line.
+      // Real Chrome always advertises both brands plus exactly one grease entry,
+      // so advance a counter that only the non-grease slots touch.
+      let personaBrandIndex = 0;
       const brands = [];
       for (let i = 0; i < 3; i++) {
         if (i === greaseSlot) {
           brands.push({ brand: greaseLabel, version: greaseVersion });
         } else {
-          brands.push({ brand: personaBrands[brands.length] || personaBrands[0], version: major });
+          brands.push({
+            brand: personaBrands[personaBrandIndex++],
+            version: major
+          });
         }
       }
       const fullVersionList = brands.map((b) => ({
