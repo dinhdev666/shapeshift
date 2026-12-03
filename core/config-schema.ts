@@ -104,6 +104,13 @@
     // boolean so core/config.js derives it into CONFIG_BOOLEAN_KEYS (the
     // ISOLATED list) without a second declaration; the MAIN-world mirror in
     // content/page_world_injector.js has its own copy of that list.
+    //
+    // IMP-81: the block itself is MAIN-world and lives in
+    // content/page_world_injector.js. It is an OPT-IN key there
+    // (CONFIG_OPT_IN_BOOLEAN_KEYS), not a required one: `sanitizeConfig` copies
+    // it only when it is `true`, so a payload from a realm whose config
+    // predates the key still installs every hook instead of being refused by the
+    // completeness loop. `scripts/verify.ts` holds both lists to this schema.
     blockServiceWorkers: false,
     // P2: the Options page and the hooks both referenced a timing-jitter knob
     // that never existed in the schema, so reading it always produced
