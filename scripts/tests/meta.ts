@@ -9,8 +9,13 @@
 // call process.exit. The two helpers below are therefore lifted out of its
 // source and executed, which still exercises the real implementation instead of
 // grepping for it.
+//
+// scripts/build.ts is a top-level script for the same reason - importing it
+// would compile the runtime tree and rewrite dist/ - so the IMP-01 --out guards
+// are lifted from its source exactly the same way. A real build is never run
+// from this suite.
 import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { releaseChangelog } from '../bump-version.ts';
 
 export const name = 'project gates (WS-E)';
@@ -745,6 +750,63 @@ export function run (h) {
   h.assert('BUILD.md names every typechecked module in its typecheck section',
     typecheckUndocumented.length === 0,
     'missing: ' + typecheckUndocumented.join(', '));
+
+  // ---------------------------------------------------------------------
+  // Packaging --out guard (IMP-01)
+  //
+  // `node --import tsx scripts/build.ts --out .` used to delete the working
+  // tree: the name guard rejected `..`, absolute and drive-letter paths, but
+  // `join(ROOT, '.') === ROOT`, so the recursive rmSync in step 3 ran on the
+  // repository itself before the self-copy failed. Both halves are pinned here
+  // on the real lifted text - the name predicate, and the resolved-path
+  // invariant that still refuses ROOT/BUILD if the name list is ever widened -
+  // because a green gate is what let this reach a branch in the first place.
+  // ---------------------------------------------------------------------
+  const buildSrc = h.read('scripts/build.ts');
+  const guardNames = ['isSafeOutName', 'isDeletableOut'];
+  const guardParts = guardNames.map((n) => extractFunction(buildSrc, n));
+  const missingGuards = guardNames.filter((_n, i) => guardParts[i] === null);
+  h.assert('IMP-01 the --out guards can be loaded from scripts/build.ts',
+    missingGuards.length === 0, 'missing: ' + missingGuards.join(', '));
+  if (missingGuards.length === 0) {
+    const bg = new Function(guardParts.join(EOL) + EOL +
+      'return {' + guardNames.join(', ') + '};')();
+    const refusedOuts = ['.', './', '', '..', '../x', '/abs', '\\abs', 'C:\\x'];
+    const acceptedOuts = ['dist', 'dist2', 'out/x'];
+    const stillAccepted = refusedOuts.filter((n) => bg.isSafeOutName(n));
+    const nowRefused = acceptedOuts.filter((n) => !bg.isSafeOutName(n));
+    h.assert('IMP-01 the --out guard refuses . and an empty name',
+      !bg.isSafeOutName('.') && !bg.isSafeOutName('./') &&
+        !bg.isSafeOutName(''),
+      '`.` resolves to ROOT, so the delete would target the working tree');
+    h.assert('IMP-01 the --out guard still refuses traversal and absolute paths',
+      stillAccepted.length === 0, 'accepted: ' + stillAccepted.join(', '));
+    h.assert('IMP-01 the --out guard keeps accepting legitimate names',
+      nowRefused.length === 0, 'refused: ' + nowRefused.join(', '));
+
+    const root = resolve(h.ROOT);
+    const build = resolve(h.BUILD);
+    const dotOut = resolve(join(h.ROOT, '.'));
+    h.assert('IMP-01 the ROOT/BUILD invariant refuses the . case',
+      dotOut === root && !bg.isDeletableOut(dotOut, root, build),
+      'OUT resolves to ' + dotOut + ' and was still deletable');
+    h.assert('IMP-01 the ROOT/BUILD invariant refuses build/ and accepts dist/',
+      !bg.isDeletableOut(build, root, build) &&
+        bg.isDeletableOut(resolve(join(h.ROOT, 'dist')), root, build) &&
+        bg.isDeletableOut(resolve(join(h.ROOT, 'out', 'x')), root, build),
+      'a recursive delete of build/ takes the tree the copy reads from');
+    // Not a prefix test: `<root>-old` is a sibling, not the tree itself.
+    h.assert('IMP-01 the ROOT/BUILD invariant is equality, not a prefix match',
+      bg.isDeletableOut(root + '-old', root, build),
+      'a sibling directory of ROOT was refused');
+    // The invariant is only worth anything if it runs before the delete, so the
+    // call site is pinned too: a predicate nothing calls protects nothing.
+    const guardAt = buildSrc.indexOf('isDeletableOut(resolve(OUT)');
+    const rmAt = buildSrc.indexOf('rmSync(OUT');
+    h.assert('IMP-01 the invariant runs before the recursive delete',
+      guardAt !== -1 && rmAt !== -1 && guardAt < rmAt,
+      'guardAt=' + guardAt + ' rmAt=' + rmAt);
+  }
 
   // ---------------------------------------------------------------------
   // Documentation claims (IMP-16)
