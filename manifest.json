@@ -7,10 +7,9 @@
     "version": "3.0.0",
     "description": "__MSG_appDescription__",
     "homepage_url": "https://github.com/dinhdev666/shapeshift",
-    "minimum_chrome_version": "114",
+    "minimum_chrome_version": "121",
     "permissions": [
         "storage",
-        "tabs",
         "alarms",
         "notifications",
         "browsingData",
@@ -136,6 +135,6 @@
     },
     "web_accessible_resources": [],
     "content_security_policy": {
-        "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self' 'unsafe-inline'"
+        "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self'"
     }
 }

@@ -17,6 +17,7 @@
 import { readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { releaseChangelog } from '../bump-version.ts';
+import { validateMessage } from '../commit-msg.ts';
 
 export const name = 'project gates (WS-E)';
 
@@ -84,7 +85,15 @@ export function run (h) {
     'storageAreaMap',
     'documentedStorageAreas',
     'mismatchedStorageAreas',
-    'installWiringDiff'
+    'installWiringDiff',
+    // IMP-77 / IMP-78 / IMP-80 / IMP-83: the helpers the new rules run. Each
+    // one is driven on seeded input below, so a rule that stops discriminating
+    // fails this suite instead of quietly passing the gate.
+    'packagedDocs',
+    'distExtraFiles',
+    'wallClockHitsIn',
+    'manifestFloorBreachesIn',
+    'staleExemptionsIn'
   ];
   const loaded = loadVerifyHelpers(h, wanted);
   h.assert(
@@ -606,6 +615,192 @@ export function run (h) {
   ].join(EOL));
   h.assert('the installer-wiring diff only sees top-level install*() definitions',
     nestedDefinition.defined.length === 0, JSON.stringify(nestedDefinition));
+
+  // ---------------------------------------------------------------------
+  // IMP-77: dist/ freshness covers the docs and every copied asset
+  //
+  // The walk compared runtime .js/.css/.html/.json, images/*.png,
+  // _locales/*.json and manifest.json, while scripts/build.ts step 3 also
+  // copies README.md, LICENSE and CHANGELOG.md - so a dist/ carrying last
+  // month's CHANGELOG compared equal to a fresh build. The doc list is
+  // pinned against build.ts's own DOCS array, and the residue direction
+  // (a file in dist/ that build/ never produced) is driven on seeded lists.
+  // ---------------------------------------------------------------------
+  const gateSrc = h.read('scripts/verify.ts');
+  const distBuildSrc = h.read('scripts/build.ts');
+  const docsArray = /const DOCS = \[([^\]]*)\]/.exec(distBuildSrc);
+  const buildDocs = docsArray
+    ? (docsArray[1].match(/'[^']+'/g) || []).map((m) => m.slice(1, -1))
+    : [];
+  h.assert('IMP-77: the packaged doc list matches scripts/build.ts DOCS',
+    buildDocs.length === 3 && vh.packagedDocs().join() === buildDocs.join(),
+    'verify=' + vh.packagedDocs().join() + ' build=' + buildDocs.join());
+  h.assert('IMP-77: the doc list names the three shipped documents',
+    vh.packagedDocs().join() === 'README.md,LICENSE,CHANGELOG.md',
+    JSON.stringify(vh.packagedDocs()));
+  // A stale doc and a stale logo are the same comparison as a stale .js: the
+  // file is present in both trees and the bytes differ. That comparison is
+  // `compareDist`, so pin that the docs and the asset walk both reach it -
+  // a doc list nothing compares is a doc list that cannot go stale.
+  h.assert('IMP-77: every packaged doc goes through compareDist',
+    /packagedDocs\(\)\.forEach\(\(rel\) => compareDist\(rel, join\(ROOT, rel\)\)\)/.test(gateSrc),
+    'the doc list is no longer compared');
+  h.assert('IMP-77: the asset walk reaches compareDist for every file',
+    /compareDist\(dir \+ '\/' \+ entry\)/.test(gateSrc),
+    'the images walk no longer compares its entries');
+  const extraDist = vh.distExtraFiles(
+    ['README.md', 'core/config.js', 'content/hooks_canvas.js'],
+    ['README.md', 'core/config.js']
+  );
+  h.assert('IMP-77: a file only dist/ has is reported as residue',
+    extraDist.join() === 'content/hooks_canvas.js', JSON.stringify(extraDist));
+  h.assert('IMP-77: a dist/ that matches build/ has no residue',
+    vh.distExtraFiles(['README.md', 'core/config.js'],
+      ['README.md', 'core/config.js', 'LICENSE']).length === 0);
+  // The images walk must not filter to .png any more, or logo.svg is the one
+  // asset a stale dist/ keeps forever.
+  h.assert('IMP-77: the images walk compares every file, not just .png',
+    !/extname\(entry\) !== '\.png'/.test(gateSrc),
+    'the .png filter is back in the dist/ images walk');
+
+  // ---------------------------------------------------------------------
+  // IMP-78: the wall-clock rule bans new Date() as well as Date.now()
+  //
+  // core/persona.ts states the contract as "no Math.random, no Date.now, no
+  // new Date() with no argument"; the rule matched the first spelling only.
+  // The seeded cases pin all three behaviours: code fires, a comment does
+  // not, and the `ss-lint-allow: wall-clock` opt-out silences a line.
+  // ---------------------------------------------------------------------
+  const clockCode = 'const a = Date.now();' + EOL + 'const b = new Date();';
+  const clockHits = vh.wallClockHitsIn('core/probe.js', clockCode);
+  h.assert('IMP-78: the rule fires on Date.now() and on new Date()',
+    clockHits.length === 2 &&
+      clockHits[0].indexOf('Date.now()') !== -1 &&
+      clockHits[1].indexOf('new Date()') !== -1,
+    JSON.stringify(clockHits));
+  h.assert('IMP-78: the rule ignores a clock read named in a comment',
+    vh.wallClockHitsIn('core/probe.js',
+      '// no new Date() with no argument here' + EOL +
+      '/* Date.now() is banned */' + EOL +
+      'const a = 1; // new Date()').length === 0);
+  const allowedClock = vh.wallClockHitsIn('core/probe.js',
+    'const a = new Date(); // ss-lint-allow: wall-clock' + EOL +
+    '// ss-lint-allow: wall-clock' + EOL +
+    'const b = new Date();');
+  h.assert('IMP-78: the wall-clock opt-out silences the annotated line',
+    allowedClock.length === 0, JSON.stringify(allowedClock));
+  // And the opt-out is per line: a marker on line 1 must not reach a read two
+  // lines down, or one annotation would hide a whole derivation path.
+  const neighbour = vh.wallClockHitsIn('core/probe.js',
+    'const a = new Date(); // ss-lint-allow: wall-clock' + EOL +
+    'const b = 1;' + EOL +
+    'const c = new Date();');
+  h.assert('IMP-78: the opt-out covers one line, not the one after next',
+    neighbour.length === 1 && neighbour[0].indexOf(':3') !== -1,
+    JSON.stringify(neighbour));
+
+  // ---------------------------------------------------------------------
+  // IMP-79: both legal BREAKING CHANGE footer forms are accepted
+  //
+  // CONTRIBUTING.md §5.6 prints the token on its own line with the paragraph
+  // below it; the pattern demanded a trailing space and rejected that form.
+  // The hyphen spelling is the other legal one.
+  // ---------------------------------------------------------------------
+  const sameLine = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'BREAKING CHANGE: the key is gone.';
+  const nextLine = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'BREAKING CHANGE:' + EOL + 'the key is gone.';
+  const hyphen = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'BREAKING-CHANGE: the key is gone.';
+  const okOf = (msg) => validateMessage(msg).ok;
+  const whyOf = (msg) => JSON.stringify(validateMessage(msg).errors);
+  h.assert('IMP-79: a same-line BREAKING CHANGE footer passes',
+    okOf(sameLine), whyOf(sameLine));
+  h.assert('IMP-79: a next-line BREAKING CHANGE footer passes',
+    okOf(nextLine), whyOf(nextLine));
+  h.assert('IMP-79: the BREAKING-CHANGE hyphen spelling passes',
+    okOf(hyphen), whyOf(hyphen));
+  // The other half: prose that merely names the token mid-paragraph is still
+  // not a footer, so the widened pattern cannot be satisfied by a sentence -
+  // a header carrying "!" with only prose behind it must fail.
+  const proseOnly = 'feat(storage)!: drop the legacy key' + EOL + EOL +
+    'the watcher no longer reads a stale' + EOL +
+    'BREAKING CHANGE: token out of a wrapped paragraph.';
+  h.assert('IMP-79: prose naming the token is still not a footer',
+    !validateMessage(proseOnly).ok,
+    'a wrapped paragraph was read as a footer');
+
+  // ---------------------------------------------------------------------
+  // IMP-80: the manifest-key floor table is consulted
+  //
+  // API_FLOORS scans JavaScript tokens, so a content_scripts key newer than
+  // minimum_chrome_version was invisible. The table below is the real
+  // Chromium floors; the seeded manifest proves the scan reads the keys the
+  // manifest really sets and ignores the ones it does not.
+  // ---------------------------------------------------------------------
+  const floorTable = [
+    ['match_about_blank', 102],
+    ['world', 111],
+    ['match_origin_as_fallback', 121]
+  ];
+  const at = (mcv, entry) => ({
+    minimum_chrome_version: mcv, content_scripts: [entry]
+  });
+  const fallback = { match_origin_as_fallback: true };
+  const breach = vh.manifestFloorBreachesIn(at('114', fallback), floorTable);
+  h.assert('IMP-80: a manifest key newer than the floor is reported',
+    breach.join() === 'match_origin_as_fallback needs 121',
+    JSON.stringify(breach));
+  h.assert('IMP-80: a key the manifest does not set never raises the floor',
+    vh.manifestFloorBreachesIn(at('114', { world: 'ISOLATED' }), floorTable)
+      .length === 0);
+  h.assert('IMP-80: a floor the manifest already covers is silent',
+    vh.manifestFloorBreachesIn(at('121', fallback), floorTable).length === 0);
+  // The table in verify.ts must be the documented one, not a narrower copy.
+  const floorBlock = /MANIFEST_KEY_FLOORS[^=]*= \[([\s\S]*?)\];/.exec(gateSrc);
+  const floorRows = [];
+  if (floorBlock) {
+    (floorBlock[1].match(/\['[a-z_]+', \d+\]/g) || []).forEach((row) => {
+      floorRows.push(row.replace(/[\[\]'\s]/g, ''));
+    });
+  }
+  const wantRows = 'match_about_blank,102,world,111,match_origin_as_fallback,121';
+  h.assert('IMP-80: verify.ts carries all three manifest-key floor rows',
+    floorRows.join() === wantRows, JSON.stringify(floorRows));
+
+  // ---------------------------------------------------------------------
+  // IMP-82: one stripLineComments, imported from scripts/lib/source-scan.ts
+  //
+  // verify.ts declared a second copy with DIFFERENT semantics (it truncated
+  // trailing comments and normalised CRLF, the shared one drops whole-line
+  // comments only), so two checks could read different residues.
+  // ---------------------------------------------------------------------
+  const sharedImport = /import \{ stripJsComments, stripLineComments \}/.test(gateSrc);
+  const localCopy = /const stripLineComments = \(src\) =>/.test(gateSrc);
+  h.assert('IMP-82: verify.ts imports the shared stripLineComments',
+    sharedImport && !localCopy,
+    'a second stripLineComments is declared in verify.ts again');
+
+  // ---------------------------------------------------------------------
+  // IMP-83: the stale-exemption check covers ADVANCED_ONLY
+  //
+  // ADVANCED_ONLY still exempted `noiseOverrides` after the key left the
+  // schema, which is the class the boolean whitelist already guarded. The
+  // helper is shared by both checks and driven here on a seeded list.
+  // ---------------------------------------------------------------------
+  const liveExempt = ['mode', 'blockIPLeak'];
+  h.assert('IMP-83: a stale exemption is reported',
+    vh.staleExemptionsIn(['mode', 'noiseOverrides'], liveExempt).join() ===
+      'noiseOverrides');
+  h.assert('IMP-83: a live exemption is not reported',
+    vh.staleExemptionsIn(liveExempt, liveExempt).length === 0);
+  h.assert('IMP-83: ADVANCED_ONLY no longer exempts noiseOverrides',
+    !/const ADVANCED_ONLY = new Set\(\[[^\]]*'noiseOverrides'/.test(gateSrc),
+    'the dead noiseOverrides exemption is back');
+  h.assert('IMP-83: the coverage section checks ADVANCED_ONLY for stale entries',
+    /staleAdvancedOnly\s*=\s*staleExemptionsIn\(/.test(gateSrc) &&
+      /staleExemptionsIn\(Array\.from\(ADVANCED_ONLY\)/.test(gateSrc),
+    'ADVANCED_ONLY is no longer checked');
 
   // GAP-23: the documented SHAPE, not just the key.
   const shapeRow = '| `ss_rotation_info` | `{ lastRotation: ISO, rotationCount: number }` | worker |';
