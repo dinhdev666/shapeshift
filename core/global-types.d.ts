@@ -107,9 +107,20 @@ declare global {
     markPatched(target: object): void;
     cleanupGlobals: () => void;
   };
-  var ssStatsTracker: { increment(surface: string): void };
-  var ssTestFingerprint: () => unknown;
-  var ssTestFingerprintReport: () => unknown;
+  // IMP-74: `flush` exists at runtime (content/stats_tracker.js publishes it
+  // next to `increment`) and both self-test globals are async, so declaring
+  // them as synchronous answers described calls that always returned a Promise
+  // as if the value were already there.
+  var ssStatsTracker: {
+    increment(surface: string): void;
+    flush: () => void;
+    // IMP-16: hands the ISOLATED bootstrap the near end of a fresh
+    // MessageChannel; the far end is transferred to the MAIN world, so the
+    // config and the seed never cross the page's own message channel.
+    openMainBridge: (payload: unknown) => MessagePort | null;
+  };
+  var ssTestFingerprint: () => Promise<unknown>;
+  var ssTestFingerprintReport: () => Promise<unknown>;
   // GAP-78: `Record<string, unknown>` described no member, so every
   // `ssTimingUtils.init(...)` was "this expression is not callable". Declared
   // from core/timing.js's own export shape.

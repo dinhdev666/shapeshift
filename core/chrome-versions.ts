@@ -26,25 +26,26 @@
   'use strict';
 
   // Ascending order, stable desktop releases only. Keep the array sorted by
-  // major: pickChromeVersion() relies on the order to fall back to "the newest
-  // version we know" when the real browser is ahead of this table.
+  // major: pickChromeVersion() filters it by the host major and answers `null`
+  // when the host is newer than every entry, so the caller keeps the browser's
+  // own version rather than a release that never shipped.
   const CHROME_STABLE_VERSIONS: string[] = [
-    '126.0.6478.127',
-    '127.0.6533.100',
-    '128.0.6613.120',
-    '129.0.6668.90',
-    '130.0.6723.119',
-    '131.0.6778.86',
-    '132.0.6834.84',
-    '133.0.6943.99',
-    '134.0.6998.89',
-    '135.0.7049.85',
-    '136.0.7103.93',
-    '137.0.7151.68',
-    '138.0.7204.97',
-    '139.0.7258.66',
-    '140.0.7339.80',
-    '141.0.7390.55'
+    '144.0.7559.135',
+    '145.0.7632.162',
+    '146.0.7680.180',
+    '147.0.7727.139',
+    '148.0.7778.218',
+    '149.0.7827.201',
+    '150.0.7871.189',
+    '151.0.7922.176',
+    '152.0.7977.85',
+    '153.0.8010.55',
+    '154.0.8037.100',
+    '155.0.8059.86',
+    '156.0.8078.82',
+    '157.0.8103.81',
+    '158.0.8127.109',
+    '159.0.8154.59'
   ];
 
   // CORE-12: how many of the NEWEST entries are eligible when the browser's own

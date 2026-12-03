@@ -52,6 +52,14 @@
   const SYNC_CONFIG_KEY = 'syncConfig';
   if (typeof config[SYNC_CONFIG_KEY] !== 'boolean') config[SYNC_CONFIG_KEY] = false;
 
+  // IMP-59: the schema version is stamped on the live config BEFORE the
+  // pristine copy below is taken. It used to be assigned ~55 lines later, so
+  // `pristineDefaults` - the base every ssLoadConfig() merges from - had no
+  // version key at all, and a fresh profile published a live config without it
+  // (publishConfig deletes every live key the merge did not produce).
+  const CONFIG_VERSION = schema.version || 1;
+  config.ssConfigVersion = CONFIG_VERSION;
+
   // Round 6 (IMP-03): `config` is also the LIVE config - it is published as
   // `globalThis.ssConfig` and mutated in place by publishConfig(), which is why
   // ssLoadConfig rebuilt its "defaults" base from this same object and thereby
@@ -115,9 +123,9 @@
 
   // Config schema version (Architecture §4). Storing the version lets a future
   // release migrate an old ssConfig instead of silently reading keys that no
-  // longer mean what they used to.
-  const CONFIG_VERSION = schema.version || 1;
-  config.ssConfigVersion = CONFIG_VERSION;
+  // longer mean what they used to. The constant and the stamp on the live
+  // config are declared above, before the pristine defaults are cloned
+  // (IMP-59).
 
   // One-shot migrations keyed by the version they upgrade *from*. Each entry
   // rewrites a stored config object in place and the chain runs until the
@@ -856,6 +864,62 @@
     return live;
   };
 
+  // IMP-50: a cheap deterministic revision for a stored config object.
+  //
+  // ssLoadConfig() runs on every navigation in every frame and again on every
+  // ssConfig change, and both halves of the work - the migration / preset /
+  // flat-key fold in ssNormalizeConfig() and the schema walk in
+  // ssValidateConfig() - are pure functions of the stored value. So the pair is
+  // memoised against this key: an unchanged store is normalised and validated
+  // once, not once per load.
+  //
+  // The key is one allocation-free pass over the top level and its groups. It
+  // uses no clock and no RNG, so two equal stores always produce the same key
+  // and a store that differs in any value produces a different one. A value
+  // that cannot be walked (a throwing Proxy, a cycle) answers null, which only
+  // means "do not memoise this load".
+  const MAX_REVISION_DEPTH = 4;
+  /**
+   * Build the revision string of a stored config value.
+   * @param {*} value - Stored value.
+   * @param {number} depth - Current recursion depth.
+   * @returns {string} The revision.
+   */
+  const revisionOf = (value: unknown, depth: number): string => {
+    if (!value || typeof value !== 'object') {
+      return typeof value + ':' + String(value);
+    }
+    if (depth >= MAX_REVISION_DEPTH) return 'object';
+    let out = '{';
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      out += keys[i] + '=' + revisionOf(value[keys[i]], depth + 1) + ';';
+    }
+    return out + '}';
+  };
+  /**
+   * The revision of a stored config, or null when it cannot be computed.
+   * @param {*} value - Stored config.
+   * @returns {string|null} Revision, or null.
+   */
+  const configRevision = (value: unknown): string | null => {
+    try {
+      return revisionOf(value, 0);
+    } catch (e) {
+      return null;
+    }
+  };
+
+  // IMP-50: the memo itself. `validated` is the expensive half; `normalized` is
+  // kept beside it because that is the object the row names. Neither is ever
+  // handed to the live config by reference: the merge below rebuilds `merged`
+  // from the pristine defaults and clones every group into a fresh object.
+  /** @typedef {{revision: string|null, normalized: Record<string, unknown>,
+   *   validated: {valid: Record<string, unknown>,
+   *   dropped: string[]}}} ConfigMemo */
+  /** @type {ConfigMemo|null} */
+  let configMemo = null;
+
   /**
    * Load stored config from chrome.storage.local, merge with defaults.
    * @returns {Promise<Record<string, unknown>>} Resolved merged config.
@@ -879,8 +943,22 @@
           else resolve(r);
         });
       });
-      const stored = globalThis.ssNormalizeConfig(result.ssConfig || {});
-      const validated = globalThis.ssValidateConfig(stored);
+      // IMP-50: reuse the previous normalise+validate pair while the stored
+      // value is unchanged. `result.ssConfig` is a fresh object on every read,
+      // so the memo is keyed on the deterministic revision of its contents, not
+      // on identity.
+      const storedValue = result.ssConfig || {};
+      const revision = configRevision(storedValue);
+      if (!configMemo || revision === null ||
+          configMemo.revision !== revision) {
+        const normalized = globalThis.ssNormalizeConfig(storedValue);
+        configMemo = {
+          revision: revision,
+          normalized: normalized,
+          validated: globalThis.ssValidateConfig(normalized)
+        };
+      }
+      const validated = configMemo.validated;
       const merged = /** @type {Record<string, unknown>} */ ({});
       for (const k in defaultConfig) merged[k] = cloneGroup(defaultConfig[k]);
       for (const key in validated.valid) {
@@ -931,7 +1009,17 @@
   // CORE-11: adopting a synced config writes it to local, which re-triggers the
   // onChanged mirror and echoed the object straight back into sync - a write per
   // page load on the quota. The flag suppresses exactly that echo.
+  //
+  // IMP-60: the flag is cleared inside the onChanged listener, at the moment
+  // the adopted value comes back as `newValue` - not on a setTimeout(…, 0) in
+  // the write callback. The timer and the event dispatch are two independent
+  // tasks, so a change event that landed after the timer saw a cleared flag and
+  // mirrored the adopted config back into chrome.storage.sync: the exact write
+  // the flag exists to prevent. The adopted object is recognised by its
+  // revision, because Chrome hands the listener a structured clone and `===`
+  // would never match.
   let suppressSyncMirror = false;
+  let adoptedRevision: string | null = null;
 
   // GAP-15: manifest.json loads this file through content_scripts[0] with
   // `all_frames: true`, so every frame of every tab registered the mirror below
@@ -958,6 +1046,13 @@
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes.ssConfig) return;
+      // IMP-60: consume the adoption suppression here, once, on the event that
+      // carries the adopted value. Any other change clears it too: a flag that
+      // outlived its echo would silently stop mirroring every later edit.
+      const adoptedEcho = suppressSyncMirror && adoptedRevision !== null &&
+        configRevision(changes.ssConfig.newValue) === adoptedRevision;
+      suppressSyncMirror = false;
+      adoptedRevision = null;
       // P2 7.1 (seed epoch): the epoch is the single observer of "the
       // derivation inputs moved". It was defined in core/hash.js but never
       // bumped anywhere, so a hook that recorded the epoch it derived under
@@ -980,8 +1075,9 @@
       // switch off stops every future write; the replica already in sync is
       // left alone (clearing it is Chrome's Sync UI, not ours).
       try {
-        if (ownsSyncMirror() && syncConfigWanted(changes.ssConfig.newValue) &&
-            chrome.storage.sync && !suppressSyncMirror) {
+        const wantsMirror = !adoptedEcho && ownsSyncMirror() &&
+          syncConfigWanted(changes.ssConfig.newValue) && !!chrome.storage.sync;
+        if (wantsMirror) {
           chrome.storage.sync.set({ ssConfig: changes.ssConfig.newValue }, function () {
             const error = chrome.runtime && chrome.runtime.lastError;
             if (error) reportSyncFailure(error);
@@ -994,26 +1090,33 @@
   // Feature 5.2: a fresh machine that signs into the same profile has no local
   // ssConfig yet but may have one in sync. Adopt it once, and only when local
   // is absent, so an offline edit on this machine is never overwritten.
-  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync && ownsSyncMirror()) {
+  //
+  // IMP-50: the local area is read FIRST and the synced store is not touched at
+  // all when this device already has a config - which is every page load after
+  // the first one. The probe used to open with a chrome.storage.sync read, so
+  // every options page and every popup paid for a synced read it could never
+  // use, against the sync quota.
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local &&
+      chrome.storage.sync && ownsSyncMirror()) {
     try {
-      chrome.storage.sync.get(['ssConfig'], function (synced) {
-        if (!synced || !synced.ssConfig) return;
-        // GAP-24: this machine has no local config to ask, so the replica's own
-        // flag is the only witness to whether the user ever opted in. With the
-        // default (false) nothing is adopted anywhere, and a store that holds a
-        // stale replica can no longer hand a new browser settings the user never
-        // agreed to share.
-        if (!syncConfigWanted(synced.ssConfig)) return;
-        chrome.storage.local.get(['ssConfig', 'ssConfigResetAt'], function (local) {
-          if (local && local.ssConfig) return;
-          // BUG-01: "Reset all" clears both areas and then writes the defaults
-          // back to local. If that final write fails, local stays empty - which
-          // is the exact state this adopt path treats as "a fresh machine, take
-          // the synced copy". A deliberate reset must not be resurrected by a
-          // sync replica, so the marker the reset leaves behind vetoes adoption.
-          // No clock is involved: the marker only says "this device was reset on
-          // purpose", and the local write path is the thing that clears it.
-          if (local && local.ssConfigResetAt) return;
+      chrome.storage.local.get(['ssConfig', 'ssConfigResetAt'], function (local) {
+        if (local && local.ssConfig) return;
+        // BUG-01: "Reset all" clears both areas and then writes the defaults
+        // back to local. If that final write fails, local stays empty - which
+        // is the exact state this adopt path treats as "a fresh machine, take
+        // the synced copy". A deliberate reset must not be resurrected by a
+        // sync replica, so the marker the reset leaves behind vetoes adoption.
+        // No clock is involved: the marker only says "this device was reset on
+        // purpose", and the local write path is the thing that clears it.
+        if (local && local.ssConfigResetAt) return;
+        chrome.storage.sync.get(['ssConfig'], function (synced) {
+          if (!synced || !synced.ssConfig) return;
+        // GAP-24: this machine has no local config to ask, so the replica's
+        // own flag is the only witness to whether the user ever opted in.
+        // With the default (false) nothing is adopted anywhere, and a store
+        // that holds a stale replica can no longer hand a new browser
+        // settings the user never agreed to share.
+          if (!syncConfigWanted(synced.ssConfig)) return;
           // P1: the adopted object used to be written verbatim. A config that
           // came from an older build (or a hand-edited sync store) then kept its
           // old schema version and flat legacy keys, so the very next
@@ -1029,8 +1132,9 @@
             /** @type {Record<string, unknown>} */ (synced.ssConfig as Record<string, unknown>));
           adopted.ssConfigVersion = CONFIG_VERSION;
           // CORE-11: mark this write as an adoption so the onChanged listener
-          // does not mirror it straight back. Cleared on the next task, after
-          // the change event has been dispatched.
+          // does not mirror it straight back. IMP-60: the flag is cleared by
+          // that listener when the adopted value arrives, never on a timer.
+          adoptedRevision = configRevision(adopted);
           suppressSyncMirror = true;
           chrome.storage.local.set({ ssConfig: adopted }, function () {
             const error = chrome.runtime && chrome.runtime.lastError;
@@ -1039,8 +1143,11 @@
             if (error) {
               const errObj = /** @type {{ message?: string }} */ (error);
               console.warn('[shapeshift][config] Could not adopt the synced settings:', errObj.message || error);
+              // IMP-60: nothing was written, so no echo can arrive. Clear the
+              // flag now or the next real edit would not be mirrored at all.
+              suppressSyncMirror = false;
+              adoptedRevision = null;
             }
-            setTimeout(function () { suppressSyncMirror = false; }, 0);
           });
         });
       });
