@@ -63,8 +63,17 @@
 
       const OrigRTCPeerConnection: any = window.RTCPeerConnection;
 
-      // Proxy RTCPeerConnection constructor
-      window.RTCPeerConnection = function RTCPeerConnection (configuration, constraints) {
+      // Proxy RTCPeerConnection constructor.
+      //
+      // IMP-27: the wrapper declares no formal parameters so `length` is 0,
+      // exactly like the native constructor. The old
+      // `(configuration, constraints)` signature reported length 2, a shape no
+      // real RTCPeerConnection has, and the arguments are read from
+      // `arguments` instead.
+      window.RTCPeerConnection = function RTCPeerConnection () {
+        const configuration = arguments[0];
+        const constraints = arguments[1];
+
         // Track statistics
         globalThis.ssHookTrack('webrtcCalls');
 
@@ -237,8 +246,11 @@
         return pc;
       };
 
-      // Copy static properties
-      Object.setPrototypeOf(window.RTCPeerConnection, OrigRTCPeerConnection);
+      // IMP-27: copy `prototype` only. `Object.setPrototypeOf(wrapper,
+      // OrigRTCPeerConnection)` made `Object.getPrototypeOf(RTCPeerConnection)`
+      // the native constructor where a real one answers
+      // Function.prototype - a one-line tell, and it also inherited the
+      // native's static members through a chain no page can produce.
       window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
       // GAP-44: mark the wrapper that is now published as the constructor, so a
       // second install returns at the guard above instead of wrapping again.
@@ -322,23 +334,17 @@
             // P1: a plain object literal loses MediaDeviceInfo, so
             // `devices[0] instanceof MediaDeviceInfo` was false for every
             // entry and the `.toJSON()` method disappeared - a one-line
-            // oracle. Build the copy on the real prototype instead and
-            // only overwrite the fields that must change.
+            // oracle.
+            //
+            // IMP-22: a Proxy over the NATIVE device, not a copy. The copy was
+            // `Object.create(proto)` plus four non-enumerable own accessors, so
+            // `Object.getOwnPropertyNames(device)` answered
+            // ['deviceId','groupId','kind','label'] where a native
+            // MediaDeviceInfo owns nothing - and the own list was the same four
+            // names on every entry. The proxy keeps the native target (so
+            // `instanceof`, `toJSON` and the prototype are the real ones),
+            // answers the spoofed fields from `get`, and reports no own keys.
             const modifiedDevices = devices.map((device, _index) => {
-              const modified = Object.create(Object.getPrototypeOf(device));
-              // P0: `modified.deviceId = value` silently did NOTHING. The real
-              // field is a getter-only accessor on MediaDeviceInfo.prototype,
-              // so a plain assignment on an object that inherits from it is
-              // swallowed in sloppy mode and the page kept the REAL deviceId.
-              // Install non-enumerable own accessors that shadow the prototype.
-              const shadow = (key, value) => {
-                try {
-                  Object.defineProperty(modified, key, {
-                    get: () => value, enumerable: false, configurable: true
-                  });
-                } catch (e) { /* ignore */ }
-              };
-
               let deviceId = device.deviceId;
               let groupId = device.groupId;
               let label = device.label;
@@ -384,12 +390,18 @@
                 log(`[shapeshift][media] Spoofed label: ${device.label} → ${label}`);
               }
 
-              shadow('deviceId', deviceId);
-              shadow('groupId', groupId);
-              shadow('kind', device.kind);
-              shadow('label', label);
-
-              return modified;
+              return new Proxy(device, {
+                get (target, prop) {
+                  if (prop === 'deviceId') return deviceId;
+                  if (prop === 'groupId') return groupId;
+                  if (prop === 'label') return label;
+                  const value = Reflect.get(target, prop, target);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+                ownKeys () {
+                  return [];
+                }
+              });
             });
 
             log(`[shapeshift][media] enumerateDevices: ${devices.length} devices, IDs randomized: ${randomizeIds}, labels spoofed: ${spoofLabels}`);
