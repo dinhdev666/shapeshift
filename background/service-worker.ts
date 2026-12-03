@@ -9,11 +9,37 @@
 // body runs through guardListener(), which logs the failure and records it on the
 // same diagnostics channel the Diagnostics pane already renders. Registration
 // itself stays synchronous at module top level (MV3 requirement).
-function guardListener (where: string, task: () => unknown): void {
-  Promise.resolve().then(task).catch(function (error) {
+//
+// IMP-07: the body also started one microtask late
+// (`Promise.resolve().then(task)`) and nothing held the event open - the tree
+// had zero waitUntil calls - so a worker Chrome evicted mid-chain lost whatever
+// the chain had not written yet: a rotation, or the ss_tab_gen_* stamp that
+// makes a bfcache restore detectable. The task now starts in the listener's own
+// tick, so the first chrome.* call is issued before the listener returns, and
+// the events that can hold a worker open (runtime.onInstalled,
+// runtime.onStartup, alarms.onAlarm) hand the pending work to
+// event.waitUntil(). Events without waitUntil - tabs.onRemoved,
+// tabs.onActivated, and the message channel that answers `return true` - keep
+// the old contract: report the failure, return nothing.
+function guardListener (where: string, task: () => unknown, event?: any): any {
+  const report = function (error) {
     console.error('[ShapeShift] ' + where + ' failed:', error);
     reportWorkerError(where, error).catch(function () { /* the reporter itself failed */ });
-  });
+  };
+  let pending;
+  try {
+    pending = task();
+  } catch (error) {
+    // A task that throws before its first await never reaches a `.catch`.
+    report(error);
+    return undefined;
+  }
+  // `guarded` never rejects: the failure is reported once, here, and the
+  // promise handed to waitUntil settles normally instead of surfacing as an
+  // uncaught rejection in a console nobody has open.
+  const guarded = Promise.resolve(pending).catch(report);
+  if (event && typeof event.waitUntil === 'function') return event.waitUntil(guarded);
+  return undefined;
 }
 
 // One serialised promise chain, as a factory. Four paths in this file need the
@@ -79,27 +105,27 @@ function respond (promise, sendResponse, label, ok, errorText) {
 // trusted. Re-open it only with a consumer that genuinely needs it.
 
 // Initialize on install or startup
-chrome.runtime.onInstalled.addListener(() => {
-  guardListener('onInstalled', async () => {
-    await initializeStorage();
-    await sweepExpiredPauses();
-    await checkAndRotateFingerprint();
-    await setupRotationAlarm();
-    await setupSaltGuardAlarm();
-  });
-});
+//
+// IMP-07: the event is read off the argument list rather than declared as a
+// parameter - the API's typings fix the arity of these listeners (onStartup is
+// declared with no argument at all) and do not carry the lifetime handle.
+chrome.runtime.onInstalled.addListener((...args: any[]) => guardListener('onInstalled', async () => {
+  await initializeStorage();
+  await sweepExpiredPauses();
+  await checkAndRotateFingerprint();
+  await setupRotationAlarm();
+  await setupSaltGuardAlarm();
+}, args[0]));
 
-chrome.runtime.onStartup.addListener(() => {
+chrome.runtime.onStartup.addListener((...args: any[]) => guardListener('onStartup', async () => {
   // Re-assert the storage contract on every browser start: a cleared profile,
   // a partial sync, or a manual wipe must not leave the UI with undefined keys.
-  guardListener('onStartup', async () => {
-    await initializeStorage();
-    await sweepExpiredPauses();
-    await checkRotateOnStartup();
-    await setupRotationAlarm();
-    await setupSaltGuardAlarm();
-  });
-});
+  await initializeStorage();
+  await sweepExpiredPauses();
+  await checkRotateOnStartup();
+  await setupRotationAlarm();
+  await setupSaltGuardAlarm();
+}, args[0]));
 
 // Initialize statistics storage
 //
@@ -1077,14 +1103,25 @@ async function applyStatistics(data, tabUrl, senderUrl) {
     // is the extension talking to itself, not a protected site.
     const sourceUrl = tabUrl || senderUrl;
     if (sourceUrl) {
+      let origin = '';
       try {
         const parsed = new URL(sourceUrl);
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          sitesProtected.add(parsed.origin);
+          origin = parsed.origin;
         }
       } catch (e) {
         // Invalid URL, skip
       }
+      // IMP-02: this used to add the origin unconditionally, and
+      // getProtectedOrigins() then handed every entry of
+      // ss_stats.sitesProtectedArray to chrome.browsingData.remove - so a
+      // single flush from a site the user had PAUSED put that site on the
+      // rotation wipe list and signed them out of it. The array is a record of
+      // "origins this profile has visited", not of "origins to wipe", so the
+      // pause is honoured here: one definition of the question
+      // (isOriginEnabled -> originEnabled, the worker's mirror of
+      // ssOriginEnabled) decides, and a paused origin never enters the array.
+      if (origin && await isOriginEnabled(origin)) sitesProtected.add(origin);
     }
 
     // P2 BUG-4: cap the visited-origins array so a power user does not bloat
@@ -1616,22 +1653,30 @@ async function setupRotationAlarm(): Promise<void> {
 }
 
 // Listen for alarm
-chrome.alarms.onAlarm.addListener((alarm) => {
-  guardListener('onAlarm', async () => {
-    if (alarm.name === 'fingerprint-rotation-check') {
-      await checkAndRotateFingerprint();
-    } else if (alarm.name === SALT_GUARD_ALARM) {
-      await sweepExpiredPauses();
-      await reloadStaleTabs();
-    }
-  });
-});
+chrome.alarms.onAlarm.addListener((alarm) => guardListener('onAlarm', async () => {
+  if (alarm.name === 'fingerprint-rotation-check') {
+    await checkAndRotateFingerprint();
+  } else if (alarm.name === SALT_GUARD_ALARM) {
+    await sweepExpiredPauses();
+    await reloadStaleTabs();
+  }
+}, alarm));
 
 // A1: the http(s) origins the extension actually protects. Used to scope
 // chrome.browsingData.remove (a call with no `origins` filter wipes the entire
 // profile) and to keep a per-origin wipe from touching anything else. Only
 // web origins are returned: an entry can be a bare origin string written by the
 // UI, so each candidate is re-parsed and normalized.
+//
+// IMP-02: "protected" is a property of the origin, not of the list it came
+// from. This used to union every key of ss_site_settings with
+// ss_stats.sitesProtectedArray and wipe all of them, so an origin the user had
+// explicitly paused (`{ enabled: false }`) lost its cookies, localStorage and
+// IndexedDB on the next rotation - the opposite of what the pause asks for.
+// Every candidate is now filtered through originEnabled(), the worker's mirror
+// of ssOriginEnabled, which is the one definition of the question (AGENTS.md
+// §6: absence of an entry means protected, a pause is explicit, and a pause
+// whose `pausedUntil` has lapsed counts as resumed).
 async function getProtectedOrigins(): Promise<string[]> {
   const result = await chrome.storage.local.get(['ss_stats']);
   const stats: Record<string, any> = result.ss_stats || {};
@@ -1646,7 +1691,17 @@ async function getProtectedOrigins(): Promise<string[]> {
   candidates.forEach(function (candidate) {
     try {
       const parsed = new URL(candidate);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origins.push(parsed.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const origin = parsed.origin;
+        // The map is keyed by origin, but a hand-edited or legacy entry can be
+        // keyed by the un-normalized string the candidate came from, so both
+        // spellings are consulted before the origin is called protected.
+        const entry = siteSettings[origin] === undefined
+          ? siteSettings[candidate]
+          : siteSettings[origin];
+        if (!originEnabled(entry)) return;
+        origins.push(origin);
+      }
     } catch (e) {
       // Not a parseable URL: never hand it to browsingData.
     }

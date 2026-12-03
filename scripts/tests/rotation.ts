@@ -39,6 +39,8 @@ function loadServiceWorker (seed) {
   const badgeTexts = [];
   // Tab ids the worker asked to reload, in call order (GATE-04).
   const reloads = [];
+  // Every chrome.browsingData.remove call, in call order (IMP-02).
+  const wipes = [];
   const sandbox: Record<string, any> = {
     console: { log: function () { }, warn: function () { }, error: function () { }, info: function () { } },
     setTimeout: setTimeout,
@@ -78,7 +80,14 @@ function loadServiceWorker (seed) {
       },
       commands: { onCommand: { addListener: function () { } } },
       notifications: { async create () { } },
-      browsingData: { async remove () { } }
+      // IMP-02: the origins a rotation hands to browsingData are recorded, not
+      // discarded - the destructive half of the opt-in wipe is the part an
+      // assertion has to be able to see.
+      browsingData: {
+        async remove (options, dataTypes) {
+          wipes.push({ options: clone(options), dataTypes: clone(dataTypes) });
+        }
+      }
     }
   };
   sandbox.window = sandbox;
@@ -93,6 +102,7 @@ function loadServiceWorker (seed) {
     alarms: alarms,
     badgeTexts: badgeTexts,
     reloads: reloads,
+    wipes: wipes,
     // Top-level function declarations land on the context's global object, so
     // the worker's own functions are callable without exporting anything.
     api: function (name) { return sandbox[name]; },
@@ -873,5 +883,44 @@ function loadPopup (seed, tabs) {
     assert('PROP-16: a live entry still receives the rotation timestamp',
       !!liveEntry && typeof liveEntry.lastRotation === 'string' && liveEntry.persona === 'mac',
       JSON.stringify(liveEntry));
+  }
+
+  // =====================================================================
+  // IMP-02 - the unattended rotation spares a paused origin
+  // =====================================================================
+  h.section('IMP-02: an unattended rotation spares the origins the user paused');
+  {
+    // The alarm path is the one that runs with nobody watching, and it used to
+    // hand every key of ss_site_settings to chrome.browsingData.remove: pausing
+    // a site from the popup signed the user out of it on the next rotation.
+    const pausedWorker = loadServiceWorker({
+      local: {
+        ssConfig: {
+          autoRotateFingerprint: true,
+          rotationIntervalHours: 6,
+          clearSiteDataOnRotation: true,
+          notifyOnRotation: false,
+          reloadTabsOnRotation: false
+        },
+        ss_stats: {
+          sitesProtectedArray: ['https://paused.example', 'https://live.example'],
+          sitesProtected: 2
+        },
+        ss_site_settings: {
+          'https://paused.example': { enabled: false, reason: 'Paused from popup' },
+          'https://live.example': { enabled: true }
+        },
+        ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 }
+      }
+    });
+    await pausedWorker.api('checkAndRotateFingerprint')();
+    await settle();
+    const origins = (pausedWorker.wipes[0] || { options: {} }).options.origins || [];
+    assert('IMP-02: the rotation wiped exactly the protected origins',
+      pausedWorker.wipes.length === 1 && origins.length === 1 &&
+      origins[0] === 'https://live.example',
+      JSON.stringify(pausedWorker.wipes));
+    assert('IMP-02: the paused origin kept its cookies and storage',
+      origins.indexOf('https://paused.example') === -1, JSON.stringify(origins));
   }
 }
