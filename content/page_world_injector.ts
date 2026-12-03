@@ -4134,8 +4134,22 @@
               const realDischargingTime = battery.dischargingTime;
               const spoofedLevel = Math.max(0.5, Math.min(1.0,
                 0.75 + ((hashString(seed + ':battery') / 4294967296) - 0.5) * 0.1));
+              // IMP-03: the trap below forwarded with
+              // `Reflect.get(target, prop, receiver)`, and `receiver` is the
+              // PROXY - so every name outside the three-item allowlist reached
+              // a BatteryManager.prototype accessor with `this` = the Proxy and
+              // threw `TypeError: Illegal invocation`.
+              // `navigator.getBattery().then(b => b.charging)` therefore
+              // REJECTED where native resolves: a page-visible break, and a
+              // one-line detector for the extension. Forward against the target
+              // instead - the pattern `:4906` already uses.
+              // IMP-18: the bound method is materialised ONCE per name. A fresh
+              // `.bind(target)` per read made
+              // `b.addEventListener === b.addEventListener` false, which no
+              // native BatteryManager answers.
+              const boundMembers = new Map();
               return new Proxy(battery, {
-                get (target, prop, receiver) {
+                get (target, prop) {
                   if (prop === 'level') return spoofedLevel;
                   if (prop === 'chargingTime') return realCharging ? 0 : Infinity;
                   if (prop === 'dischargingTime') {
@@ -4145,8 +4159,14 @@
                          isFinite(realDischargingTime) && realDischargingTime > 0
                         ? realDischargingTime : Infinity);
                   }
-                  const value = Reflect.get(target, prop, receiver);
-                  return typeof value === 'function' ? value.bind(target) : value;
+                  const value = Reflect.get(target, prop, target);
+                  if (typeof value !== 'function') return value;
+                  let bound = boundMembers.get(prop);
+                  if (!bound) {
+                    bound = value.bind(target);
+                    boundMembers.set(prop, bound);
+                  }
+                  return bound;
                 }
               });
             });
@@ -4851,11 +4871,19 @@
           // Everything the persona lists that is not a grease brand, in order.
           const realBrands = persona.brands.filter((b) => b.indexOf('Not') !== 0);
           const brands = [];
+          // IMP-04: the persona brands used to be indexed with `brands.length`,
+          // and that length counts the grease entry too - so `greaseSlot === 1`
+          // produced [Chromium, <grease>, Chromium]: one brand twice and no
+          // 'Google Chrome' at all, an impossible list a page checks in one
+          // line. Real Chrome always advertises both brands plus exactly one
+          // grease entry, so advance a counter only the non-grease slots touch.
+          // ISOLATED derives the identical list in content/hooks_useragent.ts.
+          let realBrandIndex = 0;
           for (let i = 0; i < 3; i++) {
             if (i === greaseSlot) {
               brands.push({ brand: greaseLabel, version: greaseVersion });
             } else {
-              brands.push({ brand: realBrands[brands.length] || realBrands[0], version: major });
+              brands.push({ brand: realBrands[realBrandIndex++], version: major });
             }
           }
           // P0: platformVersion was hard-coded to '10.0.0' for every OS (a
