@@ -27,8 +27,8 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Canvas | Pixel-level Gaussian noise, including `OffscreenCanvas` |
 | WebGL | Parameter jittering, vendor masking, extension shuffling, `readPixels` byte perturbation |
 | WebGPU | `GPUAdapter.info` reports the same GPU persona WebGL reports |
-| Audio | `AudioBuffer` sample noise and `AnalyserNode` frequency noise |
-| Fonts | Measurement randomization and `FontFaceSet.check` permutation |
+| Audio | `AudioBuffer` channel sample noise |
+| Fonts | Measurement substitution — a masked family is measured through the same substitute in both worlds |
 | Screen | Resolution spoofing plus `availLeft` / `availTop` / color depth |
 | Navigator | Hardware concurrency, memory, plugins, mime types and the opt-in language persona (`navigator.language` / `languages`, mirrored into worker realms and `Intl`, off by default) |
 | User-Agent | One persona-chosen Chrome version and platform family across `navigator.userAgent`, `appVersion`, `navigator.platform`, `userAgentData` brands and the `Chrome/…` token, so the string and the client hints cannot contradict each other (off by default) |
@@ -42,7 +42,7 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Viewport | `visualViewport` accessors re-asserted on the prototype, real values preserved (guarded by `enableVisualViewportProtection`) |
 | Display capabilities | `matchMedia` and `CSS.supports` answers for `color-gamut`, `dynamic-range`, `forced-colors`, `inverted-colors`, contrast, reduced transparency and reduced data, derived from the same persona as the screen |
 | Speech | `speechSynthesis.getVoices()` filtered and rotated to the persona's platform family |
-| Detection | Storage quota normalization, `document.hidden` / `visibilityState` left native (rewriting them breaks visibility-driven apps), and a `Function.prototype.toString` guard whose replacements are shaped like natives (no own `prototype`, not constructible). `navigator.webdriver` and the `chrome.*` globals are deliberately left alone: both are already correct on a non-automated browser, and rewriting them produced a shape no real Chrome has |
+| Detection | Storage quota normalization, `document.hidden` / `visibilityState` left native (rewriting them breaks visibility-driven apps), and a `Function.prototype.toString` guard whose replacements are shaped like natives (no own `prototype`, not constructible). `navigator.webdriver` and the `chrome.*` globals are deliberately left alone in the MAIN world — both are already correct on a non-automated browser, and rewriting them produced a shape no real Chrome has — while the ISOLATED hook only re-asserts the native `false` |
 
 ## Installation
 
@@ -264,7 +264,7 @@ core/                         Pure engine, no DOM assumptions
 content/                      Content scripts (ISOLATED world) + MAIN-world patches
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
-scripts/                      Node utilities (verify, compile, build, icons, migration)
+scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
 tests/e2e/                    Playwright + axe coverage against the built dist/
 ```
 

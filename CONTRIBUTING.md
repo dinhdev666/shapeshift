@@ -45,9 +45,10 @@ pnpm run verify
 #    chrome://extensions -> Developer mode -> Load unpacked -> select build/
 ```
 
-There are no runtime dependencies. The runtime tree in this repository is what
-Chrome runs; the dev dependencies (`pnpm install`) exist only for the tooling —
-ESLint with `typescript-eslint`, Prettier, `tsc`, `tsx` and Playwright. The
+There are no runtime dependencies. Chrome loads `build/` (or `dist/` for the
+packaged tree), which `pnpm run compile` produces; the dev dependencies
+(`pnpm install`) exist only for the tooling — ESLint with `typescript-eslint`,
+Prettier, `tsc`, `tsx` and Playwright. The
 scripts in `scripts/` are TypeScript and are TypeScript-only at the type level:
 they still use nothing but Node's standard library, and `tsx` is the loader that
 lets Node run them (`node --import tsx scripts/<name>.ts`).
@@ -57,7 +58,7 @@ lets Node run them (`node --import tsx scripts/<name>.ts`).
 | Command | What it does |
 |---|---|
 | `pnpm run verify` | Structural + syntax gate. **Run before every commit.** |
-| `pnpm run lint` | Same gate in lint mode. |
+| `pnpm run lint` | Same gate in lint mode, then ESLint + Prettier. |
 | `pnpm test` | Runs the structural gate **and** the core unit tests. |
 | `pnpm run build` | Runs the gate, then packages the runtime tree into `dist/`. |
 | `pnpm run test:e2e` | Playwright browser tests. Run `node --import tsx scripts/build.ts` first. |
