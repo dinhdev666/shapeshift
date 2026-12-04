@@ -347,12 +347,31 @@
     return channel.port2;
   }
 
+  // IP-38: an opaque-origin document (`about:blank`, `srcdoc`, a sandboxed
+  // frame) reports `location.origin === 'null'` while a message posted to
+  // itself arrives with the origin it INHERITED, so the strict comparison below
+  // dropped every MAIN-world batch in exactly the frames where
+  // page_world_injector.js widens its own handshake. Only the SINGLE inherited
+  // origin counts - `ancestorOrigins[0]`, the one content/bootstrap.ts
+  // `resolveScope()` returns - never the whole ancestor chain, and the
+  // `event.source !== window` guard above still requires this window.
+  function isOwnOrigin (origin) {
+    if (origin === location.origin) return true;
+    try {
+      if (location.origin === 'null' || !location.origin) {
+        const inherited = location.ancestorOrigins;
+        return !!(inherited && inherited.length > 0 && inherited[0] === origin);
+      }
+    } catch (e) { /* no ancestorOrigins: strict comparison only */ }
+    return false;
+  }
+
   window.addEventListener('message', function (event) {
     // IMP-16: once the private port exists it is the ONLY ingress. A window
     // message after that point is page traffic, not MAIN-world traffic.
     if (mainPort) return;
     if (event.source !== window) return;
-    if (event.origin !== location.origin) return;
+    if (!isOwnOrigin(event.origin)) return;
     foldMainMessage(event.data);
   });
 

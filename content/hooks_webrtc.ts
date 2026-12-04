@@ -10,13 +10,21 @@
   // derived from the legacy booleans. page_world_injector.js runs the identical
   // derivation, which is what keeps the two worlds from disagreeing.
   const WEBRTC_MODES = ['off', 'block-host-srflx', 'relay-only'];
+  // IP-35: the live list and the live derivation are the ones
+  // core/shared-tables.js publishes on `globalThis.ssSharedTables`, so this
+  // world and the MAIN-world copy cannot drift. Both literals below stay as the
+  // fallback (MAIN cannot load the core module at all), and the local function
+  // body is the fallback derivation.
+  const sharedTables = globalThis.ssSharedTables;
+  const modes = (sharedTables && sharedTables.webrtcModes) || WEBRTC_MODES;
   function effectiveWebrtcMode (group) {
     const g = group || {};
-    if (WEBRTC_MODES.indexOf(g.mode) !== -1) return g.mode;
+    if (modes.indexOf(g.mode) !== -1) return g.mode;
     if (g.forceRelay === true) return 'relay-only';
     if (g.blockIPLeak === false) return 'off';
     return 'block-host-srflx';
   }
+  const modeFor = (sharedTables && sharedTables.effectiveWebrtcMode) || effectiveWebrtcMode;
 
   installers.push(function installWebRTCHooks (env: SsHookEnvAny) {
     // GAP-42: this label is the ONE source of truth for this surface:
@@ -33,7 +41,7 @@
     // longer a no-op that still looked active. The two protected modes both
     // strip address-bearing candidates; `relay-only` additionally pins
     // iceTransportPolicy so no host candidate is gathered at all.
-    const webrtcMode = effectiveWebrtcMode(config.webrtc);
+    const webrtcMode = modeFor(config.webrtc);
     const blockIPLeak = webrtcMode !== 'off';
     const forceRelay = webrtcMode === 'relay-only';
     const debug = config.debug ? true : false;
@@ -390,13 +398,27 @@
                 log(`[shapeshift][media] Spoofed label: ${device.label} → ${label}`);
               }
 
+              // IP-32: the bound member is cached per property name. A fresh
+              // `.bind(target)` per read made `device.toJSON === device.toJSON`
+              // false, where a native MediaDeviceInfo keeps one stable member
+              // per name - the same class of tell IP-24 fixed for
+              // MediaQueryList. Forwarding against the target (not the receiver)
+              // keeps `this` off the Proxy, which would raise Illegal
+              // invocation on a native accessor.
+              const boundMembers = new Map();
               return new Proxy(device, {
                 get (target, prop) {
                   if (prop === 'deviceId') return deviceId;
                   if (prop === 'groupId') return groupId;
                   if (prop === 'label') return label;
                   const value = Reflect.get(target, prop, target);
-                  return typeof value === 'function' ? value.bind(target) : value;
+                  if (typeof value !== 'function') return value;
+                  let bound = boundMembers.get(prop);
+                  if (!bound) {
+                    bound = value.bind(target);
+                    boundMembers.set(prop, bound);
+                  }
+                  return bound;
                 },
                 ownKeys () {
                   return [];

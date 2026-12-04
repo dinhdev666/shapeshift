@@ -32,6 +32,7 @@
         "default_title": "__MSG_appName__"
     },
     "options_page": "options/options.html",
+    "incognito": "not_allowed",
     "icons": {
         "16": "images/icon16.png",
         "32": "images/icon32.png",
@@ -48,12 +49,16 @@
                 "*://challenges.cloudflare-cn.com/*",
                 "*://*.hcaptcha.com/*",
                 "*://*.recaptcha.net/*",
+                "*://*.recaptcha.google.com/*",
+                "*://*.altcha.org/*",
                 "*://*.arkoselabs.com/*",
                 "*://*.perimeterx.net/*",
                 "*://*.px-cdn.net/*",
                 "*://*.datadome.co/*",
                 "*://*.kasada.io/*",
-                "*://*.geetest.com/*"
+                "*://*.geetest.com/*",
+                "*://*.funcaptcha.com/*",
+                "*://www.google.com/recaptcha/*"
             ],
             "js": [
                 "core/config-schema.js",
@@ -66,6 +71,7 @@
                 "core/stealth.js",
                 "core/salts.js",
                 "core/antibot.js",
+                "core/shared-tables.js",
                 "content/hook_support.js",
                 "content/stats_tracker.js",
                 "content/hooks_canvas.js",
@@ -100,12 +106,16 @@
                 "*://challenges.cloudflare-cn.com/*",
                 "*://*.hcaptcha.com/*",
                 "*://*.recaptcha.net/*",
+                "*://*.recaptcha.google.com/*",
+                "*://*.altcha.org/*",
                 "*://*.arkoselabs.com/*",
                 "*://*.perimeterx.net/*",
                 "*://*.px-cdn.net/*",
                 "*://*.datadome.co/*",
                 "*://*.kasada.io/*",
-                "*://*.geetest.com/*"
+                "*://*.geetest.com/*",
+                "*://*.funcaptcha.com/*",
+                "*://www.google.com/recaptcha/*"
             ],
             "js": [
                 "content/worker_shim.js",
@@ -122,18 +132,17 @@
                 "default": "Ctrl+Shift+Y",
                 "mac": "Command+Shift+Y"
             },
-            "description": "Toggle ShapeShift protection for this site"
+            "description": "__MSG_commandToggleProtection__"
         },
         "generate-identity": {
             "suggested_key": {
                 "default": "Ctrl+Shift+P",
                 "mac": "Command+Shift+P"
             },
-            "description": "Generate a new fingerprint identity"
+            "description": "__MSG_commandGenerateIdentity__"
         }
     },
-    "web_accessible_resources": [],
     "content_security_policy": {
-        "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self'"
+        "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'self'"
     }
 }

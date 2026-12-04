@@ -133,13 +133,20 @@
   // then derived exactly like hooks_webrtc.js does - that shared derivation is
   // what stops the two worlds from disagreeing about the SDP rewrite policy.
   const WEBRTC_MODES = ['off', 'block-host-srflx', 'relay-only'];
+  // IP-35: the MAIN world cannot load core/shared-tables.js (the manifest
+  // injects this file alone), so the shared read is best-effort by design: the
+  // literals below are the fallback and the values are identical either way.
+  // hooks_webrtc.js reads the same two keys with the same fallback.
+  const ssSharedTables = globalThis.ssSharedTables;
+  const modes = (ssSharedTables && ssSharedTables.webrtcModes) || WEBRTC_MODES;
   function effectiveWebrtcMode(group) {
     const g = group || {};
-    if (WEBRTC_MODES.indexOf(g.mode) !== -1) return g.mode;
+    if (modes.indexOf(g.mode) !== -1) return g.mode;
     if (g.forceRelay === true) return 'relay-only';
     if (g.blockIPLeak === false) return 'off';
     return 'block-host-srflx';
   }
+  const modeFor = (ssSharedTables && ssSharedTables.effectiveWebrtcMode) || effectiveWebrtcMode;
   const CONFIG_GROUP_STRING_KEYS = {
     webrtc: ['mode']
   };
@@ -226,12 +233,19 @@
   // same window, so widening the accepted set to the inherited origin cannot
   // admit a cross-window message - and a script already running in this frame
   // can read every value the message carries anyway.
+  //
+  // IP-38: the accepted set is `location.origin` plus the SINGLE inherited
+  // origin (`ancestorOrigins[0]`), which is the one content/bootstrap.ts
+  // `resolveScope()` resolves - not the whole ancestor chain. That makes this
+  // ingress and the ISOLATED one in content/stats_tracker.js the same test, so
+  // MAIN stats are no longer dropped in exactly the frames the handshake
+  // widening exists for.
   const acceptedOrigins = (function () {
     const list = [location.origin];
     try {
       if (location.origin === 'null' || !location.origin) {
         const inherited = location.ancestorOrigins;
-        for (let i = 0; inherited && i < inherited.length; i++) list.push(inherited[i]);
+        if (inherited && inherited.length > 0) list.push(inherited[0]);
       }
     } catch (e) { /* no ancestorOrigins: keep the strict comparison */ }
     return list;
@@ -344,7 +358,9 @@
     // IMP-06: "cleared on failure" is only safe while NOTHING has been
     // installed. Once the first surface has run, a retry wraps canvas, audio,
     // WebGL, Date and Intl a second time on top of "originals" that are already
-    // ours (mainWorldPatches is consulted at only three patch sites), and the
+    // ours (IP-33 moved the guard into `defineProtoMethod`, the funnel the
+    // prototype-method sites share, so it is no longer consulted at only three
+    // patch sites), and the
     // page reads values no single install produces. So the latches are cleared
     // only when the throw landed in the preamble; after the first surface the
     // failure is permanent for this realm.
@@ -494,14 +510,26 @@
       statBuffer.forEach(function (value, key) {
         counts[key] = value;
       });
-      statBuffer.clear();
       try {
         ssPort.postMessage({
           type: 'SS_STAT',
           protocol: 1,
           counts: counts
         });
-      } catch (e) { /* never break a hook over a counter */ }
+        // IP-27: the buffer is cleared only AFTER the port accepted the batch.
+        // Clearing first threw the whole batch away when the post failed (a port
+        // already closed by a teardown, a receiver that had gone away), so the
+        // reads were counted by every hook and reported by none - the popup then
+        // showed a canvas surface with zero reads.
+        statBuffer.clear();
+      } catch (e) {
+        // IP-27: keep the batch and try again on the next tick. A permanently
+        // dead port costs one timer per 500 ms until the document goes away,
+        // which is strictly better than silently losing every count.
+        if (!statFlushTimer) {
+          statFlushTimer = setTimeout(flushStatBuffer, STAT_FLUSH_MS);
+        }
+      }
     }
 
     function bumpStat(category) {
@@ -699,12 +727,23 @@
         const proto = Object.getPrototypeOf(target);
         if (!proto || proto === Object.prototype) return false;
         const desc = Object.getOwnPropertyDescriptor(proto, key);
+        // IP-33: the re-entry guard is applied HERE - the one funnel the ~20
+        // `defineProtoMethod` patch sites share - instead of at each site, where
+        // only three of them consulted `mainWorldPatches`. A member this realm
+        // already replaced is already in the set, so a second pass over the same
+        // prototype is a no-op instead of a wrapper over our own wrapper (two
+        // counters per call and one more layer per pass). The raw
+        // `proto.x = …` assignments elsewhere in this file still bypass it; they
+        // are guarded by the per-realm latch at the top of the install.
+        if (desc && desc.value && mainWorldPatches.has(desc.value)) return true;
+        const shaped = nativeShapedMember(key, impl, 'method');
         Object.defineProperty(proto, key, {
-          value: nativeShapedMember(key, impl, 'method'),
+          value: shaped,
           writable: desc ? desc.writable !== false : true,
           enumerable: desc ? desc.enumerable : false,
           configurable: true
         });
+        mainWorldPatches.add(shaped);
         return true;
       } catch (e) {
         return false;
@@ -1367,6 +1406,15 @@
       return { w: realW, h: realH };
     }
 
+    // IP-34 (narrowed): this is the MAIN-world COPY of the persona record
+    // derivation whose other copy is `freezeRecord()` in core/persona.js. The
+    // full "carry the one frozen record into MAIN" refactor is deliberately NOT
+    // done here - the MAIN world cannot load a core module (the manifest injects
+    // this file alone), so the record has to be re-derived in this realm. What
+    // keeps the two honest is `scripts/tests/persona.ts`, which derives both
+    // and compares field by field: a change on either side that the other does
+    // not mirror fails that suite. Any new field added to the record (see
+    // IP-23 `maxTouchPoints`) must be added to BOTH copies.
     function createPersona(seedValue, pin) {
       const host = readPersonaHost();
       const seedU = (seedValue >>> 0) || 0;
@@ -1449,6 +1497,12 @@
       return {
         os: os,
         mobile: profile.mobile === true,
+        // IP-23: the same derived field `freezeRecord()` in core/persona.js
+        // freezes. content/hooks_touch.js reads `maxTouchPoints` off its record;
+        // this copy has to CARRY the field too, or the MAIN read at the
+        // `navigator.maxTouchPoints` patch silently falls back to the formula
+        // there and the two worlds are only accidentally equal.
+        maxTouchPoints: profile.mobile === true ? (os === 'windows' ? 10 : 5) : 0,
         locale: locale,
         languages: locale ? [locale, String(locale).split('-')[0]] : null,
         zone: zone,
@@ -1613,8 +1667,15 @@
         const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
         const origToBlob = HTMLCanvasElement.prototype.toBlob;
 
-        function noisedImageData(ctx, x, y, w, h) {
-          const imgData = origGetImageData.call(ctx, x, y, w, h);
+        // IP-30: the whole argument list travels, so the optional fifth
+        // `options` argument (`{ colorSpace: 'display-p3' }`) reaches the native
+        // call. The shim used to declare four parameters and forward four, which
+        // answered a legal call in the default colour space instead.
+        function noisedImageData(ctx, args) {
+          const x = args[0];
+          const y = args[1];
+          const w = args[2];
+          const imgData = origGetImageData.apply(ctx, args);
           const data = imgData.data;
           // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not
           // on the index inside the returned window. Index-keyed noise gave the
@@ -1643,9 +1704,15 @@
           return imgData;
         }
 
-        CanvasRenderingContext2D.prototype.getImageData = function(x, y, w, h) {
+        CanvasRenderingContext2D.prototype.getImageData = function(_x, _y, _w, _h) {
           bumpStat('canvasReads');
-          return noisedImageData(this, x, y, w, h);
+          // IP-30: `arguments`, not the four declared parameters - the declared
+          // arity stays the native 4 while the fifth argument is forwarded. The
+          // parameters are `_`-prefixed because the body reads them out of
+          // `arguments` (the neighbouring toBlob/convertToBlob shims do the
+          // same), and the standard `argsIgnorePattern: '^_'` keeps the gate
+          // quiet about a name the arity requires but the body never reads.
+          return noisedImageData(this, arguments);
         };
 
         // Export helper: one noised COPY of a context's pixels, never the pixels
@@ -1762,6 +1829,11 @@
         // no parameter and reported 0, which is a one-expression arity tell next
         // to the native args[1]/args[2] forwarding restored below.
         HTMLCanvasElement.prototype.toBlob = function (_callback) {
+          // IP-26: toBlob is a canvas READ like toDataURL (line above) and
+          // getImageData, and it was the one exporter that counted nothing - so
+          // a page that fingerprinted purely through blobs left every counter at
+          // zero and the popup reported a canvas surface nobody had touched.
+          bumpStat('canvasReads');
           let target = this;
           try {
             const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
@@ -1794,9 +1866,14 @@
           window.OffscreenCanvasRenderingContext2D.prototype;
         if (offscreenProto && offscreenProto.getImageData) {
           origOffscreenGetImageData = offscreenProto.getImageData;
-          offscreenProto.getImageData = function (x, y, w, h) {
+          offscreenProto.getImageData = function (x, y, w, _h) {
             bumpStat('canvasReads');
-            const imgData = origOffscreenGetImageData.call(this, x, y, w, h);
+            // IP-30: the fifth `options` argument is forwarded. The shim declared
+            // four parameters and called the native with four, so
+            // `getImageData(..., { colorSpace: 'display-p3' })` was silently
+            // answered in the default colour space - a legal call that behaved
+            // differently with the extension loaded.
+            const imgData = origOffscreenGetImageData.apply(this, arguments);
             const data = imgData.data;
             // B2: same absolute-offset keying as the HTML canvas path above.
             const canvasWidth = (this && this.canvas && this.canvas.width) || w;
@@ -1842,6 +1919,9 @@
           // and it forwards every argument, so the caller's own type/quality
           // reach the real encoder unchanged.
           offscreenCanvasProto.convertToBlob = function () {
+            // IP-26: same omission as toBlob above - the OffscreenCanvas encoder
+            // read the backing store and counted nothing.
+            bumpStat('canvasReads');
             let target = this;
             try {
               const scratch = noisedScratch(this, offscreenScratchFor, origOffscreenGetImageData);
@@ -3660,8 +3740,17 @@
           'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
           'math', 'emoji', 'fangsong', 'inherit', 'initial', 'unset', 'revert'
         ]);
+        // IP-35: the live tables are the ones core/shared-tables.js publishes on
+        // `globalThis.ssSharedTables` (best-effort here - the manifest injects
+        // this file alone), so the ISOLATED font hook and this copy index ONE
+        // list. The literals above stay as the fallback and as the IMP-93 parity
+        // block scripts/tests/hooks-shapes.ts compares.
+        const fontTable = (ssSharedTables && ssSharedTables.fontFamilies) || FONT_FAMILIES;
+        const GENERIC = new Set(
+          (ssSharedTables && ssSharedTables.genericFamilies) || GENERIC_FAMILIES
+        );
         const ALLOWED_FONTS = new Set();
-        const OS_FONTS = FONT_FAMILIES[personaOs] || FONT_FAMILIES.windows;
+        const OS_FONTS = fontTable[personaOs] || fontTable.windows;
         for (let i = 0; i < OS_FONTS.length; i++) {
           ALLOWED_FONTS.add(OS_FONTS[i].toLowerCase());
         }
@@ -3706,7 +3795,7 @@
           for (let i = 0; i < families.length; i++) {
             const name = families[i].trim().toLowerCase();
             if (!name) continue;
-            if (GENERIC_FAMILIES.has(name)) continue;
+            if (GENERIC.has(name)) continue;
             if (!ALLOWED_FONTS.has(name)) return true;
           }
           return false;
@@ -3840,7 +3929,7 @@
       try {
         // P2 7.2: derive the policy with the same helper hooks_webrtc.js uses, so
         // the two worlds cannot disagree about which SDP rewrite is in force.
-        const webrtcMode = effectiveWebrtcMode(config.webrtc);
+        const webrtcMode = modeFor(config.webrtc);
         const blockIPLeak = webrtcMode !== 'off';
         const forceRelay = webrtcMode === 'relay-only';
         // WebRTC uses seed-based hashes elsewhere; no dedicated seed var needed here.
@@ -3979,12 +4068,20 @@
             // shim body. The five are hoisted once per report, named and
             // registered like every other patched native. `entries` and
             // `Symbol.iterator` are the SAME function, exactly as Map does.
+            // IP-25: `forEach` passes the report ITSELF as the callback's third
+            // argument, exactly as a native RTCStatsReport (and Map) does. The
+            // shim dropped it, so a page that read `arguments[2] === report`
+            // inside its own callback saw `undefined` - a one-expression tell on
+            // the surface that exists to hide the machine. The proxy is declared
+            // before the members and filled in below, so the member closes over
+            // the object the page holds rather than the raw report.
+            let statsProxy = null;
             const statsGet = function get (id) {
               return maskStatsEntry(report.get(id));
             };
             const statsForEach = function forEach (callback, thisArg) {
               return report.forEach(function (value, key) {
-                return callback.call(thisArg, maskStatsEntry(value), key);
+                return callback.call(thisArg, maskStatsEntry(value), key, statsProxy);
               });
             };
             const statsValues = function values () { return collect(false)[Symbol.iterator](); };
@@ -3999,7 +4096,7 @@
             // false and printed 'bound …'.
             const boundMembers = new Map();
             try {
-              return new Proxy(report, {
+              statsProxy = new Proxy(report, {
                 get: function (target, prop) {
                   if (prop === 'get') return statsGet;
                   if (prop === 'forEach') return statsForEach;
@@ -4019,6 +4116,7 @@
                   return bound;
                 }
               });
+              return statsProxy;
             } catch (e) {
               return report;
             }
@@ -4662,8 +4760,19 @@
             { type: '2g', downlink: 0.06, rtt: 1500 },
             { type: 'slow-2g', downlink: 0.04, rtt: 2100 }
           ];
-          const connectionProfile = CONNECTION_PROFILES[
-            hashString(seed + ':conn') % CONNECTION_PROFILES.length];
+          // IP-35: index the shared table when it is there (shape-guarded on the
+          // entry the three getters read), so this copy and the ISOLATED one in
+          // content/hooks_sensors.js cannot drift. The literal above is the
+          // fallback.
+          const sharedProfiles = ssSharedTables && ssSharedTables.connectionProfiles;
+          const connectionProfiles =
+            (sharedProfiles && sharedProfiles.length &&
+              sharedProfiles[0] && typeof sharedProfiles[0].type === 'string' &&
+              typeof sharedProfiles[0].downlink === 'number')
+              ? sharedProfiles
+              : CONNECTION_PROFILES;
+          const connectionProfile = connectionProfiles[
+            hashString(seed + ':conn') % connectionProfiles.length];
           const spoofedType = connectionProfile.type;
           const spoofedDownlink = connectionProfile.downlink;
           const spoofedRtt = connectionProfile.rtt;
@@ -4726,14 +4835,19 @@
         // reporting nothing at all. Answer the real five from a table instead.
         const realPlugins = navigator.plugins;
         const realMimeTypes = navigator.mimeTypes;
-        const PDF_PLUGIN_NAMES = [
-          'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
-          'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
-        ];
-        const PDF_MIME_TYPES = [
-          { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
-          { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
-        ];
+        // IP-35: both lists come from the shared table when the module is
+        // present, so this copy and content/hooks_sensors.js answer the same
+        // five entries. The literals stay as the fallback.
+        const PDF_PLUGIN_NAMES =
+          (ssSharedTables && ssSharedTables.pdfPluginNames) || [
+            'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+            'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+          ];
+        const PDF_MIME_TYPES =
+          (ssSharedTables && ssSharedTables.pdfMimeTypes) || [
+            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+          ];
         // Native prototype for the entries, so `instanceof Plugin` and
         // `Object.getPrototypeOf(p) === Plugin.prototype` still hold. Falls back
         // to a plain object when the host has no plugins at all.
@@ -5042,6 +5156,14 @@
       registerNative(null, 'addListener', addListener);
       registerNative(null, 'removeListener', removeListener);
 
+      // IP-24: the fallback member is cached per property name. The four
+      // hoisted members above allocate nothing, but every OTHER member still
+      // answered a fresh `.bind(target)` per read, so
+      // `m.addListener === m.addListener` was false for exactly the members the
+      // shim does not name - and the comment above claimed otherwise. The bound
+      // member is registered like the hoisted ones, so `.name` and the source
+      // text agree on it too.
+      const boundMembers = new Map();
       const handler = {
         get (target, prop) {
           if (prop === 'matches') return matches();
@@ -5050,7 +5172,14 @@
           if (prop === 'addListener') return addListener;
           if (prop === 'removeListener') return removeListener;
           const v = target[prop];
-          return typeof v === 'function' ? v.bind(target) : v;
+          if (typeof v !== 'function') return v;
+          let bound = boundMembers.get(prop);
+          if (!bound) {
+            bound = v.bind(target);
+            boundMembers.set(prop, bound);
+            registerNative(null, prop, bound);
+          }
+          return bound;
         }
       };
 
@@ -5077,7 +5206,15 @@
         // and every other surface described a mouse-only desktop - and a Mac
         // persona 10. A desktop persona now has no touch surface at all, which
         // is also what `hints.get('mobile')` and `maxTouchPoints` agree on.
-        const spoofedTouch = persona.mobile ? (persona.os === 'windows' ? 10 : 5) : 0;
+        // IP-23: the cap is READ from the persona record, exactly as
+        // content/hooks_touch.ts reads it, instead of being re-derived here from
+        // (mobile, os). Both worlds therefore answer the same number by
+        // construction; the old MAIN formula also disagreed with the ISOLATED
+        // one for a Windows touch persona (10 here, 5 there). The formula stays
+        // as a fallback for a record that carries no `maxTouchPoints`.
+        const spoofedTouch = typeof persona.maxTouchPoints === 'number'
+          ? persona.maxTouchPoints
+          : (persona.mobile ? (persona.os === 'windows' ? 10 : 5) : 0);
 
         Object.defineProperty(navProto, 'maxTouchPoints', {
           get: () => { bumpStat('touchReads'); return spoofedTouch; },
@@ -5251,8 +5388,14 @@
             const start = Math.max(0, CHROME_STABLE_VERSIONS.length - CHROME_VERSION_WINDOW);
             candidates = CHROME_STABLE_VERSIONS.slice(start);
           } else {
+            // IP-07: the filter is `<= hostMajor`, the mirror of
+            // core/chrome-versions.js. A candidate ABOVE the host's own major is a
+            // build from the future - Chrome 121 advertising 159.0.8154.59 - which
+            // is the exact tell this policy exists to remove. A host OLDER than the
+            // whole table therefore yields no candidate and `null`, which both
+            // callers already read as "keep the host's real, shipped version".
             candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
-              return Number(v.split('.')[0]) >= hostMajor;
+              return Number(v.split('.')[0]) <= hostMajor;
             });
             if (candidates.length === 0) return null;
           }
@@ -6172,7 +6315,11 @@
         // engine reports 'probably' exactly when MSE accepts the type, so one
         // record per codec family now feeds both APIs: they can only contradict
         // each other if the native answers did.
-        const CODEC_FAMILIES = ['av01', 'vp9', 'opus'];
+        // IP-35: the family list is the shared one when the module is present,
+        // so this copy and content/hooks_media.js cannot drift. The literal is
+        // the fallback.
+        const CODEC_FAMILIES =
+          (ssSharedTables && ssSharedTables.codecFamilies) || ['av01', 'vp9', 'opus'];
         const codecRecords = new Map();
         // The native canPlayType answer per message, so isTypeSupported can
         // honour a container the element really refuses instead of upgrading it.
