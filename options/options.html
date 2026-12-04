@@ -16,14 +16,14 @@
           <svg viewBox="0 0 32 32" width="23" height="23" fill="none">
             <defs>
               <linearGradient id="ssMarkOptions" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#5eead4"/>
-                <stop offset=".52" stop-color="#818cf8"/>
-                <stop offset="1" stop-color="#c084fc"/>
+                <stop offset="0" stop-color="var(--ring-teal)"/>
+                <stop offset=".52" stop-color="var(--ring-indigo)"/>
+                <stop offset="1" stop-color="var(--ring-violet)"/>
               </linearGradient>
               <linearGradient id="ssRingOptions" x1="8" y1="8" x2="88" y2="88" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#5eead4"/>
-                <stop offset=".52" stop-color="#818cf8"/>
-                <stop offset="1" stop-color="#c084fc"/>
+                <stop offset="0" stop-color="var(--ring-teal)"/>
+                <stop offset=".52" stop-color="var(--ring-indigo)"/>
+                <stop offset="1" stop-color="var(--ring-violet)"/>
               </linearGradient>
             </defs>
             <g transform="rotate(45 16 16)">
@@ -35,14 +35,14 @@
         <div><strong>ShapeShift</strong><span>control room</span></div>
       </div>
 
-      <nav class="nav" id="nav">
-        <button type="button" class="nav-item active" data-panel="overview" aria-current="page"><span class="nav-dot"></span>Overview</button>
-        <button type="button" class="nav-item" data-panel="surfaces"><span class="nav-dot"></span>Surfaces</button>
-        <button type="button" class="nav-item" data-panel="network"><span class="nav-dot"></span>Network &amp; media</button>
-        <button type="button" class="nav-item" data-panel="identity"><span class="nav-dot"></span>Identity</button>
-        <button type="button" class="nav-item" data-panel="sites"><span class="nav-dot"></span>Sites</button>
-        <button type="button" class="nav-item" data-panel="advanced"><span class="nav-dot"></span>Advanced</button>
-        <button type="button" class="nav-item" data-panel="about"><span class="nav-dot"></span>About</button>
+      <nav class="nav" id="nav" role="tablist" aria-label="Settings sections">
+        <button type="button" class="nav-item active" id="tab-overview" data-panel="overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0"><span class="nav-dot"></span>Overview</button>
+        <button type="button" class="nav-item" id="tab-surfaces" data-panel="surfaces" role="tab" aria-selected="false" aria-controls="panel-surfaces" tabindex="-1"><span class="nav-dot"></span>Surfaces</button>
+        <button type="button" class="nav-item" id="tab-network" data-panel="network" role="tab" aria-selected="false" aria-controls="panel-network" tabindex="-1"><span class="nav-dot"></span>Network &amp; media</button>
+        <button type="button" class="nav-item" id="tab-identity" data-panel="identity" role="tab" aria-selected="false" aria-controls="panel-identity" tabindex="-1"><span class="nav-dot"></span>Identity</button>
+        <button type="button" class="nav-item" id="tab-sites" data-panel="sites" role="tab" aria-selected="false" aria-controls="panel-sites" tabindex="-1"><span class="nav-dot"></span>Sites</button>
+        <button type="button" class="nav-item" id="tab-advanced" data-panel="advanced" role="tab" aria-selected="false" aria-controls="panel-advanced" tabindex="-1"><span class="nav-dot"></span>Advanced</button>
+        <button type="button" class="nav-item" id="tab-about" data-panel="about" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1"><span class="nav-dot"></span>About</button>
       </nav>
 
       <div class="side-foot">
@@ -62,7 +62,7 @@
         </div>
       </header>
 
-      <section class="panel active" id="panel-overview">
+      <section class="panel active" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
         <div class="hero-card">
           <div class="hero-ring"><svg viewBox="0 0 96 96" width="88" height="88" aria-hidden="true" focusable="false"><circle class="ring-track" cx="48" cy="48" r="40"/><circle class="ring-progress" id="overviewRing" cx="48" cy="48" r="40"/></svg><span id="overviewScore" role="img" aria-label="0 percent of surfaces on">0</span></div>
           <div class="hero-text">
@@ -88,21 +88,21 @@
         </div>
       </section>
 
-      <section class="panel" id="panel-surfaces">
+      <section class="panel" id="panel-surfaces" role="tabpanel" aria-labelledby="tab-surfaces">
         <div class="card">
           <div class="card-head"><h2>Rendering surfaces</h2><span class="muted">Canvas, WebGL, audio, fonts</span></div>
           <div id="groupSurfaces" class="rows"></div>
         </div>
       </section>
 
-      <section class="panel" id="panel-network">
+      <section class="panel" id="panel-network" role="tabpanel" aria-labelledby="tab-network">
         <div class="card">
           <div class="card-head"><h2>Network &amp; media</h2><span class="muted">WebRTC, devices, sensors</span></div>
           <div id="groupNetwork" class="rows"></div>
         </div>
       </section>
 
-      <section class="panel" id="panel-identity">
+      <section class="panel" id="panel-identity" role="tabpanel" aria-labelledby="tab-identity">
         <div class="card">
           <div class="card-head"><h2>Identity model</h2><span class="muted">Seeding and rotation</span></div>
           <div id="groupIdentity" class="rows"></div>
@@ -115,7 +115,7 @@
         </div>
       </section>
 
-      <section class="panel" id="panel-sites">
+      <section class="panel" id="panel-sites" role="tabpanel" aria-labelledby="tab-sites">
         <div class="card">
           <div class="card-head"><h2>Per-site rules</h2><span class="muted">Paused origins appear here</span></div>
           <div id="siteList" class="rows"></div>
@@ -149,7 +149,7 @@
         </div>
       </section>
 
-      <section class="panel" id="panel-advanced">
+      <section class="panel" id="panel-advanced" role="tabpanel" aria-labelledby="tab-advanced">
         <div class="card">
           <div class="card-head"><h2>Cryptography</h2><span class="muted">Seed derivation strength</span></div>
           <div id="groupCrypto" class="rows"></div>
@@ -203,7 +203,7 @@
         </div>
       </section>
 
-      <section class="panel" id="panel-about">
+      <section class="panel" id="panel-about" role="tabpanel" aria-labelledby="tab-about">
         <div class="card about">
           <h2>ShapeShift</h2>
           <p class="muted">Per-origin browser fingerprint shaping for Chromium (Manifest V3). Built from the ground up with a deterministic-noise engine, per-origin salt derivation, and a two-world hook architecture.</p>
