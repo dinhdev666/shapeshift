@@ -5,7 +5,7 @@
 // debounce. Run `pnpm run dev` during development to avoid manually
 // reloading the extension on every edit.
 import { watch, existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 
@@ -61,9 +61,18 @@ function doRebuild() {
   });
 }
 
-function isRuntimePath(path) {
-  // Skip dist/ and node_modules/ so rebuilds do not cascade.
-  if (path.includes('dist/') || path.includes('node_modules/')) return false;
+// IP-72: the exclusion was a substring test on the raw relative path. Node
+// reports `dist\…` on Windows - which the CI matrix gates - so the watcher's own
+// output was never excluded there, and `build/` (the other generated tree) was
+// not excluded on any platform, so a rebuild could retrigger the watcher.
+// Paths are normalised to `/` before the comparison and both generated trees are
+// excluded by their first path segment.
+const IGNORED_TOP_DIRS = ['dist', 'build', 'node_modules'];
+
+function isRuntimePath (path) {
+  const normalised = String(path).split(sep).join('/');
+  const first = normalised.split('/')[0];
+  if (IGNORED_TOP_DIRS.indexOf(first) !== -1) return false;
   return true;
 }
 
@@ -80,7 +89,7 @@ watchPaths.forEach((dir) => {
       if (!isRuntimePath(filename || dir)) return;
       rebuild();
     });
-  } catch (e) {
+  } catch (_) {
     // On some Node versions recursive watching of a directory with subdirectories
     // throws; fall back to non-recursive.
     watch(dir, (_event, filename) => {

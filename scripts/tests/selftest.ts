@@ -112,4 +112,32 @@ export async function run (h) {
   h.assert('GAP-11: the sampler does not snapshot the flag at parse time',
     !h.read('content/test_fingerprint.js').includes('const dlog = debug ? console.log'),
     'the parse-time snapshot is back');
+
+  // IP-36: the report takes an optional per-surface sample override, and the
+  // digest-only entry point takes the same one. Two halves of that contract are
+  // runtime properties, not text: the caller's map must come back untouched (the
+  // report writes into its own `collected` object), and the composite the
+  // digest-only call returns must be the composite the report produced for the
+  // same override - one report, two entry points.
+  const pinned = loadSampler(h);
+  const override = { canvas: 'data:image/png;base64,SS-PINNED' };
+  const frozen = JSON.stringify(override);
+  pinned.sandbox.__ssOverride = override;
+  const liveReport = await runInContext('globalThis.ssTestFingerprintReport()', pinned.sandbox);
+  const liveDigest = await runInContext('globalThis.ssTestFingerprint()', pinned.sandbox);
+  const pinnedReport = await runInContext(
+    'globalThis.ssTestFingerprintReport(globalThis.__ssOverride)', pinned.sandbox);
+  const pinnedDigest = await runInContext(
+    'globalThis.ssTestFingerprint(globalThis.__ssOverride)', pinned.sandbox);
+  h.assert('IP-36: the caller-supplied sample map is not mutated',
+    JSON.stringify(override) === frozen,
+    'the report wrote through the argument: ' + JSON.stringify(override));
+  h.assert('IP-36: the composite digest is the report composite for the same samples',
+    pinnedDigest === pinnedReport.composite && liveDigest === liveReport.composite,
+    JSON.stringify({ pinnedDigest, pinnedReport: pinnedReport.composite,
+      liveDigest, liveReport: liveReport.composite }));
+  h.assert('IP-36: a pinned surface changes the composite the live path would produce',
+    pinnedReport.composite !== liveReport.composite &&
+      pinnedReport.parts.canvas !== liveReport.parts.canvas,
+    'the override never reached the digest');
 }

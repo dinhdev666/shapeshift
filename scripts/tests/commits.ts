@@ -402,10 +402,17 @@ export function run (h) {
 
   // --- the gate is actually wired into CI and pnpm ----------------------
   const workflow = h.read('.github/workflows/commit-lint.yml');
+  // IP-63: the range is word-split into an ARRAY and expanded as `"${args[@]}"`,
+  // so a range argument that happens to match a filename is never globbed. The
+  // assertion pins both the array read and the quoted expansion, because the
+  // unquoted `$ARGS` it replaced is exactly the shape that globbed. The second
+  // command sits in a block `run:` scalar, so it has no `run:` prefix on its own
+  // line - matching one would pin a spelling the workflow does not use.
   h.assert(
     'the CI workflow runs the validator',
-    /node --import tsx "\$VALIDATOR" \$ARGS/.test(workflow) &&
-      /run: node --import tsx scripts\/commit-msg\.ts \$ARGS/.test(workflow),
+    /read -r -a args <<< "\$ARGS"/.test(workflow) &&
+      /node --import tsx "\$VALIDATOR" "\$\{args\[@\]\}"/.test(workflow) &&
+      /node --import tsx scripts\/commit-msg\.ts "\$\{args\[@\]\}"/.test(workflow),
     'commit-lint.yml does not invoke scripts/commit-msg.ts for both events'
   );
   // A rule change and the message that needs it must be able to land in one
