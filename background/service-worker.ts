@@ -11,17 +11,17 @@
 // itself stays synchronous at module top level (MV3 requirement).
 //
 // IMP-07: the body also started one microtask late
-// (`Promise.resolve().then(task)`) and nothing held the event open - the tree
-// had zero waitUntil calls - so a worker Chrome evicted mid-chain lost whatever
-// the chain had not written yet: a rotation, or the ss_tab_gen_* stamp that
-// makes a bfcache restore detectable. The task now starts in the listener's own
-// tick, so the first chrome.* call is issued before the listener returns, and
-// the events that can hold a worker open (runtime.onInstalled,
-// runtime.onStartup, alarms.onAlarm) hand the pending work to
-// event.waitUntil(). Events without waitUntil - tabs.onRemoved,
-// tabs.onActivated, and the message channel that answers `return true` - keep
-// the old contract: report the failure, return nothing.
-function guardListener (where: string, task: () => unknown, event?: any): any {
+// IP-40: the third parameter and the `event.waitUntil()` branch are gone. Every
+// call site passed the listener PAYLOAD, never the `Event` - `args[0]` is an
+// InstallDetails on onInstalled, `undefined` on onStartup (which declares no
+// argument) and an Alarm on alarms.onAlarm - so `typeof event.waitUntil` was
+// never 'function' and the branch could not run. MV3 offers no waitUntil on
+// these events at all: the task starts in the listener's own tick, so the first
+// chrome.* call is issued before the listener returns, and the pending call is
+// what keeps the worker alive. The events that can hold a worker open are the
+// message channel that answers `return true` (IP-46); tabs.onRemoved and
+// tabs.onActivated keep the old contract - report the failure, return nothing.
+function guardListener (where: string, task: () => unknown): any {
   const report = function (error) {
     console.error('[ShapeShift] ' + where + ' failed:', error);
     reportWorkerError(where, error).catch(function () { /* the reporter itself failed */ });
@@ -34,11 +34,10 @@ function guardListener (where: string, task: () => unknown, event?: any): any {
     report(error);
     return undefined;
   }
-  // `guarded` never rejects: the failure is reported once, here, and the
-  // promise handed to waitUntil settles normally instead of surfacing as an
-  // uncaught rejection in a console nobody has open.
-  const guarded = Promise.resolve(pending).catch(report);
-  if (event && typeof event.waitUntil === 'function') return event.waitUntil(guarded);
+  // `guarded` never rejects: the failure is reported once, here, and the promise
+  // settles normally instead of surfacing as an uncaught rejection in a console
+  // nobody has open.
+  Promise.resolve(pending).catch(report);
   return undefined;
 }
 
@@ -90,10 +89,30 @@ function errorText (error) {
  * @param {Function} ok - Builds the success payload from the resolved value.
  * @returns {undefined} The caller keeps its own `return true`.
  */
+const RESPOND_TIMEOUT_MS = 5000;
+
 function respond (promise, sendResponse, label, ok) {
+  // IP-48: a promise that never settles used to leave the caller awaiting
+  // forever - the popup's control stayed disabled and the only symptom was a
+  // spinner nobody could dismiss. The reply is raced against a timer, so the
+  // worst case is a 5 s wait and a machine-readable `worker-timeout` the UI can
+  // name. `settled` makes the first answer the only one: a late resolution can
+  // no longer double-answer a channel that already timed out.
+  let settled = false;
+  const timer = setTimeout(function () {
+    if (settled) return;
+    settled = true;
+    sendResponse({ success: false, error: 'worker timeout', code: 'worker-timeout' });
+  }, RESPOND_TIMEOUT_MS);
   promise.then(function (value) {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
     sendResponse(ok(value));
   }).catch(function (error) {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
     if (label) console.error(label, error);
     sendResponse({ success: false, error: errorText(error) });
   });
@@ -113,18 +132,18 @@ function respond (promise, sendResponse, label, ok) {
 
 // Initialize on install or startup
 //
-// IMP-07: the event is read off the argument list rather than declared as a
-// parameter - the API's typings fix the arity of these listeners (onStartup is
-// declared with no argument at all) and do not carry the lifetime handle.
-chrome.runtime.onInstalled.addListener((...args: any[]) => guardListener('onInstalled', async () => {
+// IP-40: the listeners no longer take a rest parameter. It existed to reach the
+// payload (`args[0]`) for a `waitUntil` that these MV3 events do not provide, so
+// the rest parameter was read by nothing.
+chrome.runtime.onInstalled.addListener(() => guardListener('onInstalled', async () => {
   await initializeStorage();
   await sweepExpiredPauses();
   await checkAndRotateFingerprint();
   await setupRotationAlarm();
   await setupSaltGuardAlarm();
-}, args[0]));
+}));
 
-chrome.runtime.onStartup.addListener((...args: any[]) => guardListener('onStartup', async () => {
+chrome.runtime.onStartup.addListener(() => guardListener('onStartup', async () => {
   // Re-assert the storage contract on every browser start: a cleared profile,
   // a partial sync, or a manual wipe must not leave the UI with undefined keys.
   await initializeStorage();
@@ -132,7 +151,7 @@ chrome.runtime.onStartup.addListener((...args: any[]) => guardListener('onStartu
   await checkRotateOnStartup();
   await setupRotationAlarm();
   await setupSaltGuardAlarm();
-}, args[0]));
+}));
 
 // Initialize statistics storage
 //
@@ -389,10 +408,20 @@ function handleMessage (message, sender, sendResponse) {
   // sender predates this message (a real extension page, not a web frame).
   if (message.type === 'SS_TAB_READY') {
     const fromTopFrame = !sender || typeof sender.frameId !== 'number' || sender.frameId === 0;
-    if (fromTopFrame) {
-      handleTabReady(sender && sender.tab ? sender.tab.id : undefined, message.generation).catch(() => {});
-    }
-    return false;
+    if (!fromTopFrame) return false;
+    // IP-46: the stamp write is tied to the channel lifetime now. The branch
+    // used to answer `false` immediately, which tells MV3 no reply is coming and
+    // frees the worker to be evicted while handleTabReady()'s `session.set` was
+    // still queued - isTabStale() answers false for an unstamped tab, so the
+    // document kept its pre-rotation identity for good. respond() holds the
+    // channel open until the write settles, and the ack is the proof it landed.
+    respond(
+      handleTabReady(sender && sender.tab ? sender.tab.id : undefined, message.generation),
+      sendResponse,
+      '[ShapeShift] SS_TAB_READY failed:',
+      function () { return { success: true }; }
+    );
+    return true;
   }
 
   // BUG-16: Chromium never injects a `world: "MAIN"` content script into a
@@ -552,6 +581,14 @@ function handleMessage (message, sender, sendResponse) {
     return true;
   }
 
+  // IP-47: an unknown type used to close the channel with no answer at all, so
+  // the sender saw `chrome.runtime.lastError: "The message port closed before a
+  // response was received."` - which popup.ts treats as a DEAD WORKER and
+  // answers with the page-local whole-map write that AGENTS.md §6 allows only as
+  // the last resort. A name mismatch therefore looked like an evicted worker.
+  // Answer the channel instead: the caller can tell "not implemented" from "not
+  // there".
+  sendResponse({ success: false, error: 'unknown message type', code: 'unknown-type' });
   return false;
 }
 
@@ -1408,11 +1445,12 @@ async function applyStatistics(deltas, origins) {
     // Update counters. `total()` only rejects a corrupt stored value and never
     // caps a real one (GAP-63); the per-message ceiling was applied when the
     // delta was accumulated.
+    //
+    // IP-54: a second helper `add()` was byte-identical to `total()` and was
+    // applied to the same operands, so every counter below read as if two
+    // different rules were in play. There is one rule - `total()` - and both
+    // operands go through it.
     const total = function (v) {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? n : 0;
-    };
-    const add = function (v) {
       const n = Number(v);
       return Number.isFinite(n) && n > 0 ? n : 0;
     };
@@ -1420,19 +1458,19 @@ async function applyStatistics(deltas, origins) {
     stats = {
       sitesProtectedArray: sitesArray,
       sitesProtected: sitesProtected.size,
-      totalCanvasReads: total(stats.totalCanvasReads) + add(source.canvasReads),
-      totalWebGLCalls: total(stats.totalWebGLCalls) + add(source.webglCalls),
-      totalAudioCalls: total(stats.totalAudioCalls) + add(source.audioCalls),
-      totalNavigatorReads: total(stats.totalNavigatorReads) + add(source.navigatorReads),
-      totalWebRTCCalls: total(stats.totalWebRTCCalls) + add(source.webrtcCalls),
-      totalScreenReads: total(stats.totalScreenReads) + add(source.screenReads),
-      totalFontReads: total(stats.totalFontReads) + add(source.fontReads),
-      totalTimezoneReads: total(stats.totalTimezoneReads) + add(source.timezoneReads),
-      totalSensorReads: total(stats.totalSensorReads) + add(source.sensorReads),
-      totalMediaCodecReads: total(stats.totalMediaCodecReads) + add(source.mediaCodecReads),
-      totalDrmReads: total(stats.totalDrmReads) + add(source.drmReads),
-      totalGeolocationReads: total(stats.totalGeolocationReads) + add(source.geolocationReads),
-      totalTouchReads: total(stats.totalTouchReads) + add(source.touchReads),
+      totalCanvasReads: total(stats.totalCanvasReads) + total(source.canvasReads),
+      totalWebGLCalls: total(stats.totalWebGLCalls) + total(source.webglCalls),
+      totalAudioCalls: total(stats.totalAudioCalls) + total(source.audioCalls),
+      totalNavigatorReads: total(stats.totalNavigatorReads) + total(source.navigatorReads),
+      totalWebRTCCalls: total(stats.totalWebRTCCalls) + total(source.webrtcCalls),
+      totalScreenReads: total(stats.totalScreenReads) + total(source.screenReads),
+      totalFontReads: total(stats.totalFontReads) + total(source.fontReads),
+      totalTimezoneReads: total(stats.totalTimezoneReads) + total(source.timezoneReads),
+      totalSensorReads: total(stats.totalSensorReads) + total(source.sensorReads),
+      totalMediaCodecReads: total(stats.totalMediaCodecReads) + total(source.mediaCodecReads),
+      totalDrmReads: total(stats.totalDrmReads) + total(source.drmReads),
+      totalGeolocationReads: total(stats.totalGeolocationReads) + total(source.geolocationReads),
+      totalTouchReads: total(stats.totalTouchReads) + total(source.touchReads),
       lastUpdate: new Date().toISOString(),
       lastReset: stats.lastReset || new Date().toISOString()
     };
@@ -1990,7 +2028,14 @@ async function setupRotationAlarm(): Promise<void> {
 
   // Track the configured interval instead of a hard-coded hour, so a sub-hour
   // rotation setting is honoured rather than delayed by up to 60 min.
-  const periodInMinutes = Math.max(1, Math.round(shortestHours * 60));
+  //
+  // IP-41: the alarm is armed at HALF the configured interval. `lastRotation` is
+  // written a few milliseconds after the alarm fires, so at the next fire
+  // `timeSinceRotation` is `interval − δ` and the check skips; the rotation then
+  // happens at the fire after that, i.e. every `2 × interval` - the default 24 h
+  // silently became 48 h. A half-interval tick always lands inside the interval,
+  // so exactly one of the two fires rotates.
+  const periodInMinutes = Math.max(1, Math.round(shortestHours * 30));
 
   // CORE-16: this used to be clear-then-create. An eviction between the two
   // calls left the profile with NO rotation alarm at all, and nothing re-arms it
@@ -2012,7 +2057,7 @@ chrome.alarms.onAlarm.addListener((alarm) => guardListener('onAlarm', async () =
     await sweepExpiredPauses();
     await reloadStaleTabs();
   }
-}, alarm));
+}));
 
 // A1: the http(s) origins the extension actually protects. Used to scope
 // chrome.browsingData.remove (a call with no `origins` filter wipes the entire
@@ -2469,9 +2514,11 @@ async function getRotationStatus(): Promise<Record<string, any>> {
 // whose stamp is older than the live generation is reloaded so it re-derives
 // the new identity.
 // ============================================================================
-// Mirrors HEX_SALT_RE in core/salts.js: 32+ hex digits. Kept as a function so
-// every reader of a stored salt can apply the same rule (round 6, IMP-02).
-const SALT_HEX_RE = /^[0-9a-f]{32,}$/i;
+// Mirrors HEX_SALT_RE in core/salts.js: 32..128 hex digits. Kept as a function
+// so every reader of a stored salt can apply the same rule (round 6, IMP-02).
+// IP-03: the upper bound is part of the contract - an oversized value is a
+// corruption, not an identity root - so the two literals must stay identical.
+const SALT_HEX_RE = /^[0-9a-f]{32,128}$/i;
 function isValidSaltHex (value) {
   return typeof value === 'string' && SALT_HEX_RE.test(value);
 }

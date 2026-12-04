@@ -1220,6 +1220,9 @@ export async function run (h) {
       w.alarmLog.length === 0, JSON.stringify(w.alarmLog));
 
     // A changed period replaces the alarm in place (create, never clear-first).
+    // IP-41: the alarm is armed at HALF the configured interval - the worker
+    // computes `Math.max(1, Math.round(shortestHours * 30))` - so a 0.5 h
+    // setting is 15 minutes on the clock, not 30.
     w.local.store.ssConfig = { autoRotateFingerprint: true, rotationIntervalHours: 0.5 };
     await w.api('setupRotationAlarm')();
     await settle();
@@ -1227,8 +1230,21 @@ export async function run (h) {
     assert('CORE-16: a changed period replaces the alarm without a gap',
       replaceLog.length === 1 && replaceLog[0][0] === 'create',
       JSON.stringify(w.alarmLog));
-    assert('CORE-16: the alarm carries the new period',
-      w.alarms.get('fingerprint-rotation-check').periodInMinutes === 30,
+    assert('CORE-16: the alarm carries the new period, halved and rounded',
+      w.alarms.get('fingerprint-rotation-check').periodInMinutes === 15,
+      JSON.stringify(w.alarms.get('fingerprint-rotation-check')));
+
+    // The same rule at a full day: 24 h configured, 720 minutes armed, and the
+    // replacement is still a create rather than a clear-then-create.
+    w.alarmLog.length = 0;
+    w.local.store.ssConfig = { autoRotateFingerprint: true, rotationIntervalHours: 24 };
+    await w.api('setupRotationAlarm')();
+    await settle();
+    const dayLog = w.alarmLog.filter((entry) => entry[1] === 'fingerprint-rotation-check');
+    assert('CORE-16: a day-long interval arms 720 minutes without a clear',
+      dayLog.length === 1 && dayLog[0][0] === 'create' &&
+      w.alarms.get('fingerprint-rotation-check').periodInMinutes === 720,
+      JSON.stringify(w.alarmLog) + ' ' +
       JSON.stringify(w.alarms.get('fingerprint-rotation-check')));
 
     // The one clear that remains is "no schedule at all".
@@ -2140,18 +2156,18 @@ export async function run (h) {
   {
     const w = loadWorker({ local: {}, session: {} });
     await settle();
-    const held = [];
-    const sentinel = { held: true };
-    const returned = w.listeners.installed[0]({
-      waitUntil (pending) { held.push(pending); return sentinel; }
-    });
-    assert('IMP-07: the install listener returns what waitUntil returns',
-      returned === sentinel, String(returned));
-    assert('IMP-07: the pending work reaches waitUntil in the same tick',
-      held.length === 1 && !!held[0] && typeof held[0].then === 'function',
-      'held=' + held.length);
+    // IP-40: the `event.waitUntil` branch is gone - `guardListener(where, task)`
+    // takes two arguments and returns nothing. What IMP-07 bought is that the
+    // body starts in the listener's own tick (asserted on the alarm path below),
+    // so a third parameter or a waitUntil hand-off coming back re-opens the gap.
+    const returned = w.listeners.installed[0]({});
+    assert('IMP-07: the install listener keeps the two-argument guard contract',
+      returned === undefined && w.api('guardListener').length === 2 &&
+      w.listeners.installed[0].toString().indexOf('waitUntil') === -1,
+      'returned=' + String(returned) + ', guardListener args=' +
+      w.api('guardListener').length);
     await settle();
-    assert('IMP-07: the held work still runs to completion',
+    assert('IMP-07: the body still runs to completion',
       !!w.local.store.ss_stats, JSON.stringify(Object.keys(w.local.store)));
 
     // IMP-07: the body starts in the listener's own tick. A body deferred by a
@@ -2177,8 +2193,11 @@ export async function run (h) {
     });
     assert('IMP-07: the first storage read is issued in the listener’s own tick',
       reads > 0, 'reads=' + reads);
-    assert('IMP-07: the alarm listener hands its work to waitUntil',
-      alarmHeld.length === 1, 'held=' + alarmHeld.length);
+    assert('IMP-07: the alarm listener starts its body without a waitUntil hand-off',
+      alarmWorker.api('guardListener').length === 2 &&
+      alarmWorker.listeners.alarm[0].toString().indexOf('waitUntil') === -1,
+      'guardListener args=' + alarmWorker.api('guardListener').length +
+      ', held=' + alarmHeld.length);
     await settle();
 
     // A rejection is still reported, and a task that throws before its first
@@ -2605,8 +2624,18 @@ export async function run (h) {
       frame.fire();
       return frame.run('typeof ssBuildWorkerShim') !== 'undefined';
     });
+    // IP-12: the mirrored set is exactly these three - the interstitial form, the
+    // stage, and the orchestrate script. The direction is what matters: a
+    // selector the guard mirrors must be one the builder clears, so the shipped
+    // list is pinned by value as well as by behaviour.
+    const MIRRORED_SELECTORS = [
+      '#challenge-form',
+      '#challenge-stage',
+      'script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]'
+    ];
     assert('GAP-46: every challenge selector the guard mirrors also clears the builder',
-      selectors.length >= 6 && missed.length === 0, JSON.stringify({ missed: missed, count: selectors.length }));
+      JSON.stringify(selectors) === JSON.stringify(MIRRORED_SELECTORS) && missed.length === 0,
+      JSON.stringify({ missed: missed, count: selectors.length }));
     // Only the POSITIVE evidence may delete. A frame that merely resembles a
     // challenge - the platform path under a normal host is the ambiguous one -
     // is covered above; here the negative is pinned against a document whose
@@ -3517,5 +3546,78 @@ export async function run (h) {
       !!reply && reply.success === false && reply.code === 'salt-unavailable' &&
       String(reply.error).indexOf('CSPRNG') !== -1,
       JSON.stringify(reply));
+  }
+
+  // =====================================================================
+  // IP-40 / IP-47 / IP-48 / IP-54 - the listener plumbing
+  // =====================================================================
+  h.section('IP-40: the event listener takes no third argument');
+  {
+    // IP-40: `function guardListener (where, task, event)` read `event.waitUntil`
+    // inside a branch that could never run - the API only passes two arguments,
+    // so `event` was always undefined and the `waitUntil` guard was dead code
+    // that read as if the worker kept the event alive.
+    // The comment above the helper names the removed branch, so the code is
+    // checked with its line comments taken out.
+    const code = workerSrc.split('\n').filter(function (line) {
+      const trimmed = line.trim();
+      return trimmed.indexOf('//') !== 0 && trimmed.indexOf('*') !== 0 && trimmed.indexOf('/*') !== 0;
+    }).join('\n');
+    assert('IP-40: guardListener declares exactly the two arguments it gets',
+      code.indexOf('function guardListener (where, task)') !== -1 &&
+      code.indexOf('function guardListener (where, task, event)') === -1 &&
+      code.indexOf('waitUntil') === -1,
+      'the unreachable waitUntil branch is back');
+    assert('IP-40: no listener forwards a third argument',
+      code.indexOf("guardListener('onInstalled', async () => {") !== -1 &&
+      code.indexOf('args[0]') === -1,
+      'a listener still forwards an event nobody passes');
+  }
+
+  h.section('IP-47: an unknown message type answers the channel');
+  {
+    assert('IP-47: the router replies with a typed refusal',
+      workerSrc.indexOf("code: 'unknown-type'") !== -1 &&
+      workerSrc.indexOf("error: 'unknown message type'") !== -1,
+      'the sender still sees a closed port');
+  }
+
+  h.section('IP-48: respond() has a timeout');
+  {
+    assert('IP-48: the response race is bounded',
+      workerSrc.indexOf('const RESPOND_TIMEOUT_MS = 5000;') !== -1 &&
+      workerSrc.indexOf("code: 'worker-timeout'") !== -1,
+      'a handler that never settles still hangs the caller');
+    // Behaviour: a never-settling handler must answer, not hang. The 5 s timer
+    // is real, so the assertion is on the shape of the race instead: the
+    // timeout is created before the handler runs and cleared on the answer.
+    assert('IP-48: the settled path clears the timer',
+      /function respond \(promise, sendResponse, label, ok\)[\s\S]{0,900}clearTimeout\(timer\)/.test(workerSrc),
+      'a fast answer leaves a 5 s timer behind');
+  }
+
+  h.section('IP-54: one normaliser adds both operands');
+  {
+    // IP-54: `total()` and `add()` were byte-identical, so every counter site
+    // chose between two names for the same clamp. The shipped helper is a
+    // `const total = function (v) {` inside the flush, so the count is taken on
+    // that shape - exactly one clamp definition, and no `add(` helper beside it.
+    const clampDefs = workerSrc.match(/const (?:total|add) = function \(/g) || [];
+    assert('IP-54: the duplicate add() helper is gone',
+      clampDefs.length === 1 && workerSrc.indexOf('const total = function (') !== -1 &&
+      workerSrc.indexOf('function add (') === -1,
+      'two identical clamps are back: ' + JSON.stringify(clampDefs));
+    assert('IP-54: every counter reads through total()',
+      workerSrc.indexOf('add(source.') === -1,
+      'a counter site still calls the removed helper');
+    // The delta shape is what the worker is handed (`{ canvasReads: 3 }`), not a
+    // stats snapshot - a snapshot adds nothing and the accumulation is invisible.
+    const w = loadWorker({ local: { ss_stats: { totalCanvasReads: 2 } } });
+    await settle();
+    await w.api('applyStatistics')({ canvasReads: 3 });
+    await settle();
+    assert('IP-54: applyStatistics still accumulates through total()',
+      w.local.store.ss_stats.totalCanvasReads === 5,
+      JSON.stringify(w.local.store.ss_stats));
   }
 }
