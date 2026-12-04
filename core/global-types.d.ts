@@ -42,7 +42,10 @@ declare global {
   // globals that actually exist.
   var ssDeriveStrongSeedAsync: (baseSalt: string, origin: string, iterations?: number) => Promise<number>;
   var ssDeriveSurfaceSeedAsync: (baseSalt: string, origin: string, surfaceId: string, iterations?: number) => Promise<number>;
-  var ssBumpSeedEpoch: () => void;
+  // IP-21: `bumpSeedEpoch()` RETURNS the new epoch (core/hash.js:
+  // `function bumpSeedEpoch (): number`). Declaring `void` described a call whose
+  // result a typed caller could not read.
+  var ssBumpSeedEpoch: () => number;
   var ssFnvInit: () => number;
   var ssFnvUpdate: (hash: number, str: string) => number;
 
@@ -103,8 +106,12 @@ declare global {
   // exposes isPatched/markPatched/cleanupGlobals, so a consumer
   // calling the declared entry point type-checked and threw.
   var ssStealth: {
-    isPatched(target: object): boolean;
-    markPatched(target: object): void;
+    // IP-21/IP-17: the argument is the caller's value, which is not trusted -
+    // every hook install body passes whatever the surface found. `object` made
+    // `isPatched(someUnknown)` a type error at the one call site that most needs
+    // to be defensive, and the implementation never throws.
+    isPatched(target: unknown): boolean;
+    markPatched(target: object | null | undefined): void;
     cleanupGlobals: () => void;
   };
   // IMP-74: `flush` exists at runtime (content/stats_tracker.js publishes it
@@ -146,6 +153,23 @@ declare global {
   // against the old declaration read `undefined` for both ends and silently
   // skipped its clamp.
   var ssConfigNumericBounds: Record<string, number[]>;
+  // IP-35: the constant tables more than one surface reads, published by
+  // core/shared-tables.js. Every member is a VERBATIM copy of a table the
+  // content hooks used to keep twice (ISOLATED + inlined in the MAIN world), so
+  // the order and the spelling are part of the contract: the pick is
+  // `hash % length`. `effectiveWebrtcMode` is the one pure function. A MAIN-world
+  // reader must stay defensive (`t && t.webrtcModes`) - that world cannot load
+  // the core module, so the literals there remain the real fallback.
+  var ssSharedTables: {
+    webrtcModes: string[];
+    effectiveWebrtcMode: (group: Record<string, unknown> | null | undefined) => string;
+    connectionProfiles: Array<{ type: string; downlink: number; rtt: number }>;
+    codecFamilies: string[];
+    fontFamilies: { windows: string[]; mac: string[]; linux: string[] };
+    genericFamilies: string[];
+    pdfPluginNames: string[];
+    pdfMimeTypes: Array<{ type: string; suffixes: string; description: string }>;
+  };
   var ssStatCategories: Array<{ id: string; field: string }>;
   var ssSumStats: (stats: Record<string, number>) => number;
   // GAP-38: the options object is `{ pin?, host? }`. There is no `index` - that
@@ -170,7 +194,11 @@ declare global {
   // frame and never throws; `classify` is the pure decision it delegates to, so
   // the same rule can be unit tested without a DOM.
   var ssAntiBot: {
-    detect: (win: Window, doc: Document) => ssAntiBotVerdict;
+    // IP-21: both parameters are nullable in the implementation (`win` may be an
+    // opaque/absent frame, `doc` may be missing in a non-DOM realm) and `detect`
+    // is documented never to throw. The old non-null types described a call the
+    // guard actually handles.
+    detect: (win: Window | null | undefined, doc: Document | null | undefined) => ssAntiBotVerdict;
     classify: (input: {
       host?: string;
       path?: string;
@@ -178,10 +206,14 @@ declare global {
       markup?: string;
     }) => ssAntiBotVerdict;
     isWidgetHost: (host: string) => boolean;
-    hasChallengeMarkup: (doc: Document) => string;
+    // IP-11: the path-scoped widget hosts (`www.google.com` + `/recaptcha/`).
+    isPathWidgetFrame: (host: string, path: string) => boolean;
+    hasChallengeMarkup: (doc: Document | null | undefined) => string;
     hostFromOrigin: (origin: string) => string;
     WIDGET_HOSTS: string[];
+    PATH_WIDGET_HOSTS: Array<{ host: string; path: string }>;
     DOC_SELECTORS: string[];
+    WIDGET_MARKUP_SELECTORS: string[];
   };
   interface ssAntiBotVerdict {
     challenge: boolean;

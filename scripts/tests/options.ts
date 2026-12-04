@@ -640,52 +640,29 @@ export async function run (h) {
     'the user is told an override is gone while the page keeps applying it');
 
   // -------------------------------------------------------------------------
-  // GAP-12: the Options rotation fallback advances the generation and stamps the
-  // counter. It keeps no log: the retired `ss_rotation_history` is gone.
+  // IP-49: the Options rotation fallback writes no worker-owned state. The
+  // generation and the rotation stamp belong to the worker (AGENTS.md §6), so
+  // the page-local path is back to what only the page can do: wipe the salts
+  // and reload the tabs.
   // -------------------------------------------------------------------------
   const rotationBlock = sliceBetween(js,
     '// --- rotation fallback (GAP-12) begin ---',
     '// --- rotation fallback (GAP-12) end ---');
-  h.assert('GAP-12 the fallback rotation recorder is a marked, executable block',
+  h.assert('IP-49 the fallback rotation block is marked and holds no writer',
     rotationBlock.length > 0 &&
-    rotationBlock.indexOf('async function recordFallbackRotation') !== -1,
-    'the generation bump and the counter stamp are inline in the click handler again');
-  h.assert('GAP-12 the fallback rotation writes no history log',
+    rotationBlock.indexOf('ss_salt_generation') === -1 &&
+    rotationBlock.indexOf('ss_rotation_info') === -1,
+    'the page-local generation bump or rotation stamp is back');
+  h.assert('IP-49 the fallback rotation writes no history log',
     rotationBlock.indexOf('ss_rotation_history') === -1,
     'the retired rotation log is written again');
-  const rotationFactory = new Function('chrome', helpersBlock + '\n' + rotationBlock
-    + '\nreturn { recordFallbackRotation: recordFallbackRotation };');
-
-  const rotatedChrome = makeChrome();
-  rotatedChrome.state.local.ss_salt_generation = 4;
-  rotatedChrome.state.local.ss_rotation_info = {
-    lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: 7
-  };
-  const rotationApi = rotationFactory(rotatedChrome.chrome);
-  const recordedRotation = await rotationApi.recordFallbackRotation();
-  h.assert('GAP-12 the fallback rotation advances ss_salt_generation',
-    recordedRotation === true && rotatedChrome.state.local.ss_salt_generation === 5,
-    'generation: ' + String(rotatedChrome.state.local.ss_salt_generation));
-  h.assert('GAP-12 the fallback rotation still stamps ss_rotation_info',
-    rotatedChrome.state.local.ss_rotation_info.rotationCount === 8,
-    JSON.stringify(rotatedChrome.state.local.ss_rotation_info));
-
-  const freshRotationChrome = makeChrome();
-  const freshRotationApi = rotationFactory(freshRotationChrome.chrome);
-  const freshRecorded = await freshRotationApi.recordFallbackRotation();
-  h.assert('GAP-12 a first fallback rotation stamps the counter instead of failing on it',
-    freshRecorded === true &&
-    freshRotationChrome.state.local.ss_salt_generation === 1 &&
-    freshRotationChrome.state.local.ss_rotation_info.rotationCount === 1,
-    JSON.stringify(freshRotationChrome.state.local.ss_rotation_info));
   const rotateHandler = sliceBetween(js, "if ($('rotateNowBtn'))", "if ($('addOverrideBtn'))");
-  h.assert('GAP-12 the rotate button goes through the recorder, not its own stamp',
-    rotateHandler.indexOf('await recordFallbackRotation()') !== -1 &&
-    rotateHandler.indexOf('ss_salt_generation') === -1,
-    'the click handler is back to stamping rotation info alone');
-  h.assert('GAP-12 a failed stamp is still reported instead of toasted as success',
-    /if \(!recorded\) \{\s*storageFailureToast\('Recording the rotation'\);/.test(js),
-    'the salts are already gone, so a failed stamp reads as "New identity generated"');
+  h.assert('IP-49 the rotate button wipes the salts and reloads, and nothing else',
+    rotateHandler.indexOf('ss_salt_generation') === -1 &&
+    rotateHandler.indexOf('ss_rotation_info') === -1 &&
+    rotateHandler.indexOf('recordFallbackRotation') === -1 &&
+    rotateHandler.indexOf('reloadRotationTabs()') !== -1,
+    'the click handler is stamping worker-owned state again');
 
   // -------------------------------------------------------------------------
   // GAP-17: the numeric clamp resolves the bounds key a value really has.
@@ -1001,7 +978,7 @@ export async function run (h) {
         { createObjectURL: function () { return 'blob:unit'; }, revokeObjectURL: function () {} },
         function () { return 0; }
       );
-    } catch (e) {
+    } catch (_) {
       // The block is missing or unparsable. Answer with something that is not the
       // shape the assertions below accept, so each one reports itself instead of
       // this factory taking the whole suite down with it.
@@ -1125,7 +1102,7 @@ export async function run (h) {
         + '\nreturn { applySettingsFilter: applySettingsFilter,'
         + ' reapplySettingsFilter: reapplySettingsFilter,'
         + ' term: function () { return filterTerm; } };')(documentStub);
-    } catch (e) {
+    } catch (_) {
       // Missing or unparsable block: a filter that hides nothing and remembers no
       // term, so each assertion below fails on its own message.
       api = {
@@ -1273,7 +1250,7 @@ export async function run (h) {
         + '\nreturn { focusKeyOf: focusKeyOf, paneFocusKey: paneFocusKey,'
         + ' restorePaneFocus: restorePaneFocus, focusIsInsidePane: focusIsInsidePane };')(
         function (id) { return hosts[id] || null; }, documentStub);
-    } catch (e) {
+    } catch (_) {
       // Missing or unparsable block: no key is ever captured and nothing is ever
       // restored, so the restore assertions below fail on their own.
       api = {
@@ -1698,14 +1675,19 @@ export async function run (h) {
     js.indexOf("downloadJson(payload, 'shapeshift-stats.json')") !== -1,
     'a copy of the create/click/remove/revoke sequence is back');
 
-  const unusedVars = (source: string) => {
+  // IMP-96: a variable the page's own markup consumes counts as used. IP-55's
+  // ring stops are `stop-color="var(--ring-teal)"` in the HTML, so a scan that
+  // only looks for `var()` in the sheet reports a live token as dead.
+  const unusedVars = (source: string, page: string) => {
     const declared = (source.match(/^\s*--[a-z0-9-]+:/gm) || [])
       .map((line) => line.trim().replace(/:$/, ''));
-    return declared.filter((name) => source.indexOf('var(' + name + ')') === -1);
+    return declared.filter((name) =>
+      source.indexOf('var(' + name + ')') === -1 &&
+      page.indexOf('var(' + name + ')') === -1);
   };
   h.assert('IMP-96 both stylesheets declare no unused variable',
-    unusedVars(css).length === 0 && unusedVars(popupCss).length === 0,
-    JSON.stringify({ options: unusedVars(css), popup: unusedVars(popupCss) }));
+    unusedVars(css, html).length === 0 && unusedVars(popupCss, popupHtml).length === 0,
+    JSON.stringify({ options: unusedVars(css, html), popup: unusedVars(popupCss, popupHtml) }));
 
   h.assert('IMP-97 the nav markup carries no duplicate aria-hidden',
     (html.match(/aria-hidden/g) || []).length ===
@@ -1739,4 +1721,54 @@ export async function run (h) {
     js.indexOf('IMP-116') !== -1 && popup.indexOf('IMP-116') !== -1,
     'a comment describes a log nothing writes');
 
+  // -------------------------------------------------------------------------
+  // IP-43 / IP-44 / IP-45 / IP-53 - the panes and the tablist
+  // -------------------------------------------------------------------------
+  const originBlock = sliceBetween(js,
+    '// --- origin keys (IP-44) begin ---', '// --- origin keys (IP-44) end ---');
+  h.assert('IP-44 the origin key normaliser is a marked, executable block',
+    originBlock.length > 0 && originBlock.indexOf('function normalizeOriginKey') !== -1,
+    'the import path is back to keying on the literal string');
+  const originApi = new Function(originBlock + '\nreturn { normalizeOriginKey: normalizeOriginKey };')();
+  h.assert('IP-44 an imported origin is keyed canonically',
+    originApi.normalizeOriginKey('https://example.com:443') === 'https://example.com' &&
+    originApi.normalizeOriginKey('  https://example.com/path  ') === 'https://example.com' &&
+    originApi.normalizeOriginKey('http://example.com:80') === 'http://example.com',
+    originApi.normalizeOriginKey('https://example.com:443'));
+  h.assert('IP-44 a non-http(s) or unparsable origin is dropped',
+    originApi.normalizeOriginKey('ftp://example.com') === '' &&
+    originApi.normalizeOriginKey('not an origin') === '' &&
+    originApi.normalizeOriginKey(42) === '',
+    'a forged import key reaches the settings map');
+  h.assert('IP-44 the import path uses the normaliser for every key',
+    js.indexOf('const origin = normalizeOriginKey(rawOrigin);') !== -1 &&
+    js.indexOf("if (!/^https?:\/\/[^\/]+$/i.test(origin)) continue;") === -1,
+    'one import path still keys on the raw string');
+
+  h.assert('IP-43 both site panes refuse to assert protection after a failed read',
+    (js.match(/Site settings could not be read \(' \+ lastReadError/g) || []).length === 2 &&
+    js.indexOf("note.setAttribute('role', 'alert');") !== -1,
+    'a failed read still renders "Protection is active on every site."');
+  h.assert('IP-43 the refusal keeps the pane focus restoration',
+    js.indexOf("restorePaneFocus('siteList', focusKey);") !== -1 &&
+    js.indexOf("restorePaneFocus('overrideList', focusKey);") !== -1,
+    'the focus restoration is skipped on the error path');
+
+  h.assert('IP-45 both controllers handle a main() rejection',
+    /main\(\)\.catch\(reportInitFailure\)/.test(js) &&
+    /main\(\)\.catch\(function \(error\)/.test(popup),
+    'a throw before the first paint is an unhandled rejection again');
+
+  h.assert('IP-53 the sidebar is a tablist with one tab stop',
+    /<nav[^>]*role="tablist"/.test(html) &&
+    (html.match(/role="tab"/g) || []).length === 7 &&
+    (html.match(/aria-controls="panel-/g) || []).length === 7 &&
+    (html.match(/role="tabpanel"/g) || []).length === 7 &&
+    js.indexOf("items[i].setAttribute('aria-selected', current ? 'true' : 'false');") !== -1,
+    'the nav is a row of buttons with no selection model');
+  h.assert('IP-53 the tablist moves with the arrow keys',
+    js.indexOf("event.key === 'ArrowRight' || event.key === 'ArrowDown'") !== -1 &&
+    js.indexOf("event.key === 'Home'") !== -1 &&
+    js.indexOf('target.focus();') !== -1,
+    'a keyboard user has to tab through all seven items');
 }

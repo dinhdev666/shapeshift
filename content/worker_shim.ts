@@ -247,11 +247,17 @@
   // / CHALLENGE_PATH_PREFIX), which is the source of truth; a parity assertion
   // in scripts/tests/antibot.ts fails if either list drifts. They are inline
   // because this is a MAIN-world content script and cannot import core/.
+  // IP-11/IP-12: 14 entries, in core/antibot.js order. The three Turnstile
+  // markup selectors are NOT challenge selectors any more (core reports them
+  // separately as `widget-markup`, which never yields a challenge verdict), so
+  // they are deliberately absent below.
   var CHALLENGE_WIDGET_HOSTS = [
     'challenges.cloudflare.com',
     'challenges.cloudflare-cn.com',
     'hcaptcha.com',
+    'challenges.hcaptcha.com',
     'recaptcha.net',
+    'recaptcha.google.com',
     'arkoselabs.com',
     'funcaptcha.com',
     'perimeterx.net',
@@ -259,7 +265,13 @@
     'datadome.co',
     'kasada.io',
     'geetest.com',
-    'challenges.hcaptcha.com'
+    'altcha.org'
+  ];
+  // IP-12: a host that is only a widget host on one path. `www.google.com`
+  // itself must stay protected, so it is NOT in the list above; only
+  // `/recaptcha/` on it is a widget frame. Mirrors core PATH_WIDGET_HOSTS.
+  var PATH_WIDGET_HOSTS = [
+    { host: 'www.google.com', prefix: '/recaptcha/' }
   ];
   // The interstitial's own markers, then the orchestrator script. NOTE: the
   // last entry requires BOTH the `/cdn-cgi/challenge-platform/` path and
@@ -270,9 +282,6 @@
   var CHALLENGE_SELECTORS = [
     '#challenge-form',
     '#challenge-stage',
-    '[name="cf-turnstile-response"]',
-    '[id^="cf-chl-widget-"]',
-    '.cf-turnstile',
     'script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]'
   ];
   var CHALLENGE_PATH_PREFIX = '/cdn-cgi/';
@@ -284,6 +293,23 @@
     for (var i = 0; i < CHALLENGE_WIDGET_HOSTS.length; i++) {
       var listed = CHALLENGE_WIDGET_HOSTS[i];
       if (name === listed || name.endsWith('.' + listed)) return true;
+    }
+    return false;
+  }
+
+  // IP-12: the path-scoped widget host. Only the listed host AND the listed
+  // pathname prefix together count, so `www.google.com` keeps its protection
+  // everywhere except its reCAPTCHA frame.
+  function isPathWidgetFrame(loc) {
+    if (!loc) return false;
+    var name = typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+    var path = typeof loc.pathname === 'string' ? loc.pathname : '';
+    if (!name || !path) return false;
+    for (var i = 0; i < PATH_WIDGET_HOSTS.length; i++) {
+      var rule = PATH_WIDGET_HOSTS[i];
+      if (name === rule.host || name.endsWith('.' + rule.host)) {
+        if (path.indexOf(rule.prefix) === 0) return true;
+      }
     }
     return false;
   }
@@ -304,7 +330,14 @@
       var loc = globalThis.location || null;
       if (!loc) return false;
       if (isChallengeHost(loc.hostname)) return true;
-      if (typeof loc.pathname === 'string' && loc.pathname.indexOf(CHALLENGE_PATH_PREFIX) !== -1) return true;
+      // IP-12: the path-scoped widget frame.
+      if (isPathWidgetFrame(loc)) return true;
+      // IP-01: anchored to the START of the pathname, exactly like
+      // core/antibot.js (`indexOf(CHALLENGE_PATH_PREFIX) === 0`). A `!== -1`
+      // test also matched a path that merely CONTAINS the prefix, so
+      // `example.com/assets/cdn-cgi/...` was treated as a challenge frame and
+      // lost its worker shim.
+      if (typeof loc.pathname === 'string' && loc.pathname.indexOf(CHALLENGE_PATH_PREFIX) === 0) return true;
       if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return false;
       for (var i = 0; i < CHALLENGE_SELECTORS.length; i++) {
         try {

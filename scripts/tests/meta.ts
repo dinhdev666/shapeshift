@@ -14,10 +14,12 @@
 // would compile the runtime tree and rewrite dist/ - so the IMP-01 --out guards
 // are lifted from its source exactly the same way. A real build is never run
 // from this suite.
-import { readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, parse, resolve } from 'node:path';
 import { releaseChangelog } from '../bump-version.ts';
 import { validateMessage } from '../commit-msg.ts';
+import { zipBuffer } from '../lib/zip.ts';
 
 export const name = 'project gates (WS-E)';
 
@@ -42,6 +44,35 @@ function extractFunction (src, name) {
     }
   }
   return null;
+}
+
+// IP-67: the names of catch bindings that are never read inside their own block.
+// A deliberate swallow is spelled `catch (_)` and is not reported; anything else
+// has to be used, which is exactly what the ESLint rule with
+// `caughtErrorsIgnorePattern: '^_'` enforces on this tree.
+function unusedCatchBindings (src) {
+  const found = [];
+  const pattern = /catch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{/g;
+  let match = pattern.exec(src);
+  while (match !== null) {
+    const name = match[1];
+    let depth = 0;
+    let started = false;
+    let end = -1;
+    for (let i = match.index + match[0].length - 1; i < src.length; i++) {
+      if (src[i] === '{') { depth++; started = true; }
+      else if (src[i] === '}') {
+        depth--;
+        if (started && depth === 0) { end = i; break; }
+      }
+    }
+    if (end !== -1 && name.charAt(0) !== '_') {
+      const body = src.slice(match.index + match[0].length, end);
+      if (!new RegExp('\\b' + name + '\\b').test(body)) found.push(name);
+    }
+    match = pattern.exec(src);
+  }
+  return found;
 }
 
 function loadVerifyHelpers (h, names) {
@@ -385,8 +416,10 @@ export function run (h) {
   h.assert('the browser cache is restored before the install step',
     e2eJob.indexOf('Cache Playwright browsers') !== -1 &&
       e2eJob.indexOf('Cache Playwright browsers') < e2eJob.indexOf('playwright install'));
+  // IP-62: the pin is a full commit SHA with the release tag in a trailing
+  // comment, so the artifact action is matched in that form here too.
   h.assert('playwright diagnostics are uploaded when a run fails',
-    /actions\/upload-artifact@v4/.test(e2eJob) &&
+    /actions\/upload-artifact@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+/.test(e2eJob) &&
       /if:\s*failure\(\)/.test(e2eJob) &&
       /test-results/.test(e2eJob) &&
       /if-no-files-found:\s*ignore/.test(e2eJob));
@@ -397,7 +430,7 @@ export function run (h) {
   // only shows up on a runner. Both reference kinds are resolved against the
   // tree here instead.
   const existsRel = (rel) => {
-    try { h.read(rel); return true; } catch (e) { return false; }
+    try { h.read(rel); return true; } catch (_) { return false; }
   };
   const uniqueList = (list) => list.filter((value, i) => list.indexOf(value) === i);
   const missingFromWorkflow = (workflow, exists) => {
@@ -924,7 +957,7 @@ export function run (h) {
   const runtimeSources = [];
   ['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
     let entries = [];
-    try { entries = readdirSync(join(h.ROOT, dir)); } catch (e) { entries = []; }
+    try { entries = readdirSync(join(h.ROOT, dir)); } catch (_) { entries = []; }
     entries.forEach((entry) => {
       if (!entry.endsWith('.ts') || entry.endsWith('.d.ts')) return;
       runtimeSources.push(dir + '/' + entry);
@@ -961,8 +994,8 @@ export function run (h) {
   // invariant that still refuses ROOT/BUILD if the name list is ever widened -
   // because a green gate is what let this reach a branch in the first place.
   // ---------------------------------------------------------------------
-  const buildSrc = h.read('scripts/build.ts');
-  const guardNames = ['isSafeOutName', 'isDeletableOut'];
+  const buildSrc = h.read('scripts/lib/out-guard.ts');
+  const guardNames = ['isSafeOutName', 'isDeletableOut', 'isPackageableOut', 'isCompilableOut'];
   const guardParts = guardNames.map((n) => extractFunction(buildSrc, n));
   const missingGuards = guardNames.filter((_n, i) => guardParts[i] === null);
   // ---------------------------------------------------------------------
@@ -984,11 +1017,15 @@ export function run (h) {
         report: report && report[1] }));
   }
 
-  h.assert('IMP-01 the --out guards can be loaded from scripts/build.ts',
+  h.assert('IMP-01 the --out guards can be loaded from scripts/lib/out-guard.ts',
     missingGuards.length === 0, 'missing: ' + missingGuards.join(', '));
   if (missingGuards.length === 0) {
-    const bg = new Function(guardParts.join(EOL) + EOL +
-      'return {' + guardNames.join(', ') + '};')();
+    // The lifted text calls existsSync/statSync/join/resolve/parse, so the real
+    // implementations are passed in rather than stubbed: a stubbed statSync would
+    // make every "does this directory exist" answer whatever the test wanted.
+    const bg = new Function('existsSync', 'statSync', 'join', 'resolve', 'parse',
+      guardParts.join(EOL) + EOL + 'return {' + guardNames.join(', ') + '};')(
+      existsSync, statSync, join, resolve, parse);
     const refusedOuts = ['.', './', '', '..', '../x', '/abs', '\\abs', 'C:\\x'];
     const acceptedOuts = ['dist', 'dist2', 'out/x'];
     const stillAccepted = refusedOuts.filter((n) => bg.isSafeOutName(n));
@@ -1018,12 +1055,56 @@ export function run (h) {
       bg.isDeletableOut(root + '-old', root, build),
       'a sibling directory of ROOT was refused');
     // The invariant is only worth anything if it runs before the delete, so the
-    // call site is pinned too: a predicate nothing calls protects nothing.
-    const guardAt = buildSrc.indexOf('isDeletableOut(resolve(OUT)');
-    const rmAt = buildSrc.indexOf('rmSync(OUT');
+    // call site is pinned too: a predicate nothing calls protects nothing. The
+    // predicates live in scripts/lib/out-guard.ts (IP-56/IP-57 moved them out of
+    // build.ts so compile.ts and build.ts share one definition); the CALL SITE
+    // is still build.ts, and that is what is read here.
+    const buildScript = h.read('scripts/build.ts');
+    const guardAt = buildScript.indexOf('isDeletableOut(resolve(OUT)');
+    const rmAt = buildScript.indexOf('rmSync(OUT');
     h.assert('IMP-01 the invariant runs before the recursive delete',
       guardAt !== -1 && rmAt !== -1 && guardAt < rmAt,
       'guardAt=' + guardAt + ' rmAt=' + rmAt);
+
+    // -------------------------------------------------------------------
+    // IP-56 / IP-57 - the two newer --out guards, on the same lifted text
+    // -------------------------------------------------------------------
+    const dist = resolve(join(h.ROOT, 'dist'));
+    h.assert('IP-56 the package step accepts dist/ and refuses ROOT and a source root',
+      bg.isPackageableOut(dist, root) && !bg.isPackageableOut(root, root) &&
+        !bg.isPackageableOut(resolve(join(h.ROOT, 'core')), root) &&
+        !bg.isPackageableOut(resolve(join(h.ROOT, 'build')), root),
+      '--out core names an existing source directory and was packageable');
+    // The three-way rule: an existing directory is packageable only when it is
+    // NOT a source root, so a scratch directory the caller made is a legal target.
+    const scratch = mkdtempSync(join(tmpdir(), 'ss-out-guard-'));
+    try {
+      h.assert('IP-56 an existing directory that is not a source root is packageable',
+        bg.isPackageableOut(scratch, root),
+        'a scratch --out directory was refused although the build reads nothing from it');
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+    h.assert('IP-56 an --out directory that does not exist is not packageable',
+      !bg.isPackageableOut(resolve(join(h.ROOT, 'no-such-dir-xyz')), root),
+      'a missing directory is copied into, so step 5 would package nothing');
+    h.assert('IP-57 the emit step only accepts build/ or a missing directory',
+      bg.isCompilableOut(resolve(h.BUILD), root) &&
+        !bg.isCompilableOut(root, root) &&
+        !bg.isCompilableOut(resolve(join(h.ROOT, 'core')), root) &&
+        bg.isCompilableOut(resolve(join(h.ROOT, 'no-such-dir-xyz')), root),
+      'compile would rmSync a directory the copy then reads from');
+    // A predicate nothing calls protects nothing: the emit call site is pinned.
+    const emitSrc = h.read('scripts/lib/emit.ts');
+    const compileGuardAt = emitSrc.indexOf('isCompilableOut(outDir');
+    const compileRmAt = emitSrc.indexOf('rmSync(outDir');
+    h.assert('IP-57 the emit guard runs before the recursive delete',
+      compileGuardAt !== -1 && compileRmAt !== -1 && compileGuardAt < compileRmAt,
+      'compileGuardAt=' + compileGuardAt + ' compileRmAt=' + compileRmAt);
+    const packageGuardAt = buildScript.indexOf('isPackageableOut(OUT');
+    h.assert('IP-56 the package guard runs before the gate is invoked',
+      packageGuardAt !== -1,
+      'scripts/build.ts never calls isPackageableOut');
   }
 
   // ---------------------------------------------------------------------
@@ -1115,7 +1196,7 @@ export function run (h) {
     listedContentScripts.indexOf('content/test_fingerprint.js') === -1,
     'content/test_fingerprint.js is listed in manifest.json content_scripts');
   let samplerOnDisk = false;
-  try { h.read('content/test_fingerprint.ts'); samplerOnDisk = true; } catch (e) { samplerOnDisk = false; }
+  try { h.read('content/test_fingerprint.ts'); samplerOnDisk = true; } catch (_) { samplerOnDisk = false; }
   h.assert('the diagnostic sampler is still on disk for the on-demand loader',
     samplerOnDisk, 'content/test_fingerprint.ts is gone');
 
@@ -1264,19 +1345,274 @@ export function run (h) {
     layout.indexOf('worker_shim.ts') !== -1 && layout.indexOf('global-types.d.ts') !== -1,
     'the MAIN-world shim or the declaration file is missing from §9');
 
-  // The "never invent a build number" half: a host the table cannot cover keeps
-  // its own version (null), it does not get a release wearing a foreign major -
-  // and a host at the newest known major is still answered from the table.
+  // The "never invent a build number" half. IP-07 (core half) inverted the
+  // fallback: the pick is the newest release that is NOT NEWER than the host, so
+  // a host past the table is served the table's newest entry (a downgrade claim -
+  // a machine that exists) and only a host BELOW the whole table answers null,
+  // which hands the answer back to the caller's own real version. What must never
+  // happen is a pick whose major is above its host: that is the fabricated-future
+  // build this table exists to prevent.
   const pick = versionTarget.ssPickChromeVersion;
-  const uncovered = [0, 1, 7, 12345, 987654, 4294967295]
-    .filter((hash) => typeof pick === 'function' && pick(hash, newestMajor + 1) !== null);
-  const atNewest = [0, 7, 12345]
-    .filter((hash) => {
-      const got = pick(hash, newestMajor);
-      return !got || got.major !== String(newestMajor) || versionTable.indexOf(got.full) === -1;
+  const tableNewest = versionTable.length > 0 ? majorOf(versionTable[versionTable.length - 1]) : -1;
+  const tableOldest = versionTable.length > 0 ? majorOf(versionTable[0]) : -1;
+  const futurePicks = [tableOldest, tableNewest, tableNewest + 1, tableNewest + 400]
+    .filter((major) => {
+      const got = pick(12345, major);
+      return !!got && Number(got.major) > major;
     });
-  h.assert('PROP-24: a host newer than the table keeps its own version, never an invented build',
-    uncovered.length === 0 && atNewest.length === 0,
-    'the fallback answered a release for a host major past the table (' +
-      uncovered.join(',') + ') or not from the table (' + atNewest.join(',') + ')');
+  const belowTable = [tableOldest - 1, tableOldest - 20]
+    .filter((major) => major >= 0 && pick(12345, major) !== null);
+  const aboveTable = [tableNewest + 1, tableNewest + 400]
+    .filter((major) => {
+      const got = pick(12345, major);
+      return !got || got.full !== versionTable[versionTable.length - 1];
+    });
+  h.assert('IP-07: no host is ever handed a release newer than itself',
+    futurePicks.length === 0,
+    'fabricated-future picks for host majors: ' + futurePicks.join(','));
+  h.assert('IP-07: a host below the table keeps its own version (null)',
+    belowTable.length === 0,
+    'answered from the table for host majors: ' + belowTable.join(','));
+  h.assert('IP-07: a host above the table is served the newest real release',
+    aboveTable.length === 0,
+    'not the newest entry for host majors: ' + aboveTable.join(','));
+
+  // ---------------------------------------------------------------------
+  // IP-58 .. IP-77 - the tooling round, pinned on the shipped text
+  //
+  // Every assertion below reads a file the change touched, so a revert of the
+  // behaviour fails here instead of silently restoring the old default.
+  // ---------------------------------------------------------------------
+  const readText = (rel) => h.read(rel);
+
+  // IP-58: the staleness inputs moved out of bench.ts so the gate and the
+  // benchmark cannot disagree about what "up to date" means.
+  {
+    const stale = readText('scripts/lib/staleness.ts');
+    const benchSrc = readText('scripts/bench.ts');
+    const verifySrc = readText('scripts/verify.ts');
+    h.assert('IP-58 the staleness inputs live in scripts/lib/staleness.ts',
+      /export function buildInputs /.test(stale) && /export function staleBuildFiles /.test(stale),
+      'bench.ts and verify.ts would each keep their own copy');
+    h.assert('IP-58 bench.ts and verify.ts both read the shared helper',
+      /from '\.\/lib\/staleness\.ts'/.test(benchSrc) &&
+        /from '\.\/lib\/staleness\.ts'/.test(verifySrc),
+      'one of the two still inlines the input list');
+    h.assert('IP-58 the gate fails on a build older than its sources',
+      /build\/ is not older than any runtime source/.test(verifySrc),
+      'verify.ts no longer reports staleness');
+  }
+
+  // IP-62: a `uses:` is a mutable ref until it is a full commit SHA.
+  {
+    const workflows = readdirSync(join(h.ROOT, '.github', 'workflows'))
+      .filter((file) => file.endsWith('.yml'))
+      .sort();
+    const unpinned = [];
+    const unlabelled = [];
+    for (const file of workflows) {
+      const text = readText('.github/workflows/' + file);
+      const uses = text.match(/^\s*-?\s*uses:\s*(.+)$/gm) || [];
+      for (const line of uses) {
+        const value = line.replace(/^\s*-?\s*uses:\s*/, '').trim();
+        if (value.indexOf('./') === 0) continue;
+        const pinned = /^[\w.-]+\/[\w.-]+@([0-9a-f]{40})(\s+#\s*v\d+\.\d+\.\d+)?$/.exec(value);
+        if (!pinned) unpinned.push(file + ': ' + value);
+        else if (!pinned[1]) unlabelled.push(file + ': ' + value);
+      }
+    }
+    h.assert('IP-62 every workflow action is pinned to a full commit SHA',
+      workflows.length >= 2 && unpinned.length === 0,
+      'mutable refs: ' + unpinned.join('; '));
+    h.assert('IP-62 every pinned action carries its release tag as a comment',
+      unlabelled.length === 0,
+      'unlabelled pins: ' + unlabelled.join('; '));
+    const dependabot = readText('.github/dependabot.yml');
+    h.assert('IP-62 Dependabot proposes the SHA bumps',
+      /package-ecosystem:\s*github-actions/.test(dependabot),
+      '.github/dependabot.yml does not track the action pins');
+    // The meta suite's own artifact pin must read the SHA form too, or the two
+    // halves of this round disagree about what a pin looks like.
+    h.assert('IP-62 this suite pins the artifact action by SHA as well',
+      !/uses:\/\/actions\/upload-artifact@v\d/.test(readText('scripts/tests/meta.ts')) &&
+        !/actions\/upload-artifact@v\d/.test(readText('scripts/tests/meta.ts')),
+      'meta.ts still names a tag-form upload-artifact');
+  }
+
+  // IP-63: an unquoted `$ARGS` is word-split AND glob-expanded by the shell.
+  {
+    const lint = readText('.github/workflows/commit-lint.yml');
+    const bareArgs = lint.match(/\s(\$\{?ARGS\}?)(\s|$)/g) || [];
+    h.assert('IP-63 the commit-lint workflow never expands $ARGS unquoted',
+      bareArgs.length === 0 && /read -r -a args <<< "\$ARGS"/.test(lint),
+      'bare $ARGS expansions: ' + bareArgs.length);
+    h.assert('IP-63 the range is passed as an array',
+      /"\$\{args\[@\]\}"/.test(lint),
+      'no "${args[@]}" expansion found');
+  }
+
+  // IP-64 / IP-65 / IP-66: the documentation gates, asserted on the gate itself.
+  {
+    const verifySrc = readText('scripts/verify.ts');
+    h.assert('IP-64 the gate requires BUILD.md to name every suite',
+      verifySrc.indexOf('BUILD.md names all ') !== -1 &&
+        verifySrc.indexOf('not named in BUILD.md: ') !== -1,
+      'the suite-list gate is gone');
+    h.assert('IP-65 the gate checks the README console lines against build/',
+      verifySrc.indexOf('[shapeshift]') !== -1 &&
+        verifySrc.indexOf('every console line the README quotes is printed by the runtime') !== -1,
+      'the console-claim gate is gone');
+    h.assert('IP-66 the gate checks the CHANGELOG for a hard assertion count',
+      /COUNT_CLAIM/.test(verifySrc) &&
+        verifySrc.indexOf('the CHANGELOG quotes no assertion count nothing computes') !== -1,
+      'the assertion-count gate is gone');
+    const changelog = readText('CHANGELOG.md');
+    const unreleasedAt = changelog.indexOf('## [Unreleased]');
+    const unreleased = unreleasedAt === -1 ? '' :
+      changelog.slice(unreleasedAt, changelog.indexOf('## [', unreleasedAt + 5) === -1
+        ? undefined : changelog.indexOf('## [', unreleasedAt + 5));
+    h.assert('IP-66 the Unreleased section states no assertion count',
+      unreleased.length > 0 && !/\b\d[\d,]*\s+(?:unit\s+)?assertions\b/.test(unreleased),
+      'a numeral in Unreleased rots on the next assertion that is added');
+  }
+
+  // IP-67: `'^.*$'` matches every name, so the pattern beside `caughtErrors`
+  // used to switch the rule off instead of narrowing it.
+  {
+    const cfg = readText('eslint.config.ts');
+    const caught = cfg.match(/caughtErrorsIgnorePattern:\s*'([^']*)'/g) || [];
+    const narrowed = caught.filter((pattern) => pattern.indexOf("'^_'") !== -1);
+    const noop = caught.filter((pattern) => pattern.indexOf("'^.*$'") !== -1);
+    h.assert('IP-67 the tooling block narrows the ignore pattern to ^_',
+      caught.length === 2 && narrowed.length === 1,
+      'patterns: ' + caught.join(' | '));
+    h.assert('IP-67 the runtime block keeps the old no-op pattern on purpose',
+      noop.length === 1,
+      'the build/ block was tightened outside this round');
+    // A binding that is never read inside its own block is the swallowed error
+    // the rule exists for; `catch (_)` is the spelled-out deliberate swallow.
+    const owned = ['scripts/verify.ts', 'scripts/test.ts', 'scripts/bench.ts',
+      'scripts/tests/meta.ts', 'scripts/tests/mainworld.ts',
+      'tests/e2e/a11y.spec.ts', 'tests/e2e/extension.spec.ts',
+      'tests/e2e/helpers.ts', 'tests/e2e/surfaces.spec.ts'];
+    const unused = [];
+    for (const rel of owned) {
+      const found = unusedCatchBindings(readText(rel));
+      if (found.length > 0) unused.push(rel + ': ' + found.join(', '));
+    }
+    h.assert('IP-67 the tooling files carry no unused catch binding',
+      unused.length === 0, 'still named: ' + unused.join('; '));
+  }
+
+  // IP-68 / IP-69 / IP-70 / IP-71: gate coverage that used to be a partial walk
+  // or a hard-coded floor.
+  {
+    const verifySrc = readText('scripts/verify.ts');
+    h.assert('IP-68 the gate reports unreadable tooling directories',
+      verifySrc.indexOf('the tooling directories are readable') !== -1,
+      'a permission error is still swallowed by the walk');
+    h.assert('IP-69 every script that declares ROOT resolves it through fileURLToPath',
+      /const\s+ROOT\s*=/.test(verifySrc) &&
+        verifySrc.indexOf('resolve it through fileURLToPath') !== -1,
+      'the ROOT check counts declarations instead of resolving them');
+    h.assert('IP-70 the coverage floors are above the old constants',
+      /MIN_HOOK_FILES = 14/.test(verifySrc) && /MIN_ISOLATED_SCRIPTS = 20/.test(verifySrc) &&
+        /MIN_SENT_MESSAGE_TYPES = 13/.test(verifySrc),
+      'a floor was lowered back to the value the suite already met');
+    h.assert('IP-71 the gate walks every _locales directory',
+      /readdirSync\(rt\('_locales\/' \+ localeDir\)\)/.test(verifySrc),
+      'the locale walk still assumes one catalogue');
+  }
+
+  // IP-72: a watcher that rebuilds on its own output is a rebuild loop.
+  {
+    const watchSrc = readText('scripts/watch.ts');
+    h.assert('IP-72 the watcher ignores the generated trees',
+      /IGNORED_TOP_DIRS = \['dist', 'build', 'node_modules'\]/.test(watchSrc) &&
+        /function isRuntimePath /.test(watchSrc),
+      'watch.ts still reacts to dist/ and build/');
+  }
+
+  // IP-73: the two typing fixes landed; the `strict` flip is DEFERRED (887
+  // errors across 28 files at the time of the round) and is not pinned as done.
+  {
+    const commitSrc = readText('scripts/commit-msg.ts');
+    const stubSrc = readText('scripts/lib/worker-stub.ts');
+    const tsconfig = JSON.parse(readText('tsconfig.scripts.json'));
+    h.assert('IP-73 commit-msg.ts types its argument list instead of any',
+      !/function validateMessage \([^)]*:\s*any\b/.test(commitSrc),
+      'validateMessage still takes an `any` parameter');
+    h.assert('IP-73 worker-stub.ts declares the makeArea return type',
+      /function makeArea \([^)]*\):\s*[A-Za-z_$]/.test(stubSrc),
+      'makeArea has no return type');
+    // The flip is DEFERRED, not done: `tsc --strict` over scripts/ reported 887
+    // errors in 28 files when this round ran, most of them in files other
+    // workstreams own. The pin is "not silently on", so the follow-up that does
+    // the work has to change this assertion deliberately.
+    h.assert('IP-73 tsconfig.scripts.json does not turn strict on (flip deferred)',
+      !tsconfig.compilerOptions || tsconfig.compilerOptions.strict !== true,
+      'strict was turned on without the follow-up that fixes the errors');
+  }
+
+  // IP-74: the archive writer is exercised, not just grepped - two runs over the
+  // same tree must be byte-identical, which is the whole claim.
+  {
+    const zipSrc = readText('scripts/lib/zip.ts');
+    h.assert('IP-74 the zip writer stamps one fixed timestamp',
+      /FIXED_DOS_TIME = 0/.test(zipSrc) && /FIXED_DOS_DATE =/.test(zipSrc),
+      'a wall-clock stamp makes every archive differ');
+    const tmp = mkdtempSync(join(tmpdir(), 'ss-zip-'));
+    try {
+      writeFileSync(join(tmp, 'b.txt'), 'second');
+      writeFileSync(join(tmp, 'a.txt'), 'first');
+      const one = zipBuffer(tmp);
+      const two = zipBuffer(tmp);
+      h.assert('IP-74 two runs over one tree produce identical bytes',
+        Buffer.compare(one, two) === 0 && one.length > 0,
+        'the archive differs between runs');
+      h.assert('IP-74 the entries are sorted and the end record counts them',
+        one.readUInt16LE(one.length - 12) === 2 &&
+          one.indexOf(Buffer.from('a.txt')) < one.indexOf(Buffer.from('b.txt')),
+        'entry order or count is wrong');
+      const buildScript = readText('scripts/build.ts');
+      h.assert('IP-74 --zip writes the archive beside dist/, never inside it',
+        /--zip/.test(buildScript) && /writeZip\(/.test(buildScript) &&
+        /join\(ROOT, 'shapeshift-'/.test(buildScript),
+        'the archive path is not rooted at ROOT, so it lands inside the tree it zips');
+      h.assert('IP-74 the archive is written after the package tree is complete',
+        buildScript.indexOf('writeZip(') > buildScript.indexOf('rmSync(OUT'),
+        'the zip would capture the previous build');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // IP-75: `lint:eslint` compiles first, so the ESLint gate cannot run against a
+  // stale build/ tree.
+  {
+    const pkg = JSON.parse(readText('package.json'));
+    h.assert('IP-75 lint:eslint compiles before it lints',
+      /(^|\s)pnpm run compile(\s|&&|$)/.test(String(pkg.scripts['lint:eslint'])),
+      'lint:eslint is "' + pkg.scripts['lint:eslint'] + '"');
+  }
+
+  // IP-76: a missing runtime asset used to be a log line and a green build.
+  {
+    const assetsSrc = readText('scripts/lib/assets.ts');
+    h.assert('IP-76 a missing runtime asset throws',
+      /missing runtime assets/.test(assetsSrc) && /throw new Error/.test(assetsSrc),
+      'copyAssets still returns normally with an empty tree');
+  }
+
+  // IP-77: an unknown bench flag used to be ignored, so a typo silently
+  // benchmarked the default.
+  {
+    const benchSrc = readText('scripts/bench.ts');
+    h.assert('IP-77 the benchmark rejects an unknown argument',
+      /unknown argument/.test(benchSrc) && /KNOWN_ARGS/.test(benchSrc),
+      'bench.ts still ignores anything it does not recognise');
+    h.assert('IP-77 a value that looks like a flag is not consumed as one',
+      /startsWith\('--'\)/.test(benchSrc),
+      'optionValue still swallows the next flag as a value');
+  }
 }

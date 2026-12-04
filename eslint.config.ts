@@ -15,6 +15,13 @@
 //                     by `pnpm run typecheck:scripts` (tsc -p
 //                     tsconfig.scripts.json). ESLint here only adds the rules
 //                     tsc cannot express.
+//
+// IP-67: the tooling block's `caughtErrorsIgnorePattern` used to be `'^.*$'`,
+// which matches every name and therefore switched the rule off; the deliberate
+// swallow is `catch (_)` now. The build/ block below still carries the old
+// no-op pattern on purpose - the runtime sources are owned by other
+// workstreams and hold ~200 unused bindings, so tightening it here would fail
+// the gate on files this change may not touch.
 //   tests/**/*.ts     the Playwright suite, type-checked by
 //                     `pnpm run typecheck:e2e` (tsc -p tsconfig.e2e.json) and
 //                     linted by the same block as the tooling. It used to match
@@ -198,13 +205,18 @@ export default [
       // (a type annotation, a JSDoc type, an `import type`), so the base rule
       // is off and the TS-aware one replaces it.
       'no-unused-vars': 'off',
+      // IP-67: `caughtErrorsIgnorePattern` was `'^.*$'`, which matches EVERY
+      // name - so the pattern silently disabled the rule it sits beside and an
+      // unused catch binding, the classic swallowed error, was never reported.
+      // The deliberate swallow is now spelled `catch (_)`; anything else has to
+      // be used or renamed.
       '@typescript-eslint/no-unused-vars': [
         'error',
         {
           args: 'after-used',
           argsIgnorePattern: '^_',
           caughtErrors: 'all',
-          caughtErrorsIgnorePattern: '^.*$',
+          caughtErrorsIgnorePattern: '^_',
           varsIgnorePattern: '^_',
         },
       ],

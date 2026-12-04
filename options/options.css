@@ -18,6 +18,12 @@
   --indigo: #818cf8;
   --violet: #c084fc;
   --teal: #5eead4;
+  /* IP-55: the aurora gradient's stops read these instead of carrying their own
+     hex inside a markup attribute, so the ring and the brand mark move with the
+     palette. */
+  --ring-teal: var(--teal);
+  --ring-indigo: var(--indigo);
+  --ring-violet: var(--violet);
   --accent: #818cf8;
   --accent-2: #22d3ee;
   --ok: #34d399;

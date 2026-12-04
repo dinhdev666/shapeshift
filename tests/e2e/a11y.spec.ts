@@ -79,6 +79,11 @@ const PANELS = [
   'about',
 ];
 
+// The panels whose rows are rendered from the loaded config. Every other panel
+// is static markup, so "it has rows" is not a signal that applies to it - the
+// explicit assertion below is that the panel itself is on screen.
+const PANELS_WITH_ROWS = ['surfaces'];
+
 /**
  * Open one options panel and wait for it to be the active one.
  * @param page - Options page.
@@ -91,6 +96,31 @@ async function activatePanel(page: Page, name: string): Promise<void> {
   // active and fails with a named selector instead of auditing a half-switched
   // page after 500 ms of hoping.
   await page.waitForSelector(`#panel-${name}.active`, { state: 'visible' });
+}
+
+/**
+ * Wait until the panel that was just opened has really rendered.
+ *
+ * IP-59: this used to be a `waitForFunction(...).catch(() => {})` - a wait whose
+ * failure was swallowed, so the audit ran on whatever the DOM happened to hold
+ * and every panel still reported "no violations". The wait now applies only to
+ * the panel that has config-rendered rows (and its timeout is passed as the
+ * OPTIONS argument, not as the page-function argument, where it was ignored);
+ * every other panel gets an explicit assertion that it is on screen.
+ * @param page - Options page.
+ * @param name - Panel id, e.g. "identity".
+ * @returns Resolves once the panel is auditable.
+ */
+async function waitForRenderedPanel(page: Page, name: string): Promise<void> {
+  if (PANELS_WITH_ROWS.indexOf(name) !== -1) {
+    await page.waitForFunction(
+      () => document.querySelectorAll('#groupSurfaces [data-key]').length > 0,
+      undefined,
+      { timeout: 10000 }
+    );
+    return;
+  }
+  await expect(page.locator(`#panel-${name}`)).toBeVisible();
 }
 
 test.describe('Accessibility audit', () => {
@@ -122,16 +152,7 @@ test.describe('Accessibility audit', () => {
 
     for (const name of PANELS) {
       await activatePanel(page, name);
-      // Rows in Surfaces/Network/Identity are built asynchronously from
-      // ssConfig; waiting for the first row is the real "this panel rendered"
-      // signal.
-      await page
-        .waitForFunction(
-          () =>
-            document.querySelectorAll('#groupSurfaces [data-key]').length > 0,
-          { timeout: 10000 }
-        )
-        .catch(() => {});
+      await waitForRenderedPanel(page, name);
       const violations = await audit(page);
       expect(
         JSON.stringify(violations, null, 2),

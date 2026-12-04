@@ -54,7 +54,7 @@ runtime itself still has zero dependencies — `tsx`, `typescript-eslint` and
 | `pnpm run typecheck` | `tsc --noEmit` over every runtime `.ts` source, then `tsconfig.scripts.json` (the Node tooling) and `tsconfig.e2e.json`. |
 | `pnpm run typecheck:scripts` | `tsc -p tsconfig.scripts.json` — the tooling under `scripts/` and the two root configs. |
 | `pnpm run typecheck:e2e` | `tsc -p tsconfig.e2e.json` — the Playwright suite under `tests/e2e` alone. |
-| `pnpm run lint:eslint` | ESLint alone, over the same scope as `pnpm run lint`. |
+| `pnpm run lint:eslint` | Compiles, then ESLint alone, over the same scope as `pnpm run lint`. |
 | `pnpm run lint:prettier` | Prettier alone, over the checked set (the Playwright suite and the root JSON/YAML). |
 | `pnpm run lint:commits` | Conventional Commits check over every commit reachable from `HEAD`. |
 | `pnpm run format` | `prettier --write` over the checked set. |
@@ -66,6 +66,7 @@ runtime itself still has zero dependencies — `tsx`, `typescript-eslint` and
 ```bash
 pnpm run build           # -> dist/
 node --import tsx scripts/build.ts --out some/other/dir
+node --import tsx scripts/build.ts --zip   # -> dist/ + shapeshift-<version>.zip
 ```
 
 The build compiles the sources, runs `scripts/verify.ts` and aborts if the gate
@@ -74,6 +75,20 @@ fails. It then packages `build/` — the compiled `background/`, `core/`,
 TypeScript: `manifest.json`, `popup/popup.css`, `popup/popup.html`,
 `options/options.css`, `options/options.html`, `images/` and `_locales/` — plus
 `README.md`, `LICENSE` and `CHANGELOG.md` into `dist/`. `dist/` is git-ignored.
+
+`--out` names the package directory, and a value that names any OTHER existing
+directory is refused before the gate runs (IP-56): `--out core` used to pass the
+name guard, delete the TypeScript sources and still produce a green build.
+
+### The store archive
+
+`--zip` writes `shapeshift-<version>.zip` beside `dist/` (never inside it, so the
+`dist/` freshness check cannot see a file the build did not copy). The archive is
+reproducible (IP-74): `scripts/lib/zip.ts` walks `dist/` in sorted order and
+stamps every entry with one fixed timestamp, so the same tree always yields
+byte-identical bytes and a re-run produces no diff. It is STORE-only — no
+compression — which is what the Web Store accepts and what keeps the writer
+dependency-free.
 
 `build/` is a complete runtime tree, not just the compiled `.js`:
 `scripts/compile.ts` copies the non-TypeScript runtime files in as well, so the
@@ -199,6 +214,9 @@ them with the files on disk in both directions.
   before it installs anything. Its `classify()` takes a plain input object and
   is the pure decision `detect()` delegates to, so the rule is testable without
   a DOM.
+- `core/shared-tables.ts` — the tables more than one surface reads (IP-35). It
+  publishes `globalThis.ssSharedTables` and is pure data plus lookups, so the
+  declaration in `core/global-types.d.ts` is the whole contract.
 - `content/bootstrap.ts` — builds the PRNG, the noise function and the environment
   record from the stored config, and posts the MAIN-world handshake.
 - `content/content_main.ts` — installs every registered hook, in manifest order.
@@ -233,8 +251,9 @@ them with the files on disk in both directions.
 
 The rest of the unit tests live in `scripts/tests/*.ts` — one suite per
 area (`antibot`, `audio`, `commits`, `config`, `determinism`, `hooks-detection`,
-`hooks-mirrors`, `mainworld`, `meta`, `options`, `persona`, `rotation`,
-`selftest`, `sensors`, `stats`, `ui-contract`, `worker-state`) — loaded by
-`scripts/lib/suites.ts`. `scripts/test.ts` pins the set by name, so a suite
-that is renamed, removed or added without being registered there fails the
-build instead of quietly losing its assertions.
+`hooks-mirrors`, `hooks-shapes`, `mainworld`, `meta`, `options`, `persona`,
+`rotation`, `selftest`, `sensors`, `stats`, `ui-contract`, `worker-state`) —
+loaded by `scripts/lib/suites.ts`. `scripts/test.ts` pins the set by name, so a
+suite that is renamed or removed fails the build instead of quietly losing its
+assertions, and `scripts/verify.ts` fails when this list and `scripts/tests/`
+drift apart (IP-64).

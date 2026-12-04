@@ -11,7 +11,7 @@ Core idea: derive a deterministic PRNG seed from `(persistent salt, page origin)
 ## 2. Repository layout
 
 ```
-manifest.json                 MV3 manifest (permissions, content scripts, WAR)
+manifest.json                 MV3 manifest (permissions, content scripts, CSP)
 background/service-worker.ts  Rotation alarms, stats aggregation, message router
 core/                         Pure engine, no DOM assumptions
   config-schema.ts              Defaults, group table, presets (the one source)
@@ -24,6 +24,7 @@ core/                         Pure engine, no DOM assumptions
   timing.ts                     Timing/jitter helpers used by hooks
   stealth.ts                    Patch tracking + global cleanup
   chrome-versions.ts            Chrome version table shared by UA and WebGL
+  shared-tables.ts              Lookup tables more than one surface reads (ssSharedTables)
   global-types.d.ts             Ambient types for the globals core/ publishes
 content/                      Content scripts (ISOLATED world unless noted)
   hooks_*.ts                    One file per protected surface
@@ -74,7 +75,7 @@ never commit them.
 
 1. Create `content/hooks_<surface>.ts` following the existing file shape: push an installer onto `globalThis.ssHookInstallers`, guard with `ssStealth`, read values from `ssConfig`, perturb using `ssPRNG`, and call `ssStatsTracker.increment('<surface>Reads')`.
 2. Add the file to the **ISOLATED** `content_scripts[0].js` array in `manifest.json`, before `bootstrap.js`. A core helper the surface needs goes in that same array with the other `core/` entries, ahead of the hooks (`core/antibot.ts` is the example).
-3. If the page must see the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. `web_accessible_resources` stays empty on purpose, so nothing is injected by URL.
+3. If the page must see the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. The manifest declares no `web_accessible_resources` at all (IP-20), so nothing is injected by URL.
 4. Add the default to `core/config-schema.ts`, a `GROUPS` entry (which renders the toggle) in `options/options.ts`, and a chip in the `popup/popup.ts` module list if it deserves one.
 5. Document it in `README.md` (feature list + Protected surfaces table).
 
@@ -138,7 +139,7 @@ pnpm run migrate      # one-shot fp* -> ss* migration (idempotent)
 pnpm run bump         # stamp a new version into manifest.json, package.json and CHANGELOG.md
 pnpm run dev          # watch the runtime tree and rebuild dist/ on change
 pnpm run format       # prettier --write .
-pnpm run lint:eslint # ESLint alone
+pnpm run lint:eslint # compile, then ESLint alone
 pnpm run lint:prettier # Prettier alone
 pnpm run test:e2e     # Playwright + axe; run `node --import tsx scripts/build.ts` first
 pnpm run test:a11y    # the axe accessibility specs alone

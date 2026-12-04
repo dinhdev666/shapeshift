@@ -26,9 +26,10 @@
   'use strict';
 
   // Ascending order, stable desktop releases only. Keep the array sorted by
-  // major: pickChromeVersion() filters it by the host major and answers `null`
-  // when the host is newer than every entry, so the caller keeps the browser's
-  // own version rather than a release that never shipped.
+  // major: pickChromeVersion() filters it by the host major, answers the NEWEST
+  // entry when the host is above the table, and answers `null` only when the
+  // host is BELOW the table floor - the caller then keeps the browser's own
+  // version rather than a release that never shipped.
   const CHROME_STABLE_VERSIONS: string[] = [
     '144.0.7559.135',
     '145.0.7632.162',
@@ -67,16 +68,29 @@
   // CORE-12 exists to satisfy, so a fabricated build is the worst possible
   // answer.
   //
-  // The rule, now shared:
-  //   * prefer an ACTUAL table release whose major is not older than the host;
-  //   * when the host is newer than the whole table, answer `null` - the caller
-  //     keeps the host's real version rather than inventing a build number;
+  // The rule, now shared - three-way, and the same in both worlds:
+  //   * host major ABOVE the newest table entry -> the NEWEST table entry. It is
+  //     a real, shipped release, so a downgrade claim is a machine that exists;
+  //     answering null here would hand a live 160+ browser a version it must
+  //     not advertise, and answering a table entry above the host is impossible;
+  //   * host major INSIDE the table range -> the newest entry whose major is
+  //     <= host major (IP-07: a client must never advertise a build that did
+  //     not exist yet);
+  //   * host major BELOW the table floor -> `null`; the caller keeps the host's
+  //     own real version, which is a shipped release by definition;
+  //   * host major UNKNOWN -> the fixed window at the end of the table (CORE-12).
   //   * never splice one release's major onto another release's build.
   //
+  // IP-07: the filter used to be `>= hostMajor`, i.e. "not older than the host",
+  // which is the one direction a browser-management database checks first. The
+  // table starts at 144 while manifest.json allows Chrome 121, so a host on
+  // 121-143 was advertised a build up to 23 majors in the FUTURE - an
+  // impossibility that is a stronger tell than the fabricated build numbers this
+  // file was created to remove. A downgrade claim (a Chrome/144 client reporting
+  // Chrome/141) is at least a machine that exists.
+  //
   // The tradeoff is deliberate: stability is guaranteed per browser release,
-  // not across a browser update. A downgrade claim (a Chrome/141 client
-  // reporting Chrome/126) is a louder tell than a version that moves with the
-  // host, and the host-version fallback keeps the two worlds coherent either way.
+  // not across a browser update.
   //
   // `hash` must be the SAME value in both worlds (both derive it from the same
   // seed with the same FNV-1a fold), and `realMajor` is the same browser major
@@ -90,13 +104,24 @@
     major: string; minor: string; build: string; patch: string; full: string
   } | null {
     const hostMajor: number | null = (typeof realMajor === 'number' && isFinite(realMajor)) ? realMajor : null;
+    const newest: string = CHROME_STABLE_VERSIONS[CHROME_STABLE_VERSIONS.length - 1];
+    const floor: number = Number(CHROME_STABLE_VERSIONS[0].split('.')[0]);
     let candidates: string[];
     if (hostMajor === null) {
       const start = Math.max(0, CHROME_STABLE_VERSIONS.length - CHROME_VERSION_WINDOW);
       candidates = CHROME_STABLE_VERSIONS.slice(start);
+    } else if (hostMajor > Number(newest.split('.')[0])) {
+      // IP-07: above the table. The newest entry is a real release and the only
+      // answer that is both shipped and never newer than the host.
+      candidates = [newest];
+    } else if (hostMajor < floor) {
+      // IP-07: nothing in the table is old enough for this host. Returning null
+      // hands the answer back to the caller's own (real, shipped) version;
+      // picking an entry anyway would advertise a future build.
+      return null;
     } else {
       candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
-        return Number(v.split('.')[0]) >= hostMajor;
+        return Number(v.split('.')[0]) <= hostMajor;
       });
       if (candidates.length === 0) return null;
     }

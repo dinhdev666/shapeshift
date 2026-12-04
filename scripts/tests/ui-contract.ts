@@ -311,9 +311,17 @@ export async function run (h) {
     popupFallback.indexOf('reloadTabsOnRotation === false') !== -1 &&
     popupFallback.indexOf("rotationReloadScope === 'all'") !== -1,
     'the fallback reloads a different set of tabs than the engine would');
-  h.assert('SHAPE-18 the popup fallback advances the salt generation',
-    popupFallback.indexOf('ss_salt_generation') !== -1,
+  // IP-49: the generation is the worker's (AGENTS.md §6); the page-local
+  // fallback used to read-modify-write it, which is the second writer the
+  // contract exists to prevent.
+  h.assert('IP-49 the popup fallback writes no worker-owned rotation state',
+    popupFallback.indexOf('ss_salt_generation') === -1 &&
+    popupFallback.indexOf('ss_rotation_info') === -1,
     'a bfcache-restored tab keeps the pre-rotation identity forever');
+  h.assert('IP-50 the popup fallback names its salt keys instead of reading the area',
+    popupFallback.indexOf('chrome.storage.local.get(null)') === -1 &&
+    popupFallback.indexOf('async function rotationSaltKeys') !== -1,
+    'the whole storage area is pulled into the popup to find two salt keys');
   h.assert('SHAPE-18 the popup fallback keeps no rotation history log',
     popupFallback.indexOf('ss_rotation_history') === -1 &&
     popupFallback.indexOf('ROTATION_HISTORY_LIMIT') === -1,
@@ -476,9 +484,19 @@ export async function run (h) {
     optionsJs.indexOf("pct + ' percent of surfaces on'") !== -1,
     'the number "0" is announced with no unit');
   h.assert('UI-14 the popup score is labelled with its unit',
-    /id="heroScore" role="img" aria-label="[^"]*percent/.test(popupHtml) &&
+    /id="heroScore" role="img" aria-label="[^"]*"/.test(popupHtml) &&
     popupJs.indexOf("pct + ' percent of surfaces on'") !== -1,
     'the popup ring is the same unlabelled number');
+  // IP-51: the static first paint claimed a full 100 % before any read returned.
+  h.assert('IP-51 the popup first paint is neutral and busy until the read lands',
+    /id="heroScore"[^>]*>\u2014</.test(popupHtml) &&
+    /id="heroCard"[^>]*aria-busy="true"/.test(popupHtml) &&
+    /id="heroStatus">Checking\u2026</.test(popupHtml) &&
+    popupJs.indexOf("hero.removeAttribute('aria-busy')") !== -1,
+    'the popup still claims 100 percent before it has read anything');
+  h.assert('IP-51 the unavailable state still clears the busy flag',
+    /function setHeroUnavailable \(\) \{[\s\S]{0,400}removeAttribute\('aria-busy'\)/.test(popupJs),
+    'a failed read leaves the card spinning forever');
   h.assert('UI-14 every popup SVG is marked decorative',
     (popupHtml.match(/<svg(?![^>]*aria-hidden)/g) || []).length === 0,
     'screen readers traverse icon paths as content');
@@ -1011,13 +1029,18 @@ export async function run (h) {
 
   /**
    * Run the popup reset handler with a stubbed environment.
-   * @param {object} options `recorded` decides whether the rotation info write fails.
-   * @returns {Promise<object>} The toasts the handler produced, in order.
+   * IP-49: the popup writes no rotation record at all, so the one write it still
+   * owns - the local salt wipe - decides the outcome. `saltWipe: false` makes
+   * that throw; every `local.set` key is recorded, so a worker-owned write
+   * reappearing in this path fails the assertions instead of passing silently.
+   * @param {object} options `saltWipe` decides whether the local salt wipe throws.
+   * @returns {Promise<object>} The toasts, reloads and local write keys.
    */
   async function runResetHandler (options) {
     const opts = options || {};
     const toasts = [];
     const reloads = [];
+    const writes = [];
     const store = {};
     const chromeStub = {
       runtime: {
@@ -1041,15 +1064,19 @@ export async function run (h) {
             callback(out);
           },
           set: function (items, callback) {
-            if (opts.recorded === false && Object.prototype.hasOwnProperty.call(items, 'ss_rotation_info')) {
-              if (typeof callback === 'function' && !opts.silent) chromeStub.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
-            } else {
-              Object.assign(store, items);
-            }
+            Object.keys(items).forEach(function (key) { writes.push(key); });
+            Object.assign(store, items);
             if (typeof callback === 'function') callback();
             chromeStub.runtime.lastError = null;
           },
-          remove: function (keys, callback) { callback(); }
+          remove: function (keys, callback) {
+            if (opts.saltWipe === false) {
+              chromeStub.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
+              throw new Error('QUOTA_BYTES quota exceeded');
+            }
+            (Array.isArray(keys) ? keys : [keys]).forEach(function (key) { delete store[key]; });
+            if (typeof callback === 'function') callback();
+          }
         }
       }
     };
@@ -1068,27 +1095,33 @@ export async function run (h) {
       URL
     )({ reloadTabsOnRotation: true, rotationReloadScope: 'all' });
     await listener.click();
-    return { toasts: toasts, reloads: reloads, store: store };
+    return { toasts: toasts, reloads: reloads, writes: writes, store: store };
   }
 
-  const failedLog = await runResetHandler({ recorded: false });
+  const failedLog = await runResetHandler({ saltWipe: false });
   const failedText = failedLog.toasts.join(' | ');
-  h.assert('GAP-50 a rotation whose log write failed keeps its only toast',
-    failedLog.toasts.length === 1 && failedLog.toasts[0].indexOf('rotation log failed') !== -1,
-    'the honesty toast was overwritten: ' + JSON.stringify(failedLog.toasts));
+  h.assert('GAP-50 a rotation whose local reset failed keeps its only toast',
+    failedLog.toasts.length === 1 &&
+    failedLog.toasts[0].indexOf('the local reset failed') !== -1 &&
+    failedLog.writes.indexOf('ss_rotation_info') === -1 &&
+    failedLog.writes.indexOf('ss_salt_generation') === -1,
+    'the honesty toast was overwritten: ' + JSON.stringify(failedLog.toasts)
+      + ' writes: ' + JSON.stringify(failedLog.writes));
   h.assert('GAP-50 that toast still reports the tabs that really reloaded',
     failedLog.toasts.length === 1 && failedLog.toasts[0].indexOf('2 tab(s) reloaded') !== -1 &&
     failedLog.reloads.length === 2,
     failedText || 'no toast at all');
-  h.assert('GAP-50 a failed log write never reads as a clean "New identity generated"',
+  h.assert('GAP-50 a failed local reset never reads as a clean "New identity generated"',
     failedText.indexOf('New identity generated') === -1,
     failedText);
 
-  const cleanLog = await runResetHandler({ recorded: true });
-  h.assert('GAP-50 a recorded rotation says so once, with the reload count',
+  const cleanLog = await runResetHandler({});
+  h.assert('GAP-50 a rotation that only reloaded says so once, with the reload count',
     cleanLog.toasts.length === 1 &&
-    cleanLog.toasts[0] === 'New identity generated - 2 tab(s) reloaded',
-    JSON.stringify(cleanLog.toasts));
+    cleanLog.toasts[0] === 'New identity generated - 2 tab(s) reloaded' &&
+    cleanLog.writes.indexOf('ss_rotation_info') === -1 &&
+    cleanLog.writes.indexOf('ss_salt_generation') === -1,
+    JSON.stringify(cleanLog.toasts) + ' writes: ' + JSON.stringify(cleanLog.writes));
 
   // -------------------------------------------------------------------------
   // GAP-53: the two copies of the user-facing copy agree, character for character.
@@ -1218,4 +1251,37 @@ export async function run (h) {
   h.assert('P-1 the global strip still prints its interval and a real countdown',
     globalStrip.status === 'Every 24h' && /h|min/.test(globalStrip.next),
     JSON.stringify(globalStrip));
+
+  // -------------------------------------------------------------------------
+  // IP-42 / IP-55 - the stat strip and the palette
+  // -------------------------------------------------------------------------
+  // IP-42: a failed read fell through and painted zeroes as facts, right under a
+  // hero that already said "Status unavailable".
+  h.assert('IP-42 the popup stat strip refuses to paint zeroes after a failed read',
+    /async function loadStats \(\) \{[\s\S]{0,900}if \(lastStorageError\) \{/.test(popupJs) &&
+    popupJs.indexOf("if ($('sitesProtected')) $('sitesProtected').textContent = '\u2014';") !== -1 &&
+    popupJs.indexOf("if ($('rotationCount')) $('rotationCount').textContent = '\u2014';") !== -1,
+    'a failed read still reads 0 sites / 0 signals / 0 rotations');
+
+  // IP-55: the aurora stops and the ring length were the two values a markup
+  // attribute or a stylesheet kept outside the token layer.
+  const ringStops = /stop-color="var\(--ring-(teal|indigo|violet)\)"/g;
+  h.assert('IP-55 both gradients take their stops from the ring tokens',
+    (popupHtml.match(ringStops) || []).length === 6 &&
+    (optionsHtml.match(ringStops) || []).length === 6 &&
+    popupHtml.indexOf('stop-color="#') === -1 && optionsHtml.indexOf('stop-color="#') === -1,
+    'a palette change still has to be made twice');
+  h.assert('IP-55 both stylesheets declare the ring tokens',
+    popupCss.indexOf('--ring-teal: var(--teal);') !== -1 &&
+    popupCss.indexOf('--ring-indigo: var(--indigo);') !== -1 &&
+    popupCss.indexOf('--ring-violet: var(--violet);') !== -1 &&
+    optionsCss.indexOf('--ring-teal: var(--teal);') !== -1 &&
+    optionsCss.indexOf('--ring-indigo: var(--indigo);') !== -1 &&
+    optionsCss.indexOf('--ring-violet: var(--violet);') !== -1,
+    'the stops name a token no stylesheet defines');
+  h.assert('IP-55 the ring circumference comes from the engine, not the sheet',
+    popupJs.indexOf("setProperty('--ring-circumference', String(globalThis.ssRingCircumference))") !== -1 &&
+    optionsJs.indexOf("setProperty('--ring-circumference', String(globalThis.ssRingCircumference))") !== -1 &&
+    popupCss.indexOf('--ring-circumference: 251.3;') !== -1,
+    'the stylesheet still owns the dash length the engine draws against');
 }

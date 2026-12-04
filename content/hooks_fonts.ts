@@ -74,12 +74,22 @@
       'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
       'math', 'emoji', 'fangsong', 'inherit', 'initial', 'unset', 'revert'
     ]);
+    // IP-35: the live tables are the ones core/shared-tables.js publishes on
+    // `globalThis.ssSharedTables`, so this world and the MAIN-world copy share
+    // ONE font list instead of two hand-kept duplicates. The literals above and
+    // below stay as the fallback, so a missing module degrades to today's
+    // values and the IMP-93 parity pins keep a block to compare.
+    const sharedTables = globalThis.ssSharedTables;
+    const fontTable = (sharedTables && sharedTables.fontFamilies) || FONT_FAMILIES;
+    const GENERIC = new Set(
+      (sharedTables && sharedTables.genericFamilies) || GENERIC_FAMILIES
+    );
     // IMP-39: the allowed-family lookup is a Set built ONCE per install (the
     // O(60) `indexOf` over the persona's font list and the two array literals
     // it used to build per call are gone), so `measureText()` - which sits in
     // text-layout hot loops - does one Set probe per requested family.
     const ALLOWED_FONTS = new Set();
-    const OS_FONTS = FONT_FAMILIES[personaOs] || FONT_FAMILIES.windows;
+    const OS_FONTS = fontTable[personaOs] || fontTable.windows;
     for (let i = 0; i < OS_FONTS.length; i++) ALLOWED_FONTS.add(OS_FONTS[i].toLowerCase());
     const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
 
@@ -115,7 +125,7 @@
       for (let i = 0; i < parsed.families.length; i++) {
         const name = parsed.families[i].trim().toLowerCase();
         if (!name) continue;
-        if (GENERIC_FAMILIES.has(name)) continue;
+        if (GENERIC.has(name)) continue;
         if (!ALLOWED_FONTS.has(name)) return true;
       }
       return false;
@@ -187,13 +197,23 @@
 
       const origCheck = document.fonts.check;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(document.fonts.check)) {
+      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(origCheck)) {
+        // IP-31: `check` is installed on `FontFaceSet.prototype`, where the
+        // native lives, instead of on the instance. The instance define left
+        // `Object.getOwnPropertyNames(document.fonts)` naming this extension
+        // where a real FontFaceSet owns nothing, and it left the prototype's own
+        // `check` readable straight past the shim - the MAIN-world copy
+        // (page_world_injector.js) already patches the prototype. The flags are
+        // copied off the descriptor being replaced (AGENTS.md §3 rule 5).
+        const fontsProto = Object.getPrototypeOf(document.fonts);
+        if (!fontsProto) return;
+        const nativeDesc = Object.getOwnPropertyDescriptor(fontsProto, 'check');
 
         // GAP-48: `FontFaceSet.check(font, text)` has native arity 1 - `text` is
         // optional and does not count toward length - so the two-parameter
         // wrapper was a one-line arity tell. The optional argument is read from
         // `arguments` and forwarded exactly as given.
-        document.fonts.check = function (font) {
+        const installedCheck = function (font) {
           const text = arguments.length > 1 ? arguments[1] : undefined;
           if (globalThis.ssTimingUtils) {
             globalThis.ssTimingUtils.randomDelaySync();
@@ -211,7 +231,21 @@
             ? origCheck.call(this, font, text)
             : origCheck.call(this, font);
         };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(document.fonts.check);
+        try {
+          Object.defineProperty(fontsProto, 'check', {
+            value: installedCheck,
+            writable: nativeDesc ? nativeDesc.writable : true,
+            enumerable: nativeDesc ? nativeDesc.enumerable : false,
+            configurable: true
+          });
+        } catch (e) {
+          // A frozen prototype must never mean the protection silently
+          // disappears from the log, but inventing an own property on the
+          // instance is the leak IP-31 removed, so the native stays.
+          log('[shapeshift][fonts] FontFaceSet.prototype is frozen, check left native');
+          return;
+        }
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedCheck);
 
         log('[shapeshift][fonts] FontFaceSet.check hooked');
       }

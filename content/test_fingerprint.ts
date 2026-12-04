@@ -1,6 +1,22 @@
 // Fingerprint sampler utilities for debugging/testing.
 (function () {
-  const hash = globalThis.ssHashString || (s => s.length);
+  // IP-37: the fallback used to be `s => s.length`, so in any realm that evaluated
+  // this file before core/hash.js (or without it) every per-surface digest was the
+  // character count of its sample and the composite digest was a list of lengths -
+  // two surfaces with the same-length sample hashed identically, and the digest
+  // changed with a value it was supposed to fingerprint. The fallback is now the
+  // real FNV-1a fold, byte-identical to core/hash.js `hashString`, so a report
+  // produced without the module is comparable with one produced with it.
+  const hash = globalThis.ssHashString || function (s) {
+    let h = 0x811C9DC5;
+    const text = String(s);
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+      h >>>= 0;
+    }
+    return h >>> 0;
+  };
   // GAP-11: `debug` used to be snapshotted here, at parse time - and when this
   // file evaluates, `globalThis.ssConfig` is still the DEFAULTS object; the
   // merged stored config is assigned later, inside the async ssLoadConfig() that
@@ -246,18 +262,30 @@
 
   // Structured form used by the Options self-test: the composite digest plus the
   // per-surface digests and the list of surfaces the sampler could not reach.
-  async function testFingerprintReport () {
-    const samples: Record<string, unknown> = {};
+  // IP-36: the report takes an optional per-surface sample override. The
+  // production self-test could only sample the LIVE surfaces, so a surface that
+  // silently stopped being reachable was indistinguishable from one that answered
+  // correctly - and the only way to exercise the digest path for, say, a blocked
+  // canvas was to run the whole extension. A caller (the Options self-test, a
+  // unit suite) can now pin one surface's sample and read the digest the real
+  // path would produce. Omitting the argument is exactly the old behaviour.
+  async function testFingerprintReport (samples?: Record<string, unknown>) {
+    const overrides = samples || {};
     const parts: Record<string, string> = {};
     const warnings = [];
     // IMP-85: the ids whose sample came from a MAIN-world-patched surface, so the
     // reader can tell an ISOLATED digest part from a page-world one.
     const mainWorldOnly = [];
+    // The collected samples stay LOCAL: the argument is the caller's override map
+    // and must not be written through.
+    const collected: Record<string, unknown> = {};
     let composite = '';
     for (let i = 0; i < SURFACES.length; i++) {
       const surface = SURFACES[i];
-      const sample = safe(surface.sample, surface.error);
-      samples[surface.id] = sample;
+      const sample = Object.prototype.hasOwnProperty.call(overrides, surface.id)
+        ? overrides[surface.id]
+        : safe(surface.sample, surface.error);
+      collected[surface.id] = sample;
       if (surface.world === 'MAIN') mainWorldOnly.push(surface.id);
       // Canvas is hashed as its raw data URL; the others as JSON, exactly as
       // before - the composite digest is compared across versions, so the
@@ -271,10 +299,10 @@
     }
 
     dlog("[shapeshift][test] samples", {
-      canvas: typeof samples.canvas === "string" ? samples.canvas.slice(0, 32) + "..." : samples.canvas,
-      webgl: samples.webgl,
-      audio: samples.audio,
-      navigator: samples.navigator
+      canvas: typeof collected.canvas === "string" ? collected.canvas.slice(0, 32) + "..." : collected.canvas,
+      webgl: collected.webgl,
+      audio: collected.audio,
+      navigator: collected.navigator
     });
 
     return {
@@ -285,8 +313,11 @@
     };
   }
 
-  async function testFingerprint () {
-    const report = await testFingerprintReport();
+  // IP-36: the override travels through the digest-only entry point too, so a
+  // caller that pins one surface's sample gets the composite the live path would
+  // have produced for it.
+  async function testFingerprint (samples?: Record<string, unknown>) {
+    const report = await testFingerprintReport(samples);
     return report.composite;
   }
 

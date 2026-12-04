@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import { stripJsComments, stripLineComments } from './lib/source-scan.ts';
 import { RUNTIME_DIRS } from './lib/emit.ts';
+import { buildInputs, staleBuildFiles } from './lib/staleness.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const LINT = process.argv.includes('--lint');
@@ -1134,6 +1135,18 @@ existsSync(join(BUILD, 'manifest.json'))
   ? ok('build/ holds the compiled runtime tree')
   : fail('build/ holds the compiled runtime tree',
     'build/ is missing - run `pnpm run compile` (or `pnpm run verify`, which compiles first)');
+// IP-58: a MISSING tree was the only staleness the gate could see. The check
+// below is the other half - the tree exists but is older than a source - and it
+// runs the same walk the benchmark uses (scripts/lib/staleness.ts), so "the gate
+// is green" can no longer mean "the gate read the previous emission". Editing a
+// hook and skipping the compile is exactly the case that used to pass.
+const staleInputs = staleBuildFiles(ROOT, BUILD);
+staleInputs.length === 0
+  ? ok('build/ is not older than any runtime source (' + buildInputs(ROOT).length + ' inputs)')
+  : fail('build/ is not older than any runtime source',
+    staleInputs.length + ' stale or missing: ' + staleInputs.slice(0, 5).join(', ') +
+    (staleInputs.length > 5 ? ' ... and ' + (staleInputs.length - 5) + ' more' : '') +
+    ' - run `pnpm run compile`');
 
 section('manifest.json');
 const manifestPath = join(ROOT, 'manifest.json');
@@ -1273,17 +1286,20 @@ if (manifest) {
   // path; publishing
   // content/page_world_injector.js to WAR hands any page the whole MAIN-world
   // persona derivation; one `externally_connectable` match lets a listed site
-  // drive the router outright. Pin all three halves: the key must still be
-  // there and still be empty, and the worker must not listen on the external
-  // channel. This is deliberately NOT a --lint rule: it is a structural
-  // contract, and a widened surface is a security change, not a style one.
+  // drive the router outright. Pin all three halves: nothing may be published,
+  // and the worker must not listen on the external channel. This is deliberately
+  // NOT a --lint rule: it is a structural contract, and a widened surface is a
+  // security change, not a style one.
+  //
+  // IP-20 (core half): the closed surface is now stated by ABSENCE - the key is
+  // gone from manifest.json rather than present-and-empty, which is the same
+  // contract with one less line that can be talked into holding something. Both
+  // spellings are accepted here; a non-empty list is not, in either.
   const reach = pageReachableSurface(manifest);
-  reach.declared && reach.resources.length === 0
-    ? ok('web_accessible_resources stays empty')
-    : fail('web_accessible_resources stays empty',
-      reach.declared
-        ? 'listed: ' + reach.resources.join(', ') + ' - any page could fetch it by URL'
-        : 'the key is gone - Chrome then publishes nothing, so state the closed surface as an empty list');
+  reach.declared === false || reach.resources.length === 0
+    ? ok('web_accessible_resources publishes nothing')
+    : fail('web_accessible_resources publishes nothing',
+      'listed: ' + reach.resources.join(', ') + ' - any page could fetch it by URL');
   manifest.externally_connectable === undefined && reach.matches.length === 0
     ? ok('no externally_connectable matches')
     : fail('no externally_connectable matches',
@@ -1307,7 +1323,13 @@ if (manifest) {
     web_accessible_resources: [{ resources: ['content/page_world_injector.js'], matches: ['<all_urls>'] }],
     externally_connectable: { matches: ['https://example.com/*'] }
   });
-  seededReach.resources.length === 1 && seededReach.matches.length === 1
+  const absentReach = pageReachableSurface({});
+  const emptyReach = pageReachableSurface({ web_accessible_resources: [] });
+  // IP-20: the scan must report a published file, and must read BOTH closed
+  // spellings - the key absent and the key present-and-empty - as closed.
+  seededReach.resources.length === 1 && seededReach.matches.length === 1 &&
+    absentReach.declared === false && absentReach.resources.length === 0 &&
+    emptyReach.declared === true && emptyReach.resources.length === 0
     ? ok('the page-reachable surface scan still sees a published file')
     : fail('the page-reachable surface scan still sees a published file',
       'seeded manifest read ' + seededReach.resources.length + ' resources and ' + seededReach.matches.length + ' matches');
@@ -1473,7 +1495,7 @@ if (manifest) {
           { filename: 'core/config-schema.js' });
         const declared = sandbox.ssConfigSchema && sandbox.ssConfigSchema.defaults;
         return declared && typeof declared === 'object' ? declared : null;
-      } catch (e) {
+      } catch (_) {
         return null;
       }
     })();
@@ -1523,6 +1545,25 @@ if (manifest) {
 }
 
 section('hook coverage');
+// IP-70: the three floors in this file (hook files, ISOLATED runtime files,
+// sent message types) were bare literals inline in a boolean, so the number a
+// reader had to trust was invisible and its reason was unstated. Each one is a
+// named constant here with the reason it holds: the floor is not the contract -
+// the set comparison beside it is - it is the guard against the SCAN silently
+// seeing nothing, which a set comparison over an empty list cannot report.
+//
+// 14 = the protected surfaces content/hooks_*.ts held when the floor was set.
+// A drop means a hook file was deleted or the walk stopped reading content/;
+// either way the manifest comparison below would otherwise pass on a shorter
+// list and the gate would report fewer protected surfaces without saying so.
+const MIN_HOOK_FILES = 14;
+// 20 = the ISOLATED runtime files (core/ + content/, minus the MAIN-world
+// entries and the on-demand sampler) at the same time. A drop means the walk
+// stopped descending into a runtime directory.
+const MIN_ISOLATED_SCRIPTS = 20;
+// 13 = the distinct `type: 'X'` senders across the runtime. A drop means the
+// sender scan stopped reading one of the controllers.
+const MIN_SENT_MESSAGE_TYPES = 13;
 // GATE-01: the hook list is derived from the FILESYSTEM, not from the manifest.
 // Deriving it from the manifest made the gate blind to its own subject: the
 // previous section proves the listed files exist, so a hook file that nobody
@@ -1534,7 +1575,7 @@ section('hook coverage');
   const isolatedScripts = manifest && (manifest.content_scripts || []).filter((cs) => cs.world === 'ISOLATED')[0];
   const listedHooks = hookIdsFromManifest(isolatedScripts ? isolatedScripts.js : []);
   const hookDiff = hookSetDiff(onDisk, listedHooks);
-  onDisk.length >= 14 && hookDiff.missing.length === 0 && hookDiff.extra.length === 0
+  onDisk.length >= MIN_HOOK_FILES && hookDiff.missing.length === 0 && hookDiff.extra.length === 0
     ? ok('manifest.json loads every one of the ' + onDisk.length + ' hook files on disk')
     : fail('manifest.json loads every one of the ' + onDisk.length + ' hook files on disk',
       [
@@ -1593,7 +1634,7 @@ section('hook coverage');
   const coverage = manifestCoverageDiff(expectedIsolated, listedIsolated, mainWorldFiles);
   const unlisted = coverage.unlisted;
   const phantom = coverage.phantom;
-  expectedIsolated.length >= 20 && unlisted.length === 0 && phantom.length === 0
+  expectedIsolated.length >= MIN_ISOLATED_SCRIPTS && unlisted.length === 0 && phantom.length === 0
     ? ok('manifest.json loads every ISOLATED runtime file on disk (' + expectedIsolated.length + ')')
     : fail('manifest.json loads every ISOLATED runtime file on disk (' + expectedIsolated.length + ')',
       [unlisted.length > 0 ? 'on disk, not listed: ' + unlisted.join(', ') : '',
@@ -1671,7 +1712,7 @@ if (manifest && manifest.default_locale) {
         const p = join(ROOT, '_locales', d, 'messages.json');
         if (!existsSync(p)) { localeKeys[d] = null; return; }
         try { localeKeys[d] = Object.keys(JSON.parse(text(p))).sort(); }
-        catch (e) { localeKeys[d] = null; }
+        catch (_) { localeKeys[d] = null; }
       });
       const unreadable = localeDirs.filter((d) => localeKeys[d] === null);
       unreadable.length === 0
@@ -1698,7 +1739,7 @@ if (manifest && manifest.default_locale) {
           const c = JSON.parse(text(p));
           const msg = c.appDescription && c.appDescription.message;
           if (typeof msg === 'string' && msg.length > 132) tooLongDesc.push(d + '=' + msg.length);
-        } catch (e) { /* parse failure already reported above */ }
+        } catch (_) { /* parse failure already reported above */ }
       });
       tooLongDesc.length === 0
         ? ok('appDescription fits the 132-character store limit')
@@ -2166,6 +2207,84 @@ lineRefLines.length === 0
   ? ok('ARCHITECTURE.md quotes no line counts or line numbers')
   : fail('ARCHITECTURE.md quotes no line counts or line numbers', lineRefLines.slice(0, 3).join(' | '));
 
+// IP-64: BUILD.md enumerated seventeen suites and called the set "pinned by
+// name" - true of EXPECTED_SUITES in scripts/test.ts, false of the paragraph a
+// reader actually reads. `hooks-shapes` was the eighteenth. The enumeration is
+// now checked against the directory, so a suite that is added, renamed or
+// removed fails the build until the document follows.
+{
+  const buildDoc = text(join(ROOT, 'BUILD.md'));
+  const suiteNames = readdirSync(join(ROOT, 'scripts', 'tests'))
+    .filter((entry) => entry.endsWith('.ts'))
+    .map((entry) => entry.slice(0, -'.ts'.length))
+    .sort();
+  const undocumentedSuites = suiteNames.filter((name) => buildDoc.indexOf('`' + name + '`') === -1);
+  suiteNames.length > 0 && undocumentedSuites.length === 0
+    ? ok('BUILD.md names all ' + suiteNames.length + ' unit suites')
+    : fail('BUILD.md names all ' + suiteNames.length + ' unit suites',
+      undocumentedSuites.length > 0
+        ? 'not named in BUILD.md: ' + undocumentedSuites.join(', ')
+        : 'no suite files found under scripts/tests/');
+}
+
+// IP-65: the README's console block quoted a line no source prints
+// (`[shapeshift][page][timezone] Real offset: ...`), while the other three were
+// real - so a reader who enabled debug logging and looked for that line found
+// nothing, and nothing failed. Every `[shapeshift]` line the README quotes must
+// have its STATIC text (the part before the first value) in the compiled
+// runtime, so a renamed log line fails the build. The static prefix is what a
+// reader searches for; the values after it are per-install.
+{
+  const readmeSrc = text(join(ROOT, 'README.md'));
+  const quoted = readmeSrc.split(String.fromCharCode(10))
+    .map((line) => line.trim())
+    .filter((line) => line.indexOf('[shapeshift]') === 0);
+  const runtimeText = RUNTIME_DIRS
+    .map((dir) => (existsSync(rt(dir)) ? readdirSync(rt(dir)) : []))
+    .map((entries, i) => entries
+      .filter((entry) => extname(entry) === '.js')
+      .map((entry) => text(rt(RUNTIME_DIRS[i] + '/' + entry)))
+      .join(String.fromCharCode(10)))
+    .join(String.fromCharCode(10));
+  const unprinted = quoted.filter((line) => {
+    const message = line.slice(line.lastIndexOf(']') + 1).trim();
+    // The static prefix ends at the first value: a digit or a `{...}` payload.
+    const prefix = message.split(/\d|\{/, 1)[0].trim();
+    return prefix.length < 5 || runtimeText.indexOf(prefix) === -1;
+  });
+  quoted.length >= 4 && unprinted.length === 0
+    ? ok('every console line the README quotes is printed by the runtime (' + quoted.length + ')')
+    : fail('every console line the README quotes is printed by the runtime',
+      unprinted.length > 0
+        ? 'no source prints: ' + unprinted.join(' | ')
+        : 'the README quotes no console output - the scan is not reading it');
+}
+
+// IP-66: CHANGELOG.md claimed "the 1652 unit assertions" and nothing computes
+// that number, so every suite addition made it wrong - the class of number
+// ARCHITECTURE.md §10 already forbids for line counts. The rule is scoped to
+// the [Unreleased] section: a released section is the record of what shipped
+// then, and a count in it is history rather than a claim about today.
+{
+  const COUNT_CLAIM = /\b\d[\d,.]*\s+(?:unit\s+)?(?:assertions?|tests?|checks?)\s+(?:that\s+)?(?:pass|passed|execute|run)\b|\b\d[\d,.]*\s+unit\s+assertions\b/i;
+  const changelog = text(join(ROOT, 'CHANGELOG.md'));
+  const unreleasedAt = changelog.indexOf('## [Unreleased]');
+  const nextRelease = unreleasedAt === -1 ? -1 : changelog.indexOf(String.fromCharCode(10) + '## [', unreleasedAt + 1);
+  const unreleased = unreleasedAt === -1 ? '' : changelog.slice(unreleasedAt, nextRelease === -1 ? undefined : nextRelease);
+  const claims = unreleased.split(String.fromCharCode(10))
+    .filter((line) => COUNT_CLAIM.test(line))
+    .map((line) => line.trim());
+  // Positive control: the scan has to flag the exact sentence IP-66 removed and
+  // leave a count-free line alone.
+  const seeded = 'the 1652 unit assertions, ESLint and Prettier all pass';
+  COUNT_CLAIM.test(seeded) && !COUNT_CLAIM.test('ESLint, Prettier, `tsc` and the benchmark all pass')
+    ? ok('the assertion-count scan reads the claim IP-66 removed')
+    : fail('the assertion-count scan reads the claim IP-66 removed', 'a seeded claim was not classified');
+  claims.length === 0
+    ? ok('the CHANGELOG quotes no assertion count nothing computes')
+    : fail('the CHANGELOG quotes no assertion count nothing computes', claims.slice(0, 2).join(' | '));
+}
+
 // GATE-17: the README's protected-surface table is the user-facing promise, and
 // nothing tied it to the files that ship. Fourteen hook files existed while the
 // table had no User-Agent row - a surface the extension does protect and the
@@ -2522,7 +2641,7 @@ section('message type contract');
     messageTypesHandled(code).forEach((type) => addUnique(handledTypes, type));
   });
   const contract = messageContractDiff(sentTypes.sort(), handledTypes.sort());
-  sentTypes.length >= 13 && contract.unhandled.length === 0
+  sentTypes.length >= MIN_SENT_MESSAGE_TYPES && contract.unhandled.length === 0
     ? ok('every message type sent by the runtime has a handler (' + sentTypes.length + ' types)')
     : fail('every message type sent by the runtime has a handler',
       contract.unhandled.length > 0
@@ -3560,18 +3679,68 @@ const surfaces = [
   ['popup/popup.html', 'ssMarkPopup', 'ssRingPopup'],
   ['options/options.html', 'ssMarkOptions', 'ssRingOptions']
 ];
+// IP-55: a stop may be written as the literal spec hex OR as a `var(--ring-*)`
+// token, so the aurora ramp moves with the palette instead of carrying a hex
+// inside a markup attribute. The token is resolved through the page's OWN
+// stylesheet, so what is compared is the colour the page actually paints - and
+// the RAW form is compared too, because "unified" means both headers spell the
+// stop the same way, not merely that they happen to resolve to the same hex.
+const cssVars = (rel) => {
+  const vars = new Map();
+  (text(join(ROOT, rel)).match(/^\s*--[a-z0-9-]+\s*:\s*[^;]+;/gm) || []).forEach((line) => {
+    const m = /^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/.exec(line);
+    if (m && !vars.has(m[1])) vars.set(m[1], m[2].trim());
+  });
+  return vars;
+};
+const resolveStop = (raw, vars, depth) => {
+  const value = String(raw).trim();
+  const ref = /^var\(\s*(--[a-z0-9-]+)\s*\)$/.exec(value);
+  if (!ref) return value;
+  if (depth > 8 || !vars.has(ref[1])) return value;
+  return resolveStop(vars.get(ref[1]), vars, depth + 1);
+};
+// offset -> Map(raw stop-color -> resolved colour), across every gradient in the page.
+const pageStops = (rel, vars) => {
+  const stops = new Map();
+  (text(join(ROOT, rel)).match(/offset="[^"]*" stop-color="[^"]*"/g) || []).forEach((tag) => {
+    const m = /^offset="([^"]*)" stop-color="([^"]*)"/.exec(tag);
+    if (!stops.has(m[1])) stops.set(m[1], new Map());
+    stops.get(m[1]).set(m[2], resolveStop(m[2], vars, 0));
+  });
+  return stops;
+};
+const stopSignature = (stops) => brand.AURORA
+  .map((stop) => stop.offset + '=' + [...(stops.get(stop.offset) || new Map())].join('|'))
+  .join(' ');
 const brandFails = [];
+const brandStops = new Map();
 surfaces.forEach(([rel, markId, ringId]) => {
   const html = text(join(ROOT, rel));
   geometry.forEach((frag) => { if (!html.includes(frag)) brandFails.push(rel + ' geometry ' + frag); });
+  const vars = cssVars(rel.replace(/\.html$/, '.css'));
+  const stops = pageStops(rel, vars);
+  brandStops.set(rel, stops);
   brand.AURORA.forEach((stop) => {
-    const tag = `offset="${stop.offset}" stop-color="${stop.color}"`;
-    if (!html.includes(tag)) brandFails.push(rel + ' stop ' + stop.color);
+    const forms = stops.get(stop.offset);
+    const resolved = forms ? [...forms.values()] : [];
+    if (!forms || forms.size !== 1 || resolved[0] !== stop.color) {
+      brandFails.push(rel + ' stop ' + stop.offset + ' ' + stop.color +
+        ' (page declares ' + (forms ? [...forms.keys()].join('|') : 'nothing') + ')');
+    }
   });
   [markId, ringId].forEach((id) => {
     if (!html.includes(`id="${id}"`)) brandFails.push(rel + ' gradient ' + id);
   });
 });
+// Unified means spelled the same way on both pages: a literal hex on one page and
+// a token on the other is the drift this gate exists to catch, even when both
+// resolve to the same colour today.
+const [firstStops, secondStops] = surfaces.map(([rel]) => brandStops.get(rel));
+if (stopSignature(firstStops) !== stopSignature(secondStops)) {
+  brandFails.push('popup/options spell the aurora stops differently: ' +
+    stopSignature(firstStops) + ' vs ' + stopSignature(secondStops));
+}
 // The CSS must reference the ring gradients the HTML defines.
 [['popup/popup.css', 'ssRingPopup'], ['options/options.css', 'ssRingOptions']].forEach(([rel, id]) => {
   if (!text(join(ROOT, rel)).includes(`url(#${id})`)) brandFails.push(rel + ' url(#' + id + ')');
@@ -3607,9 +3776,17 @@ section('scripts tooling');
 // so the same Windows-breaking form was invisible in `scripts/tests/`,
 // `scripts/lib/` and `tests/e2e/`, where it sat in a helper nobody called.
 const scriptFiles = [];
+// IP-68: an unreadable directory used to `return` in silence, which yields zero
+// scripts and makes the "every root-resolving script uses fileURLToPath" check
+// pass on an empty set - the same condition scripts/lib/suites.ts treats as a
+// hard failure. The error is collected and reported with the directory name.
+const scriptDirErrors = [];
 function collectScripts (dir) {
   let entries = [];
-  try { entries = readdirSync(join(ROOT, dir), { withFileTypes: true }); } catch (e) { return; }
+  try { entries = readdirSync(join(ROOT, dir), { withFileTypes: true }); } catch (e) {
+    scriptDirErrors.push(dir + ' (' + (e && e.message ? e.message : String(e)) + ')');
+    return;
+  }
   for (const entry of entries) {
     const rel = dir + '/' + entry.name;
     if (entry.isDirectory()) collectScripts(rel);
@@ -3619,6 +3796,9 @@ function collectScripts (dir) {
 }
 collectScripts('scripts');
 collectScripts('tests');
+scriptDirErrors.length === 0
+  ? ok('the tooling directories are readable (' + scriptFiles.length + ' scripts)')
+  : fail('the tooling directories are readable', scriptDirErrors.join(', '));
 // The pattern is assembled at runtime and comments are stripped first: verify.ts
 // itself has to mention the banned form to explain the rule, and a literal here
 // would otherwise make the check fail on its own source.
@@ -3640,9 +3820,20 @@ const crlfProbe = 'const a = 1;' + String.fromCharCode(13) + String.fromCharCode
   ? ok('line comments are stripped on a CRLF checkout')
   : fail('line comments are stripped on a CRLF checkout');
 const rootResolver = scriptFiles.filter((rel) => /fileURLToPath\s*\(/.test(text(join(ROOT, rel))));
-rootResolver.length >= 3
-  ? ok('every root-resolving script uses fileURLToPath')
-  : fail('every root-resolving script uses fileURLToPath', rootResolver.join(', ') || 'none found');
+// IP-69: the label used to claim "every root-resolving script uses fileURLToPath"
+// while the condition was a count floor (>= 3) - a claim the code did not test.
+// The real invariant is derivable: every script that DECLARES ROOT resolves it
+// through fileURLToPath, because a bare `URL.pathname` keeps the Windows drive
+// slash and percent-encodes a checkout path with a space. The floor is gone; the
+// positive control below is what stops the check going vacuous.
+const rootDeclaring = scriptFiles.filter((rel) => /const\s+ROOT\s*=/.test(text(join(ROOT, rel))));
+const rootDeclaredBadly = rootDeclaring.filter((rel) => rootResolver.indexOf(rel) === -1);
+rootDeclaring.length > 0 && rootDeclaredBadly.length === 0
+  ? ok('all ' + rootDeclaring.length + ' scripts that declare ROOT resolve it through fileURLToPath')
+  : fail('every script that declares ROOT resolves it through fileURLToPath',
+    rootDeclaredBadly.length > 0
+      ? 'declares ROOT without fileURLToPath: ' + rootDeclaredBadly.join(', ')
+      : 'no script declares ROOT - the scan is not reading the tooling');
 
 /**
  * Exemption keys that no longer name a live schema key.
@@ -3753,6 +3944,13 @@ section('dist freshness');
 // the old behaviour. When dist/ exists, every runtime file must be
 // byte-identical there.
 //
+// IP-58 divided the chain in two, and this section is the second half only:
+// `runtime tree` above proves build/ is not older than any source, and the
+// comparison below proves dist/ is byte-identical to build/ (plus the docs
+// build.ts copies from the repository root). Composing the two is what makes
+// "dist/ matches the runtime sources" true - neither half can be dropped
+// without the claim quietly becoming "dist/ matches whatever build/ held".
+//
 // GATE-20: a missing dist/ used to print `ok`, which on a CI runner that never
 // built anything meant "the packaged tree was never checked" wore the same green
 // tick as "the packaged tree matches". Local runs without a build report a
@@ -3804,7 +4002,7 @@ if (SKIP_DIST) {
     if (existsSync(localesAbs)) {
       readdirSync(rt('_locales')).forEach((localeDir) => {
         if (!statSync(rt('_locales/' + localeDir)).isDirectory()) return;
-        readdirSync(join(ROOT, '_locales', localeDir)).forEach((entry) => {
+        readdirSync(rt('_locales/' + localeDir)).forEach((entry) => {
           if (extname(entry) !== '.json') return;
           compareDist('_locales/' + localeDir + '/' + entry);
         });
@@ -3824,7 +4022,7 @@ if (SKIP_DIST) {
   // expected set is derived rather than restated.
   const walkFiles = (abs, prefix, out) => {
     let entries = [];
-    try { entries = readdirSync(abs, { withFileTypes: true }); } catch (e) { return out; }
+    try { entries = readdirSync(abs, { withFileTypes: true }); } catch (_) { return out; }
     entries.forEach((entry) => {
       const rel = prefix + entry.name;
       if (entry.isDirectory()) walkFiles(join(abs, entry.name), rel + '/', out);
