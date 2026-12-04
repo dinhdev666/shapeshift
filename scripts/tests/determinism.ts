@@ -413,7 +413,7 @@ export async function run (h) {
     const zoneAliases = (zone) => {
       try {
         return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
-      } catch (e) {
+      } catch (_) {
         return zone;
       }
     };
@@ -765,4 +765,237 @@ export async function run (h) {
   h.assert('GAP-40: the persona enum is one list in four files',
     enumLists.every((list) => sorted(list) === sorted(enumLists[0])) && enumLists[0].indexOf('auto') !== -1,
     'the lists disagree: ' + enumLabels.map((label, i) => label + '=' + enumLists[i].join('/')).join(' | '));
+
+  // ===========================================================================
+  // IP-35: the shared tables are ONE table, not three copies that agree today.
+  //
+  // The WebRTC mode list and its legacy-boolean derivation existed as an
+  // ISOLATED literal (content/hooks_webrtc.js), a MAIN-world literal (the
+  // inlined copy in content/page_world_injector.js) and now the published
+  // ssSharedTables record. The pick is `hash % length` for the connection
+  // table, so a REORDERED or RESIZED copy does not fail loudly - it silently
+  // answers a different profile in one world than in the other, inside one
+  // document. This drives the shared resolver and both content-side copies
+  // over every mode string and every legacy combination and compares.
+  // ===========================================================================
+  {
+    const shared = realm(h, ['core/shared-tables.js']);
+    const tables = shared.ssSharedTables;
+    h.assert('IP-35: core/shared-tables.js publishes ssSharedTables',
+      !!tables && typeof tables.effectiveWebrtcMode === 'function',
+      'the module published nothing usable');
+    const descriptor = Object.getOwnPropertyDescriptor(shared, 'ssSharedTables');
+    h.assert('IP-35: ssSharedTables is published non-enumerable',
+      !!descriptor && descriptor.enumerable === false,
+      'Object.keys(globalThis) names the table: ' + Object.keys(shared).join(','));
+    h.assert('IP-35: the concealment list covers ssSharedTables',
+      h.read('core/stealth.js').includes("'ssSharedTables'"),
+      'a realm where cleanupGlobals() has not run would expose it');
+
+    // The content-side fallback body, lifted out of each file and run with the
+    // same `modes` list the shared table publishes. The body is a plain
+    // `function effectiveWebrtcMode (group) { ... }` that closes over `modes`
+    // and nothing else, so re-binding `modes` is the whole adaptation.
+    const contentResolver = (rel) => {
+      const src = h.read(rel);
+      const m = src.match(/function\s+effectiveWebrtcMode\s*\(([^)]*)\)\s*\{/);
+      if (!m) return null;
+      const open = src.indexOf('{', m.index);
+      let depth = 0;
+      let body = '';
+      for (let i = open; i < src.length; i++) {
+        const ch = src.charAt(i);
+        if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) { body = src.slice(open, i + 1); break; }
+        }
+      }
+      if (body === '') return null;
+      return new Function('modes', 'return function (' + m[1] + ') ' + body)(tables.webrtcModes);
+    };
+    const isolated = contentResolver('content/hooks_webrtc.js');
+    const mainWorld = contentResolver('content/page_world_injector.js');
+    h.assert('IP-35: both content-side resolvers are still extractable',
+      typeof isolated === 'function' && typeof mainWorld === 'function',
+      'an extraction found nothing, so the comparison below cannot fail: ' +
+        JSON.stringify({ isolated: typeof isolated, mainWorld: typeof mainWorld }));
+
+    const modeStrings = tables.webrtcModes.concat(['', 'nope', 'OFF', 'relay_only']);
+    const groups = [];
+    modeStrings.forEach((mode) => {
+      [undefined, true, false].forEach((forceRelay) => {
+        [undefined, true, false].forEach((blockIPLeak) => {
+          groups.push({ mode, forceRelay, blockIPLeak });
+        });
+      });
+    });
+    groups.push(undefined, null, {});
+    const resolverDrift = [];
+    for (const group of groups) {
+      const want = tables.effectiveWebrtcMode(group);
+      if (isolated && isolated(group) !== want) {
+        resolverDrift.push('hooks_webrtc ' + JSON.stringify(group) + ': ' + isolated(group) + ' vs ' + want);
+      }
+      if (mainWorld && mainWorld(group) !== want) {
+        resolverDrift.push('injector ' + JSON.stringify(group) + ': ' + mainWorld(group) + ' vs ' + want);
+      }
+    }
+    h.assert('IP-35: the shared resolver answers exactly what both content copies answer',
+      resolverDrift.length === 0,
+      resolverDrift.slice(0, 4).join(' | ') + ' (' + groups.length + ' groups)');
+    h.assert('IP-35: every mode string is a member of the shared list and round-trips',
+      tables.webrtcModes.length === 3 &&
+        tables.webrtcModes.every((mode) => tables.effectiveWebrtcMode({ mode }) === mode),
+      'the list is ' + JSON.stringify(tables.webrtcModes));
+    // The legacy booleans are the compatibility path: a config written before the
+    // tri-state existed has no `mode`, and these three answers are what it must
+    // keep getting.
+    h.assert('IP-35: the legacy booleans still derive the tri-state',
+      tables.effectiveWebrtcMode({ forceRelay: true }) === 'relay-only' &&
+        tables.effectiveWebrtcMode({ blockIPLeak: false }) === 'off' &&
+        tables.effectiveWebrtcMode({}) === 'block-host-srflx',
+      'a legacy config changed meaning');
+    // The pick tables are `hash % length`, so their LENGTH is part of the
+    // identity: resizing one re-picks for every origin in that world only.
+    h.assert('IP-35: the shared connection table has the eight entries both worlds index',
+      Array.isArray(tables.connectionProfiles) && tables.connectionProfiles.length === 8 &&
+        tables.connectionProfiles.every((p) => typeof p.type === 'string' &&
+          typeof p.downlink === 'number' && typeof p.rtt === 'number'),
+      'length ' + String(tables.connectionProfiles && tables.connectionProfiles.length));
+    h.assert('IP-35: the font table carries the three OS families',
+      !!tables.fontFamilies && Array.isArray(tables.fontFamilies.windows) &&
+        Array.isArray(tables.fontFamilies.mac) && Array.isArray(tables.fontFamilies.linux) &&
+        tables.fontFamilies.windows.length > 50 && tables.fontFamilies.mac.length > 50 &&
+        tables.fontFamilies.linux.length > 20,
+      'windows=' + String(tables.fontFamilies && tables.fontFamilies.windows.length) +
+        ' mac=' + String(tables.fontFamilies && tables.fontFamilies.mac.length) +
+        ' linux=' + String(tables.fontFamilies && tables.fontFamilies.linux.length));
+    h.assert('IP-35: the shared codec and PDF tables are present',
+      Array.isArray(tables.codecFamilies) && tables.codecFamilies.join('|') === 'av01|vp9|opus' &&
+        Array.isArray(tables.pdfPluginNames) && tables.pdfPluginNames.length === 5 &&
+        Array.isArray(tables.pdfMimeTypes) && tables.pdfMimeTypes.length === 2,
+      JSON.stringify({ codecs: tables.codecFamilies, plugins: tables.pdfPluginNames }));
+    // Both worlds must actually READ the table, or the duplicate literals are
+    // still the live answer and this whole check is decoration.
+    const readers = [
+      'content/hooks_webrtc.js', 'content/hooks_sensors.js', 'content/hooks_fonts.js',
+      'content/hooks_media.js', 'content/page_world_injector.js'
+    ];
+    const notReading = readers.filter((rel) => h.read(rel).indexOf('ssSharedTables') === -1);
+    h.assert('IP-35: every world that keeps a copy of these tables reads the shared one',
+      notReading.length === 0,
+      'still on its own literal: ' + notReading.join(', '));
+  }
+
+  // ===========================================================================
+  // IP-07: the advertised Chrome build never comes from the future.
+  //
+  // The filter used to keep the entries at or ABOVE the host major, so a host
+  // on 121 could be told it was 159 - a build that does not exist yet, which is
+  // a one-line check for any detector (`navigator.userAgent` major vs the
+  // UA-CH build the same page reads). The policy is three-way now, and this
+  // block pins all three branches plus the unknown-major window:
+  //
+  //   * host major ABOVE the table  -> the NEWEST entry (a real, shipped
+  //     release - a downgrade claim, never a future build);
+  //   * host major INSIDE the table -> the newest entry whose major is <= host;
+  //   * host major BELOW the floor  -> null, so the caller keeps the host's own
+  //     real version;
+  //   * host major UNKNOWN          -> the fixed window at the end of the table.
+  // ===========================================================================
+  {
+    const versions = realm(h, ['core/chrome-versions.js']);
+    const table = versions.ssChromeStableVersions;
+    const pick = versions.ssPickChromeVersion;
+    const majorOf = (release) => Number(String(release).split('.')[0]);
+    const newest = table[table.length - 1];
+    const newestMajor = majorOf(newest);
+    const floorMajor = majorOf(table[0]);
+    h.assert('IP-07: the table is still the committed 16 ascending releases',
+      Array.isArray(table) && table.length === 16 &&
+        table[0] === '144.0.7559.135' && table[15] === '159.0.8154.59' &&
+        table.every((v, i) => i === 0 || majorOf(v) >= majorOf(table[i - 1])),
+      'length ' + String(table && table.length) + ' ends ' + String(table && table[0]) + ' / ' + String(table && table[15]));
+    const future = [];
+    const belowFloor = [];
+    for (const major of [121, 130, 143, 144, 145, 150, 155, 158, 159, 160, 200]) {
+      const picked = pick(12345, major);
+      if (picked === null) {
+        if (major >= floorMajor) belowFloor.push(major + ' -> null');
+        continue;
+      }
+      if (majorOf(picked.major) > major) future.push(major + ' -> ' + picked.full);
+      if (major < floorMajor) belowFloor.push(major + ' -> ' + picked.full);
+    }
+    h.assert('IP-07: no host is ever advertised a build newer than itself',
+      future.length === 0,
+      'from the future: ' + future.slice(0, 4).join(', '));
+    h.assert('IP-07: a host older than the table keeps its own version (null)',
+      belowFloor.length === 0 && pick(12345, 121) === null && pick(12345, 143) === null,
+      'not null: ' + belowFloor.slice(0, 4).join(', '));
+    const aboveTable = [newestMajor + 1, newestMajor + 20, newestMajor + 400];
+    const notNewest = aboveTable.filter((major) => {
+      const picked = pick(12345, major);
+      return !picked || picked.full !== newest;
+    });
+    h.assert('IP-07: a host above the table is served the newest real release',
+      notNewest.length === 0 && !!pick(12345, newestMajor + 20),
+      'not the newest entry for host majors: ' + notNewest.join(', '));
+    // Inside the range the candidate set is every entry at or below the host
+    // major and the pick samples it with the seed, so the pin is that the answer
+    // is a REAL entry and never a newer one - not one exact release.
+    const insideTable = [floorMajor, 145, 150, 155, newestMajor];
+    const wrongInside = insideTable.filter((major) => {
+      const picked = pick(12345, major);
+      return !picked || table.indexOf(picked.full) === -1 || majorOf(picked.major) > major;
+    });
+    h.assert('IP-07: a host inside the table gets a real release not newer than itself',
+      wrongInside.length === 0 && insideTable.every((major) => pick(12345, major) !== null),
+      'wrong pick for host majors: ' + wrongInside.join(', '));
+    // CORE-12: the unknown-major path is the one caller that still samples the
+    // window, so it must stay inside the table's tail and never go null. The
+    // window size is read off the source instead of restated here, so widening
+    // it in core/ moves this pin with it.
+    const windowMatch = /CHROME_VERSION_WINDOW\s*=\s*(\d+)/.exec(h.read('core/chrome-versions.js'));
+    const windowSize = windowMatch ? Number(windowMatch[1]) : -1;
+    const unknownWindow = [];
+    for (let hash = 0; hash < 64; hash++) {
+      const picked = pick(hash, undefined);
+      if (!picked || windowSize <= 0 || table.indexOf(picked.full) === -1 ||
+        table.indexOf(picked.full) < table.length - windowSize) {
+        unknownWindow.push(hash + ' -> ' + JSON.stringify(picked));
+      }
+    }
+    h.assert('IP-07: an unknown host major still answers from the window at the end of the table',
+      unknownWindow.length === 0 && windowSize > 0,
+      'window=' + String(windowSize) + ' outside it: ' + unknownWindow.slice(0, 3).join(', '));
+  }
+
+  // ===========================================================================
+  // IP-10: the KDF result is memoised per (salt, origin, iterations).
+  //
+  // The default is 1000 rounds and every document of the same origin re-ran the
+  // same fold, on the main thread, before the first hook was installed. The
+  // memo must be exact - a cache keyed on anything less than the full input
+  // would hand one origin another origin's identity, which is the one failure
+  // mode that is invisible until a page compares two origins.
+  // ===========================================================================
+  {
+    const memo = realm(h, ['core/hash.js']);
+    const salt = 'memo-salt';
+    const origin = 'https://memo.example';
+    const first = memo.ssDeriveStrongSeed(salt, origin, 1000);
+    const second = memo.ssDeriveStrongSeed(salt, origin, 1000);
+    const otherIterations = memo.ssDeriveStrongSeed(salt, origin, 64);
+    const otherSalt = memo.ssDeriveStrongSeed('memo-salt-2', origin, 1000);
+    const otherOrigin = memo.ssDeriveStrongSeed(salt, 'https://other.example', 1000);
+    const cold = realm(h, ['core/hash.js']).ssDeriveStrongSeed(salt, origin, 1000);
+    h.assert('IP-10: the memoised seed is the seed the loop produces',
+      first === second && first === cold,
+      first + ' / ' + second + ' / cold ' + cold);
+    h.assert('IP-10: the memo key is the whole input',
+      first !== otherIterations && first !== otherSalt && first !== otherOrigin,
+      'two different inputs shared a cached seed: ' + [first, otherIterations, otherSalt, otherOrigin].join(', '));
+  }
 }
