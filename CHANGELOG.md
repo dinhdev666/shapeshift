@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the other libraries. The write-only `ssSeedEpoch` global is gone — 3.0.0 kept
   it as the signal a hook-level change was meant to consume, and nothing ever
   read it; `ssBumpSeedEpoch` stays. No behavior, wire format, storage layout or
-  emitted fingerprint changes: `pnpm run verify`, the 1652 unit assertions,
+  emitted fingerprint changes: `pnpm run verify`, the unit assertions,
   ESLint, Prettier, `tsc` and the benchmark all pass, and the documentation
   claims the audit found false (the loadable directory, the `ss_site_settings`
   owner, the Advanced panel, the accepted-origin set, the salt's scope) are
@@ -62,6 +62,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Generate new identity" is the card's last row and `.card-note` carries only a
   bottom margin, so it sat flush against the button above it. It has the top
   margin it was missing now.
+
+### Deferred
+
+- **Six proposals from the round 2 audit are recorded here instead of in a
+  proposals file, because they were deliberately not implemented.** Widening the
+  seed from 64 to 128 bits would rotate every existing identity, so the
+  determinism contract wins over the extra headroom. A hard ceiling on the
+  derived per-surface seed is likewise not enforced: the value is already
+  memoised per surface, and the ceiling it would duplicate lives in the MAIN
+  world's config bounds, the Options slider and the tooling, so a fourth copy
+  would be a rule with three spellings. The MAIN-world sweep that replaces
+  ad-hoc `defineProperty` calls with the shared `defineProtoMethod` helper
+  covers the sites where the descriptor flags are load-bearing and leaves the
+  rest alone rather than churning every shim. The narrow phase of the
+  worker-context audit was reduced to the channels a page can actually reach.
+  The Options export snapshot is still a live read rather than a stored one.
+  Finally, turning the tooling's type rules from a warning into a build block
+  is deferred: the runtime sources are clean, the tooling and the suites are
+  not, and a gate that fails on arrival would be switched off within a week.
 
 ## [3.0.0] - 2026-11-22
 

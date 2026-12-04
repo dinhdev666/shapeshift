@@ -10,5 +10,13 @@
   "appDescription": {
     "message": "Every website sees a different, stable device fingerprint. Deterministic per-origin noise for Canvas, WebGL, Audio and more.",
     "description": "One-line summary of the extension shown in chrome://extensions."
+  },
+  "commandToggleProtection": {
+    "message": "Toggle ShapeShift protection for this site",
+    "description": "Keyboard shortcut label for the per-site protection toggle."
+  },
+  "commandGenerateIdentity": {
+    "message": "Generate a new fingerprint identity",
+    "description": "Keyboard shortcut label for the identity rotation command."
   }
 }

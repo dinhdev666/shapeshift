@@ -120,7 +120,7 @@ The UI is opinionated: deep-space glass, aurora accents, Inter for text, JetBrai
 
 1. Create `content/hooks_<surface>.ts` following the existing file shape.
 2. Add it to the ISOLATED `content_scripts[0].js` array in `manifest.json`, **before** `bootstrap.js`.
-3. If the page must observe the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. `web_accessible_resources` stays empty on purpose (`SECURITY.md`, Known limitations), so nothing is injected by URL.
+3. If the page must observe the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. The manifest declares no `web_accessible_resources` at all (IP-20, `SECURITY.md`, Known limitations), so nothing is injected by URL.
 4. Add a toggle and default in `options/options.ts` and a chip in `popup/popup.ts` if it deserves one.
 5. Document it in `README.md` (feature list + Protected surfaces table).
 
