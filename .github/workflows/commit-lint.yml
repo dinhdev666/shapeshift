@@ -19,6 +19,10 @@ name: Commit messages
 #
 # A squash merge inherits the pull request title, so a conventional PR title
 # keeps this job green without a manual rewrite.
+#
+# IP-62: the `uses:` lines are pinned to full commit SHAs with the release tag in
+# a trailing comment, like ci.yml - a tag is mutable and this job runs on the
+# history of a pull request from a fork.
 
 on:
   push:
@@ -43,7 +47,7 @@ jobs:
     # TypeScript now, so `tsx` has to be on disk.
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The default shallow clone has one commit, so a range check would
           # either judge a single commit or fail to resolve its own base.
@@ -52,10 +56,10 @@ jobs:
       # `pnpm install --frozen-lockfile` is the same install ci.yml does; the
       # lockfile is the only thing that decides which tsx runs the validator.
       - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: pnpm
@@ -162,17 +166,36 @@ jobs:
           # The copy keeps the base's own extension, because that is what decides
           # how it has to be run: a `.mjs` base is plain JavaScript and needs
           # nothing, a `.ts` base needs the tsx loader installed above.
+          #
+          # IP-63: the range is expanded as an array, so a ref containing a space
+          # or a glob character stays ONE argument.
+          # `read` returns 1 on an empty line and GitHub runs `run:` under
+          # `set -e`, so an empty range would fail the step instead of
+          # letting the validator fall back to its own default range.
+          read -r -a args <<< "$ARGS" || true
           case "$VALIDATOR" in
-            *.ts) node --import tsx "$VALIDATOR" $ARGS ;;
-            *) node "$VALIDATOR" $ARGS ;;
+            *.ts) node --import tsx "$VALIDATOR" "${args[@]}" ;;
+            *) node "$VALIDATOR" "${args[@]}" ;;
           esac
 
       # The same check for a push, a manual run and everything else, using the
       # validator in the pushed history. The validator is a single self-contained
       # file that imports only `node:` builtins, which is what makes the copy
       # above safe to run on its own; a sibling import would break it.
+      #
+      # IP-63: `$ARGS` used to be expanded UNQUOTED, so the shell word-split AND
+      # glob-expanded it before Node saw it - a base ref or a head sha containing
+      # a glob character, or a branch with a space in it (legal in git), turned
+      # into arguments nobody wrote. The range is read into an array and expanded
+      # as `"${args[@]}"`, which preserves each element as one argument and does
+      # no globbing.
       - name: Check the commit messages (pushed history)
         if: github.event_name != 'pull_request'
         env:
           ARGS: ${{ steps.range.outputs.args }}
-        run: node --import tsx scripts/commit-msg.ts $ARGS
+        run: |
+          # `read` returns 1 on an empty line and GitHub runs `run:` under
+          # `set -e`, so an empty range would fail the step instead of
+          # letting the validator fall back to its own default range.
+          read -r -a args <<< "$ARGS" || true
+          node --import tsx scripts/commit-msg.ts "${args[@]}"

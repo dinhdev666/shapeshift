@@ -77,6 +77,17 @@
     return i;
   }
 
+  // IP-10: the KDF is a pure function of (baseSalt, origin, iterations) and the
+  // DEFAULT iteration count is 1000, so every document that loads the same origin
+  // re-ran the same 1000-round fold - measured at ~4.8 ms for the first derivation
+  // in a realm and paid again by every frame, on the main thread, before a single
+  // hook was installed. The value is memoised per realm: same tuple, same number,
+  // without the loop. The cache is bounded and cleared wholesale rather than LRU,
+  // because the tuple set is tiny (one origin per document) and a wrong answer is
+  // impossible - the key is the entire input.
+  const seedCache = new Map<string, number>();
+  const SEED_CACHE_MAX = 64;
+
   // PBKDF2-style iterative key derivation for stronger seed
   /**
    * PBKDF2-style iterative key derivation with length-prefixed mixing.
@@ -87,6 +98,9 @@
    */
   function deriveStrongSeed(baseSalt: string | number, origin: string, iterations: number = 1000): number {
     const iters = clampIterations(iterations, 1000);
+    const cacheKey = String(baseSalt) + '\u0000' + String(origin || "") + '\u0000' + iters;
+    const cached = seedCache.get(cacheKey);
+    if (cached !== undefined) return cached;
     // Initial mix
     let seed = mixString('ss.kdf.v2', baseSalt, origin || "");
 
@@ -96,7 +110,10 @@
       seed = mixString(seed, baseSalt, i);
     }
 
-    return seed >>> 0;
+    const result = seed >>> 0;
+    if (seedCache.size >= SEED_CACHE_MAX) seedCache.clear();
+    seedCache.set(cacheKey, result);
+    return result;
   }
 
   // Per-surface seed derivation (P1 2.26). A single PRNG shared by every

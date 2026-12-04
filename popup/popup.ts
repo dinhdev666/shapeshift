@@ -324,28 +324,50 @@ async function reloadRotationTabs (config: Record<string, any>): Promise<number>
   return reloaded;
 }
 
+// IP-50: the salt keys this popup can name without reading the whole area.
+// `ss_salt` is the install root and every per-origin override is
+// `ss_salt:<origin>`, so the origins the popup already knows (the site-settings
+// map and the protected-origin array) are enough to build the list.
+async function rotationSaltKeys (): Promise<string[]> {
+  const data = await storageGet(['ss_site_settings', 'ss_stats']);
+  const keys = ['ss_salt'];
+  if (lastStorageError) return keys;
+  const store = data.ss_site_settings && typeof data.ss_site_settings === 'object' && !Array.isArray(data.ss_site_settings)
+    ? data.ss_site_settings
+    : {};
+  Object.keys(store).forEach(function (origin) { keys.push('ss_salt:' + origin); });
+  const stats = data.ss_stats && typeof data.ss_stats === 'object' ? data.ss_stats : {};
+  const visited = Array.isArray(stats.sitesProtectedArray) ? stats.sitesProtectedArray : [];
+  visited.forEach(function (origin) {
+    if (typeof origin === 'string' && origin && keys.indexOf('ss_salt:' + origin) === -1) keys.push('ss_salt:' + origin);
+  });
+  return keys;
+}
+
 async function runFallbackRotation (config: Record<string, any>): Promise<{ recorded: boolean; reloaded: number }> {
   // Per-origin salts live under "ss_salt:<origin>", so removing the single
   // legacy key would no longer rotate anything.
+  //
+  // IP-50: the key list used to come from reading the whole local area - the
+  // config, the counters and the entire site-settings map included, pulled into
+  // the popup to keep two or three `ss_salt*` keys. The list is derivable from
+  // what the popup already holds: the install salt is one literal key, and the
+  // per-origin salts are named after the origins it knows.
+  let recorded = true;
   try {
-    const allSalts = await chrome.storage.local.get(null);
-    const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
+    const saltKeys = await rotationSaltKeys();
     if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
-  } catch (e) { /* the salt wipe is best effort; the counter below still moves */ }
+  } catch (e) {
+    // The salt wipe is best effort; the reload below still happens.
+    recorded = false;
+  }
 
-  // The generation counter is what the bfcache guard compares a tab's stamp
-  // against, so it must move before any reload for the rotation to be visible.
-  const generation = Number((await storageGet(['ss_salt_generation'])).ss_salt_generation) || 0;
-  await storageSet({ ss_salt_generation: generation + 1 });
-
-  const rotation = (await storageGet(['ss_rotation_info'])).ss_rotation_info || {};
-  const recorded = await storageSet({
-    ss_rotation_info: {
-      lastRotation: new Date().toISOString(),
-      rotationCount: (rotation.rotationCount || 0) + 1
-    }
-  });
-
+  // IP-49: the generation bump and the rotation stamp are gone from this path.
+  // AGENTS.md §6 assigns both of those worker-owned keys to the service worker,
+  // precisely so two rotations cannot lose an increment; a page-local
+  // read-modify-write of them - the documented last resort for a dead channel -
+  // was still a second writer. The fallback keeps what only the page can do:
+  // remove the salts and reload the tabs.
   const reloaded = await reloadRotationTabs(config || {});
   return { recorded: recorded, reloaded: reloaded };
 }
@@ -455,6 +477,9 @@ function renderModules (config: Record<string, any>, protectable: Protectable): 
 function setHero (enabled: boolean, config: Record<string, any>, protectable: Protectable): void {
   const hero = $('heroCard');
   if (!hero) return;
+  // IP-51: the static first paint said "100 percent of surfaces on" before any
+  // read had returned; the card is `aria-busy` until the first answer lands.
+  hero.removeAttribute('aria-busy');
   // GAP-33: `protectable === false` means this tab has no http(s) origin, so
   // there is no "protection state" to report at all. An omitted argument keeps
   // any older call site on the supported path.
@@ -509,6 +534,9 @@ function setSiteState (enabled, protectable) {
 // (options.js reportReadFailure); this is the same refusal for the popup, with no
 // score claim at all rather than a fabricated zero.
 function setHeroUnavailable () {
+  // IP-51: the card is no longer busy once the failure is known.
+  const hero = $('heroCard');
+  if (hero) hero.removeAttribute('aria-busy');
   const ring = $('ringProgress');
   if (ring) ring.setAttribute('stroke-dashoffset', String(globalThis.ssRingCircumference || 251.3));
   const score = $('heroScore');
@@ -516,7 +544,6 @@ function setHeroUnavailable () {
     score.textContent = '—';
     score.setAttribute('aria-label', 'Surface status unavailable');
   }
-  const hero = $('heroCard');
   if (hero) hero.classList.add('off');
   const pill = $('heroPill');
   if (pill) pill.classList.add('off');
@@ -546,6 +573,17 @@ function setPersona (config: Record<string, any>, siteEntry: Record<string, any>
 
 async function loadStats (): Promise<void> {
   const data = await storageGet(['ss_stats', 'ss_rotation_info']);
+  // IP-42: a failed read used to fall through and paint the zeroes as facts. The
+  // hero had already been set to "Status unavailable" by the readFailed branch,
+  // so the popup contradicted itself - "unavailable" above a strip reading
+  // 0 sites / 0 signals / 0 rotations. Leave the em dash placeholders in place
+  // instead: an unknown number is not a zero.
+  if (lastStorageError) {
+    if ($('sitesProtected')) $('sitesProtected').textContent = '—';
+    if ($('totalCalls')) $('totalCalls').textContent = '—';
+    if ($('rotationCount')) $('rotationCount').textContent = '—';
+    return;
+  }
   const stats = data.ss_stats || {};
   const rotation = data.ss_rotation_info || {};
   // IMP-4: one shared list (core/config-schema.js) instead of a hand-written
@@ -647,6 +685,14 @@ async function loadRotation (): Promise<void> {
 }
 
 async function main (): Promise<void> {
+  // IP-55: the ring's dash length is published by core/config-schema.js
+  // (`ssRingCircumference`), so the stylesheet no longer keeps its own copy of
+  // the number. The CSS declaration stays as the pre-core fallback; this
+  // overwrites it with the one value the engine actually draws against.
+  if (typeof globalThis.ssRingCircumference === 'number') {
+    document.documentElement.style.setProperty('--ring-circumference', String(globalThis.ssRingCircumference));
+  }
+
   const bv = document.getElementById('brandVersion');
   if (bv && chrome && chrome.runtime && chrome.runtime.getManifest) {
     try { bv.textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) { /* ignore */ }
@@ -775,10 +821,11 @@ async function main (): Promise<void> {
         rotated = !!(res && res.success);
       } catch (e) { /* fall through to the local path */ }
       if (!rotated) {
-        // SHAPE-18 / IMP-116: one helper performs the wipe, the generation bump
-        // and a scope-aware reload, so the fallback can no longer differ from
-        // what the worker would have done. It used to claim a history entry too;
-        // `ss_rotation_history` is retired and nothing writes it (AGENTS.md §6).
+        // SHAPE-18 / IMP-116: one helper performs the scope-aware reload and the
+        // local salt wipe, so the fallback can no longer differ from what the
+        // worker would have done. IP-49: the worker-owned counters are not
+        // written here at all (AGENTS.md §6), and the retired rotation log is
+        // not written by anyone.
         const fallback = await runFallbackRotation(config);
         // GAP-50: the failure toast was written here and then immediately
         // overwritten by the reload-count toast below, so a rotation whose log
@@ -786,11 +833,11 @@ async function main (): Promise<void> {
         // both facts.
         // UI-16: report the count that really reloaded instead of promising it.
         const reloadNote = fallback.reloaded > 0 ? ' - ' + fallback.reloaded + ' tab(s) reloaded' : '';
+        // IP-49: the fallback no longer writes a rotation log, so the failure
+        // branch reports the salt wipe - the one write it still owns.
         toast(fallback.recorded
           ? 'New identity generated' + reloadNote
-          // IMP-08: the salts are gone but the rotation counter did not move, so
-          // the UI would under-report. Say so instead of claiming success.
-          : 'Identity reset, but the rotation log failed: ' + storageErrorMessage() + reloadNote);
+          : 'Identity reset, but the local reset failed: ' + storageErrorMessage() + reloadNote);
         setTimeout(function () { window.close(); }, 900);
         return;
       }
@@ -885,5 +932,15 @@ async function main (): Promise<void> {
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', main);
 } else {
-  main();
+  // IP-45: a throw before the first paint used to leave the static
+  // placeholder document in place with an unhandled rejection in a console
+  // nobody has open. Report it on the page instead.
+  main().catch(function (error) {
+    console.error('[ShapeShift] popup init failed:', error);
+    const toast = $('toast');
+    if (toast) {
+      toast.textContent = 'The popup could not be loaded';
+      toast.classList.add('show');
+    }
+  });
 }

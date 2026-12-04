@@ -197,10 +197,24 @@
     // preset lookup indexable and is exactly the old truthiness test for every
     // value that could ever be a profile name.
     const profileName = typeof out.profile === 'string' ? out.profile : '';
+    // IP-13: "did the user explicitly choose this key?" used to be answered with
+    // `hasOwnProperty`, which is true for every key Options persists - it saves
+    // the whole merged config, not a diff. The preset branch was therefore dead
+    // code in practice: picking Light or Maximum stored `profile` and left every
+    // other value exactly where it was, with no toast and no report. A stored
+    // value that still EQUALS the schema default is a persisted default, not a
+    // choice, so the preset applies to it; a value that differs from the default
+    // is an explicit choice and still wins.
+    //
+    // A preset key with no top-level schema default (`webrtcMode`, whose home is
+    // the nested group) has nothing to compare against, so it stays governed by
+    // the fold-target guard below - which is what protects the nested value.
+    const isPersistedDefault = (key: string, value: unknown): boolean =>
+      Object.prototype.hasOwnProperty.call(defaults, key) && defaults[key] === value;
     if (profileName && PROFILE_PRESETS[profileName] && profileName !== 'balanced') {
       const preset = PROFILE_PRESETS[profileName];
       for (const pk in preset) {
-        if (Object.prototype.hasOwnProperty.call(out, pk)) continue;
+        if (Object.prototype.hasOwnProperty.call(out, pk) && !isPersistedDefault(pk, out[pk])) continue;
         // GAP-64: a preset key can itself be a legacy flat alias whose real
         // home is a NESTED group (`webrtcMode` -> `webrtc.mode`). The
         // hasOwnProperty test above only sees top-level spellings, and no
@@ -589,6 +603,22 @@
         continue;
       }
 
+      // IP-14: `ssConfigVersion` is the migration stamp ssLoadConfig writes, and
+      // it used to fall through to the "keep as-is" tail: `0`, `-3`, `1.7`, `'2'`
+      // and `null` were all persisted back, so ssMigrateConfig's
+      // `Number.isInteger(...)` read them as "no version" and the migration chain
+      // either re-ran forever or never ran at all. A version is a positive
+      // integer by definition; anything else is dropped here, and the caller
+      // re-stamps CONFIG_VERSION, so the stored value and the effective one agree.
+      if (key === 'ssConfigVersion') {
+        if (typeof v !== 'number' || !Number.isFinite(v) || Math.trunc(v) !== v || v < 1) {
+          dropped.push(key);
+          continue;
+        }
+        valid[key] = Math.trunc(v);
+        continue;
+      }
+
       // Numeric scalar: type + bounds.
       if (typeof def === 'number') {
         if (typeof v !== 'number' || !Number.isFinite(v)) { dropped.push(key); continue; }
@@ -732,7 +762,15 @@
       if (kind === 'number') {
         if (typeof value !== 'number' || !Number.isFinite(value)) { dropped.push(key); continue; }
         const b = bounds[key];
-        out[key] = b ? Math.min(Math.max(value, b[0]), b[1]) : value;
+        // IP-05: this clamp never TRUNCATED an integer-only key, while the
+        // normalize/validate copies (clampInto, P-10) do. A per-origin
+        // `kdfIterations: 1000.9` was clamped to 1000.9 here and handed to the
+        // KDF, which runs Math.trunc -> 1000 rounds: the number the override
+        // reported was not the number the derivation used, and the same value
+        // stored globally DID truncate. Truncation is the KDF's own operation,
+        // so the stored value is the effective one by construction.
+        const clamped = b ? Math.min(Math.max(value, b[0]), b[1]) : value;
+        out[key] = CONFIG_INTEGER_KEYS[key] ? Math.trunc(clamped) : clamped;
         applied.push(key);
         continue;
       }
@@ -760,7 +798,9 @@
         } else if (typeof gDefault === 'number') {
           if (typeof gv !== 'number' || !Number.isFinite(gv)) { dropped.push(gKey); continue; }
           const gb = bounds[gKey];
-          merged[gk] = gb ? Math.min(Math.max(gv, gb[0]), gb[1]) : gv;
+          // IP-05: same truncation rule as the top-level branch above.
+          const gClamped = gb ? Math.min(Math.max(gv, gb[0]), gb[1]) : gv;
+          merged[gk] = CONFIG_INTEGER_KEYS[gKey] ? Math.trunc(gClamped) : gClamped;
           touched = true;
         } else if (typeof gDefault === 'string') {
           const gAllowed = enums[gKey];

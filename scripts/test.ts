@@ -403,7 +403,7 @@ const offsetOf = (zone, ms) => {
     const m = /GMT([+-])(\d{2}):(\d{2})/.exec(name);
     if (!m) return 0;
     return (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]));
-  } catch (e) {
+  } catch (_) {
     return null;
   }
 };
@@ -1343,9 +1343,19 @@ assert('every surface sentinel resolves to a warning text',
   /warnings\.push/.test(testSrc) &&
   !/const UNAVAILABLE\s*=/.test(testSrc),
   'a sentinel without text still reports success');
+// IP-36: the digest-only entry point takes the same optional per-surface sample
+// override the report takes and returns the composite the LIVE path would have
+// produced for it. The old text pinned a no-argument call, so the day the
+// override was threaded through this assertion is exactly what went red - the
+// contract it should have pinned is "one report, two entry points", not "no
+// arguments". The caller's map is read through, never written to.
 assert('the composite digest still delegates to the report',
-  testSrc.includes('const report = await testFingerprintReport();') &&
-  testSrc.includes('return report.composite;'),
+  /async function testFingerprint \(samples\) \{/.test(testSrc) &&
+  testSrc.includes('const report = await testFingerprintReport(samples);') &&
+  testSrc.includes('return report.composite;') &&
+  /const overrides = samples \|\| \{\};/.test(testSrc) &&
+  /Object\.prototype\.hasOwnProperty\.call\(overrides, surface\.id\)/.test(testSrc) &&
+  !/^\s*samples\[/m.test(testSrc),
   'ssTestFingerprint no longer shares the report path');
 assert('the ISOLATED world answers the self-test request',
   mainSrc.includes("message.type !== 'SS_RUN_SELF_TEST'") &&
@@ -1424,7 +1434,7 @@ assert('worker shim patches platform', shimSource.includes('platform'));
 assert('worker shim does not patch forbidden keys',
   !shimSource.includes('__ssTime') && !shimSource.includes('currentTime') && !shimSource.includes('timing'),
   'found forbidden key in shim output');
-assert('worker shim is valid JS', (() => { try { new Function(shimSource); return true; } catch(e) { return false; } })(), 'shimSource failed to parse');
+assert('worker shim is valid JS', (() => { try { new Function(shimSource); return true; } catch(_) { return false; } })(), 'shimSource failed to parse');
 
 section('P8: ISOLATED hooks registration');
 // P8: every protected surface must push an installer onto ssHookInstallers.

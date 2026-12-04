@@ -38,12 +38,11 @@
 //      loops are equally slow, which is exactly when a regression would land.
 //   4. the per-surface seed derivation is stable for one tuple and distinct
 //      between two surfaces (P1 2.26's contract).
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCore as loadCoreFrom } from './lib/load-core.ts';
-import { RUNTIME_DIRS } from './lib/emit.ts';
-import { ASSET_FILES } from './lib/assets.ts';
+import { buildInputs, staleBuildFiles as findStaleBuildFiles } from './lib/staleness.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const BUILD = join(ROOT, 'build');
@@ -72,59 +71,39 @@ if (argv.indexOf('--help') !== -1 || argv.indexOf('-h') !== -1) {
 
 /**
  * Read `--name value` or `--name=value` from the argument list.
+ *
+ * IP-77: the value was taken unconditionally, so `--runs --verbose` handed
+ * `Number('--verbose')` to the run count - NaN, a silent fallback to 5 runs and
+ * a `--verbose` that was never seen as a flag. A following token that starts
+ * with `--` is a flag, not a value.
  * @param {string} name - Option name, without the leading dashes.
  * @returns {string|undefined} The value, or undefined when the option is absent.
  */
 function optionValue (name) {
   const at = argv.indexOf('--' + name);
-  if (at !== -1 && argv[at + 1] !== undefined) return argv[at + 1];
+  if (at !== -1 && argv[at + 1] !== undefined && !argv[at + 1].startsWith('--')) return argv[at + 1];
   const inline = argv.filter((a) => a.indexOf('--' + name + '=') === 0)[0];
   return inline === undefined ? undefined : inline.slice(name.length + 3);
+}
+
+// IP-77: an unknown `--*` argument is a typo, and a typo that is ignored reads
+// exactly like the option it was meant to be. Fail on it instead.
+const KNOWN_ARGS = ['--runs', '--help'];
+const unknownArgs = argv.filter((arg) => arg.startsWith('--') &&
+  !KNOWN_ARGS.some((known) => arg === known || arg.indexOf(known + '=') === 0));
+if (unknownArgs.length > 0) {
+  console.error('FAIL - unknown argument' + (unknownArgs.length === 1 ? '' : 's') + ': ' + unknownArgs.join(', '));
+  console.error(USAGE);
+  process.exit(1);
 }
 
 const runsArg = Number(optionValue('runs'));
 const RUNS = Number.isFinite(runsArg) && runsArg >= 3 ? Math.trunc(runsArg) : 5;
 
-/**
- * The `[source, emitted]` pairs build/ must hold: every runtime `.ts` file and
- * every asset copied verbatim next to it.
- * @returns {Array<[string, string]>} Repo-relative source and build paths.
- */
-function buildInputs () {
-  const pairs = [];
-  RUNTIME_DIRS.forEach((dir) => {
-    const abs = join(ROOT, dir);
-    if (!existsSync(abs)) return;
-    readdirSync(abs).forEach((entry) => {
-      if (!entry.endsWith('.ts') || entry.endsWith('.d.ts')) return;
-      const rel = dir + '/' + entry;
-      pairs.push([rel, rel.slice(0, -'.ts'.length) + '.js']);
-    });
-  });
-  ASSET_FILES.forEach((rel) => pairs.push([rel, rel]));
-  return pairs;
-}
-
-/**
- * The build/ files that are missing, or older than the source they come from.
- * @returns {string[]} Emitted paths, in buildInputs() order.
- */
-function staleBuildFiles () {
-  const stale = [];
-  buildInputs().forEach((pair) => {
-    const src = join(ROOT, pair[0]);
-    const out = join(BUILD, pair[1]);
-    if (!existsSync(src)) return;
-    if (!existsSync(out)) { stale.push(pair[1] + ' (missing)'); return; }
-    // One millisecond of slack: some filesystems timestamp with 1s granularity
-    // and a source written in the same tick as its output is not stale.
-    if (statSync(src).mtimeMs > statSync(out).mtimeMs + 1) stale.push(pair[1]);
-  });
-  return stale;
-}
-
-const inputs = buildInputs();
-const stale = staleBuildFiles();
+// IP-58: the walk is shared with scripts/verify.ts (scripts/lib/staleness.ts),
+// so the benchmark and the gate cannot disagree about what "stale" means.
+const inputs = buildInputs(ROOT);
+const stale = findStaleBuildFiles(ROOT, BUILD);
 if (stale.length > 0) {
   console.error('FAIL - build/ is older than ' + stale.length + ' of ' + inputs.length + ' source files');
   stale.slice(0, 5).forEach((rel) => console.error('       stale: ' + rel));

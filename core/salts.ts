@@ -42,7 +42,14 @@
   // corruptions shared one identity root. The salt is now required to be 32+
   // hex digits; anything else is treated as absent so the worker regeneration
   // path repairs it, and the first bad value per context is reported once.
-  const HEX_SALT_RE = /^[0-9a-f]{32,}$/i;
+  //
+  // IP-03: the upper bound is new. The rule was `32 or more`, so a 1 MB hex
+  // string (or a 4096-digit hand edit) was a VALID salt: it was cached, folded
+  // four times per origin per realm, and written into every diagnostic that
+  // quotes it. 128 hex digits is 512 bits of salt - already far past the point
+  // where more hex chars add anything - so anything longer is treated exactly
+  // like a non-hex value: reported once and repaired by the worker.
+  const HEX_SALT_RE = /^[0-9a-f]{32,128}$/i;
   let corruptSaltReported = null;
   function isValidSalt (value: unknown): boolean {
     return typeof value === 'string' && HEX_SALT_RE.test(value);
@@ -172,11 +179,33 @@
   // whichever write it happened to read. The worker is the single writer for the
   // rest of this profile, so creation is delegated to it: it answers with the
   // value that is actually stored, and a second request can only see that value.
+  //
+  // IP-16: the request used to have NO timeout. A worker that was asleep, being
+  // killed, or whose message port never opened left the promise pending for the
+  // whole document: `await getSalt('')` never returned, so bootstrap never
+  // installed a single hook and the page sat unprotected with no diagnostic and
+  // no error - the exact silent failure this file exists to avoid. The request is
+  // now abandoned after WORKER_SALT_TIMEOUT_MS and the caller falls back to the
+  // local generation path. The timer is wall-clock only: it never feeds the
+  // derivation, so it cannot move a seed.
+  const WORKER_SALT_TIMEOUT_MS = 2000;
   function requestWorkerSalt (): Promise<string | null> {
     return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (value: string | null): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        resolve(value);
+      };
+      timer = setTimeout(() => {
+        logDebug('worker salt request timed out', WORKER_SALT_TIMEOUT_MS);
+        finish(null);
+      }, WORKER_SALT_TIMEOUT_MS);
       try {
         if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
-          resolve(null);
+          finish(null);
           return;
         }
         chrome.runtime.sendMessage({ type: 'SS_GET_SALT' }, (response) => {
@@ -186,15 +215,15 @@
           );
           if (err || !answer || answer.success !== true || typeof answer.salt !== 'string' || !answer.salt) {
             logDebug('worker salt request failed', err || answer);
-            resolve(null);
+            finish(null);
             return;
           }
           logDebug('worker supplied the install salt');
-          resolve(answer.salt);
+          finish(answer.salt);
         });
       } catch (e) {
         logDebug("worker salt request threw", e);
-        resolve(null);
+        finish(null);
       }
     });
   }
@@ -261,12 +290,36 @@
   // Four-fold FNV-1a over the secret global salt. Determined, per-origin unique
   // and never exposed to a page - the property that matters here is agreement
   // between frames, not cryptographic strength.
-  function foldHex (base: string, scope: string): string | null {
+  //
+  // IP-04: the fold used to be skipped entirely when core/hash.js had not run in
+  // this realm, and the per-origin salt fell back to `randomHex128()`. That made
+  // the salt a function of WHICH SCRIPTS LOADED rather than of (install salt,
+  // origin): a frame that started before core/hash.js was evaluated derived a
+  // CSPRNG value, wrote nothing, and reported a different device than its parent
+  // for the same origin - the one-document/two-devices signal, reintroduced on
+  // the cold path. The fold is four rounds of the same FNV-1a core/hash.js uses
+  // (offset basis 0x811c9dc5, prime 0x01000193), inlined so the answer does not
+  // depend on module load order. It is NOT the same function object, but it is
+  // the same arithmetic, so the derived salt is identical either way.
+  function inlineHashString (str: string): number {
+    let h = 0x811c9dc5 >>> 0;
+    const s = String(str);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+      h >>>= 0;
+    }
+    return h >>> 0;
+  }
+
+  function foldHex (base: string, scope: string): string {
     const hashString = globalThis.ssHashString;
-    if (typeof hashString !== "function") return null;
+    const hash = typeof hashString === "function"
+      ? hashString
+      : inlineHashString;
     let out = "";
     for (let i = 0; i < 4; i++) {
-      out += (hashString(String(base) + ":" + scope + ":" + i) >>> 0).toString(16).padStart(8, "0");
+      out += (hash(String(base) + ":" + scope + ":" + i) >>> 0).toString(16).padStart(8, "0");
     }
     return out;
   }
@@ -293,11 +346,9 @@
     // hold an explicit stored `ss_salt:<origin>` (a stored value still wins in
     // getSalt). That rotation is deliberate and user-visible - see the note on
     // the determinism vectors in scripts/tests/determinism.ts.
-    const folded = foldHex(base, scope);
-    if (folded) return folded;
-    // No derivation primitive at all (core/hash.js absent): keep the old
-    // behaviour rather than deriving from nothing.
-    return randomHex128();
+    // IP-04: the fold is total now - it needs no module and no CSPRNG - so this
+    // path always answers with a pure function of (install salt, scope).
+    return foldHex(base, scope);
   }
 
   function getSalt (scope?: string): Promise<string> {
@@ -305,7 +356,18 @@
       return Promise.reject(new Error('Invalid salt scope'));
     }
     const key = saltKey(scope);
-    if (cachedSalts.has(key)) return Promise.resolve(cachedSalts.get(key));
+    // IP-15: a cache HIT must refresh recency. `Map` iterates in insertion order,
+    // so a plain `set` on an existing key kept the ORIGINAL insertion position
+    // and `evictCache()` threw out the oldest-INSERTED key - which, on a page
+    // that keeps revisiting one origin while touching new ones, is the hot
+    // origin. Delete + set moves the key to the newest position, so the cache is
+    // a real LRU and the entry that survives is the one in use.
+    if (cachedSalts.has(key)) {
+      const hit = cachedSalts.get(key) as string;
+      cachedSalts.delete(key);
+      cachedSalts.set(key, hit);
+      return Promise.resolve(hit);
+    }
     if (inflightSalts.has(key)) return inflightSalts.get(key);
 
     const pending = (async () => {
@@ -314,7 +376,7 @@
       // string, `1234`, `{a:1}` (which collapses to `[object Object]`) and
       // `[{},{}]` - every one of them silently seeded a persona, two different
       // corruptions shared one identity root, and the 1 MB case folded a
-      // megabyte per origin per realm. The salt is now required to be 32+ hex;
+      // megabyte per origin per realm. The salt is now required to be 32-128 hex;
       // anything else is treated as absent so the regeneration path below
       // repairs it, and the first bad value per context is reported once.
       let corrupt = null;
@@ -405,6 +467,8 @@
           if (next === prev) continue; // no change; avoid spurious epoch bump
           if (next && isValidSalt(next)) {
             logDebug("stored salt changed; adopting", key);
+            // IP-15: adopt = use, so the key moves to the newest LRU position.
+            cachedSalts.delete(key);
             cachedSalts.set(key, next as string);
             evictCache();
           } else if (next) {

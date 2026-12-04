@@ -9,6 +9,7 @@
 import { test, expect } from './fixtures.js';
 import {
   canvasFingerprint,
+  canvasFingerprintChanged,
   openOrigin,
   reloadUnprotected,
   serveFramePage,
@@ -113,13 +114,64 @@ test.describe('ShapeShift extension behavior', () => {
     await pageB.close();
   });
 
-  test('patched methods keep a native toString shape', async ({ page }) => {
-    await openOrigin(page, 'https://to-string.test');
+  // IP-60: this used to assert only that `toDataURL.toString()` contained
+  // '[native code]' - a condition a REAL, unpatched browser satisfies, so
+  // deleting every canvas patch left it green. The shape is still pinned (a
+  // replacement that leaks its source is its own oracle), but the test now also
+  // takes the paused baseline and requires the patched page to report a
+  // DIFFERENT canvas value: that is the half only the hook can produce.
+  //
+  // The baseline has to be read while the origin is PAUSED. Absence of an origin
+  // in `ss_site_settings` means protection is ON, so a read taken before
+  // `setSiteEnabled(..., false)` is a PATCHED value - comparing it against the
+  // paused read below could only ever differ, which is the failure this order
+  // fixes. `real` is the unpatched baseline, as its label says.
+  test('patched methods keep a native toString shape and change the value', async ({
+    page,
+    context,
+  }) => {
+    const origin = 'https://to-string.test';
+    await openOrigin(page, origin);
+
+    await setSiteEnabled(context, origin, false);
+    await reloadUnprotected(page);
+
+    const real = await canvasFingerprint(page);
+    const realShape = await page.evaluate(() =>
+      (HTMLCanvasElement.prototype.toDataURL.toString() || '').includes(
+        '[native code]'
+      )
+    );
+    expect(realShape, 'the unpatched baseline must already be native').toBe(
+      true
+    );
+
+    await reloadUnprotected(page);
+    const unprotected = await canvasFingerprint(page);
+    expect(
+      unprotected,
+      'a paused origin must report the same canvas value twice - if this ' +
+        'differs from the first read, the baseline is not stable'
+    ).toBe(real);
+
+    await setSiteEnabled(context, origin, true);
+    await page.reload();
+    await waitForHooks(page, 10000);
     const toStringResult = await page.evaluate(() => {
       const current = HTMLCanvasElement.prototype.toDataURL;
       return (current.toString() || '').includes('[native code]');
     });
     expect(toStringResult).toBe(true);
+    // The read is a bounded poll, not a single sample: the frame can evaluate its
+    // first `toDataURL` before the enabled state is observable to it, and
+    // `__ssHooksReady` only proves the MAIN hooks ran - not that the config they
+    // read was the enabled one. A hook that never applies still fails, after the
+    // timeout, on the last sample.
+    expect(
+      await canvasFingerprintChanged(page, unprotected),
+      'an enabled canvas surface must change the value - if this equals the ' +
+        'unprotected read, the hook did not run'
+    ).not.toBe(unprotected);
   });
 
   // P2 (native shape): a native WebIDL operation or accessor is NOT a
@@ -139,7 +191,7 @@ test.describe('ShapeShift extension behavior', () => {
       const constructible = (fn) => {
         try {
           return Object.prototype.hasOwnProperty.call(fn, 'prototype');
-        } catch (e) {
+        } catch (_) {
           return 'threw';
         }
       };

@@ -1109,9 +1109,31 @@ export async function run (h) {
         'fabricated releases: ' + illegal.slice(0, 3).join(', '));
       // IMP-76: the table now ends at 159, so "newer than the whole table" is a
       // host major above it - 156 is an ordinary in-table client now.
-      h.assert('SHAPE-11: a host newer than the whole table keeps its own release',
-        corePick(0, 170) === null && corePick(0, 159).full.indexOf('159.') === 0,
-        'a 170 client was handed a fabricated or downgraded release');
+      //
+      // IP-07 (core half): the pick policy is "newest release that is NOT newer
+      // than the host". A host above the whole table is therefore served the
+      // table's newest entry (a downgrade claim, which is a machine that
+      // exists), and only a host OLDER than the whole table gets null - the
+      // caller then keeps its own, real version. The old policy answered null
+      // for the above-table host and a FUTURE build for the below-table one.
+      const oldest = table[0];
+      const newest = table[table.length - 1];
+      const aboveTable = Number(newest.split('.')[0]) + 20;
+      const belowTable = Number(oldest.split('.')[0]) - 20;
+      const abovePick = corePick(0, aboveTable);
+      h.assert('IP-07: a host newer than the whole table is served the newest real release',
+        !!abovePick && abovePick.full === newest,
+        'host=' + aboveTable + ' got ' + JSON.stringify(abovePick));
+      h.assert('IP-07: a host older than the whole table falls back to the caller\'s own version',
+        corePick(0, belowTable) === null,
+        'host=' + belowTable + ' got ' + JSON.stringify(corePick(0, belowTable)));
+      h.assert('IP-07: no host is ever advertised a release newer than itself',
+        [belowTable, Number(oldest.split('.')[0]), 150, Number(newest.split('.')[0]), aboveTable]
+          .every(function (major) {
+            const picked = corePick(123, major);
+            return picked === null || Number(picked.major) <= major;
+          }),
+        'a pick was newer than its host');
     }
   }
 
@@ -1796,12 +1818,12 @@ export async function run (h) {
     const leaked = [];
     windowNames.forEach((key) => {
       let value = null;
-      try { value = main.innerGlobal[key]; } catch (e) { return; }
+      try { value = main.innerGlobal[key]; } catch (_) { return; }
       if (!isPlainRecord(value)) return;
       let cores = null;
       let memory = null;
-      try { cores = value.hardwareConcurrency; } catch (e) { cores = null; }
-      try { memory = value.deviceMemory; } catch (e) { memory = null; }
+      try { cores = value.hardwareConcurrency; } catch (_) { cores = null; }
+      try { memory = value.deviceMemory; } catch (_) { memory = null; }
       if (cores === 8 && memory === 8) leaked.push(key);
     });
     h.assert('GAP-26: no plain record on the window carries the pre-patch readings',
@@ -1887,7 +1909,7 @@ export async function run (h) {
         pairs.map(([key, ctor]) => key + '=' + (ctor && ctor.name) + '/' + (ctor && ctor.length)).join(' ') + ')');
 
     const sources = pairs.map(([key]) => {
-      try { return key + '=' + runInContext('Function.prototype.toString.call(' + key + ')', w); } catch (e) { return key + '=threw'; }
+      try { return key + '=' + runInContext('Function.prototype.toString.call(' + key + ')', w); } catch (_) { return key + '=threw'; }
     });
     const leakedSource = sources.filter((line) => line.indexOf('[native code]') === -1 ||
       line.indexOf('importScripts') !== -1 || line.indexOf('arguments') !== -1);
@@ -2408,7 +2430,7 @@ export async function run (h) {
           timeZone: pagePersonaZone, timeZoneName: 'long'
         }).formatToParts(new Date(0));
         for (const part of parts) if (part.type === 'timeZoneName') return part.value;
-      } catch (e) { /* fall through */ }
+      } catch (_) { /* fall through */ }
       return null;
     })();
     // ICU renders one zone name with different SPACE characters on different

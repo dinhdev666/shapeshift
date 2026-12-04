@@ -205,8 +205,215 @@ export async function run (h) {
     'the challenge path prefix the shim mirrors is the one the guard uses',
     shimPathPrefix !== null &&
       antiBot.classify({ host: 'example.test', path: challengePath }).challenge ===
-        (challengePath.indexOf(shimPathPrefix) !== -1) &&
+        (challengePath.indexOf(shimPathPrefix) === 0) &&
       antiBot.classify({ host: 'example.test', path: '/account/login' }).challenge ===
-        ('/account/login'.indexOf(shimPathPrefix) !== -1),
+        ('/account/login'.indexOf(shimPathPrefix) === 0),
     JSON.stringify({ mirrored: shimPathPrefix, guard: antiBot.classify({ host: 'example.test', path: challengePath }) }));
+
+  // --- IP-01: the challenge path rule is ANCHORED ----------------------------
+  //
+  // A substring test (`indexOf(prefix) !== -1`) matched any path that merely
+  // CONTAINED `/cdn-cgi/`: a CDN mirror path, a blog post about Cloudflare, an
+  // asset bundle named after it. Every such document was silently unproteced -
+  // no hooks, no handshake - which is a protection hole a page can trigger by
+  // choosing its own URL.
+  [
+    ['/assets/cdn-cgi/app.js', false],
+    ['/blog/2024/06/cdn-cgi/page', false],
+    ['/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1', true],
+    ['/CDN-CGI/challenge-platform/x', true]
+  ].forEach(([path, expected]) => {
+    const verdict = antiBot.classify({ host: 'example.test', path });
+    h.assert(
+      'IP-01: ' + path + (expected ? ' is a challenge' : ' is not a challenge'),
+      verdict.challenge === expected,
+      JSON.stringify(verdict)
+    );
+  });
+
+  // --- IP-02: manifest exclude_matches and WIDGET_HOSTS agree ----------------
+  //
+  // The two lists are the same decision expressed twice: the manifest keeps the
+  // content scripts out of a widget frame, and WIDGET_HOSTS keeps the guard out
+  // of one it still runs in. A host added to one and not the other is a frame
+  // that is either patched by the hooks (widget broken) or skipped by the
+  // manifest for no reason (protection silently off).
+  {
+    const manifest = JSON.parse(h.read('manifest.json'));
+    const entries = manifest.content_scripts || [];
+    const lists = entries.map((entry) => entry.exclude_matches || []);
+    // IP-02: the two sides spell the same host differently. manifest.json writes
+    // match PATTERNS (`*://*.hcaptcha.com/*`, `*://www.google.com/recaptcha/*`)
+    // while core/antibot.ts writes bare hosts (`hcaptcha.com`), so a raw string
+    // comparison reported every wildcard entry as missing on one side or the
+    // other. Both sides are normalised to a bare lowercase host first - a
+    // leading `*.` and a trailing `/*` are match-pattern syntax, not part of the
+    // host - and the parity assertion then compares HOST SETS.
+    const normaliseHost = (value) =>
+      String(value).trim().toLowerCase().replace(/^\*\./, '').replace(/\/\*$/, '');
+    // `*://*.hcaptcha.com/*` -> { host: 'hcaptcha.com', path: '/*' }
+    const parsePattern = (pattern) => {
+      const raw = String(pattern).replace(/^\*:\/\//, '');
+      const slash = raw.indexOf('/');
+      return slash === -1
+        ? { host: normaliseHost(raw), path: '' }
+        : { host: normaliseHost(raw.slice(0, slash)), path: raw.slice(slash) };
+    };
+    // A normalised pattern host covers itself and its subdomains, which is what
+    // the manifest's `*.` wildcard means: `hcaptcha.com` excludes
+    // `challenges.hcaptcha.com` as well.
+    const covers = (patternHost, host) => {
+      const want = normaliseHost(host);
+      return patternHost === want || want.endsWith('.' + patternHost);
+    };
+    const parsed = lists[0].map(parsePattern);
+    const listed = parsed.map((p) => p.host);
+    const widgetHosts = (antiBot.WIDGET_HOSTS || []).map(normaliseHost);
+    const pathRules = antiBot.PATH_WIDGET_HOSTS || [];
+    h.assert(
+      'IP-02: both content_scripts entries carry the same exclude_matches',
+      lists.length === 2 && JSON.stringify(lists[0]) === JSON.stringify(lists[1]),
+      JSON.stringify(lists.map((l) => l.length))
+    );
+    const uncovered = widgetHosts.filter((host) =>
+      !listed.some((patternHost) => covers(patternHost, host)));
+    h.assert(
+      'IP-02: every WIDGET_HOSTS entry is excluded in manifest.json',
+      uncovered.length === 0,
+      'not excluded: ' + uncovered.join(', ')
+    );
+    // A pattern is explained when it is a widget host, or when it is exactly the
+    // path-scoped rule the guard applies (host + path prefix).
+    const unexplained = parsed.filter((p) =>
+      !widgetHosts.some((host) => covers(p.host, host)) &&
+      !pathRules.some((rule) => normaliseHost(rule.host) === p.host &&
+        rule.path.indexOf(p.path.replace(/\*$/, '')) === 0)).map((p) => p.host + p.path);
+    h.assert(
+      'IP-02: every manifest exclusion is a widget host the guard knows',
+      unexplained.length === 0,
+      'unexplained: ' + unexplained.join(', ')
+    );
+    h.assert(
+      'IP-02: funcaptcha.com is excluded (it was missing from both lists)',
+      listed.some((patternHost) => covers(patternHost, 'funcaptcha.com')) &&
+        antiBot.isWidgetHost('funcaptcha.com'),
+      JSON.stringify(listed)
+    );
+    // The path-scoped rule cannot be expressed as a bare host, so it is checked
+    // as the exact pattern the manifest must carry.
+    const pathScoped = antiBot.PATH_WIDGET_HOSTS || [];
+    h.assert(
+      'IP-11: every path-scoped widget host has a path-scoped manifest entry',
+      pathScoped.length > 0 && pathScoped.every((rule) =>
+        lists[0].indexOf('*://' + rule.host + rule.path + '*') !== -1),
+      JSON.stringify(lists[0])
+    );
+  }
+
+  // --- IP-11: the widget hosts that were missing -----------------------------
+  h.assert(
+    'IP-11: recaptcha.google.com is a widget host',
+    antiBot.isWidgetHost('recaptcha.google.com') === true
+  );
+  h.assert(
+    'IP-11: altcha.org is a widget host',
+    antiBot.isWidgetHost('altcha.org') === true
+  );
+  h.assert(
+    'IP-11: a www.google.com/recaptcha/ frame is a widget frame',
+    antiBot.classify({ host: 'www.google.com', path: '/recaptcha/api2/anchor' }).reason === 'widget-frame'
+  );
+  h.assert(
+    'IP-11: www.google.com is NOT a widget host (only its /recaptcha/ path is)',
+    antiBot.isWidgetHost('www.google.com') === false &&
+      antiBot.classify({ host: 'www.google.com', path: '/search?q=x' }).challenge === false
+  );
+
+  // --- IP-12: only the interstitial's own markup is a challenge --------------
+  //
+  // `.cf-turnstile` / `[name="cf-turnstile-response"]` are ordinary captcha
+  // widgets a normal page embeds. Treating one as an interstitial disabled
+  // protection on every site that uses a captcha - the false-positive direction
+  // this suite exists to catch.
+  [
+    ['#challenge-form', 'challenge-markup'],
+    ['#challenge-stage', 'challenge-markup'],
+    ['orchestrate-script', 'challenge-markup'],
+    ['widget-markup', 'none']
+  ].forEach(([markup, expected]) => {
+    const verdict = antiBot.classify({ host: 'example.test', path: '/login', markup });
+    h.assert(
+      'IP-12: markup ' + markup + ' is ' + (expected === 'none' ? 'NOT a challenge' : 'a challenge'),
+      verdict.challenge === (expected !== 'none'),
+      JSON.stringify(verdict)
+    );
+  });
+  const widgetDoc = fakeDoc('.cf-turnstile');
+  h.assert(
+    'IP-12: hasChallengeMarkup reports a bare widget as widget-markup',
+    antiBot.hasChallengeMarkup(widgetDoc) === 'widget-markup',
+    antiBot.hasChallengeMarkup(widgetDoc)
+  );
+  h.assert(
+    'IP-12: the widget selectors are no longer challenge selectors',
+    antiBot.DOC_SELECTORS.indexOf('.cf-turnstile') === -1 &&
+      antiBot.WIDGET_MARKUP_SELECTORS.indexOf('.cf-turnstile') !== -1
+  );
+
+  // --- IP-18 / IP-19 / IP-20: the manifest surface ---------------------------
+  {
+    const manifest = JSON.parse(h.read('manifest.json'));
+    const messages = JSON.parse(h.read('_locales/en/messages.json'));
+
+    // IP-18: an incognito window is a fingerprint surface the extension cannot
+    // partition - the same salt would otherwise be shared by a normal and a
+    // private window, which is exactly the linkage a private window exists to
+    // break. Refusing to run there is the honest answer.
+    h.assert(
+      'IP-18: incognito is not_allowed',
+      manifest.incognito === 'not_allowed',
+      'incognito is ' + JSON.stringify(manifest.incognito)
+    );
+
+    // IP-19: a __MSG_*__ token with no catalog entry renders as the raw token
+    // in the context menu, and verify.ts already enforces catalog parity - this
+    // pins the manifest half so a command added without copy fails here too.
+    const commands = manifest.commands || {};
+    const names = Object.keys(commands);
+    const tokens = names.map((n) => String(commands[n].description || ''));
+    const missing = tokens.filter((t) => {
+      const m = /^__MSG_(.+)__$/.exec(t);
+      return !m || !messages[m[1]];
+    });
+    h.assert(
+      'IP-19: every command description is a localised message that exists',
+      names.length >= 2 && missing.length === 0,
+      'commands ' + JSON.stringify(names) + ' unresolved ' + JSON.stringify(missing)
+    );
+
+    // IP-20: no web_accessible_resources means no extension URL a page can
+    // probe, and a CSP without a relaxed script/style source means an injected
+    // inline handler cannot run even if one slipped through.
+    // MV3 names the key `extension_pages` (an older build used `extension`);
+    // read whichever is there so a rename fails loudly instead of comparing ''.
+    const policy = manifest.content_security_policy || {};
+    const csp = String(policy.extension_pages || policy.extension || '');
+    h.assert(
+      'IP-20: the manifest declares an extension_pages CSP',
+      csp !== '',
+      'content_security_policy is ' + JSON.stringify(policy)
+    );
+    h.assert(
+      'IP-20: no web_accessible_resources are declared',
+      !('web_accessible_resources' in manifest),
+      'the manifest still exposes ' + JSON.stringify(manifest.web_accessible_resources)
+    );
+    h.assert(
+      'IP-20: the CSP allows no inline or remote script/style source',
+      csp.indexOf('unsafe-inline') === -1 && csp.indexOf('unsafe-eval') === -1 &&
+        csp.indexOf('http:') === -1 && csp.indexOf('https:') === -1 &&
+        csp.indexOf("object-src 'none'") !== -1,
+      'CSP is ' + JSON.stringify(csp)
+    );
+  }
 }

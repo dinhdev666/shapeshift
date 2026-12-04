@@ -161,8 +161,10 @@ Removing the extension removes all of it.
   rather than falling back to a page-readable channel, so a harness that models
   the old window payload sees no hooks. That is the documented direction: the
   fallback was the leak.
-- `web_accessible_resources` is empty. It used to expose a page-world self-test
-  helper to `https://*/*`, which let any site that guessed the URL probe for the
-  extension. That helper has been deleted outright: the MAIN-world injector owns
-  the WebGL surface now, so the self-test samples it from the ISOLATED world
+- The manifest declares no `web_accessible_resources` at all (IP-20). The key
+  used to be present and empty, which read as a deliberate choice while doing
+  nothing; it used to expose a page-world self-test helper to `https://*/*`,
+  which let any site that guessed the URL probe for the extension. That helper
+  has been deleted outright: the MAIN-world injector owns the WebGL surface now,
+  so the self-test samples it from the ISOLATED world
   (`content/test_fingerprint.js`) and nothing needs to be web-accessible.

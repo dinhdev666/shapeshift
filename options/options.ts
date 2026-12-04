@@ -657,25 +657,18 @@ function reloadSummary(count: number): string {
 // --- tab reload end ---
 
 // --- rotation fallback (GAP-12) begin ---
-// GAP-12: when ROTATE_NOW gets no answer this page owns the rotation, and it used
-// to stamp ss_rotation_info only. Two things were lost. A tab restored from the
-// back/forward cache compares its own stamp against ss_salt_generation, so it
-// kept serving the pre-rotation identity for good (the guard believed nothing had
-// rotated). Mirror the popup's helper (popup/popup.js runFallbackRotation, tagged
-// SHAPE-18): move the generation first, then stamp the rotation counter, and let
-// the caller reload.
-async function recordFallbackRotation(): Promise<boolean> {
-  const generation = Number((await get(['ss_salt_generation'])).ss_salt_generation) || 0;
-  const bumped = await set({ ss_salt_generation: generation + 1 });
-  const rotation = (await get(['ss_rotation_info'])).ss_rotation_info || {};
-  const stamped = await set({
-    ss_rotation_info: {
-      lastRotation: new Date().toISOString(),
-      rotationCount: (rotation.rotationCount || 0) + 1
-    }
-  });
-  return stamped && bumped;
-}
+// GAP-12: when ROTATE_NOW gets no answer this page owns the rotation. It used to
+// stamp the worker's rotation record alone; a tab restored from the back/forward
+// cache then kept the pre-rotation identity for good.
+//
+// IMP-116: nothing writes the retired rotation log either.
+//
+// IP-49: the recorder that replaced it is gone too. It bumped the worker's
+// generation counter and rewrote its rotation record from this page, and
+// AGENTS.md §6 assigns BOTH of those keys to the worker precisely so two
+// rotations cannot lose an increment - a page-local read-modify-write of them is
+// a second writer, even on the dead-channel path. What only the page can do
+// stays here: remove the salts (above) and reload the tabs (below).
 // --- rotation fallback (GAP-12) end ---
 
 // --- reset (BUG-01) begin ---
@@ -1599,6 +1592,26 @@ async function exportConfigToFile(): Promise<{ ok: boolean; error?: string; payl
 }
 // --- export payload (GAP-51) end ---
 
+// --- origin keys (IP-44) begin ---
+// IP-44: an imported origin was kept as the literal string the file carried, so
+// `https://example.com:443` became a SECOND row beside `https://example.com` -
+// the same site with two entries, and a pause written against one spelling never
+// matched the origin the page reports. One rule, the one the worker's
+// normalizeOrigin() and core/config.js apply: parse, http(s) only, bare origin
+// (which is also where a default port is dropped).
+function normalizeOriginKey (value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch (e) {
+    return '';
+  }
+}
+
 // P8-1: sanitize imported per-origin site settings so a forged or hand-edited
 // import file cannot push rotationHours, persona or noise overrides past the
 // schema bounds that bootstrap.js clamps against. Unknown keys are dropped.
@@ -1610,10 +1623,13 @@ function sanitizeSiteSettings(raw: any): Record<string, any> {
   const out: Record<string, any> = {};
   let count = 0;
   const MAX_ENTRIES = 1000;
-  for (const origin in raw) {
+  for (const rawOrigin in raw) {
     if (count >= MAX_ENTRIES) break;
-    if (typeof origin !== 'string' || !/^https?:\/\/[^\/]+$/i.test(origin)) continue;
-    const entry = raw[origin];
+    // IP-44: normalize the key, so a default port or a stray path cannot create
+    // a second entry for a site that already has one.
+    const origin = normalizeOriginKey(rawOrigin);
+    if (!origin) continue;
+    const entry = raw[rawOrigin];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const cleaned: Record<string, any> = {};
     if (typeof entry.enabled === 'boolean') cleaned.enabled = entry.enabled;
@@ -1646,6 +1662,7 @@ function sanitizeSiteSettings(raw: any): Record<string, any> {
   }
   return out;
 }
+// --- origin keys (IP-44) end ---
 
 // --- import envelope (BUG-12) begin ---
 // BUG-12: `const incoming = parsed.config ? parsed.config : parsed` treated a
@@ -2135,6 +2152,20 @@ async function renderSites() {
   // It owns the host now, so this one drops its output rather than appending a
   // second copy of every row.
   if (!isPaneRenderCurrent('siteList', renderToken)) return;
+  // IP-43: a failed read used to fall through to "Protection is active on every
+  // site." - an assertion about state this page never saw, in the pane the user
+  // opens to fix a pause. Name the failure and stop instead.
+  if (lastReadError) {
+    const note = document.createElement('div');
+    note.className = 'empty';
+    note.setAttribute('role', 'alert');
+    note.textContent = 'Site settings could not be read (' + lastReadError
+      + '). Nothing on this pane is a statement about your protection.';
+    host.appendChild(note);
+    reapplySettingsFilter();
+    restorePaneFocus('siteList', focusKey);
+    return;
+  }
   const origins = Object.keys(store);
   if (!origins.length) {
     const empty = document.createElement('div');
@@ -2375,6 +2406,19 @@ async function renderOverrides() {
   const renderToken = beginPaneRender('overrideList');
   const store = (await get(['ss_site_settings'])).ss_site_settings || {};
   if (!isPaneRenderCurrent('overrideList', renderToken)) return;
+  // IP-43: same refusal as renderSites() - "No per-origin overrides set." is a
+  // claim about a map this page could not read.
+  if (lastReadError) {
+    const note = document.createElement('div');
+    note.className = 'empty';
+    note.setAttribute('role', 'alert');
+    note.textContent = 'Site settings could not be read (' + lastReadError
+      + '), so this list may be incomplete.';
+    host.appendChild(note);
+    reapplySettingsFilter();
+    restorePaneFocus('overrideList', focusKey);
+    return;
+  }
   const origins = Object.keys(store);
   const overrides = origins.filter(function (o) {
     const e = store[o];
@@ -2935,6 +2979,14 @@ function applyExternalConfig(newValue) {
 // --- live config end ---
 
 async function main() {
+  // IP-55: the ring's dash length is published by core/config-schema.js
+  // (`ssRingCircumference`), so the stylesheet no longer keeps its own copy of
+  // the number. The CSS declaration stays as the pre-core fallback; this
+  // overwrites it with the one value the engine actually draws against.
+  if (typeof globalThis.ssRingCircumference === 'number') {
+    document.documentElement.style.setProperty('--ring-circumference', String(globalThis.ssRingCircumference));
+  }
+
   // UI-05: a failed read is not a fresh install. Rendering the schema defaults
   // over a config we never saw is exactly how the next save overwrote the real
   // one, so the page says what happened and refuses to write instead.
@@ -2982,18 +3034,44 @@ async function main() {
 
   const nav = $('nav');
   if (nav) {
+    // IP-53: the sidebar is a tablist (options.html), so it has to behave like
+    // one: one tab stop for the whole list, `aria-selected` on the active tab,
+    // and the arrow/Home/End keys moving between tabs. It used to be a plain
+    // row of buttons with no role, no selection state and no keyboard model, so
+    // a screen-reader user heard seven unrelated buttons and a keyboard user
+    // had to tab through all seven to reach the panel.
+    nav.addEventListener('keydown', function (event: any) {
+      const items = nav.querySelectorAll('.nav-item');
+      let index = -1;
+      for (let i = 0; i < items.length; i++) if (items[i] === document.activeElement) index = i;
+      if (index === -1) return;
+      let next = -1;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % items.length;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = items.length - 1;
+      else return;
+      event.preventDefault();
+      const target = items[next] as HTMLElement;
+      target.focus();
+      target.click();
+    });
     nav.addEventListener('click', function (event: any) {
       const btn = event.target.closest('.nav-item');
       if (!btn) return;
       const target = btn.dataset.panel;
       const items = nav.querySelectorAll('.nav-item');
-      for (let i = 0; i < items.length; i++) items[i].classList.toggle('active', items[i] === btn);
       // IMP-97: the inactive items were given aria-current="false", which is not
       // a value the attribute takes - it is either "page" or absent, and a
       // screen reader that tokenises the value announces the literal "false".
-      // Only the current item carries it.
+      // Only the current item carries it. IP-53: the same loop owns the tablist
+      // state - aria-selected and the single tab stop.
       for (let i = 0; i < items.length; i++) {
-        if (items[i] === btn) items[i].setAttribute('aria-current', 'page');
+        const current = items[i] === btn;
+        items[i].classList.toggle('active', current);
+        items[i].setAttribute('aria-selected', current ? 'true' : 'false');
+        (items[i] as HTMLElement).tabIndex = current ? 0 : -1;
+        if (current) items[i].setAttribute('aria-current', 'page');
         else items[i].removeAttribute('aria-current');
       }
       const panels = document.querySelectorAll('.panel');
@@ -3300,18 +3378,9 @@ async function main() {
           const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
           if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
         } catch (e) { /* best effort */ }
-        // GAP-12 / IMP-116: the generation bump and the rotation stamp live in
-        // one helper, so this path cannot drift from the popup's. The comment
-        // used to promise a capped `ss_rotation_history` entry as well; that key
-        // is retired (AGENTS.md §6) and nothing writes it, so the claim described
-        // a log a high-privilege extension no longer keeps.
-        const recorded = await recordFallbackRotation();
-        // IMP-08: the salts are already gone at this point, so a failed stamp has
-        // to be reported rather than followed by "New identity generated".
-        if (!recorded) {
-          storageFailureToast('Recording the rotation');
-          return;
-        }
+        // IP-49: no counter or generation write happens here - both keys belong
+        // to the worker (AGENTS.md §6). The salts are already gone, so the only
+        // remaining work is the reload.
         // UI-07: the copy on this card used to promise a reload of every open
         // tab while the worker honours reloadTabsOnRotation and
         // rotationReloadScope. This is the one path the page owns, so it reads the
@@ -3444,8 +3513,18 @@ async function main() {
   }
 }
 
+// IP-45: a throw before the first paint used to leave the static placeholder
+// document in place with an unhandled rejection in a console nobody has open.
+// Report it on the page instead.
+function reportInitFailure (error: unknown): void {
+  console.error('[ShapeShift] options init failed:', error);
+  try {
+    toast('Settings could not be loaded');
+  } catch (e) { /* the toast itself failed; the console line stands */ }
+}
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', main);
+  document.addEventListener('DOMContentLoaded', function () { main().catch(reportInitFailure); });
 } else {
-  main();
+  main().catch(reportInitFailure);
 }

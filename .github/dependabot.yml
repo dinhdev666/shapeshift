@@ -1,0 +1,27 @@
+# IP-62: the repository had no Dependabot configuration, so the action SHAs in
+# .github/workflows/*.yml could only be bumped by hand - which is how a mutable
+# `@v4` tag survives for years. Dependabot proposes one pull request per action,
+# rewriting BOTH halves of the pin: the full commit SHA and the trailing
+# `# vX.Y.Z` comment that scripts/tests/meta.ts requires.
+#
+# The `github-actions` ecosystem is the only one listed on purpose: the shipped
+# extension and the Node tooling have no runtime dependency, and the devDependencies
+# are already covered by the lockfile review, not by version-update PRs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
+    labels:
+      - ci
+    groups:
+      # One PR for the action pins: they are a single, mechanical change and five
+      # separate PRs would each re-run the whole gate for one SHA.
+      actions:
+        patterns:
+          - '*'

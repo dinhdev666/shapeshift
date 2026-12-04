@@ -619,7 +619,7 @@ export function run (h) {
     try {
       const resolved = new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
       return typeof resolved !== 'string' || resolved === '';
-    } catch (e) {
+    } catch (_) {
       return true;
     }
   });
@@ -881,6 +881,79 @@ export function run (h) {
     mirror.language === pageState.language &&
     JSON.stringify(mirror.languages) === JSON.stringify(pageState.languages),
     'ISOLATED=' + JSON.stringify(mirror.languages) + ' MAIN=' + JSON.stringify(pageState.languages));
+
+  // =========================================================================
+  // IP-06 - the locale is a FUNCTION of the chosen zone.
+  // =========================================================================
+  // The old derivation matched the zone's CONTINENT with a loose regex
+  // (`^([A-Za-z]+)/`) and then picked a locale from that region bucket, so the
+  // country half of the locale was unrelated to the zone: Europe/Paris could
+  // answer en-GB and America/Punta_Arenas could answer es-MX. A locale and a zone
+  // that disagree are a contradiction a page reads in one line
+  // (Intl.DateTimeFormat().resolvedOptions().timeZone beside navigator.language),
+  // which is a stronger tell than either value alone.
+  //
+  // The oracle is the property itself, not a second hand-written zone table: one
+  // zone must always answer the SAME locale, whatever the seed or the host. A
+  // per-zone country table that disagreed with itself would fail this; a
+  // wrong-but-consistent table is what ORACLE-02's independent area list covers.
+  {
+    const localeByZone = new Map<string, string>();
+    const zoneConflicts: string[] = [];
+    let zoneSamples = 0;
+    for (const hostName in HOSTS) {
+      for (let seed = 1; seed <= 40; seed++) {
+        const rec = record(realm, seed * 15485863, HOSTS[hostName]);
+        if (!rec.locale || !rec.zone) continue;
+        zoneSamples++;
+        const seen = localeByZone.get(rec.zone);
+        if (seen === undefined) localeByZone.set(rec.zone, rec.locale);
+        else if (seen !== rec.locale) zoneConflicts.push(rec.zone + ': ' + seen + ' vs ' + rec.locale);
+        if (rec.locale.split('-')[1] === undefined) zoneConflicts.push(rec.locale + ' has no country');
+      }
+    }
+    // The sample guards keep the gate from passing vacuously: 200 records over
+    // the five fixture hosts reach 7 distinct zones, so the floor is 5 zones -
+    // a derivation that answered one zone for every host would still fail.
+    h.assert('IP-06: one zone always answers the same locale',
+      zoneConflicts.length === 0 && zoneSamples > 100 && localeByZone.size >= 5,
+      zoneConflicts.slice(0, 5).join(', ') +
+        ' (samples ' + zoneSamples + ', zones ' + localeByZone.size + ')');
+    h.assert('IP-06: the loose region regex is gone from the module',
+      !personaCode.includes('LOCALE_REGION_RE'),
+      'the continent-regex derivation is still in core/persona.js');
+  }
+
+  // =========================================================================
+  // IP-23 - the record carries the touch count both worlds report.
+  // =========================================================================
+  // maxTouchPoints was decided separately by content/hooks_touch.js and by the
+  // MAIN world's inlined copy, so the two could disagree on the one surface whose
+  // whole purpose is to agree with `ontouchstart` and the pointer media features.
+  // The record now owns the number, and this pins the rule: 0 on a desktop, 5 on
+  // a mobile persona, 10 on the one phone-shaped Windows profile.
+  {
+    const touchRule: string[] = [];
+    const touchPins = [undefined, 'windows', 'mac', 'linux', 'android', 'auto'];
+    for (const pin of touchPins) {
+      for (let seed = 1; seed <= 48; seed++) {
+        const rec = record(realm, seed * 32452843, HOSTS.berlin, pin);
+        const want = rec.mobile === true ? (rec.os === 'windows' ? 10 : 5) : 0;
+        if (rec.maxTouchPoints !== want) {
+          touchRule.push(String(pin) + ':' + seed + '=' + rec.maxTouchPoints + ' want ' + want);
+        }
+      }
+    }
+    h.assert('IP-23: the record carries maxTouchPoints and it follows the OS rule',
+      touchRule.length === 0,
+      touchRule.slice(0, 5).join(', '));
+    h.assert('IP-23: maxTouchPoints is part of the frozen record',
+      frozen.keys.indexOf('maxTouchPoints') !== -1,
+      'the record keys are ' + JSON.stringify(frozen.keys));
+    h.assert('IP-23: the ISOLATED touch hook and the record agree',
+      mirror.maxTouchPoints === liveRecord.maxTouchPoints,
+      'ISOLATED=' + mirror.maxTouchPoints + ' record=' + liveRecord.maxTouchPoints);
+  }
 }
 
 /**

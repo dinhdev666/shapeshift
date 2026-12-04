@@ -293,8 +293,11 @@ Enable verbose logging in **Settings → Advanced → Debug logging**. Console o
 [shapeshift][config] Loaded config: {...}
 [shapeshift][page][canvas] Hooks installed
 [shapeshift][page][screen] Real: 5120x1440, Spoofed: 1920x1080
-[shapeshift][page][timezone] Real offset: 480 Spoofed zone: America/Vancouver
+[shapeshift][timezone] Intl.DateTimeFormat hooked
 ```
+
+`scripts/verify.ts` fails the build if a line quoted here stops matching what the
+runtime prints (IP-65).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor guide and the commit message standard, [AGENTS.md](AGENTS.md) for the full agent and architecture guide, [BUILD.md](BUILD.md) for packaging, and [CHANGELOG.md](CHANGELOG.md) for release history.
 

@@ -10,6 +10,7 @@
 import { test, expect } from './fixtures.js';
 import {
   canvasFingerprint,
+  canvasFingerprintChanged,
   openOrigin,
   readConfig,
   reloadUnprotected,
@@ -72,7 +73,10 @@ test.describe('control-room write paths', () => {
     await setSiteEnabled(context, origin, true);
     await page.reload();
     await waitForHooks(page);
-    const spoofed = await canvasFingerprint(page);
+    // Bounded poll, not a single sample: the frame can read the canvas before the
+    // enabled state is observable to it, and `__ssHooksReady` only proves the MAIN
+    // hooks ran - not that the config they read was the enabled one.
+    const spoofed = await canvasFingerprintChanged(page, real);
     expect(
       spoofed,
       'resuming protection did not restore the spoofed surface'

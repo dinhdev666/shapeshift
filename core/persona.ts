@@ -207,24 +207,179 @@
   // reshuffle every existing identity's zone.
   const ALL_ZONES = Object.keys(ZONE_LOCALES).sort();
 
-  // ORACLE-22 (IP plausibility): the ISO country a zone belongs to, read off the
-  // locales that reach it. A zone's DST signature is shared by whole continents -
-  // Asia/Bangkok, Asia/Jakarta, Asia/Phnom_Penh and Asia/Vientiane all answer
-  // [+420, +420] exactly like Asia/Ho_Chi_Minh - so a signature-only pool let a
-  // Vietnamese address claim Indonesia while the request came from a Vietnamese
-  // IP. Timezone-to-IP is one of the cheapest cross-checks a bot manager runs,
-  // and it does not need the offset to be wrong to fire: the IANA NAME is the
-  // tell. Region-less locales (a bare `en`) have no country and are treated as
-  // unknown, which excludes them from a same-country pool rather than guessing.
-  const LOCALE_REGION_RE = /[-_]([A-Z]{2})$/;
+  // ORACLE-22 (IP plausibility): the ISO country a zone belongs to. A zone's DST
+  // signature is shared by whole continents - Asia/Bangkok, Asia/Jakarta,
+  // Asia/Phnom_Penh and Asia/Vientiane all answer [+420, +420] exactly like
+  // Asia/Ho_Chi_Minh - so a signature-only pool let a Vietnamese address claim
+  // Indonesia while the request came from a Vietnamese IP. Timezone-to-IP is one
+  // of the cheapest cross-checks a bot manager runs, and it does not need the
+  // offset to be wrong to fire: the IANA NAME is the tell.
+  //
+  // IP-06: this used to be DERIVED from the locale table - "the region of the
+  // first locale that lists this zone" - and that answer was wrong for every zone
+  // whose first locale is a foreign-language one. `Asia/Singapore` is listed by
+  // `en-SG` and by `en-GB`, and `en-GB` comes first in LOCALE_ZONES, so the
+  // Singapore zone was reported as GB: a host on a Singapore IP was matched
+  // against a pool of British zones, and the same-country filter - the whole
+  // point of ORACLE-22 - inverted into a cross-country one. The country is a
+  // property of the ZONE, not of which locale happens to mention it, so it is
+  // written down explicitly. One entry per zone in the table; the determinism
+  // suite fails on a missing one.
+  const ZONE_COUNTRY: Record<string, string> = {
+    'Africa/Abidjan': 'CI',
+    'Africa/Accra': 'GH',
+    'Africa/Algiers': 'DZ',
+    'Africa/Cairo': 'EG',
+    'Africa/Johannesburg': 'ZA',
+    'Africa/Lagos': 'NG',
+    'Africa/Maputo': 'MZ',
+    'Africa/Nairobi': 'KE',
+    'Africa/Tunis': 'TN',
+    'America/Adak': 'US',
+    'America/Anchorage': 'US',
+    'America/Argentina/Buenos_Aires': 'AR',
+    'America/Asuncion': 'PY',
+    'America/Bahia': 'BR',
+    'America/Bogota': 'CO',
+    'America/Caracas': 'VE',
+    'America/Chicago': 'US',
+    'America/Coyhaique': 'CL',
+    'America/Denver': 'US',
+    'America/Edmonton': 'CA',
+    'America/Fortaleza': 'BR',
+    'America/Glace_Bay': 'CA',
+    'America/Godthab': 'GL',
+    'America/Halifax': 'CA',
+    'America/Hermosillo': 'MX',
+    'America/Juneau': 'US',
+    'America/La_Paz': 'BO',
+    'America/Lima': 'PE',
+    'America/Los_Angeles': 'US',
+    'America/Manaus': 'BR',
+    'America/Mazatlan': 'MX',
+    'America/Mexico_City': 'MX',
+    'America/Miquelon': 'PM',
+    'America/Moncton': 'CA',
+    'America/Monterrey': 'MX',
+    'America/New_York': 'US',
+    'America/Nome': 'US',
+    'America/Noronha': 'BR',
+    'America/Phoenix': 'US',
+    'America/Santiago': 'CL',
+    'America/Sao_Paulo': 'BR',
+    'America/Scoresbysund': 'GL',
+    'America/Sitka': 'US',
+    'America/St_Johns': 'CA',
+    'America/Thule': 'GL',
+    'America/Tijuana': 'MX',
+    'America/Toronto': 'CA',
+    'America/Vancouver': 'CA',
+    'America/Whitehorse': 'CA',
+    'America/Winnipeg': 'CA',
+    'Antarctica/McMurdo': 'AQ',
+    'Antarctica/Troll': 'AQ',
+    'Asia/Almaty': 'KZ',
+    'Asia/Anadyr': 'RU',
+    'Asia/Baku': 'AZ',
+    'Asia/Bangkok': 'TH',
+    'Asia/Bishkek': 'KG',
+    'Asia/Colombo': 'LK',
+    'Asia/Dhaka': 'BD',
+    'Asia/Dubai': 'AE',
+    'Asia/Ho_Chi_Minh': 'VN',
+    'Asia/Hong_Kong': 'HK',
+    'Asia/Jakarta': 'ID',
+    'Asia/Kabul': 'AF',
+    'Asia/Karachi': 'PK',
+    'Asia/Katmandu': 'NP',
+    'Asia/Kolkata': 'IN',
+    'Asia/Magadan': 'RU',
+    'Asia/Manila': 'PH',
+    'Asia/Phnom_Penh': 'KH',
+    'Asia/Qostanay': 'KZ',
+    'Asia/Rangoon': 'MM',
+    'Asia/Riyadh': 'SA',
+    'Asia/Sakhalin': 'RU',
+    'Asia/Seoul': 'KR',
+    'Asia/Shanghai': 'CN',
+    'Asia/Singapore': 'SG',
+    'Asia/Srednekolymsk': 'RU',
+    'Asia/Taipei': 'TW',
+    'Asia/Tashkent': 'UZ',
+    'Asia/Tehran': 'IR',
+    'Asia/Tokyo': 'JP',
+    'Asia/Vientiane': 'LA',
+    'Asia/Vladivostok': 'RU',
+    'Atlantic/Azores': 'PT',
+    'Atlantic/Bermuda': 'BM',
+    'Atlantic/Canary': 'ES',
+    'Atlantic/Cape_Verde': 'CV',
+    'Atlantic/South_Georgia': 'GS',
+    'Australia/Adelaide': 'AU',
+    'Australia/Brisbane': 'AU',
+    'Australia/Broken_Hill': 'AU',
+    'Australia/Darwin': 'AU',
+    'Australia/Eucla': 'AU',
+    'Australia/Lord_Howe': 'AU',
+    'Australia/Melbourne': 'AU',
+    'Australia/Perth': 'AU',
+    'Australia/Sydney': 'AU',
+    'Europe/Amsterdam': 'NL',
+    'Europe/Athens': 'GR',
+    'Europe/Berlin': 'DE',
+    'Europe/Brussels': 'BE',
+    'Europe/Bucharest': 'RO',
+    'Europe/Helsinki': 'FI',
+    'Europe/Istanbul': 'TR',
+    'Europe/Lisbon': 'PT',
+    'Europe/London': 'GB',
+    'Europe/Madrid': 'ES',
+    'Europe/Moscow': 'RU',
+    'Europe/Paris': 'FR',
+    'Europe/Rome': 'IT',
+    'Europe/Vienna': 'AT',
+    'Europe/Warsaw': 'PL',
+    'Indian/Cocos': 'CC',
+    'Pacific/Apia': 'WS',
+    'Pacific/Auckland': 'NZ',
+    'Pacific/Bougainville': 'PG',
+    'Pacific/Chatham': 'NZ',
+    'Pacific/Easter': 'CL',
+    'Pacific/Efate': 'VU',
+    'Pacific/Enderbury': 'KI',
+    'Pacific/Fakaofo': 'TK',
+    'Pacific/Fiji': 'FJ',
+    'Pacific/Funafuti': 'TV',
+    'Pacific/Gambier': 'PF',
+    'Pacific/Guadalcanal': 'SB',
+    'Pacific/Honolulu': 'US',
+    'Pacific/Kiritimati': 'KI',
+    'Pacific/Kosrae': 'FM',
+    'Pacific/Kwajalein': 'MH',
+    'Pacific/Majuro': 'MH',
+    'Pacific/Marquesas': 'PF',
+    'Pacific/Midway': 'UM',
+    'Pacific/Nauru': 'NR',
+    'Pacific/Niue': 'NU',
+    'Pacific/Norfolk': 'NF',
+    'Pacific/Noumea': 'NC',
+    'Pacific/Pago_Pago': 'AS',
+    'Pacific/Pitcairn': 'PN',
+    'Pacific/Ponape': 'FM',
+    'Pacific/Rarotonga': 'CK',
+    'Pacific/Tahiti': 'PF',
+    'Pacific/Tarawa': 'KI',
+    'Pacific/Tongatapu': 'TO',
+    'Pacific/Wake': 'UM',
+    'Pacific/Wallis': 'WF'
+  };
+
+  // The country of a zone, or null when the table has no entry (which excludes it
+  // from a same-country pool rather than guessing). Region-less locales (a bare
+  // `en`) never reach this function any more: the country comes from the zone.
   function zoneCountry (zone: string): string | null {
-    const locales = ZONE_LOCALES[zoneKey(zone) as string];
-    if (!locales) return null;
-    for (let i = 0; i < locales.length; i++) {
-      const match = LOCALE_REGION_RE.exec(locales[i]);
-      if (match) return match[1];
-    }
-    return null;
+    const country = ZONE_COUNTRY[zoneKey(zone) as string];
+    return country || null;
   }
 
   // ORACLE-22 (zone aliases): the name a machine reports is not always the name
@@ -619,6 +774,14 @@
     screen: { w: number; h: number; dpr: number };
     cores: number;
     memory: number;
+    /**
+     * IP-23: the touch-point count that goes with `mobile` - 0 on a desktop,
+     * 5 on Android, 10 on a Windows touch machine. It is a separate observable
+     * from the `mobile` flag (`navigator.maxTouchPoints` beside
+     * `(pointer: coarse)`), so it is derived from the same flag and frozen with
+     * the rest of the record: a surface reads it instead of inventing one.
+     */
+    maxTouchPoints: number;
   };
 
   function freezeRecord (record: PersonaRecord): PersonaRecord {
@@ -723,8 +886,17 @@
     let zones = [];
     if (pool.length > 0) {
       zone = pool[(hash ? hash(seedU + ':tz') : 0) % pool.length];
-      const localeChoices = ZONE_LOCALES[zone];
-      locale = localeChoices[(hash ? hash(seedU + ':tz:locale') : 0) % localeChoices.length];
+      // IP-06: the locale is a FUNCTION of the zone, so the seed is NOT
+      // consulted here. `ZONE_LOCALES[zone]` can name more than one locale (a
+      // zone listed by both `en-IN` and `hi-IN`), and picking one with
+      // `hash(seed + ':tz:locale') % length` made one zone answer two different
+      // locales depending on the seed - a per-zone pool that disagreed with
+      // itself, which is the one thing this derivation must never do. Sorted
+      // once and read at index 0, the answer is the same for every seed and
+      // every host, and it does not depend on the order the tables above happen
+      // to be written in.
+      const localeChoices = ZONE_LOCALES[zone].slice().sort();
+      locale = localeChoices[0];
       zones = LOCALE_ZONES[locale].slice().sort();
       // ORACLE-22 (canonical spelling): the name this table is keyed by is not
       // always the name the engine reports. `Asia/Ho_Chi_Minh` is a backward
@@ -753,6 +925,15 @@
       // are read from this one flag, so a desktop persona can never advertise a
       // touch surface and a touch persona can never advertise a mouse.
       mobile: profile.mobile === true,
+      // IP-23: the NUMBER of touch points is a separate observable from the
+      // `mobile` flag, and it used to be left to each surface to invent.
+      // `navigator.maxTouchPoints` on a real device is 5 on Android and 10 on a
+      // Windows touch machine, and 0 on every desktop - a mobile persona
+      // answering 0 (or a desktop answering 5) is a one-line contradiction of
+      // the `pointer: coarse` the same record advertises. Derived from the
+      // record's own flags, so it can never disagree with them, and frozen with
+      // the rest.
+      maxTouchPoints: profile.mobile === true ? (os === 'windows' ? 10 : 5) : 0,
       locale: locale,
       // [primary, ...secondary] exactly like navigator.languages: the primary
       // tag first, then its base language, which is what a real browser keeps.

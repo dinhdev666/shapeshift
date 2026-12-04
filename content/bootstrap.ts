@@ -220,6 +220,14 @@
   // it, so no config, seed or counter passes through a window message.
 
   const readyPromise = (async () => {
+    // IP-39: the resolved scope is hoisted out of the `try` so the failure path
+    // below can report the scope this frame ACTUALLY used. It used to call
+    // `resolveScope()` again inside the catch, which is a second walk of
+    // `ancestorOrigins` / the referrer on a frame that has just failed - a
+    // different answer is possible (the referrer can be gone, the parent
+    // detached), and then the diagnostic named an origin the seed was never
+    // derived from, which is the one field a reader uses to reproduce the bug.
+    let resolvedScope = null;
     try {
       const getSalt = globalThis.ssGetSalt;
       const loadConfig = globalThis.ssLoadConfig;
@@ -248,6 +256,7 @@
       // the pause check and the MAIN-world handshake, so the ISOLATED and MAIN
       // worlds cannot end up on two different origins inside the same frame.
       const scope = resolveScope();
+      resolvedScope = scope;
 
       // GAP-92: `<all_urls>` matches `file://` documents, which used to run the
       // whole bootstrap, derive nothing, and still write a "bootstrap failure"
@@ -626,7 +635,7 @@
       // Fail closed: do not break the page if bootstrap fails - but do not stay
       // silent either (IMP-18), or the popup keeps reporting "protected" for a
       // page that is fully real.
-      reportBootstrapFailure(e, resolveScope());
+      reportBootstrapFailure(e, resolvedScope);
       return null;
     }
   })();

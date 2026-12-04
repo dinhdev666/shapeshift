@@ -17,6 +17,7 @@ import {
   reloadUnprotected,
   setSiteEnabled,
   surfaceSnapshot,
+  waitForChange,
   waitForHooks,
 } from './helpers.js';
 
@@ -206,15 +207,23 @@ test.describe('protected surfaces', () => {
         ? Intl.supportedValuesOf('timeZone')
         : null
     );
+    // IP-61: the `if (supported)` guard used to SKIP the legality assertion on
+    // a host without `Intl.supportedValuesOf`, so the only check that the
+    // reported zone is a real one silently vanished. The API ships in every
+    // Chromium the extension supports; if it is absent the test must say so
+    // instead of passing without having compared anything.
+    expect(
+      supported,
+      'Intl.supportedValuesOf is required: without it the spoofed zone is never ' +
+        'checked against the IANA list'
+    ).not.toBeNull();
     zones.forEach((zone) => expect(zone).toMatch(/^[A-Za-z]+\/[A-Za-z_+-]+$/));
-    if (supported) {
-      zones.forEach((zone) =>
-        expect(
-          supported,
-          `zone not in Intl.supportedValuesOf: ${zone}`
-        ).toContain(zone)
-      );
-    }
+    zones.forEach((zone) =>
+      expect(
+        supported,
+        `zone not in Intl.supportedValuesOf: ${zone}`
+      ).toContain(zone)
+    );
   });
 
   test('audio samples are noised deterministically', async ({ page }) => {
@@ -244,7 +253,16 @@ test.describe('protected surfaces', () => {
     await setSiteEnabled(context, origin, true);
     await page.reload();
     await waitForHooks(page);
-    const spoofed = await readDisplay(page);
+    // Bounded poll, not a single sample: the frame can read the display before the
+    // enabled state is observable to it, and `__ssHooksReady` only proves the MAIN
+    // hooks ran - not that the config they read was the enabled one.
+    const spoofed = await waitForChange(
+      page,
+      () => readDisplay(page),
+      real,
+      5000,
+      (snap) => `${snap.width}x${snap.height}|${snap.dpr}`
+    );
 
     expect(
       PERSONA_PANELS.length,

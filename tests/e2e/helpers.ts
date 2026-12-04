@@ -239,6 +239,57 @@ export async function canvasFingerprint(page: Page): Promise<string> {
 }
 
 /**
+ * Poll `read` until it stops reporting `baseline`.
+ *
+ * A post-enable read cannot be a single sample. The frame that just loaded can
+ * take its first reading BEFORE the enabled state is observable to it:
+ * `__ssHooksReady` only proves the MAIN hooks ran, not that the config they read
+ * was the enabled one, so one read straight after `waitForHooks` races the
+ * config merge and intermittently returns the unpatched value. Sampling again is
+ * not a weaker assertion - a hook that never applies still has no sample that
+ * differs, and the caller's `.not.toBe(baseline)` then fails on the last sample
+ * after the timeout instead of failing at random.
+ * @param page - Target page, used for the settle between samples.
+ * @param read - Takes one reading of the surface under test.
+ * @param baseline - The value an unprotected surface reports.
+ * @param timeout - Milliseconds to keep sampling before giving up.
+ * @param key - Projects a reading onto the value compared with `baseline`.
+ *   Defaults to identity; pass it when `read` returns a fresh object, so the
+ *   poll compares what the assertion compares instead of object identity.
+ * @returns The last sample taken.
+ */
+export async function waitForChange<T>(
+  page: Page,
+  read: () => Promise<T>,
+  baseline: T,
+  timeout = 5000,
+  key: (value: T) => unknown = (value) => value
+): Promise<T> {
+  const deadline = Date.now() + timeout;
+  let sample = await read();
+  while (key(sample) === key(baseline) && Date.now() < deadline) {
+    await page.waitForTimeout(100);
+    sample = await read();
+  }
+  return sample;
+}
+
+/**
+ * Poll the canvas probe until it stops reporting `baseline`.
+ * @param page - Target page.
+ * @param baseline - The value an unprotected surface reports.
+ * @param timeout - Milliseconds to keep sampling before giving up.
+ * @returns The last sample taken.
+ */
+export async function canvasFingerprintChanged(
+  page: Page,
+  baseline: string,
+  timeout = 5000
+): Promise<string> {
+  return waitForChange(page, () => canvasFingerprint(page), baseline, timeout);
+}
+
+/**
  * A snapshot of the derived surfaces the specs compare across origins,
  * reloads and rotations.
  * @param page - Target page.
@@ -257,7 +308,7 @@ export async function surfaceSnapshot(
     const read = <T>(fn: () => T, fallback: T): T => {
       try {
         return fn();
-      } catch (e) {
+      } catch (_) {
         return fallback;
       }
     };

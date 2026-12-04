@@ -10,9 +10,30 @@
   const patchedObjects = new WeakMap<object, boolean>();
 
   // Check if an object/function has been patched
-  function isPatched(obj: any): boolean {
+  //
+  // IP-17: the parameter used to be `any` and the body read `obj[patchedMarker]`
+  // unguarded. `isPatched` is called from every hook install body with whatever
+  // the surface found - a revoked Proxy, a cross-realm object whose getters throw,
+  // a primitive a buggy hook passed through - and a throw there aborted the whole
+  // install, i.e. the guard turned a recoverable surface into a failed one. The
+  // type is `unknown` (the caller's value is not trusted) and the symbol read is
+  // wrapped: an object that cannot be inspected is simply "not patched", which is
+  // the same answer as before and never throws.
+  function isPatched(obj: unknown): boolean {
     if (!obj) return false;
-    return patchedObjects.has(obj) || obj[patchedMarker] === true;
+    try {
+      // IP-17: narrow before the symbol read. Only an object - a function is
+      // one too - can carry `patchedMarker`, so every primitive answers "not
+      // patched" here instead of reaching the WeakMap or the property read. A
+      // revoked Proxy still throws on the read and is swallowed below, so the
+      // guard stays total without `any`.
+      if (typeof obj !== 'object' && typeof obj !== 'function') return false;
+      const target = /** @type {object} */ (obj);
+      const marked = /** @type {Record<symbol, unknown>} */ (target);
+      return patchedObjects.has(target) || marked[patchedMarker] === true;
+    } catch (e) {
+      return false;
+    }
   }
 
   // Mark an object/function as patched
@@ -120,7 +141,12 @@
       // `ssAntiBot` would put the extension's name in Object.keys(globalThis) on
       // every challenged page - the one document where staying invisible matters
       // most.
-      'ssAntiBot'
+      'ssAntiBot',
+      // IP-35: the shared constant tables (WebRTC modes, connection profiles,
+      // codec/font families) live in core/shared-tables.js and are read by the
+      // hooks in this world. They are an ss-prefixed global like the rest, and
+      // `Object.keys(globalThis)` is the first thing a detector prints.
+      'ssSharedTables'
       // PROP-01: `ssDateZoneLabel` was listed here, but the value it described was
       // published by page_world_injector.js in the MAIN world - and this list is
       // swept by cleanupGlobals() from content_main.js in the ISOLATED world, so

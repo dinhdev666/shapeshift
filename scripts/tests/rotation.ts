@@ -677,7 +677,12 @@ function loadPopup (seed, tabs) {
       ss_salt_generation: FALLBACK_GEN,
       ss_salt: LEGACY_SALT,
       'ss_salt:https://rot.example': ORIGIN_SALT,
-      ss_rotation_info: { lastRotation: oldStamp, rotationCount: 1 }
+      ss_rotation_info: { lastRotation: oldStamp, rotationCount: 1 },
+      // IP-50: the per-origin salt keys are derived from the origins the popup
+      // already knows, so the seed names the origin twice - once as a setting
+      // and once as a protected origin - exactly as a live profile does.
+      ss_site_settings: { 'https://rot.example': { rotationHours: 8 } },
+      ss_stats: { sitesProtectedArray: ['https://rot.example'] }
     };
   }
   const fallbackPopup = loadPopup(fallbackSeed(), [
@@ -685,32 +690,47 @@ function loadPopup (seed, tabs) {
     { id: 2, url: 'https://two.example/', active: false }
   ]);
   const fallbackResult = await fallbackPopup.api('runFallbackRotation')({ reloadTabsOnRotation: false });
-  assert('SHAPE-18: the fallback rotation moves the generation the guard compares against',
-    fallbackPopup.store.ss_salt_generation === FALLBACK_GEN + 1,
+  // IP-49: both keys belong to the worker (AGENTS.md §6). The page-local
+  // fallback used to read-modify-write them, which is the second writer the
+  // contract exists to prevent.
+  assert('IP-49: the fallback rotation leaves ss_salt_generation to the worker',
+    fallbackPopup.store.ss_salt_generation === FALLBACK_GEN,
     String(fallbackPopup.store.ss_salt_generation));
-  assert('SHAPE-18: the fallback rotation removes every salt, per-origin ones included',
+  assert('IP-49: the fallback rotation leaves ss_rotation_info to the worker',
+    JSON.stringify(fallbackPopup.store.ss_rotation_info) ===
+      JSON.stringify({ lastRotation: oldStamp, rotationCount: 1 }),
+    JSON.stringify(fallbackPopup.store.ss_rotation_info));
+  // IP-50: the key list is derived, never read out of the whole area.
+  assert('IP-50: the fallback rotation removes every salt it can name, per-origin ones included',
     !Object.prototype.hasOwnProperty.call(fallbackPopup.store, 'ss_salt') &&
     !Object.prototype.hasOwnProperty.call(fallbackPopup.store, 'ss_salt:https://rot.example'),
     JSON.stringify(Object.keys(fallbackPopup.store)));
+  assert('IP-50: the popup never reads the whole storage area to find salt keys',
+    popupSrc.indexOf('chrome.storage.local.get(null)') === -1 &&
+    popupSrc.indexOf('async function rotationSaltKeys') !== -1,
+    'the fallback still pulls every key into the popup');
   assert('SHAPE-18: the fallback rotation honours reloadTabsOnRotation: false',
     fallbackResult.reloaded === 0 && fallbackPopup.reloadedTabs.length === 0,
     JSON.stringify(fallbackPopup.reloadedTabs));
-  assert('SHAPE-18: the fallback rotation still records the rotation counter',
-    fallbackPopup.store.ss_rotation_info.rotationCount === 2, JSON.stringify(fallbackPopup.store.ss_rotation_info));
   assert('SHAPE-18: the fallback rotation keeps no history log',
     !Object.prototype.hasOwnProperty.call(fallbackPopup.store, 'ss_rotation_history'),
     JSON.stringify(Object.keys(fallbackPopup.store)));
 
-  // A tab stamped at the pre-fallback generation is stale afterwards, which is
-  // the whole point of writing the generation: a bfcache restore re-derives.
+  // The generation is the worker's, and a worker rotation is what makes a tab
+  // stamped before it stale - the bfcache restore re-derives.
   const STALE_TAB = 31;
   const afterFallback = loadServiceWorker({
     local: fallbackPopup.store,
     session: { ['ss_tab_gen_' + STALE_TAB]: FALLBACK_GEN }
   });
-  assert('SHAPE-18: a tab stamped before the fallback rotation is stale afterwards',
+  await afterFallback.api('rotateFingerprintNow')();
+  await settle();
+  assert('SHAPE-18: a tab stamped before a rotation is stale afterwards',
     (await afterFallback.api('isTabStale')(STALE_TAB)) === true,
-    'stamp=' + FALLBACK_GEN + ' generation=' + String(fallbackPopup.store.ss_salt_generation));
+    'stamp=' + FALLBACK_GEN + ' generation=' + String(afterFallback.local.store.ss_salt_generation));
+  assert('SHAPE-18: the worker, not the page, moved the generation',
+    afterFallback.local.store.ss_salt_generation === FALLBACK_GEN + 1,
+    String(afterFallback.local.store.ss_salt_generation));
 
   // The reload scope is the same contract the worker and the Options page keep.
   const activePopup = loadPopup(fallbackSeed(), [
@@ -934,5 +954,121 @@ function loadPopup (seed, tabs) {
       JSON.stringify(pausedWorker.wipes));
     assert('IMP-02: the paused origin kept its cookies and storage',
       origins.indexOf('https://paused.example') === -1, JSON.stringify(origins));
+  }
+
+  // =====================================================================
+  // IP-41 - the alarm is armed at half the interval it must guarantee
+  // =====================================================================
+  h.section('IP-41: two fires inside one interval plus delta rotate once');
+  {
+    const HOUR = 60 * 60 * 1000;
+    const w = loadServiceWorker({
+      local: {
+        ssConfig: {
+          autoRotateFingerprint: true,
+          rotationIntervalHours: 24,
+          reloadTabsOnRotation: false,
+          notifyOnRotation: false
+        },
+        ss_salt: LEGACY_SALT,
+        ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 },
+        ss_site_settings: {}
+      },
+      session: {}
+    });
+    const fire = async function () {
+      const alarm = w.listeners.alarm[0];
+      await alarm({ name: 'fingerprint-rotation-check' });
+      await settle();
+    };
+    const count = function () {
+      const info = w.local.store.ss_rotation_info || {};
+      return Number(info.rotationCount) || 0;
+    };
+
+    // Fire one: the interval has not elapsed, so nothing may rotate.
+    w.local.store.ss_rotation_info = { lastRotation: new Date().toISOString(), rotationCount: 0 };
+    await fire();
+    assert('IP-41: a fire at the start of the interval does not rotate', count() === 0, 'count=' + count());
+
+    // Fire two: delta (5 ms before the interval elapses) is the case the old
+    // whole-interval period lost - the check skipped and the next fire was a
+    // whole interval later, so 24 h became 48 h.
+    w.local.store.ss_rotation_info = {
+      lastRotation: new Date(Date.now() - 24 * HOUR + 5).toISOString(),
+      rotationCount: 0
+    };
+    await fire();
+    assert('IP-41: a fire delta before the interval elapses still does not rotate',
+      count() === 0, 'count=' + count());
+
+    // Fire three: the interval has elapsed, so exactly one rotation happens.
+    w.local.store.ss_rotation_info = {
+      lastRotation: new Date(Date.now() - 24 * HOUR - 1).toISOString(),
+      rotationCount: 0
+    };
+    await fire();
+    assert('IP-41: the fire after the interval rotates exactly once', count() === 1, 'count=' + count());
+
+    // The armed period is half the configured interval, which is what makes the
+    // two fires above land inside one interval.
+    const armed = loadServiceWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 24 },
+        ss_site_settings: {}
+      }
+    });
+    await armed.api('setupRotationAlarm')();
+    await settle();
+    const created = armed.alarms.get('fingerprint-rotation-check');
+    assert('IP-41: a 24 h interval arms a 720 minute period',
+      !!created && created.periodInMinutes === 720, JSON.stringify(created));
+
+    const hourly = loadServiceWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 0.5 },
+        ss_site_settings: {}
+      }
+    });
+    await hourly.api('setupRotationAlarm')();
+    await settle();
+    const short = hourly.alarms.get('fingerprint-rotation-check');
+    assert('IP-41: the half interval clamp still arms 15 minutes',
+      !!short && short.periodInMinutes === 15, JSON.stringify(short));
+  }
+
+  // =====================================================================
+  // IP-46 / IP-47 - the message channel always answers
+  // =====================================================================
+  h.section('IP-46: SS_TAB_READY answers after the stamp write');
+  {
+    const w = loadServiceWorker({ local: { ssConfig: {}, ss_salt: LEGACY_SALT }, session: {} });
+    // The ack flag is assigned inside the listener callback, which control-flow
+    // analysis does not see: a `false` literal initializer would stay narrowed
+    // to `false` and make `answered === true` a no-overlap comparison (TS2367),
+    // so the initializer is widened to `boolean` here.
+    let answered = false as boolean;
+    let reply: any;
+    const keepOpen: boolean = w.listeners.message[0]({ type: 'SS_TAB_READY' }, { tab: { id: 7 }, frameId: 0 }, function (value) {
+      answered = true;
+      reply = value;
+    });
+    await settle();
+    assert('IP-46: the channel stays open and the stamp is stored before the ack',
+      keepOpen === true && answered === true && !!reply && reply.success === true &&
+      w.session.store['ss_tab_gen_7'] !== undefined,
+      JSON.stringify({ keepOpen: keepOpen, answered: answered, reply: reply, session: w.session.store }));
+  }
+
+  h.section('IP-47: an unknown message type is answered, not dropped');
+  {
+    const w = loadServiceWorker({ local: { ssConfig: {} }, session: {} });
+    let reply: any;
+    const keepOpen: boolean = w.listeners.message[0]({ type: 'SS_NOT_A_REAL_TYPE' }, {}, function (value) { reply = value; });
+    await settle();
+    assert('IP-47: the sender gets a typed refusal instead of a closed port',
+      keepOpen === false && !!reply && reply.success === false &&
+      reply.code === 'unknown-type' && reply.error === 'unknown message type',
+      JSON.stringify({ keepOpen: keepOpen, reply: reply }));
   }
 }

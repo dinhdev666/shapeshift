@@ -53,7 +53,18 @@
     // beside `maxTouchPoints: 5` - exactly the contradiction ORACLE-08 removed.
     const personaRecord = (globalThis.ssCreatePersona &&
       globalThis.ssCreatePersona(touchSeed, { pin: config.persona })) || null;
-    const spoofedMaxTouchPoints = personaRecord ? (personaRecord.mobile ? 5 : 0) : 0;
+    // IP-23: the cap is READ from the persona record instead of re-derived here.
+    // The old `mobile ? 5 : 0` ignored the OS, so a Windows touch persona
+    // advertised 5 while the MAIN-world mirror advertised 10 - one
+    // `navigator.maxTouchPoints` read told the page which world it was talking
+    // to. core/persona.js now freezes `maxTouchPoints` (Windows mobile 10, other
+    // mobile 5, desktop 0); the literal formula survives only as a fallback for
+    // a record that predates the field.
+    const spoofedMaxTouchPoints = personaRecord
+      ? (typeof personaRecord.maxTouchPoints === 'number'
+        ? personaRecord.maxTouchPoints
+        : (personaRecord.mobile ? 5 : 0))
+      : 0;
 
     // Find the object that actually owns the `ontouchstart` accessor and delete
     // it there; an inherited property cannot be removed from the receiver.

@@ -21,6 +21,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isCompilableOut } from './out-guard.ts';
 
 export const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
@@ -172,6 +173,11 @@ function stripTypes (source, filename) {
  * Compile every runtime `.ts` file into `outDir`, mirroring the source layout.
  * A stale output tree is removed first, so a deleted source cannot leave a
  * `.js` behind that the manifest still loads.
+ *
+ * IP-57: the recursive delete is guarded by `isCompilableOut` from
+ * `scripts/lib/out-guard.ts`, the same module `scripts/build.ts` uses for its own
+ * output. `compileRuntime({ outDir: ROOT })` used to erase the checkout, and no
+ * caller had to be malicious - only wrong.
  * @param {{ root?: string, outDir?: string }} [options]
  * @returns {{ files: number, outDir: string }}
  */
@@ -179,6 +185,9 @@ export function compileRuntime (options) {
   const root = (options && options.root) || ROOT;
   const outDir = (options && options.outDir) || join(root, 'build');
 
+  if (!isCompilableOut(outDir, root)) {
+    throw new Error('refusing to compile into ' + outDir + ' - the emit step may only replace build/ or a directory that does not exist yet');
+  }
   if (existsSync(outDir)) rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
 

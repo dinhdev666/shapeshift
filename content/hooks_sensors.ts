@@ -45,18 +45,32 @@
     // "not patched" and stacked a second wrapper over the first - two
     // `sensorReads` per call and one more layer per injection. The
     // hooks_media.js pattern is guard-and-mark-the-installed-value.
+    // IP-28: the prototype define copies the flags off the member it replaces
+    // instead of asserting `enumerable: true`. Chromium's Navigator methods are
+    // enumerable, writable and configurable, so the copy is the same shape for
+    // every member that exists - and a member that does NOT exist keeps the
+    // non-enumerable new-shim shape rather than gaining a name `Object.keys`
+    // would show.
+    //
+    // IP-29: the instance fallback no longer invents an own data property. A
+    // real `navigator` owns nothing at all, so an own `getBattery` was readable
+    // through `Object.getOwnPropertyNames(navigator)` on the one path a frozen
+    // prototype takes. When the prototype cannot be patched the native is left
+    // in place and `null` is returned, which every caller already treats as
+    // "nothing installed" and therefore does not mark.
     function defineNavMethod (name, fn) {
       const proto = Object.getPrototypeOf(navigator) || navigator;
+      const nativeDesc = Object.getOwnPropertyDescriptor(proto, name);
       try {
         Object.defineProperty(proto, name, {
-          value: fn, writable: true, enumerable: true, configurable: true
+          value: fn,
+          writable: nativeDesc ? nativeDesc.writable : true,
+          enumerable: nativeDesc ? nativeDesc.enumerable : false,
+          configurable: true
         });
         if (proto[name] === fn) return fn;
-      } catch (e) { /* fall through to the instance */ }
-      Object.defineProperty(navigator, name, {
-        value: fn, writable: true, enumerable: false, configurable: true
-      });
-      return fn;
+      } catch (e) { /* leave the native in place */ }
+      return null;
     }
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'sensors');
 
@@ -99,15 +113,26 @@
           : (typeof realDischargingTime === 'number' && isFinite(realDischargingTime) && realDischargingTime > 0
             ? realDischargingTime
             : Infinity);
+        // IP-22: the bound member is cached per property name, and the read is
+        // forwarded against the TARGET rather than the receiver. A fresh
+        // `.bind(target)` per read made `battery.addEventListener ===
+        // battery.addEventListener` false, where a native object keeps one
+        // stable member per name; forwarding against the receiver handed the
+        // Proxy to a native accessor, which raises Illegal invocation.
+        const batteryBoundMembers = new Map();
         const spoofedBattery = new Proxy(battery, {
-          get (target, prop, receiver) {
+          get (target, prop) {
             if (prop === 'level') return spoofedLevel;
             if (prop === 'chargingTime') return spoofedChargingTime;
             if (prop === 'dischargingTime') return spoofedDischargingTime;
-            const value = Reflect.get(target, prop, receiver);
-            // Bind methods to the real object so `this` is never the Proxy,
-            // which would raise Illegal invocation on native accessors.
-            return typeof value === 'function' ? value.bind(target) : value;
+            const value = Reflect.get(target, prop, target);
+            if (typeof value !== 'function') return value;
+            let bound = batteryBoundMembers.get(prop);
+            if (!bound) {
+              bound = value.bind(target);
+              batteryBoundMembers.set(prop, bound);
+            }
+            return bound;
           }
         });
 
@@ -305,7 +330,24 @@
       const connHash = globalThis.ssHashString
         ? globalThis.ssHashString(connSeed + ':conn')
         : connSeed;
-      const connectionProfile = CONNECTION_PROFILES[connHash % CONNECTION_PROFILES.length];
+      // IP-35: the live table is the one core/shared-tables.js publishes on
+      // `globalThis.ssSharedTables`, so this world and the MAIN-world copy index
+      // ONE list instead of two hand-kept duplicates. The literal above stays
+      // as the fallback, so a missing module degrades to today's values.
+      //
+      // The read is SHAPE-GUARDED: this table's entries are
+      // `{type, downlink, rtt}` and a differently-shaped shared list would make
+      // `spoofedType` undefined, so an entry that does not carry `type` and a
+      // numeric `downlink` is ignored rather than indexed.
+      const sharedTables = globalThis.ssSharedTables;
+      const sharedProfiles = sharedTables && sharedTables.connectionProfiles;
+      const connectionProfiles =
+        (sharedProfiles && sharedProfiles.length &&
+          sharedProfiles[0] && typeof sharedProfiles[0].type === 'string' &&
+          typeof sharedProfiles[0].downlink === 'number')
+          ? sharedProfiles
+          : CONNECTION_PROFILES;
+      const connectionProfile = connectionProfiles[connHash % connectionProfiles.length];
       const spoofedType = connectionProfile.type;
       const spoofedDownlink = connectionProfile.downlink;
       const spoofedRtt = connectionProfile.rtt;
@@ -423,14 +465,20 @@
       try {
         const realPlugins = navigator.plugins;
         const realMimeTypes = navigator.mimeTypes;
-        const PDF_PLUGIN_NAMES = [
-          'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
-          'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
-        ];
-        const PDF_MIME_TYPES = [
-          { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
-          { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
-        ];
+        // IP-35: both lists come from the shared table when the module is
+        // present, so the MAIN-world copy and this one cannot drift. The
+        // literals stay as the fallback.
+        const sharedTables = globalThis.ssSharedTables;
+        const PDF_PLUGIN_NAMES =
+          (sharedTables && sharedTables.pdfPluginNames) || [
+            'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+            'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+          ];
+        const PDF_MIME_TYPES =
+          (sharedTables && sharedTables.pdfMimeTypes) || [
+            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+          ];
         // Same fallback as page_world_injector.js: without it, a host whose
         // plugin list reads empty makes `entry instanceof Plugin` false for
         // every entry, which is a louder oracle than the empty list.

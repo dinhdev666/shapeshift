@@ -11,6 +11,10 @@
 // locale catalogue). Everything downstream - the structural gate, the unit
 // suites, `dist/` - reads that one tree, so a check can never pass against a
 // file the browser does not get.
+//
+// IP-76: `copyAssets` THROWS on a missing runtime asset instead of returning a
+// `missing[]` list this script used to discard, so an incomplete tree stops the
+// compile rather than surfacing later as a gate failure about something else.
 import { join } from 'node:path';
 import { compileRuntime, ROOT } from './lib/emit.ts';
 import { copyAssets } from './lib/assets.ts';

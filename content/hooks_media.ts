@@ -62,7 +62,12 @@
     // engine reports 'probably' exactly when MSE accepts the type, so one
     // record per codec family feeds both APIs here too, keyed exactly like
     // page_world_injector.js (`:codec:<family>`) so the two worlds agree.
-    const CODEC_FAMILIES = ['av01', 'vp9', 'opus'];
+    // IP-35: the family list is the shared one when the module is present, so
+    // this copy and page_world_injector.js cannot drift. The literal is the
+    // fallback.
+    const CODEC_FAMILIES =
+      (globalThis.ssSharedTables && globalThis.ssSharedTables.codecFamilies) ||
+      ['av01', 'vp9', 'opus'];
     const codecRecords = new Map();
     function codecRecordFor (type) {
       const text = typeof type === 'string' ? type : String(type);

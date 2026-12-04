@@ -21,6 +21,12 @@
   --teal: #5eead4;
   --indigo: #818cf8;
   --violet: #c084fc;
+  /* IP-55: the aurora gradient's stops read these instead of carrying their own
+     hex inside a markup attribute, so the ring and the brand mark move with the
+     palette. */
+  --ring-teal: var(--teal);
+  --ring-indigo: var(--indigo);
+  --ring-violet: var(--violet);
   /* UI-15 follow-up: --stat-grad referenced --sky, which only options.css
      declared, so the gradient resolved to `none` and every stat number painted
      transparent-on-transparent in the popup. Same value as options.css. */
@@ -74,6 +80,8 @@
 
 /* Hidden 0x0 SVG defs still generates a line box above .shell; keep it out of flow. */
 .ss-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+
+
 
 html, body { width: 380px; }
 

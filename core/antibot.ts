@@ -31,7 +31,12 @@
     'challenges.cloudflare.com',
     'challenges.cloudflare-cn.com',
     'hcaptcha.com',
+    'challenges.hcaptcha.com',
     'recaptcha.net',
+    // IP-11: reCAPTCHA Enterprise serves its widget from its own origin, and the
+    // bare `recaptcha.net` entry never matched it - a frame on this host was
+    // patched like any other page, which is the case that breaks the widget.
+    'recaptcha.google.com',
     'arkoselabs.com',
     'funcaptcha.com',
     'perimeterx.net',
@@ -39,18 +44,34 @@
     'datadome.co',
     'kasada.io',
     'geetest.com',
-    'challenges.hcaptcha.com'
+    // IP-11: ALTCHA is a proof-of-work widget a page embeds; its own origin only
+    // ever serves the widget, so the same rule applies.
+    'altcha.org'
   ];
 
-  // A managed challenge is rendered by Cloudflare's challenge platform. These are
-  // the markers the interstitial itself carries, in the order they appear.
-  // NOTE: a normal Cloudflare-protected page also carries a
-  // `/cdn-cgi/challenge-platform/` snippet for JavaScript Detections. That path is
-  // `/scripts/jsd/`, never `/orchestrate/`, which is why the script rule requires
-  // BOTH - otherwise every Cloudflare site would lose protection.
+  // IP-11: some vendors serve the widget from a path on a host that also serves
+  // ordinary pages. `www.google.com` is the case that matters: listing the host
+  // in WIDGET_HOSTS would stop protecting every Google property, so the rule is
+  // scoped to the path instead. A match here is a widget frame, not a challenge
+  // document.
+  const PATH_WIDGET_HOSTS: Array<{ host: string; path: string }> = [
+    { host: 'www.google.com', path: '/recaptcha/' }
+  ];
+
+  // IP-12: only the interstitial's OWN markers may decide "this document is a
+  // challenge". `#challenge-form` / `#challenge-stage` and the challenge-platform
+  // orchestrate script are rendered by Cloudflare's challenge platform and
+  // nothing else; a `.cf-turnstile` element is an ordinary reCAPTCHA/Turnstile
+  // widget a normal page embeds, and treating one as a challenge silently
+  // disabled protection on every site that uses a captcha.
   const DOC_SELECTORS: string[] = [
     '#challenge-form',
-    '#challenge-stage',
+    '#challenge-stage'
+  ];
+  // The widget markers are still recognised, but reported as `widget-markup` so
+  // a caller can tell "a captcha is embedded here" from "this document IS a
+  // challenge". They never produce a challenge verdict on their own.
+  const WIDGET_MARKUP_SELECTORS: string[] = [
     '[name="cf-turnstile-response"]',
     '[id^="cf-chl-widget-"]',
     '.cf-turnstile'
@@ -88,7 +109,25 @@
     return false;
   }
 
+  // IP-11: the path-scoped widget hosts. The path is a prefix of the frame's
+  // pathname, so `/recaptcha/` covers `/recaptcha/api.js` and friends.
+  function isPathWidgetFrame (host: string, path: string): boolean {
+    const name = lower(host);
+    const p = lower(path);
+    if (!name || !p) return false;
+    for (let i = 0; i < PATH_WIDGET_HOSTS.length; i++) {
+      const rule = PATH_WIDGET_HOSTS[i];
+      const rulePath = lower(rule.path);
+      if (name === rule.host && p.indexOf(rulePath) === 0) return true;
+    }
+    return false;
+  }
+
   // Whether a document carries the challenge interstitial's markup.
+  //
+  // IP-12: the return value distinguishes the two verdicts - an interstitial
+  // marker (or the orchestrate script) is a challenge, a bare widget marker is
+  // only `widget-markup`.
   function hasChallengeMarkup (doc: Document | null | undefined): string {
     if (!doc || typeof doc.querySelector !== 'function') return '';
     for (let i = 0; i < DOC_SELECTORS.length; i++) {
@@ -99,6 +138,11 @@
     try {
       if (doc.querySelector(ORCHESTRATE_SCRIPT_SELECTOR)) return 'orchestrate-script';
     } catch (e) { /* ignore */ }
+    for (let i = 0; i < WIDGET_MARKUP_SELECTORS.length; i++) {
+      try {
+        if (doc.querySelector(WIDGET_MARKUP_SELECTORS[i])) return 'widget-markup';
+      } catch (e) { /* invalid selector in an exotic document: keep looking */ }
+    }
     return '';
   }
 
@@ -127,11 +171,25 @@
     }
 
     const path = lower(source.path);
-    if (path.indexOf(CHALLENGE_PATH_PREFIX) !== -1) {
+    // IP-11: a path-scoped widget frame is decided before the challenge-path
+    // rule, so `/recaptcha/` on a listed host reads as a widget, not as a
+    // challenge document.
+    if (isPathWidgetFrame(host, path)) return { challenge: true, reason: 'widget-frame' };
+
+    // IP-01: the prefix has to ANCHOR at the start of the pathname. A substring
+    // test matched any path that merely contained `/cdn-cgi/` - `/assets/
+    // cdn-cgi/app.js`, `/blog/2024/06/cdn-cgi/`, a CDN mirror path - and every
+    // such document silently lost all protection. Only a path that IS a
+    // challenge-platform path is a challenge.
+    if (path.indexOf(CHALLENGE_PATH_PREFIX) === 0) {
       return { challenge: true, reason: 'challenge-path' };
     }
 
-    if (source.markup) return { challenge: true, reason: 'challenge-markup' };
+    // IP-12: `widget-markup` is a captcha embedded in an ordinary page, not an
+    // interstitial, so it is not a challenge verdict.
+    if (source.markup && source.markup !== 'widget-markup') {
+      return { challenge: true, reason: 'challenge-markup' };
+    }
 
     return { challenge: false, reason: 'none' };
   }
@@ -174,9 +232,12 @@
     detect: detect,
     classify: classify,
     isWidgetHost: isWidgetHost,
+    isPathWidgetFrame: isPathWidgetFrame,
     hasChallengeMarkup: hasChallengeMarkup,
     hostFromOrigin: hostFromOrigin,
     WIDGET_HOSTS: WIDGET_HOSTS,
-    DOC_SELECTORS: DOC_SELECTORS
+    PATH_WIDGET_HOSTS: PATH_WIDGET_HOSTS,
+    DOC_SELECTORS: DOC_SELECTORS,
+    WIDGET_MARKUP_SELECTORS: WIDGET_MARKUP_SELECTORS
   };
 })();

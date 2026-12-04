@@ -39,7 +39,7 @@
     "regen:zones": "node --import tsx scripts/regen-zones.ts",
     "migrate": "node --import tsx scripts/rename-namespace.ts",
     "bump": "node --import tsx scripts/bump-version.ts",
-    "lint:eslint": "eslint .",
+    "lint:eslint": "pnpm run compile && eslint .",
     "lint:prettier": "prettier --check .",
     "lint:commits": "node --import tsx scripts/commit-msg.ts --all",
     "format": "prettier --write .",

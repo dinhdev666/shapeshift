@@ -799,4 +799,179 @@ export async function run (h) {
     Array.isArray(mainPersonas) && Array.isArray(enums.persona) &&
       mainPersonas.slice().sort().join('|') === enums.persona.slice().sort().join('|'),
     'schema: ' + (enums.persona || []).join(',') + ' / MAIN: ' + (mainPersonas || []).join(','));
+
+  // -------------------------------------------------------------------------
+  // IP-03 / IP-04: the stored salt is bounded, and the per-origin derivation
+  // does not depend on which scripts a realm happened to load.
+  // -------------------------------------------------------------------------
+  {
+    /**
+     * Evaluate core/salts.js against a chrome.storage.local stub.
+     * @param {Record<string, string>} stored - Initial `ss_salt*` contents.
+     * @returns {{box: Record<string, any>, store: Record<string, string>, sent: any[]}}
+     */
+    const saltRealm = (stored) => {
+      const store = Object.assign({}, stored);
+      const sent = [];
+      const stub = {
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              const out = {};
+              (keys || []).forEach((k) => { if (store[k] !== undefined) out[k] = store[k]; });
+              cb(out);
+            },
+            set: (obj, cb) => { Object.assign(store, obj); if (cb) cb(); }
+          },
+          onChanged: { addListener: () => { /* no cross-tab events in a harness */ } }
+        },
+        runtime: {
+          sendMessage: (msg, cb) => { sent.push(msg); if (typeof cb === 'function') cb(undefined); }
+        }
+      };
+      // The realm object is created HERE and handed to the IIFE as its
+      // `globalThis` parameter: core/salts.js is an IIFE that publishes onto
+      // `globalThis` and returns nothing, so the value of the `new Function(...)`
+      // call is `undefined`, not the realm. Returning that value left `box`
+      // undefined and the whole suite threw on `box.ssGetSalt`.
+      const box: any = {};
+      new Function('globalThis', 'chrome', h.read('core/salts.js'))(box, stub);
+      return { box, store, sent };
+    };
+
+    const longSalt = 'a'.repeat(128);
+    const tooLongSalt = 'a'.repeat(129);
+    const accepted = saltRealm({ ss_salt: longSalt });
+    // The INSTALL salt is the stored value; a SCOPED call answers the 32-hex
+    // fold of it (IP-04), so the adoption pin reads the install salt itself -
+    // asking for an origin here would compare a derived value against the
+    // stored one and fail on a correct module.
+    const adopted = await accepted.box.ssGetSalt();
+    const scopedAdopted = await accepted.box.ssGetSalt('https://a.test');
+    h.assert('IP-03: a 128-hex-digit salt is still adopted unchanged',
+      adopted === longSalt && /^[0-9a-f]{32}$/i.test(scopedAdopted),
+      'got ' + String(adopted).slice(0, 40) + '... (' + String(adopted).length +
+      ' chars), scoped ' + String(scopedAdopted));
+
+    const refused = saltRealm({ ss_salt: tooLongSalt });
+    const repaired = await refused.box.ssGetSalt('https://a.test');
+    h.assert('IP-03: a 129-hex-digit salt is reported and replaced, not cached',
+      repaired !== tooLongSalt && /^[0-9a-f]{32,128}$/i.test(repaired) &&
+        refused.sent.some((m) => m && m.type === 'SS_DIAGNOSTIC' && m.patch && m.patch.corruptSalt),
+      'repaired length ' + String(repaired).length + ', messages ' + refused.sent.length);
+
+    // IP-04: the same (install salt, origin) pair must fold to the same value
+    // whether or not core/hash.js was evaluated in that realm first. The old
+    // fallback was a CSPRNG draw, so the two realms answered differently.
+    const withHash = saltRealm({ ss_salt: longSalt });
+    new Function('globalThis', 'chrome', h.read('core/hash.js'))(withHash.box, undefined);
+    const foldedWithHash = await withHash.box.ssGetSalt('https://b.test');
+    const withoutHash = saltRealm({ ss_salt: longSalt });
+    const foldedWithoutHash = await withoutHash.box.ssGetSalt('https://b.test');
+    h.assert('IP-04: the per-origin salt is the same fold with or without core/hash.js',
+      /^[0-9a-f]{32}$/.test(foldedWithHash) && foldedWithHash === foldedWithoutHash,
+      'with hash ' + foldedWithHash + ' / without ' + foldedWithoutHash);
+    const otherOrigin = await withoutHash.box.ssGetSalt('https://c.test');
+    h.assert('IP-04: the fold still separates two origins',
+      otherOrigin !== foldedWithoutHash && /^[0-9a-f]{32}$/.test(otherOrigin),
+      'both origins folded to ' + foldedWithoutHash);
+  }
+
+  // -------------------------------------------------------------------------
+  // IP-05: the per-origin override path truncates integer-only keys, exactly
+  // like the normalize/validate copies do.
+  // -------------------------------------------------------------------------
+  const truncOverride = merge(baseConfig, { kdfIterations: 1000.9 }).config.kdfIterations;
+  h.assert('IP-05: a per-origin kdfIterations override is truncated, not clamped to a fraction',
+    truncOverride === 1000,
+    'the override reached the KDF as ' + String(truncOverride));
+  const truncGlobal = sandbox.ssNormalizeConfig({ kdfIterations: 1000.9 }).kdfIterations;
+  h.assert('IP-05: the global path and the override path now agree on the same value',
+    truncGlobal === truncOverride,
+    'global ' + String(truncGlobal) + ' / override ' + String(truncOverride));
+
+  // -------------------------------------------------------------------------
+  // IP-08: the configured magnitude scales the amount of work the jitter path
+  // does. One PRNG draw either way, so the seeded stream is unchanged.
+  // -------------------------------------------------------------------------
+  {
+    const jitterRealm = (ms) => {
+      const box = h.loadCore('core/timing.js', {});
+      box.ssTimingUtils.init(() => 0.5, { timingJitter: ms });
+      return box;
+    };
+    const small = jitterRealm(1);
+    const large = jitterRealm(20);
+    const smallWork = small.ssTimingUtils.randomDelaySync();
+    const largeWork = large.ssTimingUtils.randomDelaySync();
+    h.assert('IP-08: timingJitter 1 and 20 produce different amounts of work',
+      small.ssTimingUtils.magnitude() === 1 && large.ssTimingUtils.magnitude() === 20 &&
+        typeof smallWork === 'number' && typeof largeWork === 'number' && largeWork > smallWork,
+      'magnitude 1 -> ' + String(smallWork) + ', magnitude 20 -> ' + String(largeWork));
+  h.assert('IP-08: executionJitter scales the same way',
+      large.ssTimingUtils.executionJitter() > small.ssTimingUtils.executionJitter(),
+      'the execution path ignored the magnitude');
+  }
+
+  // -------------------------------------------------------------------------
+  // IP-13: a profile preset applies to the keys the store still holds at their
+  // schema default; an explicit value always wins.
+  // -------------------------------------------------------------------------
+  {
+    const defaults = sandbox.ssConfigSchema.defaults;
+    const preset = sandbox.ssConfigSchema.presets.maximum;
+    const storedAtDefaults = { profile: 'maximum' };
+    Object.keys(preset).forEach((k) => {
+      if (Object.prototype.hasOwnProperty.call(defaults, k)) storedAtDefaults[k] = defaults[k];
+    });
+    const applied = sandbox.ssNormalizeConfig(storedAtDefaults);
+    h.assert('IP-13: a stored profile re-applies to keys still at their default',
+      applied.canvasNoiseStrength === preset.canvasNoiseStrength,
+      'canvasNoiseStrength stayed ' + String(applied.canvasNoiseStrength) +
+        ', preset says ' + String(preset.canvasNoiseStrength));
+    const explicit = sandbox.ssNormalizeConfig(
+      Object.assign({ profile: 'maximum' }, storedAtDefaults, { canvasNoiseStrength: 7 })
+    );
+    h.assert('IP-13: an explicit non-default value still beats the preset',
+      explicit.canvasNoiseStrength === 7,
+      'the preset overwrote an explicit choice: ' + String(explicit.canvasNoiseStrength));
+    const noProfile = sandbox.ssNormalizeConfig({ canvasNoiseStrength: defaults.canvasNoiseStrength });
+    h.assert('IP-13: without a profile nothing is re-applied',
+      noProfile.canvasNoiseStrength === defaults.canvasNoiseStrength,
+      'a preset leaked into a config with no profile');
+  }
+
+  // -------------------------------------------------------------------------
+  // IP-14: `ssConfigVersion` is a positive integer or it is dropped.
+  // -------------------------------------------------------------------------
+  [0, -3, 1.7, '2', null].forEach((bad) => {
+    const result = sandbox.ssValidateConfig({ ssConfigVersion: bad });
+    h.assert('IP-14: ssConfigVersion ' + JSON.stringify(bad) + ' is dropped',
+      result.dropped.indexOf('ssConfigVersion') !== -1,
+      'kept as ' + JSON.stringify(result.valid.ssConfigVersion));
+  });
+  const goodVersion = sandbox.ssValidateConfig({ ssConfigVersion: 2 });
+  h.assert('IP-14: a positive integer version survives validation',
+    goodVersion.valid.ssConfigVersion === 2 && goodVersion.dropped.length === 0,
+    JSON.stringify(goodVersion));
+
+  // -------------------------------------------------------------------------
+  // IP-17: the patch guard never throws on a value it cannot inspect.
+  // -------------------------------------------------------------------------
+  {
+    const stealthBox = h.loadCore('core/stealth.js', {});
+    const guard = stealthBox.ssStealth.isPatched;
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    let threw = null;
+    let answer = null;
+    try {
+      answer = [guard(null), guard(undefined), guard(42), guard('str'), guard(Object.create(null)), guard(proxy)];
+    } catch (e) {
+      threw = e;
+    }
+    h.assert('IP-17: isPatched answers false instead of throwing on an uninspectable value',
+      threw === null && answer !== null && answer.every((v) => v === false),
+      threw ? 'threw: ' + String(threw) : JSON.stringify(answer));
+  }
 }

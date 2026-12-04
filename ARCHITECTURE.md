@@ -300,6 +300,7 @@ a rotation occurred while it was in the cache. The tab generation is stamped at
 | `ssTestFingerprint`, `ssTestFingerprintReport` | `content/test_fingerprint.js` | Diagnostic self-test |
 | `ssChromeStableVersions`, `ssPickChromeVersion` | `core/chrome-versions.js` | Real Chrome version table and the one pick policy both worlds use |
 | `ssAntiBot` | `core/antibot.js` | Anti-bot challenge guard: the widget-frame / challenge-markup predicate `content/bootstrap.js` consults before installing anything |
+| `ssSharedTables` | `core/shared-tables.js` | The lookup tables more than one surface reads, published once instead of copied per hook (IP-35) |
 | `ssBuildWorkerShim` | `content/worker_shim.js` | Builds the worker-realm shim in the MAIN world; swept off the isolated global once the injector consumes it (or, on a challenge frame, dropped early) |
 
 All `ss*` globals are made non-enumerable by `cleanupGlobals()` in

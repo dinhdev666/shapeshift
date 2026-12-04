@@ -50,9 +50,16 @@
   // Deliberately does NOT busy-wait on the clock: blocking the main thread for
   // up to 2 ms on every getter read is a larger timing signal (and a jank
   // source) than the jitter it was meant to hide.
+  //
+  // IP-08: the draw was `prng() * 32` regardless of the configured magnitude, so
+  // `timingJitter: 1` and `timingJitter: 20` produced the SAME distribution of
+  // work - the slider changed a number the hot path never read. The iteration
+  // ceiling now scales with the magnitude (1 + 16 per ms, so 17 at 1 ms and 321
+  // at 20 ms). Exactly one PRNG draw is consumed either way, so the seeded stream
+  // every later surface reads is untouched: only the amount of work moves.
   function randomDelaySync(): number | undefined {
     if (!prng || !jitterEnabled) return;
-    const iterations = Math.floor(prng() * 32);
+    const iterations = Math.floor(prng() * (1 + jitterMs * 16));
     let dummy = 0;
     for (let i = 0; i < iterations; i++) {
       dummy += i & 1;
@@ -63,8 +70,9 @@
   // Add random execution path jitter
   function executionJitter(): number | undefined {
     if (!prng || !jitterEnabled) return;
-    // Perform random number of no-op operations
-    const iterations = Math.floor(prng() * 10);
+    // IP-08: same scaling, a smaller factor - this path runs a `Math.sqrt` per
+    // iteration, so it needs fewer of them to cover the same magnitude.
+    const iterations = Math.floor(prng() * (1 + jitterMs * 4));
     let dummy = 0;
     for (let i = 0; i < iterations; i++) {
       dummy += Math.sqrt(i + 1);

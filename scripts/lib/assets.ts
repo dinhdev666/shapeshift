@@ -23,13 +23,19 @@ export const ASSET_FILES = [
  *
  * Both producers of `build/` - `scripts/compile.ts` and `scripts/build.ts` -
  * used to carry their own copy of this loop, so a new asset could be added to
- * one and forgotten by the other. A missing entry is reported and skipped
- * rather than thrown: the structural gate is what turns a missing runtime path
- * into a failure, and it reports it with the check that reads the file.
+ * one and forgotten by the other.
+ *
+ * IP-76: a missing entry used to be collected and returned, and
+ * `scripts/compile.ts` discards the return value - so a tree with no
+ * `manifest.json`, no stylesheet and no `_locales/` compiled "successfully" and
+ * only failed later, somewhere else, with a message that named neither the file
+ * nor the step. A missing runtime asset is now thrown here, which is the one
+ * place both callers reach.
  * @param {{ root?: string, outDir: string }} options
  *   `root` is the repository the assets are read from, `outDir` the tree they
  *   are copied into.
  * @returns {{ files: string[], dirs: string[], missing: string[] }}
+ * @throws {Error} When any entry of `ASSET_FILES` or `ASSET_DIRS` is absent.
  */
 export function copyAssets (options) {
   const root = (options && options.root) || ROOT;
@@ -56,5 +62,8 @@ export function copyAssets (options) {
 
   console.log('Copied ' + files.length + ' asset file' + (files.length === 1 ? '' : 's') +
     ' and ' + dirs.length + ' asset director' + (dirs.length === 1 ? 'y' : 'ies') + ' -> ' + outDir);
+  if (missing.length > 0) {
+    throw new Error('missing runtime assets: ' + missing.join(', '));
+  }
   return { files, dirs, missing };
 }
