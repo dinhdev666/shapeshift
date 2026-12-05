@@ -83,11 +83,11 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Panel | What it controls |
 |-------|------------------|
 | Overview | Protection score, surface counters, one-click presets |
-| Surfaces | Rendering, audio and font hooks |
-| Network & media | WebRTC, media devices, geolocation |
-| Identity | Salt rotation, per-origin fingerprints, auto-rotation schedule |
-| Sites | Per-origin enable/pause list |
-| Advanced | KDF strength, debug logging, hook health, live self-test, shortcuts, configuration backup |
+| Surfaces | Canvas / WebGL / WebGPU masking, keyboard layout, VisualViewport, audio, fonts and the masked font list |
+| Network & media | WebRTC policy, media devices, geolocation offset, sensors and gamepads |
+| Identity | Per-origin fingerprints, protection profile, persona (OS family), Gaussian noise, navigator fuzzing, screen, timezone, auto-rotation and rotate-on-startup |
+| Sites | Per-origin enable/pause list, plus per-origin persona, rotation interval and geolocation overrides |
+| Advanced | KDF strength, touch, user agent, codecs, detection resistance, timing jitter, sync across devices, block service workers, rotation reload scope, salt guard check, clear site data on rotation, notifications, debug logging, hook health, live self-test, shortcuts, configuration backup |
 | About | Version, repository, license |
 
 ### When a site stops working
@@ -111,9 +111,10 @@ documentation](https://developers.cloudflare.com/cloudflare-challenges/concepts/
 states that extensions which rewrite the User-Agent or the Canvas and WebGL APIs
 are not supported, and that a challenge which cannot be completed is answered
 with another interstitial. `core/antibot.ts` therefore decides before anything is
-installed: the vendor widget hosts (`challenges.cloudflare.com`, `hCaptcha`,
-`reCAPTCHA`, Arkose, PerimeterX, DataDome, Kasada, GeeTest), the
-challenge-platform path, and the interstitial's own markup and
+installed: the vendor widget hosts (`challenges.cloudflare.com`,
+`challenges.cloudflare-cn.com`, `hCaptcha`, `reCAPTCHA`, Arkose, PerimeterX,
+DataDome, Kasada, GeeTest, `funcaptcha.com`, ALTCHA), the challenge-platform
+path, and the interstitial's own markup and
 `/cdn-cgi/challenge-platform/…/orchestrate/` script. On a match the bootstrap
 returns before the salt read, before the KDF and before the page-world handshake,
 so the challenge sees exactly the browser it would see with the extension
@@ -197,11 +198,12 @@ its handshake until the injector answers. That is the only reason the extension
 requests the `scripting` permission and the `<all_urls>` host access it needs for
 it; neither grants network access, and the content scripts already match every
 URL, so the install warning is unchanged. The other permissions (`storage`,
-`tabs`, `alarms`, `notifications`, `browsingData`) cover settings, statistics,
-rotation alarms and the opt-in site-data wipe. A frame that ends up injected
-twice is ignored on the second pass, so a child frame can never advertise a value
-derived from an already-spoofed base while its parent advertises the single-pass
-one.
+`alarms`, `notifications`, `browsingData`) cover settings, statistics, rotation
+alarms and the opt-in site-data wipe. Nothing else is requested: the active tab's
+origin and the reload after a rotation both come from the `<all_urls>` host
+access the content scripts need anyway. A frame that ends up injected twice is
+ignored on the second pass, so a child frame can never advertise a value derived
+from an already-spoofed base while its parent advertises the single-pass one.
 
 Because the same inputs always produce the same outputs, a site sees a stable device — and a different device on every other origin.
 
@@ -211,11 +213,11 @@ Because the same inputs always produce the same outputs, a site sees a stable de
 |---|---|---|
 | `ssConfig` | flat config object, including `syncConfig` (boolean, default `false`) | options page |
 | `ss_salt` | hex string (install-wide, or `ss_salt:<origin>` per site) | `core/salts.ts` |
-| `ss_stats` | counters such as `totalCanvasReads` | stats tracker / service worker |
+| `ss_stats` | counters such as `totalCanvasReads`, plus `sitesProtectedArray` (the origins that reported reads, capped at the most recent 500) | stats tracker / service worker |
 | `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: { geolocation?: { noiseLevel: number } } } }` | `background/service-worker.ts` (sole writer, `SS_UPDATE_SITE_SETTING`); popup + options send a delta |
 | `ss_rotation_info` | `{ lastRotation, rotationCount }` | service worker |
 | `ss_rotation_history` | retired: nothing writes it, and the service worker removes the key on startup so an old log is dropped | service worker (removal only) |
-| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, bootstrapFailureReason?, bootstrapFailureAt? }` | `background/service-worker.ts` (sole writer; `core/config.ts` only sends `SS_DIAGNOSTIC`) (session) |
+| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, bootstrapFailureReason?, bootstrapFailureAt? }` | `background/service-worker.ts` (sole writer; `core/config.ts` and `core/salts.ts` only send `SS_DIAGNOSTIC`) (session) |
 | `ssConfigResetAt` | ISO timestamp of the last deliberate "Reset all", cleared by the next save | options page |
 | `ss_salt_generation` | integer generation counter (local) | service worker (bfcache guard) |
 | `ss_tab_gen_<tabId>` | integer generation stamp (session) | service worker (bfcache guard) |
@@ -247,7 +249,7 @@ from it. Settings stay on this device.
 ## Project layout
 
 ```
-manifest.json                 MV3 manifest (permissions, content scripts, WAR)
+manifest.json                 MV3 manifest (permissions, content scripts, CSP)
 background/service-worker.ts  Rotation alarms, stats aggregation, message router
 core/                         Pure engine, no DOM assumptions
   config-schema.ts              Defaults, group table and presets (shared source)
@@ -260,8 +262,11 @@ core/                         Pure engine, no DOM assumptions
   stealth.ts                    Patch tracking + global cleanup
   chrome-versions.ts            Chrome version table shared by UA and WebGL
   antibot.ts                    Anti-bot challenge guard consulted before any install
+  shared-tables.ts              Lookup tables more than one surface reads (ssSharedTables)
   global-types.d.ts             Ambient types for the globals core/ publishes
 content/                      Content scripts (ISOLATED world) + MAIN-world patches
+  hooks_*.ts                    One file per protected surface
+  hook_support.ts               Shared ssHookWrap every hook install body runs through
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
 scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
@@ -344,6 +349,11 @@ Run the snippet twice — the canvas and screen values must be identical both ti
   [When a site stops working](#when-a-site-stops-working).
 - A pause applies to one origin. A frame served from another origin is not
   covered by pausing the page that embeds it.
+- Incognito windows are not covered: the manifest sets `"incognito":
+  "not_allowed"`, so Chrome does not run the extension there at all and a
+  private window keeps the real device.
+- Chrome 121 or newer is required (`minimum_chrome_version` in the manifest);
+  older Chromium builds cannot load the extension.
 - WebGL shader fingerprinting is mitigated by readPixels byte perturbation but not fully defeated
 - Timezone spoofing affects JavaScript only, not the system clock
 

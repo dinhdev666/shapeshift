@@ -56,6 +56,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run by `pnpm run typecheck`) so the suite is type-checked rather than merely
   transpiled. `@types/node` is the one devDependency this adds.
 
+- **The ISOLATED/MAIN handshake moves onto a private port (IMP-16)** — the two
+  worlds used to talk through the page's own `window`: `SS_INIT_PAGE_HOOKS`
+  carried the config and the seed in the clear, and the MAIN world posted its
+  counters and its failed-surface list back as `window.postMessage`. Any
+  `message` listener the page already had read all of it, and a page that forged
+  the same messages could inject counts or consume the one-shot install latch.
+  The handshake is now `{type:'SS_INIT_PAGE_HOOKS', protocol:1}` plus a
+  transferred `MessagePort` — no config, no seed, nothing a listener can use —
+  and the config and seed go over that port as `SS_CONFIG`, so the page holds no
+  end of the channel and cannot read or write either direction. The
+  `window`-message listener for `SS_STAT` is disarmed for good once the port
+  exists, which closes the launderable statistics path rather than clamping it.
+  Where no `MessageChannel` exists the bridge stays closed instead of falling
+  back to a channel the page can read, and the opaque-frame retry opens a FRESH
+  channel each time because a transferred port is dead on the sender.
+
 ### Fixed
 
 - **The Manual-rotation status line clears the generate button** — the line under

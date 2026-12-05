@@ -63,7 +63,7 @@ never commit them.
 1. **Namespace is `ss` / `ss`-prefixed.** The retired `fp`-prefixed namespace must not come back. New globals, storage keys, and message types must use the `ss` prefix.
    - Storage keys: `ssConfig`, `ss_salt`, `ss_stats`, `ss_site_settings`, `ss_rotation_info`, `ss_diagnostics` — the full contract is section 6
    - Globals: `ssConfig`, `ssPRNG`, `ssNoise`, `ssEnv`, `ssReady`, `ssStealth`, ...
-   - Messages: `UPDATE_STATS` (ISOLATED → worker counters), `SS_STAT` (MAIN → ISOLATED statistics bridge), `SS_INIT_PAGE_HOOKS` (ISOLATED → MAIN handshake), `SS_INJECT_MAIN` (opaque-frame injection request), `SS_GET_SALT` (a frame asking the worker for the install salt)
+   - Messages: `UPDATE_STATS` (ISOLATED → worker counters), `SS_STAT` (MAIN → ISOLATED statistics bridge, on the transferred port), `SS_CONFIG` (ISOLATED → MAIN config and seed, on that same port), `SS_INIT_PAGE_HOOKS` (ISOLATED → MAIN handshake: `{type, protocol}` plus the port transfer), `HOOK_STATUS` (install report), `SS_BOOTSTRAP_FAILED` (a page that could not build an environment), `SS_TAB_READY` (the generation a tab loaded under), `SS_UPDATE_SITE_SETTING` (a site-settings delta), `SS_INJECT_MAIN` (opaque-frame injection request), `SS_GET_SALT` (a frame asking the worker for the install salt)
 2. **No network calls, ever.** The extension is fully offline and collects nothing. Do not add `fetch`/`XMLHttpRequest`/analytics to runtime code.
 3. **Determinism is the product.** The same `(salt, origin, config)` must always produce the same spoofed values. Never introduce `Math.random()` or `Date.now()` into a seed-derivation path — use the seeded PRNG from `core/prng.ts`.
 4. **Isolated vs MAIN world.** Anything a page can observe must be patched in the MAIN world (`content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms). ISOLATED-world files only load config and compute values. Do not `eval` page code from an ISOLATED script.
@@ -96,7 +96,7 @@ The UI is intentionally opinionated: deep-space glass, aurora accents, Inter for
 |---|---|---|
 | `ssConfig` | flat config object (see `options/options.ts` `DEFAULTS` and `core/config-schema.ts`), including `syncConfig` (boolean, default `false`) | options page |
 | `ss_salt` | hex string (install-wide `ss_salt`, or `ss_salt:<origin>` per site) | `core/salts.ts` |
-| `ss_stats` | counters, e.g. `totalCanvasReads`, `sitesProtected` | `stats_tracker.ts` / service worker |
+| `ss_stats` | counters, e.g. `totalCanvasReads`, `sitesProtected`, plus `sitesProtectedArray` (the origins that reported reads, capped at the most recent 500) | `stats_tracker.ts` / service worker |
 | `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: object } }` | written by `background/service-worker.ts` (`SS_UPDATE_SITE_SETTING`, serialised through one queue), read by popup + options. A controller sends a delta (`patch` / `unset` / `clear`) rather than the whole map, so two open UIs cannot revert each other. The only exception is a page-local write when the worker answers nothing at all (a dead channel); it is never used for an explicit `success: false` |
 | `ss_rotation_info` | `{ lastRotation: ISO, rotationCount: number }` | service worker |
 | `ss_rotation_history` | **retired.** Nothing writes it: a per-rotation timeline is more log than a high-privilege extension should keep, and `ss_diagnostics` already carries what debugging needs. `initializeStorageInner()` removes the key on every startup, so a profile that still holds the old array drops it | service worker (removal only) |
@@ -120,6 +120,10 @@ The `ss_salt_generation` counter and `ss_tab_gen_<tabId>` per-tab stamps are
 internal implementation details of the bfcache staleness guard: they ensure a
 tab restored from the back/forward cache is reloaded after a salt rotation.
 They are not surfaced to the UI.
+
+`ss_stats.sitesProtectedArray` is capped at the most recent 500 origins (the same
+bound the pending-origin queue uses), so a long-lived profile cannot grow the
+record without limit; `sitesProtected` is that array's length.
 
 ## 7. Commands
 

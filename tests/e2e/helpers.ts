@@ -28,7 +28,11 @@ export async function waitForHooks(
 ): Promise<void> {
   // The flag is published only while `ssConfig.debug` is on, which
   // tests/e2e/fixtures.ts sets from the service worker.
-  await page.waitForFunction(() => window.__ssHooksReady === true, {
+  // IMPROVEMENTS-T1: the timeout belongs in the THIRD argument. The signature is
+  // waitForFunction(pageFunction, arg?, options?), so the previous
+  // `waitForFunction(fn, { timeout })` passed the object as `arg` and the wait
+  // silently used Playwright's 30 s default instead of the caller's budget.
+  await page.waitForFunction(() => window.__ssHooksReady === true, undefined, {
     timeout: timeout || 15000,
   });
 }

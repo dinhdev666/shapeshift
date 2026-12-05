@@ -19,6 +19,9 @@ actually ships. `tsc` is still the type checker: `pnpm run typecheck` runs
 - Node.js >= 22.13.0 (used only for the scripts in `scripts/`; the emit needs
   `module.stripTypeScriptTypes`)
 - pnpm >= 9.0.0 (to run the script shortcuts and install the dev tooling)
+- Chrome (or any Chromium browser) 121 or newer: `minimum_chrome_version` is
+  `"121"` in the manifest, and the manifest sets `"incognito": "not_allowed"`, so
+  the extension never runs in an incognito window
 
 The extension ships no runtime dependencies: every file Chrome loads uses only
 the browser platform. The **tooling** does have devDependencies — ESLint with
@@ -46,7 +49,7 @@ runtime itself still has zero dependencies — `tsx`, `typescript-eslint` and
 | `pnpm test` | Compiles, runs the gate, then the core unit tests: the assertions inline in `scripts/test.ts` and the suites under `scripts/tests/`. |
 | `pnpm run build` | Compiles, runs the gate, then packages `build/` into `dist/`. |
 | `pnpm run bench` | Measures the canvas/audio noise hot path against `build/`. |
-| `pnpm run test:e2e` | Playwright + axe against the packaged extension. Build `dist/` first. |
+| `pnpm run test:e2e` | Playwright + axe against the packaged extension. Run `node --import tsx scripts/build.ts` first — the command itself only runs `playwright test`. |
 | `pnpm run icons` | Regenerates `images/icon*.png` (pure Node, no image libraries). |
 | `pnpm run migrate` | One-shot `fp*` -> `ss*` namespace migration. Idempotent. |
 | `pnpm run dev` | Watches the runtime tree and rebuilds `dist/` on every change (no dev server). |
@@ -112,6 +115,12 @@ node --import tsx scripts/build.ts
 pnpm run test:e2e
 ```
 
+The build step is not optional and not folded into the script: `pnpm run test:e2e`
+is `playwright test` alone, so a tree that was never packaged has no `dist/` for the
+fixtures to load. Chrome 121+ is required for the run itself
+(`minimum_chrome_version`), and the extension does not load in an incognito window
+(`"incognito": "not_allowed"`), so the suite must use a regular one.
+
 ## Loading the extension
 
 ### Chrome / Edge
@@ -130,7 +139,7 @@ hooks rely on `world: "MAIN"` content scripts.
 ## Project layout
 
 ```
-manifest.json                 MV3 manifest (permissions, content scripts, WAR)
+manifest.json                 MV3 manifest (permissions, content scripts, CSP)
 background/service-worker.ts  Rotation alarms, stats aggregation, message router
 core/                         Pure engine, no DOM assumptions
   config-schema.ts              Defaults, groups and presets (the one source)
@@ -143,6 +152,7 @@ core/                         Pure engine, no DOM assumptions
   persona.ts                    One frozen persona record per (salt, origin)
   chrome-versions.ts            Chrome version table shared by UA and WebGL
   antibot.ts                    Anti-bot challenge guard consulted before any install
+  shared-tables.ts              Lookup tables more than one surface reads (ssSharedTables)
   global-types.d.ts             Ambient types for the globals core/ publishes
 content/                      Content scripts (ISOLATED world unless noted)
   hooks_*.ts                    One file per protected surface
@@ -156,7 +166,7 @@ content/                      Content scripts (ISOLATED world unless noted)
   content-globals.d.ts          Ambient types for the globals content/ publishes
 popup/                        Toolbar popup
 options/                      Full-page settings UI
-scripts/                      Node utilities (verify, compile, test, build, icons, migration)
+scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration, watch, regen-zones, bump-version, commit-msg); lib/ holds the shared helpers, tests/ the unit suites
 tests/e2e/                    Playwright + axe specs against dist/
 build/                        GENERATED: the compiled runtime tree (git-ignored)
 dist/                         GENERATED: packaged build/ + docs (git-ignored)

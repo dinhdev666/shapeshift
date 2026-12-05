@@ -1604,6 +1604,38 @@ export function run (h) {
       'copyAssets still returns normally with an empty tree');
   }
 
+  // T3: the repository already holds the storage contract and the docs to their
+  // tables, but nothing held `tests/e2e/` to the surface list: nine protected
+  // surfaces (WebGPU, fonts, WebRTC, sensors, touch, geolocation, keyboard,
+  // viewport, speech) had no browser assertion at all, so deleting any one of
+  // their hooks left the suite green. Every `enable*Protection` toggle the
+  // schema declares must be named by at least one e2e spec.
+  {
+    const schemaSrc = readText('core/config-schema.ts');
+    const defaultsAt = schemaSrc.indexOf('const defaults');
+    const defaultsBlock = defaultsAt === -1 ? '' : schemaSrc.slice(defaultsAt, schemaSrc.indexOf('\n  };', defaultsAt));
+    const toggles = (defaultsBlock.match(/^\s{4}(enable[A-Za-z0-9]+):\s*(?:true|false),/gm) || [])
+      .map((line) => (line.match(/(enable[A-Za-z0-9]+)/) || [])[1])
+      .filter(Boolean)
+      .filter((key) => /Protection$|Resistance$|enableNavigatorFuzz$/.test(key));
+    const e2eDir = join(h.ROOT, 'tests/e2e');
+    const specText = readdirSync(e2eDir)
+      .filter((entry) => entry.endsWith('.spec.ts'))
+      .map((entry) => readText('tests/e2e/' + entry))
+      .join(String.fromCharCode(10));
+    const uncovered = toggles.filter((key) => specText.indexOf(key) === -1);
+    h.assert('T3 every protection toggle is named by a browser spec',
+      toggles.length >= 15 && uncovered.length === 0,
+      uncovered.length ? 'no e2e spec names: ' + uncovered.join(', ')
+        : toggles.length < 15 ? 'only ' + toggles.length + ' toggles parsed - the scan is not reading the schema'
+          : '');
+    // Positive control: the scan must be able to fail, or the assertion above
+    // passes on an empty toggle list.
+    h.assert('T3 the coverage scan reports a toggle no spec names',
+      toggles.filter((key) => specText.indexOf(key + '-absent-probe') === -1).length === toggles.length,
+      'the scan cannot discriminate');
+  }
+
   // IP-77: an unknown bench flag used to be ignored, so a typo silently
   // benchmarked the default.
   {

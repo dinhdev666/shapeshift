@@ -171,7 +171,7 @@ test.describe('control-room write paths', () => {
     await expect(
       popup.locator('#moduleCounter'),
       'the surface card claims full coverage on an unprotectable page'
-    ).toHaveText('0 / 13');
+    ).toHaveText('0 / 18');
     await expect(popup.locator('.module-state').first()).toHaveText('—');
 
     // A disabled switch cannot be clicked through its own track; drive the input
@@ -307,7 +307,7 @@ test.describe('round 4 — honest state in the two write surfaces', () => {
       'aria-label',
       'Surface status unavailable'
     );
-    await expect(popup.locator('#moduleCounter')).toHaveText('— / 13');
+    await expect(popup.locator('#moduleCounter')).toHaveText('— / 18');
     await expect(popup.locator('#siteToggle')).toBeDisabled();
     await expect(popup.locator('#siteToggle')).not.toBeChecked();
     await expect(popup.locator('#toast')).toContainText(

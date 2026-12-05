@@ -72,6 +72,26 @@ export async function run (h) {
   h.assert('BUG-02 every scored key is a control the Surfaces pane renders',
     unrendered.length === 0, 'not rendered: ' + unrendered.join(', '));
 
+  // IMPROVEMENTS-B6: the popup list stopped at 13 of the schema's 18 surfaces, so
+  // the hero percentage under-reported coverage and five surfaces had no chip.
+  // The scored list and the chip list must cover every protection toggle the
+  // schema declares - the same drift the storage / globals gates exist to stop.
+  const protectionKeys = Object.keys(schema.ssConfigSchema.defaults)
+    .filter((key) => /^enable[A-Za-z0-9]+(Protection|Resistance)$/.test(key) || key === 'enableNavigatorFuzz')
+    .sort();
+  const missingChips = protectionKeys.filter((key) => popupKeys.indexOf(key) === -1);
+  h.assert('BUG-02 the popup chips cover every protection toggle the schema declares',
+    missingChips.length === 0,
+    'no chip for: ' + missingChips.join(', '));
+  const missingScore = protectionKeys.filter((key) => optionKeys.indexOf(key) === -1);
+  h.assert('BUG-02 the Overview score covers every protection toggle the schema declares',
+    missingScore.length === 0,
+    'not scored: ' + missingScore.join(', '));
+  const unknownChips = popupKeys.filter((key) => protectionKeys.indexOf(key) === -1);
+  h.assert('BUG-02 every popup chip names a real schema toggle',
+    unknownChips.length === 0,
+    'not a schema toggle: ' + unknownChips.join(', '));
+
   // -------------------------------------------------------------------------
   // BUG-03: the filter could never hide a row because .row sets `display: flex`.
   // -------------------------------------------------------------------------

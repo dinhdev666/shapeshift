@@ -10,32 +10,30 @@ identifiers, never line numbers (§10).*
 
 ```
 ┌─────────────────────────────────────┐  ┌──────────────────────────────────────────┐
-│  ISOLATED world (content scripts)    │  │  MAIN world (page context)                │
-│                                       │  │                                          │
+│  ISOLATED world (content scripts)   │  │  MAIN world (page context)               │
+│                                     │  │                                          │
 │  ┌─────────────────────────────────┐  │  │  ┌──────────────────────────────────┐   │
-│  │ manifest.json → content_scripts  │  │  │  │ page_world_injector.ts           │   │
-│  │ [0] ISOLATED                   │  │  │  │ (single file, document_start)    │   │
-│  │                                 │  │  │  │                                  │   │
-│  │ core/config-schema.ts  ← SSOT   │  │  │  │ Inlines FNV-1a + Chrome table    │   │
-│  │ core/config.ts          load    │  │  │  │ (cannot import core/ files)      │   │
-│  │ core/hash.ts            derive  │  │  │  │                                  │   │
-│  │ core/chrome-versions.ts  table  │  │  │  │ Hooks all page-visible APIs:     │   │
-│  │ core/prng.ts             PRNG   │  │  │  │   canvas, webgl, audio, screen,  │   │
+│  │ manifest.json → content_scripts  │  │  │  │ page_world_injector.ts            │   │
+│  │ (document_start, all_frames)     │  │  │  │ (single file, document_start)     │   │
+│  │ core/config-schema.ts  ← SSOT    │  │  │  │ Inlines FNV-1a + Chrome table     │   │
+│  │ core/config.ts          load     │  │  │  │ (cannot import core/ files)       │   │
+│  │ core/hash.ts            derive   │  │  │  │                                   │   │
+│  │ core/chrome-versions.ts  table   │  │  │  │ Hooks all page-visible APIs:      │   │
+│  │ core/prng.ts             PRNG    │  │  │  │   canvas, webgl, audio, screen,   │   │
 │  │ core/timing.ts         timing    │  │  │  │   navigator, webrtc, fonts, etc.  │   │
-│  │ core/stealth.ts        patch     │  │  │  │   toString guard, worker shim   │   │
-│  │ core/salts.ts          salt       │  │  │  │                                  │   │
-│  │ hooks_*.ts (one per surface)     │  │  │  │ Non-enumerable props on page     │   │
-│  │                                 │  │  │  │ prototypes via Object.defineProperty│   │
-│  │ bootstrap.js           seed      │  │  │  │                                  │   │
-│  │ stats_tracker.js       counts    │  │  │  │ P0 1.6: protocol-tagged latch,   │   │
-│  │ test_fingerprint.js    self-test   │  │  │  │  one-shot, whitelisted config   │   │
-│  │ content_main.js       install      │  │  │  └──────────────────────────────────┘   │
-│  └─────────────────────────────────┘  │  └──────────────────────────────────────────┘
-│                                       │
-│  chrome.runtime.sendMessage ────────► │  window.postMessage (MAIN ← ISOLATED)        │
-│                                       │                                             │
-│  chrome.storage.local/session         │                                             │
-│  (no access in MAIN world)            │                                             │
+│  │ core/stealth.ts        patch     │  │  │  │   toString guard, worker shim     │   │
+│  │ core/salts.ts          salt      │  │  │  │                                   │   │
+│  │ hooks_*.ts (one per surface)     │  │  │  │ Non-enumerable props on page      │   │
+│  │                                  │  │  │  │ prototypes via defineProperty     │   │
+│  │ bootstrap.js           seed      │  │  │  │                                   │   │
+│  │ stats_tracker.js       counts    │  │  │  │ IMP-16: private port, not a       │   │
+│  │ hook_support.js        wrap      │  │  │  │  page-readable window payload     │   │
+│  │ content_main.js       install    │  │  │  │                                   │   │
+│  └─────────────────────────────────┘  │  │  └──────────────────────────────────┘   │
+│                                     │  │                                          │
+│  chrome.runtime.sendMessage ──────► │  │  window.postMessage: handshake + port2   │
+│                                     │  │  (config + seed ride the port)           │
+│  chrome.storage.local/session       │  │  (no access in MAIN world)               │
 └─────────────────────────────────────┘  └──────────────────────────────────────────┘
 ```
 
@@ -44,73 +42,117 @@ the MAIN world. The ISOLATED world only loads config and computes values; it
 cannot `eval` page code or touch the DOM in a way the page could read.
 
 Content scripts load at `document_start`. The ISOLATED script array runs in
-dependency order:
+dependency order, exactly as `manifest.json` lists it in
+`content_scripts[0].js`:
 
 ```
 core/config-schema.js → core/config.js → core/hash.js → core/chrome-versions.js
 → core/persona.js → core/prng.js → core/timing.js → core/stealth.js → core/salts.js
-→ core/antibot.js → hooks_canvas.js → hooks_webgl.js → … → hooks_detection.js
-→ bootstrap.js → stats_tracker.js → test_fingerprint.js → content_main.js
+→ core/antibot.js → core/shared-tables.js → content/hook_support.js
+→ content/stats_tracker.js → content/hooks_canvas.js → … → content/hooks_detection.js
+→ content/bootstrap.js → content/content_main.js
 
 MAIN script array: content/worker_shim.js → content/page_world_injector.js
 ```
+
+`content/test_fingerprint.js` is **not** in that array: the self-test sampler is
+injected on demand by the Options page (`chrome.scripting.executeScript` with
+`files: ['content/test_fingerprint.js']`) when the user presses *Run self-test*,
+so it never runs at `document_start` and never samples a page that did not ask
+for it.
 
 ---
 
 ## 2. The MAIN-world init handshake (SECURITY.md, Known limitations)
 
-There is **no nonce**. A per-load secret cannot help here: the only channel
-between the worlds is `window.postMessage`, and page script can read every
-message on it and post its own. What actually keeps the channel honest is the
-combination of a protocol tag, a validating one-shot latch and a config
+There is **no nonce**, and there is no page-readable payload either. The ISOLATED
+bootstrap creates a `MessageChannel`, keeps `port1` in a closure inside
+`content/stats_tracker.js` (`openMainBridge()`), and posts exactly one window
+message — `{type: 'SS_INIT_PAGE_HOOKS', protocol: 1}` — with `port2` in its
+transfer list. A transferred port is not reachable from page script: the page
+never receives an end of it, and a clone it could obtain is neutered, so a
+page-forged handshake is refused for carrying no port and does not consume the
+one-shot latch. The config and the seed travel on that port as
+`{type: 'SS_CONFIG', protocol: 1, config, seed}`. What keeps the channel honest
+is the combination of a protocol tag, a port the page holds no end of, a strict
+completeness check on the port payload, a validating one-shot latch and a config
 whitelist.
 
 ```
 time →
 
-MAIN world (page_world_injector.js)        ISOLATED world (bootstrap.js)
-────────────────────────────────────       ──────────────────────────────
+MAIN world (page_world_injector.js)      ISOLATED world (stats_tracker.js → bootstrap.js)
+─────────────────────────────────────      ─────────────────────────────────────────
 listener registered at document_start
-                                           load config → salt → seed
-                                           window.postMessage({
-                                             type: 'SS_INIT_PAGE_HOOKS',
-                                             protocol: 1,
-                                             config, seed })
-message listener:
-  1. event.source === window   ── else drop
-  2. event.origin is accepted ───────────────── else drop
-  3. type === 'SS_INIT_PAGE_HOOKS' ────────── else drop
-  4. protocol === 1            ── else drop
-  5. ssInitialized already?    ── if yes, drop
-  6. sanitizeConfig(config)    ── reject if invalid
-  7. seed is a finite number   ── else drop
-  8. ssInitialized = true  (latch flipped ONLY after validation)
-  9. install every hook → "All hooks installed successfully" (debug only)
-     → define non-enumerable `__ssHooksReady` + dispatch `ss:hooks-ready`
+                                         load config → salt → seed
+                                         tracker.openMainBridge({
+                                           type: 'SS_CONFIG', protocol: 1,
+                                           config, seed })
+                                           ├─ new MessageChannel()
+                                           ├─ port1 stays in the tracker closure
+                                           └─ port2 is returned to bootstrap
+                                         window.postMessage(
+                                           { type: 'SS_INIT_PAGE_HOOKS',
+                                             protocol: 1 },
+                                           target, [port2] )
+window message listener:
+  1. event.source === window        ── else drop
+  2. event.origin is accepted       ── else drop
+  3. type === 'SS_INIT_PAGE_HOOKS'  ── else drop
+  4. protocol === 1                 ── else drop
+  5. ssInitialized / realmInstalled? ── if set, drop
+  6. event.ports[0] present         ── else drop (a forgery carries no port)
+  7. ssPort = event.ports[0]
+port listener (ssPort.onmessage):
+  8. type === 'SS_CONFIG' && protocol === 1  ── else drop
+  9. sanitizeConfig(config)         ── reject if invalid
+ 10. seed is a finite number        ── else drop
+ 11. every boolean key the config schema declares is a boolean ── else drop
+ 12. ssInitialized = true   (flipped ONLY after all of the above)
+ 13. install every hook → "All hooks installed successfully" (debug only)
+     → `__ssHooksReady` + `ss:hooks-ready` (debug only)
 ```
 
 **Key points:**
+- The one page-visible message is the handshake alone: no config, no seed, no
+  counters, no surface names. A `message` listener the page installs learns
+  nothing from it beyond "a port arrived", which every site on the web sees.
 - The accepted origin set is `[location.origin]`, extended with
-  `location.ancestorOrigins` when the frame's own origin is opaque (a sandboxed
+  `location.ancestorOrigins[0]` when the frame's own origin is opaque (a sandboxed
   or `srcdoc` document), so such a frame still accepts the bootstrap message from
-  its ancestor. Every other origin is dropped.
-- The latch (`ssInitialized`) is flipped **after** validation, not before. A
-  malformed first message used to latch and made the genuine bootstrap message
-  a no-op, leaving every MAIN-world hook uninstalled.
+  its ancestor. Every other origin is dropped. The same predicate guards the
+  ISOLATED side's window listener in `content/stats_tracker.js`, so both ends
+  agree on which frames count as their own.
+- The latch (`ssInitialized`) is flipped **after** the port payload passes every
+  check, not before. A malformed first message used to latch and made the genuine
+  bootstrap message a no-op, leaving every MAIN-world hook uninstalled.
+- The strict completeness check is what replaced the check that used to guard the
+  window payload: every top-level boolean key of the real config
+  (the injector's own boolean-key list) must be present with a `boolean` type, so `{}` or a
+  truncated object is refused. It runs on the port payload because a truncated or
+  corrupt config must still not install a half-spoofed realm — not because the
+  page could reach it. A refused payload installs nothing and leaves both latches
+  clear, so the genuine handshake still lands.
 - The listener is deliberately **not** `{ once: true }` and is never removed:
   `bootstrap.js` posts asynchronously, so a one-shot listener could consume an
   unrelated message and silently uninstall everything. Re-init is prevented by
   the latch, not by the listener shape.
 - `sanitizeConfig()` is a **whitelist**, not a merge: unknown keys are dropped,
   group booleans must be real booleans and group numbers are clamped to
-  `CONFIG_GROUP_BOUNDS`. A page that forges the message therefore cannot inject
-  keys the injector does not already know about.
-- Config is **not secret** — the page can read the whole payload. Hooks are
-  installed from the first *valid* message, so an early forgery can at worst
-  make the injector install with attacker-chosen *values of known fields*
-  (`sanitizeConfig` still clamps them). The residual race — page script running
-  before `document_start` — is documented in `SECURITY.md`, Known limitations, as
-  a known limit, not as a solved problem.
+  `CONFIG_GROUP_BOUNDS`. A payload that somehow forged the port therefore still
+  cannot inject keys the injector does not already know about.
+- The seed is not treated as a secret — it is only an input to values the page
+  can read back through the hooked APIs — but it is no longer published to the
+  page either: it crosses on the port, so a page `message` listener cannot read
+  it off the handshake, and rotating the identity invalidates any seed a page
+  captured earlier.
+- In a realm with no `MessageChannel` (unit harnesses only — Chromium always
+  provides one) the injector installs nothing rather than falling back to a
+  page-readable channel, so a harness that models the old window payload sees no
+  hooks. That is the documented direction: the fallback was the leak.
+- The `SS_STAT` window listener in `content/stats_tracker.js` is disarmed the
+  moment the port exists (`if (mainPort) return;`), so once the bridge is up the
+  page can neither inject counters nor forge a hook-failure report.
 - `protocol: 1` lets a future release change the payload shape without an old
   injector acting on a message it does not understand. `verify.ts` pins the tag,
   the latch order, the whitelist call and the listener shape.
@@ -151,7 +193,8 @@ chrome.storage.local                      chrome.storage.session
                     └─────────┬─────────┘
                               │
                               ▼
-                    postMessage(SS_INIT_PAGE_HOOKS, {seed})
+                    postMessage(SS_INIT_PAGE_HOOKS, [port2])
+                    (config + seed ride the port)
                               │
                               ▼
                     MAIN world: hashString(seed + ':surface:field')
@@ -196,8 +239,9 @@ flip one load to a different identity.
 
 The ISOLATED hooks compute values from `env.seed` (derived via
 `ssDeriveSeed` / `ssDeriveSurfaceSeed` from `core/hash.js`). The MAIN-world
-injector receives only the `seed` and re-derives the same per-surface values
-using the same `hashString` function (inlined at the top of
+injector receives the `config` and the `seed` together, on the transferred port
+(`{type: 'SS_CONFIG', protocol: 1, config, seed}`), and re-derives the same
+per-surface values using the same `hashString` function (inlined at the top of
 `page_world_injector.js`, because MAIN cannot load `core/hash.js`).
 
 | Surface | ISOLATED hook file | MAIN world patch location |
@@ -217,8 +261,22 @@ using the same `hashString` function (inlined at the top of
 | Geolocation | `hooks_geolocation.js` | `page_world_injector.js` (geolocation block) |
 | Detection | `hooks_detection.js` | `page_world_injector.js` (detection block) |
 
+**MAIN world only.** Five surfaces have no `hooks_<surface>.ts` file at all: the
+page reads them straight off a prototype the ISOLATED world never touches, so
+`content/page_world_injector.ts` is the only place they are patched. They are
+listed here because a reader comparing this table against `README.md`'s
+protected-surface list would otherwise conclude they are unprotected.
+
+| Surface | MAIN world patch location | Gate |
+|---|---|---|
+| WebGPU | `page_world_injector.js` (webgpu block) — `GPUAdapter.info` reports the same persona the WebGL block reports | `enableWebGPUProtection` |
+| Keyboard | `page_world_injector.js` (keyboard block) — `navigator.keyboard.getLayoutMap()` returns a `KeyboardLayoutMap` proxy over the native result | `enableKeyboardProtection` |
+| Viewport | `page_world_injector.js` (viewport block) — `visualViewport` accessors re-asserted on the prototype, real values preserved | `enableVisualViewportProtection` |
+| Speech | `page_world_injector.js` (speech block) — `speechSynthesis.getVoices()` filtered and rotated to the persona's platform family | `enableUserAgentProtection` |
+| Display capabilities | `page_world_injector.js` (CSS-level probes inside the detection block) — `matchMedia` and `CSS.supports` answers for `color-gamut`, `dynamic-range`, `forced-colors`, `inverted-colors`, contrast, reduced transparency and reduced data, derived from the same spoofed pixel ratio the page sees | `enableDetectionResistance` |
+
 **Invariant:** both worlds must use the same key. The ISOLATED hook reads
-`env.seed` and the MAIN injector reads the same `seed` from the init message.
+`env.seed` and the MAIN injector reads the same `seed` from the port payload.
 Both derive `hashString(seed + ':canvas')` etc. The verify gate pins this by
 extracting the `CHROME_STABLE_VERSIONS` table and FNV constants from both
 files and asserting equality.
@@ -247,7 +305,7 @@ a new type cannot fall through to the next handler):
 | `UPDATE_ROTATION_CONFIG` | options → SW | Re-arms the rotation and salt-guard alarms after a config change |
 | `ROTATE_ORIGIN` | popup → SW | Removes only the per-origin salt for one origin |
 | `SS_INJECT_MAIN` | content (opaque-origin frames only) → SW | `injectMainWorld()` — `chrome.scripting.executeScript` into the sender's own frame, because Chromium will not inject a `world: "MAIN"` content script into a document with an opaque origin (`about:blank`, `srcdoc`). Deduplicated per document — `ss_inject_<documentId>` in session storage, falling back to tab+frame on a Chrome that does not report `documentId`, and swept after five seconds |
-| `SS_GET_SALT` | content → SW | `enqueueRotation()` — the install-wide salt has one writer: a frame that finds no `ss_salt` asks here instead of generating its own, so a fresh install cannot end up deriving from two roots. Answers `{success, salt}` |
+| `SS_GET_SALT` | content → SW | `getInstallSalt()` — the install-wide salt has one writer: a frame that finds no `ss_salt` asks here instead of generating its own, so a fresh install cannot end up deriving from two roots. `getInstallSalt()` is what puts the read inside the rotation queue: it calls `enqueueRotation(readOrCreateInstallSalt)` once and caches that in-flight promise for the worker's lifetime, so a burst of frames collapses into a single storage read while the CREATE still runs in the only critical section that removes salt keys. A rotation invalidates the cache instead of replaying a stale answer, and a rejected attempt is dropped so the next frame retries. Answers `{success, salt}`, or `{success: false, error, code: 'salt-unavailable'}` |
 | `SS_UPDATE_SITE_SETTING` | popup/options → SW | `handleSiteSettingUpdate()` — the only writer of `ss_site_settings`. Callers send the *change* (`{origin, patch?, unset?, clear?}` or `{updates}`) and the worker merges it origin by origin inside one serialised read-modify-write, so two pages saving different fields for the same site cannot revert each other. Answers `{success, entry, applied, dropped}` or `{success:false, error, code}` |
 
 `SS_RUN_SELF_TEST` is **not** part of this router: options sends it straight to
@@ -296,7 +354,7 @@ a rotation occurred while it was in the cache. The tab generation is stamped at
 | `ssHookWrap` | `content/hook_support.js` | The one wrapper every hook runs its install body through, so a failure swallowed inside a surface is still reported on `ssHookFailures` |
 | `ssHookTrack` | `content/hook_support.js` | The per-surface read counter every hook calls; hidden by `core/stealth.js` with the other `ss*` globals |
 | `ssReady`, `ssEnv` | `content/bootstrap.js` | Async env promise + resolved env |
-| `ssStatsTracker` | `content/stats_tracker.js` | Counter batching |
+| `ssStatsTracker` | `content/stats_tracker.js` | Counter batching, plus `openMainBridge()` — the accessor that hands `content/bootstrap.js` the MAIN world's end of the private port |
 | `ssTestFingerprint`, `ssTestFingerprintReport` | `content/test_fingerprint.js` | Diagnostic self-test |
 | `ssChromeStableVersions`, `ssPickChromeVersion` | `core/chrome-versions.js` | Real Chrome version table and the one pick policy both worlds use |
 | `ssAntiBot` | `core/antibot.js` | Anti-bot challenge guard: the widget-frame / challenge-markup predicate `content/bootstrap.js` consults before installing anything |
@@ -330,7 +388,7 @@ Tab reloads → document_start → ISOLATED scripts re-run
   → bootstrap.js reads new generation stamp
   → if stale: reload again (bfcache guard)
   → salt regeneration → new seed → new persona
-  → handshake → MAIN-world hooks installed
+  → port handshake → MAIN-world hooks installed
 ```
 
 ---
@@ -342,7 +400,7 @@ Tab reloads → document_start → ISOLATED scripts re-run
 | Syntax | `verify.ts` | Every runtime `.js` file passes `node --check` |
 | Structure | `verify.ts` | Namespace, storage contract, manifest, hook coverage, config SSOT |
 | Behaviour | `test.ts` | Core determinism (hash, PRNG, config sanitize) |
-| Behavioural | `test.ts` | MAIN-world init handshake (vm context, latch + whitelist) |
+| Behavioural | `test.ts` | MAIN-world init handshake (vm context, transferred port, latch + whitelist + completeness check) |
 | Behavioural | `scripts/tests/*.ts` | Rotation/salt-guard execution, diagnostics, per-frame coverage, config validation |
 | Structural | `test.ts` | `toString` prefixes, method shims, cross-world parity |
 | Build | `build.ts` | dist/ freshness (runs verify twice) |
@@ -370,7 +428,7 @@ code path.
 
 ```
 shapeshift/
-├── manifest.json                    MV3 manifest: permissions, content scripts, WAR
+├── manifest.json                    MV3 manifest: permissions, content scripts, CSP
 ├── popup/                           Toolbar popup (html + css + controller)
 ├── options/                         Full-page settings UI (the control room)
 ├── core/                            Pure engine, no DOM assumptions (TypeScript)
@@ -384,13 +442,14 @@ shapeshift/
 │   ├── persona.ts                   The one frozen persona record
 │   ├── antibot.ts                   Anti-bot challenge guard: widget hosts, paths, interstitial markup
 │   ├── salts.ts                     Per-origin salt management
+│   ├── shared-tables.ts             Lookup tables more than one surface reads (ssSharedTables)
 │   └── global-types.d.ts            Ambient types for the globals core/ publishes
 ├── content/                         Content scripts (TypeScript)
 │   ├── hooks_*.ts                   One hook per protected surface (ISOLATED)
 │   ├── hook_support.ts              Shared ssHookWrap used by every hook (ISOLATED)
 │   ├── bootstrap.ts                 Seed + env + handshake (ISOLATED)
-│   ├── stats_tracker.ts             Counter batching (ISOLATED)
-│   ├── test_fingerprint.ts          Diagnostic sampler (debug only)
+│   ├── stats_tracker.ts             Counter batching + the private MAIN bridge (ISOLATED)
+│   ├── test_fingerprint.ts          Diagnostic sampler (Options injects it on demand)
 │   ├── content_main.ts              Installs the registered hooks (ISOLATED)
 │   ├── page_world_injector.ts       Page-visible patches + bridge (MAIN)
 │   ├── worker_shim.ts               Worker-realm shim for the page (MAIN)
