@@ -145,6 +145,22 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: node --import tsx scripts/bench.ts
 
+      # The shipped artifact is the ZIP the Web Store upload consumes, and it was
+      # the one packaging path no job ever executed: `writeZip()` ran only when a
+      # human passed `--zip`. The archive is written after the gate, so a red
+      # build cannot leave a shippable-looking file behind.
+      - name: Packaged archive builds
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        run: node --import tsx scripts/build.ts --zip
+
+      # ZONE_SIGNATURES is generated from the host tz database, so a Chromium with
+      # an older ICU can lack a zone the engine reports. `--check` regenerates in
+      # memory and fails on a diff, which is the only signal that the table and
+      # the runner's ICU disagree before an e2e assertion does.
+      - name: Timezone table matches the host tz database
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        run: pnpm run regen:zones -- --check
+
       - name: Upload dist
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -161,10 +177,14 @@ jobs:
   e2e:
     name: e2e (chromium)
     runs-on: ubuntu-latest
-    # The gate must pass before a browser is downloaded and an extension is
-    # packaged: a red verify run made this job fail too, one Chromium install
-    # later, for a reason it could never report.
+    # `needs` orders the job after the gate instead of racing it, but it also
+    # SKIPS this job when any leg of the verify matrix fails - and one
+    # Windows-only failure then threw away the browser signal for a commit that
+    # was fine on Linux. `always()` keeps the ordering and runs the suite
+    # regardless, so a red leg and a green browser run are reported as two
+    # separate facts instead of one of them disappearing.
     needs: verify
+    if: always()
     # Chromium download + install is the slow part; 20 minutes covers a cold
     # cache with headroom while still failing a genuinely hung run.
     timeout-minutes: 20

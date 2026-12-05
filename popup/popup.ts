@@ -7,20 +7,31 @@ export type {};
 // page. ssFlatDefaults is the schema's flat (nested groups expanded) view.
 const DEFAULTS = globalThis.ssFlatDefaults || {};
 
+// IMPROVEMENTS-B6: this list used to hold 13 chips while core/config-schema.ts
+// declared 18 `enable*Protection` surfaces, so the hero percentage, the
+// "N of M modules" line and #moduleCounter all under-reported coverage and five
+// surfaces (media devices, touch, user agent, media codecs, detection
+// resistance) could not be reached from the popup at all. Every chip key must be
+// a schema key: scripts/tests/ui-contract.ts fails if the two lists drift.
 const MODULES = [
   { key: 'enableCanvasProtection', label: 'Canvas', icon: 'M3 3h18v18H3zM3 9h18M9 21V9' },
   { key: 'enableWebGlProtection', label: 'WebGL', icon: 'M12 2 3 7v10l9 5 9-5V7l-9-5Z' },
   { key: 'enableWebGPUProtection', label: 'WebGPU', icon: 'M4 7h16v10H4zM9 12h6M12 9v6' },
-  { key: 'enableKeyboardProtection', label: 'Keyboard', icon: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10' },
-  { key: 'enableVisualViewportProtection', label: 'Viewport', icon: 'M3 3h18v14H3zM3 9h18' },
   { key: 'enableAudioProtection', label: 'Audio', icon: 'M3 10v4M7 7v10M11 4v16M15 8v8M19 11v2' },
-  { key: 'enableWebRTCProtection', label: 'WebRTC', icon: 'M4 5h16v14H4zM9 12h6M12 9v6' },
   { key: 'enableScreenProtection', label: 'Screen', icon: 'M3 4h18v12H3zM8 20h8M12 16v4' },
   { key: 'enableFontProtection', label: 'Fonts', icon: 'M5 20 12 4l7 16M8.5 14h7' },
   { key: 'enableTimezoneProtection', label: 'Timezone', icon: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18' },
-  { key: 'enableSensorProtection', label: 'Sensors', icon: 'M4 18V9M10 18V5M16 18v-7M22 18v-3' },
   { key: 'enableNavigatorFuzz', label: 'Navigator', icon: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM15.6 8.4l-2.3 5.2-5.2 2.3 2.3-5.2 5.2-2.3Z' },
-  { key: 'enableGeolocationProtection', label: 'Geolocation', icon: 'M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11Z' }
+  { key: 'enableWebRTCProtection', label: 'WebRTC', icon: 'M4 5h16v14H4zM9 12h6M12 9v6' },
+  { key: 'enableGeolocationProtection', label: 'Geolocation', icon: 'M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11Z' },
+  { key: 'enableSensorProtection', label: 'Sensors', icon: 'M4 18V9M10 18V5M16 18v-7M22 18v-3' },
+  { key: 'enableMediaDeviceProtection', label: 'Media devices', icon: 'M4 6h11v9H4zM15 10l5-3v8l-5-3' },
+  { key: 'enableMediaProtection', label: 'Codecs', icon: 'M3 5h18v14H3zM8 9l3 3-3 3M13 15h3' },
+  { key: 'enableTouchProtection', label: 'Touch', icon: 'M9 12V6a1.6 1.6 0 0 1 3.2 0v5M12.2 11V9a1.6 1.6 0 0 1 3.2 0v2M15.4 11.4a1.6 1.6 0 0 1 3.2 0V15a6 6 0 0 1-6 6h-1a5 5 0 0 1-4-2.2L5 15.4' },
+  { key: 'enableKeyboardProtection', label: 'Keyboard', icon: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10' },
+  { key: 'enableVisualViewportProtection', label: 'Viewport', icon: 'M3 3h18v14H3zM3 9h18' },
+  { key: 'enableUserAgentProtection', label: 'User agent', icon: 'M12 3a9 9 0 0 0-9 9h4a5 5 0 0 1 5-5V3ZM21 12a9 9 0 0 0-9-9v4a5 5 0 0 1 5 5h4ZM12 21a9 9 0 0 0 9-9h-4a5 5 0 0 1-5 5v4ZM3 12a9 9 0 0 0 9 9v-4a5 5 0 0 1-5-5H3Z' },
+  { key: 'enableDetectionResistance', label: 'Detection', icon: 'M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3ZM9 12l2 2 4-4' }
 ];
 
 interface PopupElement extends HTMLElement {

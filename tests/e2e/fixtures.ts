@@ -28,6 +28,11 @@ export const test = base.extend<{ extensionId: string }>({
         '--use-fake-device-for-media-stream',
         '--use-fake-ui-for-media-stream',
       ],
+      // T2: the geolocation hook OFFSETS the fix the browser reports rather than
+      // inventing one, so a context with no provider answered through the error
+      // callback and the spec could not read a coordinate at all. A known fix
+      // makes the assertion meaningful: the page must not read these numbers.
+      geolocation: { latitude: 51.5074, longitude: -0.1278 },
     });
     // C5: the MAIN world publishes `window.__ssHooksReady` (and the
     // `ss:hooks-ready` event) only in debug mode, because otherwise both were
