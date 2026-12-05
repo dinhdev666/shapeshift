@@ -1087,7 +1087,13 @@ export async function run (h) {
     if (typeof inlinePick === 'function') {
       const mismatches = [];
       const illegal = [];
-      const majors = [null, 138, 141, 156];
+      // IMPROVEMENTS-C1: the host majors used to stop at 156, i.e. inside the
+      // table, so the above-table and below-table branches were never compared
+      // and the MAIN copy could drop both without a single failure. They are
+      // derived from the table so a table bump keeps covering both ends.
+      const majors = [null, 138, 141, 156,
+        Number(table[table.length - 1].split('.')[0]) + 20,
+        Number(table[0].split('.')[0]) - 20];
       for (let hash = 0; hash < 256; hash++) {
         for (const realMajor of majors) {
           const a = corePick(hash, realMajor);
@@ -1329,10 +1335,15 @@ export async function run (h) {
     !/gpu\.requestAdapter\s*=[^=]/.test(injectorCode),
     'requestAdapter is still defined on the instance');
 
-  // SHAPE-05: the pass-through wrapper must still answer the native source text.
-  h.assert('SHAPE-05: the Atomics.wait pass-through is registered with the guard',
-    injectorCode.includes("registerNative(globalThis.Atomics, 'wait')"),
-    'Atomics.wait.toString() still prints the hook source');
+  // IMPROVEMENTS-M5: the pass-through wrapper (and with it the SHAPE-05 mask
+  // entry) is deleted, so the assertion is now the honest one: the intrinsic
+  // keeps its own identity and its own source text, exactly as the ISOLATED
+  // IMP-87 pass-throughs do.
+  h.assert('IMPROVEMENTS-M5: Atomics.wait is the value the realm started with',
+    !injectorCode.includes("registerNative(globalThis.Atomics, 'wait')") &&
+    runInContext('String(Atomics.wait)', w) ===
+      'function wait() { [native code] }',
+    'Atomics.wait is still wrapped or masked');
 
   // SHAPE-04: the three copy surfaces must keep an empty own-property list, the
   // way a native MemoryInfo / GeolocationCoordinates / GeolocationPosition does.
@@ -2398,6 +2409,39 @@ export async function run (h) {
       'function resolvedOptions() { [native code] }',
       runInContext('String(Intl.DateTimeFormat.prototype.resolvedOptions)', shimWorker));
 
+    // IMPROVEMENTS-M3: the formatting half of ORACLE-03 was open in the worker -
+    // the constructors still defaulted to the HOST locale and the locale builtins
+    // were native, so `format()` contradicted `resolvedOptions().locale` in one
+    // realm. Both halves must now agree with the page.
+    const workerFormatted = runInContext(
+      'new Intl.NumberFormat().format(1234.5)', shimWorker);
+    const pageFormatted = runInContext('new Intl.NumberFormat().format(1234.5)', w);
+    h.assert('IMPROVEMENTS-M3: the worker formats with the persona locale',
+      workerFormatted === pageFormatted,
+      'worker=' + JSON.stringify(workerFormatted) + ' page=' + JSON.stringify(pageFormatted));
+    const workerBuiltin = runInContext('(1234.5).toLocaleString()', shimWorker);
+    const pageBuiltin = runInContext('(1234.5).toLocaleString()', w);
+    h.assert('IMPROVEMENTS-M3: the worker locale builtins answer the persona locale',
+      workerBuiltin === pageBuiltin,
+      'worker=' + JSON.stringify(workerBuiltin) + ' page=' + JSON.stringify(pageBuiltin));
+    h.assert('IMPROVEMENTS-M3: an explicit locale is still honoured in a worker',
+      runInContext('(1234.5).toLocaleString("de-DE")', shimWorker) ===
+        runInContext('(1234.5).toLocaleString("de-DE")', w),
+      'an explicit locale was rewritten');
+    // The arity and the source text are the constructor's own: the wrapper
+    // copies `length` off the native and the identity guard answers the native
+    // text, so a realm that reports `length` 0 (Node) keeps reporting 0.
+    h.assert('IMPROVEMENTS-M3: the worker Intl constructors keep their native shape',
+      runInContext('Object.getPrototypeOf(Intl.NumberFormat)===Function.prototype',
+        shimWorker) === true &&
+      runInContext('String(Intl.NumberFormat)', shimWorker) ===
+        'function NumberFormat() { [native code] }' &&
+      runInContext('Intl.NumberFormat.length', shimWorker) ===
+        runInContext('Intl.NumberFormat.length', cleanWorker) &&
+      runInContext('new Intl.NumberFormat() instanceof Intl.NumberFormat',
+        shimWorker) === true,
+      'the constructor lost its native prototype, arity or source text');
+
     // IMP-05: the label is a function of the DATE, not of install time.
     const winterLabel = runInContext('new Date(0).toString()', shimWorker);
     const winterPageLabel = runInContext('new Date(0).toString()', w);
@@ -2479,12 +2523,16 @@ export async function run (h) {
       'Number.prototype.toLocaleString length=' +
         runInContext('Number.prototype.toLocaleString.length', w));
 
-    // IMP-14: the Atomics wrapper declared a fourth parameter the intrinsic does
-    // not have, so `Atomics.wait.length` was 4 where every browser says 3.
-    h.assert('IMP-14: Atomics.wait keeps the native arity',
-      runInContext('typeof Atomics === "undefined" || Atomics.wait.length === 3', w) === true,
-      'Atomics.wait.length=' + runInContext(
-        'typeof Atomics === "undefined" ? "n/a" : Atomics.wait.length', w));
+    // IMP-14 / IMPROVEMENTS-M5: the wrapper that once declared a fourth parameter
+    // is gone, so there is no arity left to drift - the assertion is that the
+    // injector never assigns the intrinsic at all. (The realm is Node's own
+    // `Atomics`, whose `wait.length` is 4, so comparing against 3 here would
+    // only measure the host.)
+    h.assert('IMP-14: the injector leaves Atomics.wait alone',
+      !/Atomics\s*\.\s*wait\s*=/.test(injectorCode) &&
+      runInContext('String(Atomics.wait)', w) ===
+        'function wait() { [native code] }',
+      'the injector still assigns or masks Atomics.wait');
 
     // IMP-06: WorkerNavigator exposes `userAgentData`, and every OTHER identity
     // member was shadowed - so a worker answered the host's real client hints

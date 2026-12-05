@@ -1917,9 +1917,11 @@ const staleDocHits = [];
 STALE_DOC_CLAIMS.forEach(([label, re]) => {
   DOC_FILES.forEach((name) => {
     if (!existsSync(join(ROOT, name))) return;
-    const lines = text(join(ROOT, name)).split(String.fromCharCode(10));
-    const at = lines.findIndex((line) => re.test(line));
-    if (at !== -1) staleDocHits.push(label + ' (' + name + ')');
+    // IMPROVEMENTS-T3: the bans used to be matched one line at a time, so a
+    // claim that merely WRAPPED (`Canvas, WebGL,\nAudio`) slipped past every
+    // row - which is how SECURITY.md kept the prose list this table exists to
+    // remove. The whole document is matched, so wrapping is not an evasion.
+    if (re.test(text(join(ROOT, name)))) staleDocHits.push(label + ' (' + name + ')');
   });
 });
 // Positive control: every ban has to flag a seeded claim, otherwise a broken
@@ -1937,6 +1939,10 @@ const STALE_PROBES = [
   'chrome.storage.session holds `ss_site_settings`',
   'manifest.json - MV3 manifest, 5 permissions, 2 content scripts',
   'applies per-origin noise to the APIs fingerprinters read - Canvas, WebGL, Audio, WebRTC',
+  // IMPROVEMENTS-T3: the same claim, wrapped the way SECURITY.md wrapped it. A
+  // probe that spans a newline is the only thing that keeps the ban honest now
+  // that the scan is whole-document rather than per-line.
+  'applies per-origin noise to the APIs fingerprinters read - Canvas, WebGL,' + String.fromCharCode(10) + 'Audio, WebRTC',
   'Enable verbose logging in Settings - Advanced - Debug mode.'
 ];
 const unprobedClaims = STALE_DOC_CLAIMS.filter(([, re]) => !STALE_PROBES.some((probe) => re.test(probe)));
@@ -2012,6 +2018,12 @@ if (existsSync(join(ROOT, '.prettierignore'))) {
     prettierNegations(prettierIgnoreRules('tests/' + String.fromCharCode(10))).length === 0
     ? ok('the .prettierignore check flags a `!` line and reads a directory rule')
     : fail('.prettierignore check', 'the parser did not read the seeded file');
+} else {
+  // IMPROVEMENTS-T2: the whole block used to be skipped silently, so deleting
+  // the file removed three checks (including the one that caught the vacuous
+  // gate SHAPE-28 was written for) and the gate stayed green. The file is also
+  // required in section('project files') below; this is the specific failure.
+  fail('.prettierignore present');
 }
 
 // SHAPE-36: the ambient declaration file is the type surface core/ publishes on
@@ -3718,7 +3730,7 @@ section('project files');
 // SECURITY.md and PRIVACY.md are part of the contract, not optional docs: the
 // extension touches every page the user visits and stores data locally, so a
 // missing policy file must fail the gate rather than silently disappear.
-['README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE', 'CHANGELOG.md', 'BUILD.md', 'SECURITY.md', 'PRIVACY.md', 'package.json', '.gitignore'].forEach((file) => {
+['README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE', 'CHANGELOG.md', 'BUILD.md', 'SECURITY.md', 'PRIVACY.md', 'package.json', '.gitignore', '.prettierignore'].forEach((file) => {
   existsSync(join(ROOT, file)) ? ok(file + ' present') : fail(file + ' present');
 });
 

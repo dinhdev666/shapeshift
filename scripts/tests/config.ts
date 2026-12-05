@@ -939,6 +939,31 @@ export async function run (h) {
     h.assert('IP-13: without a profile nothing is re-applied',
       noProfile.canvasNoiseStrength === defaults.canvasNoiseStrength,
       'a preset leaked into a config with no profile');
+
+    // IMPROVEMENTS-C5: the preset's only nested key is `webrtcMode`, and Options
+    // always persists the whole `webrtc` group - so the fold-target guard used to
+    // skip it unconditionally and both `light` and `maximum` left the WebRTC
+    // policy untouched.
+    const nestedDefault = defaults.webrtc.mode;
+    const atNestedDefault = sandbox.ssNormalizeConfig(
+      { profile: 'maximum', webrtc: { mode: nestedDefault } });
+    h.assert('IMPROVEMENTS-C5: a profile applies its nested key at the nested default',
+      atNestedDefault.webrtc && atNestedDefault.webrtc.mode === preset.webrtcMode,
+      'webrtc.mode stayed ' + JSON.stringify(atNestedDefault.webrtc &&
+        atNestedDefault.webrtc.mode) + ', preset says ' + String(preset.webrtcMode));
+    const explicitNested = sandbox.ssNormalizeConfig(
+      { profile: 'maximum', webrtc: { mode: 'off' } });
+    h.assert('IMPROVEMENTS-C5: an explicit nested value still beats the profile',
+      explicitNested.webrtc && explicitNested.webrtc.mode === 'off',
+      'the profile overwrote an explicit nested choice: ' +
+        JSON.stringify(explicitNested.webrtc && explicitNested.webrtc.mode));
+    const lightNested = sandbox.ssNormalizeConfig(
+      { profile: 'light', webrtc: { mode: nestedDefault } });
+    h.assert('IMPROVEMENTS-C5: the light profile reaches the nested WebRTC policy too',
+      lightNested.webrtc && lightNested.webrtc.mode ===
+        sandbox.ssConfigSchema.presets.light.webrtcMode,
+      'webrtc.mode stayed ' + JSON.stringify(lightNested.webrtc &&
+        lightNested.webrtc.mode));
   }
 
   // -------------------------------------------------------------------------

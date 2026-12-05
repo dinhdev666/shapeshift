@@ -18,7 +18,9 @@ actually ships. `tsc` is still the type checker: `pnpm run typecheck` runs
 
 - Node.js >= 22.13.0 (used only for the scripts in `scripts/`; the emit needs
   `module.stripTypeScriptTypes`)
-- pnpm >= 9.0.0 (to run the script shortcuts and install the dev tooling)
+- pnpm >= 10.0.0 (to run the script shortcuts and install the dev tooling; the
+  repository pins `pnpm@10.0.0` in `packageManager`, so a pnpm 9 toolchain is
+  refused by Corepack)
 - Chrome (or any Chromium browser) 121 or newer: `minimum_chrome_version` is
   `"121"` in the manifest, and the manifest sets `"incognito": "not_allowed"`, so
   the extension never runs in an incognito window
@@ -185,7 +187,10 @@ _locales/en/                  Message catalog the manifest resolves __MSG_*__ ag
 - no `innerHTML` in the popup or options controllers
 - every storage key — `.local`, `.session` and `.sync` — matches the documented
   storage contract
-- every `globalThis.ss*` global a hook assigns is declared in `core/stealth.ts`
+- every `globalThis.ss*` global a hook assigns is declared in
+  `core/global-types.d.ts` — the ambient declaration file the gate diffs against the
+  code. `core/stealth.ts` holds the separate list of globals the cleanup pass deletes;
+  it is not the declaration surface
 - required project files are present
 
 ### Typecheck scope
