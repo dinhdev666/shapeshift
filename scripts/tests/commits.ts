@@ -307,8 +307,10 @@ export function run (h) {
   // linted nothing. `--all` is the mode where an empty history is honest.
   const equalsForm = main(['--range=HEAD..HEAD']);
   h.assert('an empty explicit --range exits 2, not 0', equalsForm === 2, 'exit ' + equalsForm);
-  const allForm = main(['--all']);
-  h.assert('the --all form still passes on a checked-out branch', allForm === 0, 'exit ' + allForm);
+  // No `--all` counterpart here: on CI the checked-out commit is the merge of
+  // the branch into its base, whose message is not a Conventional Commit, so
+  // `--all` legitimately exits 1 there and 0 on a branch. The passing cases
+  // below are the positive control for the range form.
 
 
   // The list rule must be the reason, not an accident of the kebab-case regex.
