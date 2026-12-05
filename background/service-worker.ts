@@ -377,8 +377,33 @@ function handleMessage (message, sender, sendResponse) {
   }
 
   if (message.type === 'GET_DIAGNOSTICS') {
+    // IMPROVEMENTS-L4: this branch used to answer through `diagnosticsReply()`
+    // as well, which made the flag decorative on the read path: the record has
+    // just been read out of storage.session, and the non-enumerable marker that
+    // records a failed WRITE cannot survive the structured clone into the reply
+    // - so this branch could only ever answer `success: true`. A read that
+    // returns a record IS the answer; a read that fails throws and lands in the
+    // `respond` error path below.
     respond(getDiagnostics(), sendResponse, 'Failed to read diagnostics:',
-      function (diagnostics) { return diagnosticsReply(diagnostics); });
+      function (diagnostics) { return { success: true, diagnostics: diagnostics }; });
+    return true;
+  }
+
+  // IMPROVEMENTS-L3: the Options pane's "Clear diagnostics" used to remove the
+  // key straight out of storage.session, which made a second writer of a key the
+  // contract assigns to this worker alone (AGENTS.md section 6) and raced an
+  // in-flight merge. It is a message now, handled inside the same queue every
+  // other mutation runs through.
+  if (message.type === 'CLEAR_DIAGNOSTICS') {
+    // Global and destructive, like RESET_STATS: extension pages only.
+    if (isWebTabSender(sender)) {
+      return refuseMessage(sendResponse, 'extension-page-only');
+    }
+    respond(enqueueDiagnostics(async function () {
+      await chrome.storage.session.remove([DIAGNOSTICS_KEY]);
+      return emptyDiagnostics();
+    }), sendResponse, 'Failed to clear diagnostics:',
+    function (diagnostics) { return diagnosticsReply(diagnostics); });
     return true;
   }
 
@@ -774,13 +799,30 @@ function rotationLastTime (rotationInfo, fallback?) {
 }
 
 let corruptRotationReported = false;
+// IMPROVEMENTS-M6: what the status reply shows as `lastRotation`. The engine's
+// own answer for an unparseable value is "never rotated" (see rotationLastTime),
+// and Options renders the same field through `Date.parse` - so echoing the raw
+// string here made the popup claim a recorded rotation (and a future
+// `nextRotation` derived from `Date.now()`) while Settings printed "No rotation
+// recorded yet" for the same profile.
+function reportedLastRotation (rotationInfo) {
+  const raw = rotationInfo && rotationInfo.lastRotation;
+  if (!raw) return null;
+  return Number.isFinite(Date.parse(raw)) ? raw : null;
+}
 function reportCorruptRotationInfo (raw) {
   if (corruptRotationReported) return;
-  corruptRotationReported = true;
+  // IMPROVEMENTS-L5: the latch used to be set BEFORE the write, so a session
+  // whose first `storage.session` write failed (the case IMPROVEMENTS-L4 makes
+  // visible to the caller) never reported the corrupt value again for the life
+  // of the worker - the Diagnostics pane stayed clean while rotations silently
+  // ran on the "never rotated" fallback. Latch on a write that stuck.
   updateDiagnostics(function (current) {
     current.corruptRotationInfo = String(raw).slice(0, 80);
     current.corruptRotationAt = new Date().toISOString();
     return current;
+  }).then(function (record) {
+    if (diagnosticsStored(record)) corruptRotationReported = true;
   }).catch(function () { /* a diagnostic is best-effort */ });
 }
 
@@ -1588,8 +1630,11 @@ async function getStatistics() {
   const result = await chrome.storage.local.get(['ss_stats']);
   const stats: Record<string, any> = result.ss_stats || {};
 
-  // Ensure sitesProtected is a number
-  if (!stats.sitesProtected && stats.sitesProtectedArray) {
+  // Ensure sitesProtected is a number.
+  // IMPROVEMENTS-L1: the fallback used to trust `sitesProtectedArray.length`
+  // blindly, so a stored string answered 7 for "garbage" - the read half of the
+  // C6 fix, which only guarded the write.
+  if (!stats.sitesProtected && Array.isArray(stats.sitesProtectedArray)) {
     stats.sitesProtected = stats.sitesProtectedArray.length;
   }
 
@@ -1679,14 +1724,17 @@ async function readSiteSettingsMap (): Promise<Record<string, any>> {
   const raw = result[SITE_SETTINGS_KEY];
   if (isPlainObject(raw)) return Object.assign({}, raw);
   if (!corruptSiteSettingsReported) {
-    corruptSiteSettingsReported = true;
+    // IMPROVEMENTS-L5: latch on a report the worker actually stored, so a
+    // session that refuses the write retries on the next read instead of
+    // staying silent for the worker's lifetime.
     // `reportPageDiagnostics` merges under the diagnostics queue and swallows a
     // write failure, so a broken storage.session cannot stall this read.
     try {
-      await reportPageDiagnostics({
+      const reported = await reportPageDiagnostics({
         corruptSiteSettings: String(raw === undefined || raw === null ? '' : raw).slice(0, 120),
         corruptSiteSettingsAt: new Date().toISOString()
       });
+      if (diagnosticsStored(reported)) corruptSiteSettingsReported = true;
     } catch (e) { /* best-effort */ }
   }
   return {};
@@ -1755,8 +1803,15 @@ function sanitizeSiteSettingUpdate (raw: any) {
       if (typeof value === 'string') update.patch.reason = value.slice(0, SITE_SETTING_MAX_TEXT);
       else update.dropped.push(key);
     } else if (key === 'pausedUntil' || key === 'lastRotation') {
+      // IMPROVEMENTS-L6: `parsePauseDeadline()` and `ssOriginEnabled()` both
+      // accept a finite NUMBER for `pausedUntil` (a legacy or hand-edited
+      // store), so refusing one here made the first UI save drop a pause that
+      // was being honoured - and, with IMPROVEMENTS-M1, toast success while
+      // doing it. The stored shape stays the ISO string the contract names.
       if (typeof value === 'string' && Number.isFinite(Date.parse(value))) update.patch[key] = value;
-      else update.dropped.push(key);
+      else if (key === 'pausedUntil' && typeof value === 'number' && Number.isFinite(value) && Number.isFinite(new Date(value).getTime())) {
+        update.patch[key] = new Date(value).toISOString();
+      } else update.dropped.push(key);
     } else if (key === 'persona') {
       if (SITE_SETTING_PERSONAS.indexOf(value) !== -1) update.patch.persona = value;
       else update.dropped.push(key);
@@ -1818,6 +1873,14 @@ async function applySiteSettingUpdates (updates: Record<string, any>): Promise<{
     }
     const clean = sanitizeSiteSettingUpdate(updates[rawOrigin]);
     clean.dropped.forEach(function (key) { dropped.push(origin + ':' + key); });
+    // IMPROVEMENTS-M1: GAP-33's all-dropped test compares against the BARE
+    // origin, and a field-level refusal only ever pushed `origin + ':' + key` -
+    // so a delta whose every field this worker refuses answered `success: true`
+    // and the UIs toasted "saved" for a store that was never written. Record the
+    // origin itself when nothing survives sanitising.
+    if (clean.dropped.length > 0 && !clean.clear && clean.unset.length === 0 && Object.keys(clean.patch).length === 0) {
+      dropped.push(origin);
+    }
     normalized[origin] = clean;
   }
 
@@ -1846,8 +1909,12 @@ async function applySiteSettingUpdates (updates: Record<string, any>): Promise<{
 
 // IMP-49: two entries are the same when their stored shape is. Used to skip a
 // write that would store exactly what is already there.
+// IMPROVEMENTS-L2: `null` and `undefined` both mean "absent", so a `clear` for
+// an origin that was never in the map used to fall through to `changed = true`
+// and rewrite every origin - the opposite of what the comment above claims.
 function sameSiteEntry (a: any, b: any) {
   if (a === b) return true;
+  if (a == null && b == null) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -2566,7 +2633,7 @@ async function getRotationStatus(): Promise<Record<string, any>> {
           enabled: true,
           source: 'startup',
           nextRotation: null,
-          lastRotation: rotationInfo.lastRotation || null,
+          lastRotation: reportedLastRotation(rotationInfo),
           rotationCount: rotationInfo.rotationCount || 0,
           rotateOnStartup: true
         };
@@ -2574,7 +2641,7 @@ async function getRotationStatus(): Promise<Record<string, any>> {
       return {
         enabled: false,
         nextRotation: null,
-        lastRotation: rotationInfo.lastRotation || null,
+        lastRotation: reportedLastRotation(rotationInfo),
         rotationCount: rotationInfo.rotationCount || 0
       };
     }
@@ -2583,7 +2650,7 @@ async function getRotationStatus(): Promise<Record<string, any>> {
       source: 'per-origin',
       intervalHours: perOriginHours,
       nextRotation: perOriginNext ? perOriginNext.toISOString() : null,
-      lastRotation: rotationInfo.lastRotation || null,
+      lastRotation: reportedLastRotation(rotationInfo),
       rotationCount: rotationInfo.rotationCount || 0,
       rotateOnStartup: config.rotateOnStartup || false
     };
@@ -2603,7 +2670,7 @@ async function getRotationStatus(): Promise<Record<string, any>> {
     source: 'global',
     intervalHours,
     nextRotation: nextRotation.toISOString(),
-    lastRotation: rotationInfo.lastRotation || null,
+    lastRotation: reportedLastRotation(rotationInfo),
     rotationCount: rotationInfo.rotationCount || 0,
     rotateOnStartup: config.rotateOnStartup || false
   };

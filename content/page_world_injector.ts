@@ -721,6 +721,26 @@
       }
     }
 
+    // IMPROVEMENTS-M3: a native WebIDL constructor's own `prototype` is
+    // `{writable: false, enumerable: false, configurable: false}`, while a
+    // `function`'s is `{writable: true, ...}`. Round 5 recorded that the flag
+    // "cannot be redefined" - only the VALUE and `configurable` are fixed by a
+    // non-configurable descriptor; `writable` may still be flipped from true to
+    // false. Leaving it true kept a one-line tell
+    // (`Object.getOwnPropertyDescriptor(Worker, 'prototype').writable`) on every
+    // replaced constructor.
+    function sealWrapperPrototype(Wrapped, proto) {
+      if (typeof Wrapped !== 'function' || !proto) return false;
+      try {
+        Object.defineProperty(Wrapped, 'prototype', {
+          value: proto, writable: false, enumerable: false, configurable: false
+        });
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
     function defineProtoMethod(target, key, impl) {
       if (!target) return false;
       try {
@@ -828,14 +848,20 @@
     // native's static side any more, because re-pointing [[Prototype]] at the
     // native constructor is itself a detector (`Object.getPrototypeOf(Worker)`
     // is `Function.prototype` in a clean realm); the statics they own are copied
-    // on as own properties instead. The name list is what keeps those wrappers
-    // out of the shape pass, which would otherwise flatten a constructible
-    // replacement into method shorthand and break `new`.
-    const KEEP_CONSTRUCTIBLE = ['Worker', 'SharedWorker', 'RTCPeerConnection', 'DateTimeFormat', 'NumberFormat'];
-    function isDeliberateConstructor(fn, key) {
-      if (KEEP_CONSTRUCTIBLE.indexOf(key) !== -1) return true;
+    // on as own properties instead.
+    //
+    // IMPROVEMENTS-L7: the name list used to be the second half of this test.
+    // It is not needed: every name in it is registered through
+    // `registerNativeConstructor`, whose entries carry `ctor: true` and are
+    // skipped by the shape pass before this function is consulted. The other
+    // half - "its [[Prototype]] is not `Function.prototype`" - went dead with the
+    // `setPrototypeOf` removal in round 5, so it could only ever answer for a
+    // wrapper some future surface forgot to register. Keep the registry as the
+    // one mechanism and say so.
+    const CONSTRUCTOR_NAMES = ['Worker', 'SharedWorker', 'RTCPeerConnection', 'DateTimeFormat', 'NumberFormat'];
+    function isDeliberateConstructor(_fn, key) {
       try {
-        return Object.getPrototypeOf(fn) !== Function.prototype;
+        return CONSTRUCTOR_NAMES.indexOf(key) !== -1;
       } catch (e) {
         return true;
       }
@@ -2181,6 +2207,13 @@
     // the label that matches the DATE it is asked about, not the one that matched
     // the install instant.
     let ssDateZoneLabels = {};
+    // IMPROVEMENTS-M2: the two high-entropy client hints the page answers with
+    // persona values (`platformVersion`, `fullVersionList`). They are closure
+    // state for the same reason as the zone labels above: the worker shim needs
+    // them when it builds `workerPersona`, and the only other way to get them
+    // would be an async `getHighEntropyValues()` call per worker construction.
+    let ssUadPlatformVersion = '';
+    let ssUadFullVersionList = null;
     if (config.enableNavigatorFuzz) {
       try {
         // FEAT-02/ORACLE-01: both values are read off the persona record, so
@@ -2241,6 +2274,16 @@
         // from that zone's own region.
         const spoofedZone = persona.zone;
 
+        // IMPROVEMENTS-H1: this gate is the ZONE predicate and stays as it was -
+        // the `resolvedOptions` report and the Date labels below are zone
+        // surfaces, and `shuffleLanguages` has no say over them. What was wrong
+        // was the LOCALE half: the `toLocale*` family defaulted `locales` to the
+        // persona locale under this same gate, while the navigator language
+        // accessors and the Intl bundle run on `languageSpoofEnabled` (which also
+        // requires `shuffleLanguages !== false`, shipped `false`) - so on a
+        // default install a page formatted dates in the persona locale beside a
+        // host `navigator.language`, a host `Intl` and a host worker. The locale
+        // half is gated on that one predicate now (see `dateLocale`).
         if (spoofedZone && persona.locale) {
           // P2 5.3 (own-property leak): this used to assign a fresh closure to
           // EVERY instance's own `resolvedOptions`. Real Chrome returns [] from
@@ -2287,7 +2330,10 @@
           // are (`Date.prototype.toString.length === 0`, and all three
           // `toLocale*` take `[optional]` arguments), and each is registered by
           // the toString guard at the bottom of the file.
-          const dateLocale = persona.locale;
+          // The locale half of this block. `undefined` leaves the `toLocale*`
+          // family native, which is what the worker realm does with the same
+          // predicate (`P.locale`), so the two realms cannot disagree.
+          const dateLocale = languageSpoofEnabled ? persona.locale : undefined;
           // One long zone label per distinct UTC offset: a zone contributes at
           // most two (standard and daylight), so this is a cache of two in
           // practice and the formatter cost is paid once per state, not once
@@ -2396,7 +2442,7 @@
           // take `locales` as an OPTIONAL first argument (native `length` is 0),
           // so the wrapper declares nothing and reads `arguments`.
           const DATE_LOCALE_METHODS = ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'];
-          for (let i = 0; i < DATE_LOCALE_METHODS.length; i++) {
+          for (let i = 0; languageSpoofEnabled && i < DATE_LOCALE_METHODS.length; i++) {
             const name = DATE_LOCALE_METHODS[i];
             const origToLocale = Date.prototype[name];
             if (typeof origToLocale !== 'function') continue;
@@ -2415,7 +2461,8 @@
             });
           }
 
-          log('[shapeshift][page][timezone] Spoofed zone:', spoofedZone, '(' + dateLocale + ')');
+          log('[shapeshift][page][timezone] Spoofed zone:', spoofedZone,
+            languageSpoofEnabled ? '(' + dateLocale + ')' : '(host locale)');
         } else {
           // No zone in the persona table shares this host's DST rules (an
           // exotic offset, or an unreadable host zone). Coherence beats
@@ -2544,6 +2591,7 @@
             // `Object.getOwnPropertyNames(Intl.NumberFormat)` still reports the
             // four names a clean realm does.
             wrapped.prototype = OrigCtor.prototype;
+            sealWrapperPrototype(wrapped, OrigCtor.prototype);
             try {
               Object.defineProperty(wrapped, 'supportedLocalesOf', {
                 value: OrigCtor.supportedLocalesOf,
@@ -4372,11 +4420,15 @@
           // (`generateCertificate`), so it is copied on as a non-enumerable own
           // property instead of being inherited through the prototype chain.
           window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
+          sealWrapperPrototype(window.RTCPeerConnection, OrigRTCPeerConnection.prototype);
           try {
             Object.defineProperty(window.RTCPeerConnection, 'generateCertificate', {
               value: OrigRTCPeerConnection.generateCertificate,
               writable: true,
-              enumerable: false,
+              // IMPROVEMENTS-M4: a WebIDL static operation is enumerable, and
+              // round 5 wrote `false` here - which deleted the only name
+              // `Object.keys(RTCPeerConnection)` should list.
+              enumerable: nativeEnumerable(OrigRTCPeerConnection, 'generateCertificate'),
               configurable: true
             });
           } catch (e) { /* keep the wrapper without the static */ }
@@ -5521,6 +5573,9 @@
           }));
           const uadPlatform = persona.platform === 'MacIntel' ? 'macOS'
             : (persona.platform === 'Win32' ? 'Windows' : 'Linux');
+          // IMPROVEMENTS-M2: publish both for the worker shim's persona.
+          ssUadPlatformVersion = platformVersion;
+          ssUadFullVersionList = fullVersionList;
 
           // P1 identity stability: the Proxy used to be constructed inside the
           // getter, so every read returned a NEW object and
@@ -5943,13 +5998,16 @@
           // advertises. PROP-01: that label is closure state
           // (`ssDateZoneLabel`), not a property of the page's window.
           // The locale and zone fields follow the SAME gates as the page's own
-          // surfaces. The page patches `Intl`'s zone and the Date labels only
-          // when `spoofedZone && persona.locale` (see the timezone block), and
-          // `persona.locale` is null whenever `navigator.shuffleLanguages` is off
-          // - so a worker that still answered a persona locale beside a native
-          // page was the exact one-round-trip oracle this shim exists to remove,
-          // in the other direction. `undefined` leaves the realm's native member
-          // alone, which is what the page also reports.
+          // surfaces, and there is exactly one predicate for the locale:
+          // `languageSpoofEnabled` (see the navigator block), which is the gate
+          // the page's Date locale and Intl bundle also use. IMPROVEMENTS-H1: the
+          // comment here used to claim `persona.locale` is null whenever
+          // `navigator.shuffleLanguages` is off - it is not, it is assigned in
+          // the timezone block regardless - and the page's Date half was gated on
+          // that field alone, so the page formatted dates in the persona locale
+          // beside a host `navigator.language` while a worker answered the host
+          // locale for both. `undefined` leaves the realm's native member alone,
+          // which is what the page also reports.
           locale: languageSurfaceOn ? (persona.locale || workerLanguages[0]) : undefined,
           timeZone: zoneSurfaceOn ? persona.zone : undefined,
           zoneLabel: zoneSurfaceOn && typeof ssDateZoneLabel === 'string' ? ssDateZoneLabel : '',
@@ -5978,7 +6036,16 @@
               for (let i = 0; i < list.length; i++) {
                 brands.push({ brand: String(list[i].brand), version: String(list[i].version) });
               }
-              return { brands: brands, mobile: !!uad.mobile, platform: String(uad.platform || '') };
+              return {
+                brands: brands,
+                mobile: !!uad.mobile,
+                platform: String(uad.platform || ''),
+                // IMPROVEMENTS-M2: the page overrides these two as well, so a
+                // worker that copied only the real ones answered a different
+                // platform beside the same brand list.
+                platformVersion: ssUadPlatformVersion,
+                fullVersionList: ssUadFullVersionList
+              };
             } catch (e) { return null; }
           })()
         };
@@ -6085,6 +6152,7 @@
             // the prototype is shared (instanceof, member lookup) and the statics
             // are simply absent, exactly as they are natively.
             Wrapped.prototype = Orig.prototype;
+            sealWrapperPrototype(Wrapped, Orig.prototype);
             // GAP-60: sharing the native prototype is what keeps `instanceof`
             // and the member lookup honest; `constructor` on it has to name the
             // wrapper, exactly as it names the native on a clean realm.
@@ -7110,7 +7178,10 @@
       registerNative(Date.prototype, 'toLocaleString');
       registerNative(Date.prototype, 'toLocaleDateString');
       registerNative(Date.prototype, 'toLocaleTimeString');
-      registerNativeConstructor(Intl, 'DateTimeFormat');
+      // IMPROVEMENTS-L8: `Intl.DateTimeFormat` used to be registered here AND in
+      // the INTL_LOCALE_CONSTRUCTORS loop below, which pushed the same name into
+      // the registry twice. Harmless (the second entry is skipped) but it made
+      // the list look like it needed a special case it does not.
       registerNative(typeof CSS !== 'undefined' ? CSS : null, 'supports');
       // P2 5.3 (toString prefix, fifth pass): three more page-visible hooks
       // still printed their closure source. The RTCPeerConnection CONSTRUCTOR
