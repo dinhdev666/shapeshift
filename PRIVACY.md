@@ -11,7 +11,8 @@ Settings are stored locally; nothing leaves the device unless you turn on
 ## What the extension stores
 
 Everything is kept inside your browser's own extension storage. Two areas hold
-your data: `chrome.storage.local` for anything that has to survive a restart —
+your data and a third mirrors one setting between browsers only if you ask for
+it: `chrome.storage.local` for anything that has to survive a restart —
 your settings, the salt, the read counters and the per-site pause list — and
 `chrome.storage.session` for the state that only describes the current browser
 session: the hook diagnostics and the two internal markers the stale-tab guard

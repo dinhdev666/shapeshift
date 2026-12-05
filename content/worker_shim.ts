@@ -173,6 +173,60 @@
       '      labs.set(ires,nativeText("resolvedOptions"));',
       '    })(ipr);',
       '  }',
+      // IMPROVEMENTS-M3: `resolvedOptions` was the only half of ORACLE-03 closed
+      // here. The eight constructors still defaulted their `locales` argument to
+      // the HOST locale, and `Number.prototype.toLocaleString` /
+      // `String.prototype.toLocale*` / the Date `toLocale*` trio were untouched -
+      // so inside a worker `new Intl.NumberFormat().format(1234.5)` contradicted
+      // `new Intl.NumberFormat().resolvedOptions().locale` in the same realm, and
+      // `(1234.5).toLocaleString()` answered in the host locale beside it. The
+      // page world closed both halves in IMP-12; this is the same pair.
+      //
+      // The constructors are replaced the same way the page world replaces them
+      // (IMP-12 / M1): a function whose `prototype`, `name` and `length` are the
+      // native ones, whose [[Prototype]] is left at Function.prototype, and whose
+      // source text the identity guard answers with the native text. A `Proxy`
+      // was tried first and rejected - `String(proxy)` prints an ANONYMOUS
+      // `function () { [native code] }`, which is itself a tell.
+      '  if(P.locale){',
+      '    for(var cj=0;cj<IC.length;cj++){',
+      '      var CN=IC[cj];',
+      '      var CO=(typeof Intl!=="undefined")?Intl[CN]:null;',
+      '      if(typeof CO!=="function")continue;',
+      '      (function(name,orig){',
+      '        var cwrap=function(locales,options){',
+      '          var usesDefault=arguments.length===0||locales===undefined||locales===null||(Array.isArray(locales)&&locales.length===0);',
+      '          if(usesDefault)return arguments.length<2?new orig(P.locale):new orig(P.locale,options);',
+      '          return new orig(locales,options);',
+      '        };',
+      '        try{cwrap.prototype=orig.prototype;}catch(e){}',
+      '        try{Object.defineProperty(cwrap,"name",{value:name,configurable:true});}catch(e){}',
+      '        try{Object.defineProperty(cwrap,"length",{value:orig.length,configurable:true});}catch(e){}',
+      '        try{Object.defineProperty(cwrap,"supportedLocalesOf",{value:orig.supportedLocalesOf,writable:true,enumerable:false,configurable:true});}catch(e){}',
+      '        try{Object.defineProperty(orig.prototype,"constructor",{value:cwrap,writable:true,enumerable:false,configurable:true});}catch(e){}',
+      '        labs.set(cwrap,nativeText(name));',
+      '        try{Intl[name]=cwrap;}catch(e){}',
+      '      })(CN,CO);',
+      '    }',
+      // An explicit locale from the worker is honoured; only "give me the
+      // default" is answered with the persona's. Each wrapper declares the arity
+      // the native member has (`localeCompare` 1, the rest 0) and reads the value
+      // off `arguments`, because an arity is a fingerprint (GAP-48).
+      '    var LBM=[[Number.prototype,"toLocaleString",0],[typeof BigInt!=="undefined"?BigInt.prototype:null,"toLocaleString",0],[String.prototype,"localeCompare",1],[String.prototype,"toLocaleUpperCase",0],[String.prototype,"toLocaleLowerCase",0],[dp,"toLocaleString",0],[dp,"toLocaleDateString",0],[dp,"toLocaleTimeString",0]];',
+      '    for(var lj=0;lj<LBM.length;lj++){',
+      '      var LP=LBM[lj][0],LM=LP?LBM[lj][1]:null,LA=LBM[lj][2];',
+      '      if(!LP||typeof LP[LM]!=="function")continue;',
+      '      (function(proto,name,arity){',
+      '        var lorig=proto[name];',
+      '        var lhold=arity===1?{["localeCompare"](_l){var a=Array.prototype.slice.call(arguments);if(a[0]===undefined)a[0]=P.locale;return lorig.apply(this,a);}}:{["_"](){var a=Array.prototype.slice.call(arguments);if(a[0]===undefined)a[0]=P.locale;return lorig.apply(this,a);}};',
+      '        var lfn=arity===1?lhold.localeCompare:lhold._;',
+      '        try{Object.defineProperty(lfn,"name",{value:name,configurable:true});}catch(e){}',
+      '        var ldesc=Object.getOwnPropertyDescriptor(proto,name)||{};',
+      '        try{Object.defineProperty(proto,name,{value:lfn,writable:ldesc.writable!==false,enumerable:ldesc.enumerable===true,configurable:ldesc.configurable!==false});}catch(e){}',
+      '        labs.set(lfn,nativeText(name));',
+      '      })(LP,LM,LA);',
+      '    }',
+      '  }',
       // IMP-06: WorkerNavigator exposes `userAgentData`, and this shim shadowed
       // every textual identity member except that one, so a worker reported the
       // host's real client hints beside the persona UA the shim had just set.

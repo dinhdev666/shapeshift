@@ -1377,6 +1377,14 @@ async function renderDiagnostics() {
       host.appendChild(diagnosticRow('Corrupt site settings at', new Date(diagnostics.corruptSiteSettingsAt).toLocaleString()));
     }
   }
+  // IMPROVEMENTS-C2: an unparseable `ss_rotation_info.lastRotation` used to stop
+  // rotation for the profile with nothing on screen to explain it.
+  if (diagnostics.corruptRotationInfo) {
+    host.appendChild(diagnosticRow('Corrupt rotation timestamp', String(diagnostics.corruptRotationInfo)));
+    if (diagnostics.corruptRotationAt) {
+      host.appendChild(diagnosticRow('Corrupt rotation timestamp at', new Date(diagnostics.corruptRotationAt).toLocaleString()));
+    }
+  }
 
   const clearBtn = document.createElement('button');
   clearBtn.className = 'btn ghost';

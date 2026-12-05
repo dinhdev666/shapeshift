@@ -300,8 +300,15 @@ export function run (h) {
   // HEAD..HEAD, not HEAD~1..HEAD: CI checks out with the default depth of one,
   // where a parent commit does not exist and this assertion would fail the unit
   // job on a clone that is perfectly fine.
+  //
+  // IMPROVEMENTS-T6: an explicit range that resolves to NO commits is "could
+  // not check" (2), not a vacuous pass - it used to print "nothing to check"
+  // and return 0, so a CI run with a wrong base branch reported green having
+  // linted nothing. `--all` is the mode where an empty history is honest.
   const equalsForm = main(['--range=HEAD..HEAD']);
-  h.assert('the --range=<revs> form is accepted', equalsForm === 0, 'exit ' + equalsForm);
+  h.assert('an empty explicit --range exits 2, not 0', equalsForm === 2, 'exit ' + equalsForm);
+  const allForm = main(['--all']);
+  h.assert('the --all form still passes on a checked-out branch', allForm === 0, 'exit ' + allForm);
 
 
   // The list rule must be the reason, not an accident of the kebab-case regex.

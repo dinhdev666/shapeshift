@@ -70,8 +70,8 @@ export function isDeletableOut (out, root, build) {
  *     nothing (the failure this gate reports as "step 5 would package nothing");
  *   * a directory that exists is accepted only when it is not one of the
  *     repository's source roots - every other existing directory holds
- *     something the build reads, and `node_modules`/`build` are the two whose
- *     loss is not repairable by the step that deleted them.
+ *     something the build reads, and `node_modules`/`build`/`.git` are the ones
+ *     whose loss is not repairable by the step that deleted them.
  *
  * The source-root list is spelled out here rather than imported from
  * `scripts/lib/emit.ts` because emit.ts imports this file: the dependency runs
@@ -89,7 +89,13 @@ export function isPackageableOut (out, root) {
   const SOURCE_ROOTS = [
     'core', 'content', 'background', 'popup', 'options',
     'scripts', 'tests', 'images', '_locales', '.github',
-    'build', 'node_modules'
+    'build', 'node_modules',
+    // IMPROVEMENTS-T1: `.git` is the one existing directory whose loss the step
+    // that deleted it cannot repair and the build never reads, so the old
+    // "every other existing directory holds something the build reads" rule
+    // accepted it: `--out .git` passed all three guards and `rmSync` erased the
+    // repository history before the gate went green over the wreckage.
+    '.git'
   ];
   return !SOURCE_ROOTS.some((name) => resolved === resolve(join(base, name)));
 }
