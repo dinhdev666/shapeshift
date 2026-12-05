@@ -197,8 +197,8 @@ test.describe('control-room write paths', () => {
   // The default popup is documented as not scrolling, and it measured 599-606px
   // of content inside a 600px cap: one line of difference in the host's font
   // metrics was enough to show a scrollbar and clip the footer, on a page that
-  // has neither optional strip. The strips test below still needs the shell to
-  // scroll, so this pins the default state only.
+  // has neither optional strip. The state test below covers both optional
+  // strips; this pins the plain default one.
   test('the default popup fits the 380x600 contract without scrolling', async ({
     context,
     extensionId,
@@ -251,10 +251,15 @@ test.describe('control-room write paths', () => {
     await popup.close();
   });
 
-  // GAP-35: the popup is documented as 380x600 with no scrolling, but the two
-  // optional strips can push it to ~705px while body{overflow:hidden} removed
-  // the scrollbar - the tail, including #retryHooksBtn, was unreachable.
-  test('the popup keeps every control reachable inside the 380x600 contract', async ({
+  // GAP-35: the popup is documented as 380x600 with no scrolling. The first fix
+  // made .shell the scroll container so a clipped tail became a scrollbar - and
+  // the two states users hit most still scrolled: a chrome:// tab with auto
+  // rotation on measured 627px and with hook diagnostics as well 712px. The
+  // density in popup.css now fits every shipped state, so this asserts the
+  // strongest form: with both optional strips visible, on the tallest hero copy
+  // (the unprotectable page), nothing overflows and the tail is inside the
+  // window without a gesture.
+  test('the popup fits the 380x600 contract in every shipped state', async ({
     context,
     extensionId,
   }) => {
@@ -283,67 +288,77 @@ test.describe('control-room write paths', () => {
       });
     });
 
-    const popup = await context.newPage();
-    await popup.setViewportSize({ width: 380, height: 600 });
-    await stubActiveTab(
-      popup,
-      (target) => target + '/index.html',
-      'https://popup-layout.test'
-    );
-    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    const fixtures = [
+      {
+        name: 'a protectable origin',
+        target: 'https://popup-layout.test',
+        urlFor: (target: string) => target + '/index.html',
+        host: 'popup-layout.test',
+      },
+      {
+        name: 'an unprotectable page',
+        target: 'chrome://extensions/',
+        urlFor: (target: string) => target,
+        host: 'Not a website',
+      },
+    ];
 
-    await expect(popup.locator('#rotationSection')).toBeVisible();
-    await expect(popup.locator('#failedHooksSection')).toBeVisible();
+    for (const fixture of fixtures) {
+      const popup = await context.newPage();
+      await popup.setViewportSize({ width: 380, height: 600 });
+      await stubActiveTab(popup, fixture.urlFor, fixture.target);
+      await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
 
-    // The popup itself must not grow past the contract: the shell is the scroll
-    // container, so the document stays at 600 and the shell scrolls inside it.
-    const documentHeight = await popup.evaluate(
-      () => document.documentElement.scrollHeight
-    );
-    expect(
-      documentHeight,
-      'the popup document grows past the 600px Chrome clips it at'
-    ).toBeLessThanOrEqual(600);
+      await expect(popup.locator('#rotationSection')).toBeVisible();
+      await expect(popup.locator('#failedHooksSection')).toBeVisible();
+      await expect(popup.locator('#currentSite')).toHaveText(fixture.host);
 
-    const shellOverflows = await popup.evaluate(() => {
-      const shell = document.querySelector('.shell');
-      return { scroll: shell.scrollHeight, client: shell.clientHeight };
-    });
-    expect(
-      shellOverflows.scroll,
-      'the fixture did not reproduce the overflow the fix is for'
-    ).toBeGreaterThan(shellOverflows.client);
+      const shell = await popup.evaluate(() => {
+        const node = document.querySelector('.shell')!;
+        return {
+          scroll: node.scrollHeight,
+          client: node.clientHeight,
+          doc: document.documentElement.scrollHeight,
+        };
+      });
+      expect(
+        shell.doc,
+        `the popup document grows past the 600px Chrome clips it at (${fixture.name})`
+      ).toBeLessThanOrEqual(600);
+      expect(
+        shell.scroll,
+        `the popup scrolls with both optional strips visible (${fixture.name})`
+      ).toBeLessThanOrEqual(shell.client);
 
-    // The shell is a flex column, so its items shrink by default and the cards
-    // were squashed instead of the shell scrolling: the hero collapsed to its
-    // own padding (~26px) and, because it clips, cut the three lines of the
-    // "cannot be protected" copy against its top and bottom edges. A child that
-    // hides more than it shows is that bug coming back.
-    const squashed = await popup.evaluate(() =>
-      [...document.querySelectorAll('.shell > *')]
-        .filter((node) => node.scrollHeight > node.clientHeight + 1)
-        .map(
-          (node) =>
-            `${node.className || node.tagName} ${node.clientHeight}/${node.scrollHeight}`
-        )
-    );
-    expect(
-      squashed,
-      'a card was shrunk by the flex layout and clipped its own content'
-    ).toEqual([]);
+      // The shell is a flex column, so its items shrink by default: the cards
+      // were squashed instead of the popup scrolling, and the hero - which
+      // clips - cut its own copy against the top and bottom edges. A child that
+      // hides more than it shows is that bug coming back.
+      const squashed = await popup.evaluate(() =>
+        [...document.querySelectorAll('.shell > *')]
+          .filter((node) => node.scrollHeight > node.clientHeight + 1)
+          .map(
+            (node) =>
+              `${node.className || node.tagName} ${node.clientHeight}/${node.scrollHeight}`
+          )
+      );
+      expect(
+        squashed,
+        `a card was shrunk by the flex layout and clipped its own content (${fixture.name})`
+      ).toEqual([]);
 
-    // The retry control lives at the tail of the popup: it has to be scrollable
-    // into view and clickable, not merely present in the DOM.
-    const retry = popup.locator('#retryHooksBtn');
-    await retry.scrollIntoViewIfNeeded();
-    const box = await retry.boundingBox();
-    expect(box, 'the retry button has no box').not.toBeNull();
-    expect(
-      box.y + box.height,
-      'the retry button sits below the 600px popup window'
-    ).toBeLessThanOrEqual(600);
-    await expect(retry).toBeVisible();
-    await popup.close();
+      // The retry control lives at the tail of the popup: it has to be inside
+      // the window, not merely reachable by a gesture.
+      const retry = popup.locator('#retryHooksBtn');
+      const box = await retry.boundingBox();
+      expect(box, 'the retry button has no box').not.toBeNull();
+      expect(
+        box!.y + box!.height,
+        `the retry button sits below the 600px popup window (${fixture.name})`
+      ).toBeLessThanOrEqual(600);
+      await expect(retry).toBeVisible();
+      await popup.close();
+    }
   });
 });
 
