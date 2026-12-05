@@ -2274,16 +2274,17 @@
         // from that zone's own region.
         const spoofedZone = persona.zone;
 
-        // IMPROVEMENTS-H1: the gate used to be `spoofedZone && persona.locale`,
-        // which is NOT the predicate the rest of the locale surface uses. The
-        // navigator language accessors and the Intl bundle run on
-        // `languageSpoofEnabled` (zone + `shuffleLanguages !== false` + a
-        // locale), and `shuffleLanguages` ships `false` - so on a default
-        // install this block still rewrote the Date locale while
-        // `navigator.language`, `Intl` and every worker answered the HOST
-        // locale: a contradiction inside one realm, and the IMP-30 rule that
-        // one predicate decides both locale surfaces broken in the Date half.
-        if (languageSpoofEnabled) {
+        // IMPROVEMENTS-H1: this gate is the ZONE predicate and stays as it was -
+        // the `resolvedOptions` report and the Date labels below are zone
+        // surfaces, and `shuffleLanguages` has no say over them. What was wrong
+        // was the LOCALE half: the `toLocale*` family defaulted `locales` to the
+        // persona locale under this same gate, while the navigator language
+        // accessors and the Intl bundle run on `languageSpoofEnabled` (which also
+        // requires `shuffleLanguages !== false`, shipped `false`) - so on a
+        // default install a page formatted dates in the persona locale beside a
+        // host `navigator.language`, a host `Intl` and a host worker. The locale
+        // half is gated on that one predicate now (see `dateLocale`).
+        if (spoofedZone && persona.locale) {
           // P2 5.3 (own-property leak): this used to assign a fresh closure to
           // EVERY instance's own `resolvedOptions`. Real Chrome returns [] from
           // Object.getOwnPropertyNames(new Intl.DateTimeFormat()) while the
@@ -2329,7 +2330,10 @@
           // are (`Date.prototype.toString.length === 0`, and all three
           // `toLocale*` take `[optional]` arguments), and each is registered by
           // the toString guard at the bottom of the file.
-          const dateLocale = persona.locale;
+          // The locale half of this block. `undefined` leaves the `toLocale*`
+          // family native, which is what the worker realm does with the same
+          // predicate (`P.locale`), so the two realms cannot disagree.
+          const dateLocale = languageSpoofEnabled ? persona.locale : undefined;
           // One long zone label per distinct UTC offset: a zone contributes at
           // most two (standard and daylight), so this is a cache of two in
           // practice and the formatter cost is paid once per state, not once
@@ -2438,7 +2442,7 @@
           // take `locales` as an OPTIONAL first argument (native `length` is 0),
           // so the wrapper declares nothing and reads `arguments`.
           const DATE_LOCALE_METHODS = ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'];
-          for (let i = 0; i < DATE_LOCALE_METHODS.length; i++) {
+          for (let i = 0; languageSpoofEnabled && i < DATE_LOCALE_METHODS.length; i++) {
             const name = DATE_LOCALE_METHODS[i];
             const origToLocale = Date.prototype[name];
             if (typeof origToLocale !== 'function') continue;
@@ -2457,7 +2461,8 @@
             });
           }
 
-          log('[shapeshift][page][timezone] Spoofed zone:', spoofedZone, '(' + dateLocale + ')');
+          log('[shapeshift][page][timezone] Spoofed zone:', spoofedZone,
+            languageSpoofEnabled ? '(' + dateLocale + ')' : '(host locale)');
         } else {
           // No zone in the persona table shares this host's DST rules (an
           // exotic offset, or an unreadable host zone). Coherence beats

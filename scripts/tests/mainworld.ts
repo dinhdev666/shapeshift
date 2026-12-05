@@ -2904,6 +2904,21 @@ export async function run (h) {
     h.assert('IMP-29: both gates read the one predicate',
       injectorCode.includes('const languageSurfaceOn = languageSpoofEnabled;'),
       'the worker gate is still a second, looser copy of the page gate');
+
+    // IMPROVEMENTS-H1: the timezone block holds TWO surfaces with different
+    // gates - the reported ZONE (which `shuffleLanguages` has no say over) and
+    // the default `locales` handed to the `toLocale*` family (which must follow
+    // the navigator language). Gating the whole block on the locale predicate
+    // disabled the zone on a default install, which CI caught as a page
+    // answering "UTC"; gating only the Date locale left the contradiction this
+    // finding was written for. Pin both halves.
+    h.assert('IMPROVEMENTS-H1: the zone half keeps the zone predicate',
+      injectorCode.includes('if (spoofedZone && persona.locale) {'),
+      'the timezone block must not be gated on the language predicate');
+    h.assert('IMPROVEMENTS-H1: the Date locale half follows the language predicate',
+      injectorCode.includes('const dateLocale = languageSpoofEnabled ? persona.locale : undefined;') &&
+      injectorCode.includes('languageSpoofEnabled && i < DATE_LOCALE_METHODS.length'),
+      'the toLocale* default locale is still installed under the zone gate alone');
   }
 
   // =========================================================================
