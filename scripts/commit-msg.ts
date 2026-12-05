@@ -489,6 +489,18 @@ export function main (argv) {
     return 2;
   }
   if (commits.length === 0) {
+    // IMPROVEMENTS-T6: an explicit range that resolves to nothing used to
+    // print "nothing to check" and return 0 - a vacuous PASS, while a range
+    // that could not be resolved at all returned 2. CI passes an explicit
+    // range, so a wrong one (a base branch that does not exist yet, a
+    // force-pushed history) reported green having linted no commit. `--all`
+    // on a repository with no commits is the only empty case that is honest
+    // to pass.
+    if (args.mode === 'range') {
+      process.stderr.write('commit-msg: range ' + JSON.stringify(args.spec) +
+        ' resolved to no commits\n');
+      return 2;
+    }
     console.log('commit-msg: no commits in ' + JSON.stringify(args.spec) + ', nothing to check');
     return 0;
   }

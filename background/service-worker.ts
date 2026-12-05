@@ -356,7 +356,7 @@ function handleMessage (message, sender, sendResponse) {
     // the only report that may describe what was installed or clear a failure.
     respond(reportHookStatus(message.failed, message.total, message.origin, message.top, message.surfaces, message.failedSurfaces, message.pageDerived === true || message.protocol === 1), sendResponse,
       'Failed to record hook status:',
-      function (diagnostics) { return { success: true, diagnostics }; });
+      function (diagnostics) { return diagnosticsReply(diagnostics); });
     return true;
   }
 
@@ -372,13 +372,13 @@ function handleMessage (message, sender, sendResponse) {
     // corrupt-map report, which has no sender at all) is trusted as before.
     respond(reportPageDiagnostics(message.patch, isTabSender(sender)), sendResponse,
       'Failed to record a page diagnostic:',
-      function (diagnostics) { return { success: true, diagnostics }; });
+      function (diagnostics) { return diagnosticsReply(diagnostics); });
     return true;
   }
 
   if (message.type === 'GET_DIAGNOSTICS') {
     respond(getDiagnostics(), sendResponse, 'Failed to read diagnostics:',
-      function (diagnostics) { return { success: true, diagnostics }; });
+      function (diagnostics) { return diagnosticsReply(diagnostics); });
     return true;
   }
 
@@ -390,7 +390,7 @@ function handleMessage (message, sender, sendResponse) {
   if (message.type === 'SS_BOOTSTRAP_FAILED') {
     respond(reportBootstrapFailure(message.reason, reportedOrigin(message.origin, sender)), sendResponse,
       'Failed to record bootstrap failure:',
-      function (diagnostics) { return { success: true, diagnostics }; });
+      function (diagnostics) { return diagnosticsReply(diagnostics); });
     return true;
   }
 
@@ -745,6 +745,53 @@ function writeSessionDiagnostics (diagnostics) {
   })();
 }
 
+// IMPROVEMENTS-C8: a failed `storage.session` write used to be swallowed and the
+// in-memory record returned, so HOOK_STATUS / SS_DIAGNOSTIC /
+// SS_BOOTSTRAP_FAILED answered `success: true` for a save that never happened -
+// the one failure direction the Diagnostics badge exists to surface. The record
+// now carries a non-enumerable marker the three handlers read, so the reply can
+// say `success: false` while still handing back what the session holds.
+const DIAGNOSTICS_NOT_STORED = Symbol('diagnosticsNotStored');
+function diagnosticsStored (record) {
+  return !(record && record[DIAGNOSTICS_NOT_STORED] === true);
+}
+
+// IMPROVEMENTS-C2: one parse for `ss_rotation_info.lastRotation`. A truthy but
+// unparseable value (hand edit, legacy format, partial profile restore) used to
+// become an Invalid Date, so the due-check compared NaN forever (rotation
+// silently stopped for the profile) and the status reply threw RangeError. A
+// non-finite parse now reads as "never rotated" (0, i.e. due immediately) and
+// the first occurrence is recorded so the UI can show it. `fallback` is the
+// caller's own clock for the status path, which wants "now" rather than 0.
+function rotationLastTime (rotationInfo, fallback?) {
+  const raw = rotationInfo && rotationInfo.lastRotation;
+  const fallbackMs = typeof fallback === 'number' && isFinite(fallback) ? fallback : 0;
+  if (!raw) return fallbackMs;
+  const parsed = Date.parse(raw);
+  if (isFinite(parsed)) return parsed;
+  reportCorruptRotationInfo(raw);
+  return fallbackMs;
+}
+
+let corruptRotationReported = false;
+function reportCorruptRotationInfo (raw) {
+  if (corruptRotationReported) return;
+  corruptRotationReported = true;
+  updateDiagnostics(function (current) {
+    current.corruptRotationInfo = String(raw).slice(0, 80);
+    current.corruptRotationAt = new Date().toISOString();
+    return current;
+  }).catch(function () { /* a diagnostic is best-effort */ });
+}
+
+// The reply every diagnostics-mutating handler sends. `success` now answers the
+// question the caller actually asked - "was this recorded?" - and the record
+// still travels with a refusal so the UI can show what the session holds.
+function diagnosticsReply (diagnostics) {
+  if (diagnosticsStored(diagnostics)) return { success: true, diagnostics };
+  return { success: false, code: 'diagnostics-write-failed', diagnostics };
+}
+
 // Merge a patch into the current diagnostics object under the queue. `mutator`
 // receives a copy of the current value and returns the next one, so no caller
 // can rewrite a field it does not own. A failed write is LOGGED and then
@@ -758,6 +805,7 @@ function updateDiagnostics (mutator) {
     try {
       return await writeSessionDiagnostics(written);
     } catch (e) {
+      Object.defineProperty(written, DIAGNOSTICS_NOT_STORED, { value: true, enumerable: false });
       return written;
     }
   });
@@ -917,6 +965,14 @@ const PAGE_DIAGNOSTIC_FIELDS = {
     tab: function (value) { return describeDiagnosticValue(value); }
   },
   corruptPauseAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
+  // IMPROVEMENTS-C2: the first unparseable `ss_rotation_info.lastRotation`.
+  // Without it a profile whose rotation stopped for good looked identical to one
+  // that was simply not due yet.
+  corruptRotationInfo: {
+    page: function (value) { return typeof value === 'string' ? value.slice(0, 80) : null; },
+    tab: function (value) { return describeDiagnosticValue(value); }
+  },
+  corruptRotationAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
   // PROP-13: core/salts.js has been sending these two since GAP-79, but a patch
   // field the whitelist does not name is dropped by the merge below - so a
   // stored salt that is not 32+ hex digits was repaired silently and the
@@ -1431,7 +1487,14 @@ async function applyStatistics(deltas, origins) {
     let stats: Record<string, any> = result.ss_stats || {};
 
     // Convert Set to Array for storage, then back to Set
-    let sitesProtected = new Set(stats.sitesProtectedArray || []);
+    // IMPROVEMENTS-C6: a stored string is iterable, so
+    // `new Set("garbage")` produced seven one-character "origins" that were
+    // written back and counted. Only an array of strings is a visited-origin
+    // record; anything else reads as empty.
+    const visitedStats = Array.isArray(stats.sitesProtectedArray)
+      ? stats.sitesProtectedArray.filter(function (value) { return typeof value === 'string'; })
+      : [];
+    let sitesProtected = new Set(visitedStats);
 
     // Add the current origins to sites protected.
     // IMP-02: this used to add the origin unconditionally, and
@@ -1948,9 +2011,9 @@ async function checkAndRotateFingerprint(): Promise<void> {
     // here too, or the alarm fires while this check still thinks 24 h remain.
     const intervalHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
     const intervalMs = intervalHours * 60 * 60 * 1000;
-    const lastRotation: any = rotationInfo.lastRotation ? new Date(rotationInfo.lastRotation) : new Date(0);
+    const lastRotationMs = rotationLastTime(rotationInfo);
     const now: any = new Date();
-    const timeSinceRotation = now - lastRotation;
+    const timeSinceRotation = now - lastRotationMs;
 
     if (timeSinceRotation >= intervalMs) {
       await rotateFingerprintNow(context);
@@ -1977,7 +2040,14 @@ async function checkAndRotateFingerprint(): Promise<void> {
     const entry = siteSettings[origin];
     if (!entry || entry.rotationHours == null) continue;
 
-    const originIntervalHours = Math.max(0.5, Number(entry.rotationHours));
+    // IMPROVEMENTS-C7: `Math.max(0.5, NaN)` is NaN, and every comparison with
+    // NaN is false - so a hand-edited or legacy non-numeric `rotationHours` made
+    // the origin look due on EVERY tick while setupRotationAlarm() skipped it
+    // (it has its own isFinite test), i.e. a reload loop. Skip it here the same
+    // way.
+    const storedHours = Number(entry.rotationHours);
+    if (!isFinite(storedHours)) continue;
+    const originIntervalHours = Math.max(0.5, storedHours);
     const originIntervalMs = originIntervalHours * 60 * 60 * 1000;
     // Round 6 (M): a missing timestamp used to parse as 1970, so a brand-new
     // `rotationHours` override - which the Options page writes without a
@@ -2522,7 +2592,10 @@ async function getRotationStatus(): Promise<Record<string, any>> {
   // Keep the status countdown consistent with the alarm that drives it.
   const intervalHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
   const intervalMs = intervalHours * 60 * 60 * 1000;
-  const lastRotation = rotationInfo.lastRotation ? new Date(rotationInfo.lastRotation) : new Date();
+  // IMPROVEMENTS-C2: `new Date(unparseable)` is Invalid Date, and
+  // `InvalidDate.getTime() + intervalMs` is NaN, so `toISOString()` threw
+  // "RangeError: Invalid time value" and the whole status message failed.
+  const lastRotation = new Date(rotationLastTime(rotationInfo, Date.now()));
   const nextRotation = new Date(lastRotation.getTime() + intervalMs);
 
   return {
@@ -2584,6 +2657,22 @@ function getInstallSalt () {
     });
   }
   return installSaltRequest;
+}
+
+// IMPROVEMENTS-C4: the single-flight promise above used to be invalidated only
+// by this worker's own rotation. A salt written by anyone else - the page
+// fallback in core/salts.js, the popup's local "generate new identity", a
+// profile restore - therefore left the worker answering the OLD salt for the
+// rest of its lifetime, and two tabs of one origin derived different personas
+// from one store. Any local write to `ss_salt` drops the promise; the next
+// SS_GET_SALT re-reads storage.
+if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged &&
+    typeof chrome.storage.onChanged.addListener === 'function') {
+  chrome.storage.onChanged.addListener(function (changes, areaName) {
+    if (areaName && areaName !== 'local') return;
+    if (!changes || !changes.ss_salt) return;
+    invalidateInstallSalt();
+  });
 }
 
 async function readOrCreateInstallSalt () {

@@ -28,6 +28,7 @@ The rules below are absolute; [`AGENTS.md`](AGENTS.md) section 3 lists the archi
 
 - **No network calls.** No `fetch`, no `XMLHttpRequest`, no analytics. The extension is fully offline.
 - **Determinism.** The same `(salt, origin, config)` must always produce the same spoofed values. Never introduce `Math.random()` or `Date.now()` into a seed-derivation path.
+- **Original work only.** Do not copy code, data or documentation from a third-party project into this repository. Reference material may be read, but nothing derived from it may be committed; `.gitignore` keeps a local `refers/` checkout out of a commit as a backstop, not as permission.
 
 ---
 

@@ -824,12 +824,13 @@
     // A replacement that is MEANT to be constructed - the Worker, SharedWorker
     // and RTCPeerConnection wrappers and the Intl constructor wrappers - must
     // keep its `prototype`, or `new Worker(url)` throws "is not a constructor"
-    // and the page breaks outright. Every one of those wrappers inherits the
-    // original constructor's static side (`Object.setPrototypeOf(Wrapped, Orig)`),
-    // so a replacement whose own [[Prototype]] is not `Function.prototype` is a
-    // deliberate constructor and is left alone. The name list is the belt to that
-    // braces: it names the members the injector wraps that way, so a future
-    // wrapper that forgets the setPrototypeOf call still cannot be flattened.
+    // and the page breaks outright. IMPROVEMENTS-M1: none of them inherits the
+    // native's static side any more, because re-pointing [[Prototype]] at the
+    // native constructor is itself a detector (`Object.getPrototypeOf(Worker)`
+    // is `Function.prototype` in a clean realm); the statics they own are copied
+    // on as own properties instead. The name list is what keeps those wrappers
+    // out of the shape pass, which would otherwise flatten a constructible
+    // replacement into method shorthand and break `new`.
     const KEEP_CONSTRUCTIBLE = ['Worker', 'SharedWorker', 'RTCPeerConnection', 'DateTimeFormat', 'NumberFormat'];
     function isDeliberateConstructor(fn, key) {
       if (KEEP_CONSTRUCTIBLE.indexOf(key) !== -1) return true;
@@ -2533,10 +2534,24 @@
             return new OrigCtor(locales, options);
           };
           try {
-            // Keep statics (`supportedLocalesOf`) and the native prototype so
-            // `instanceof` and `.prototype` are unchanged.
-            Object.setPrototypeOf(wrapped, OrigCtor);
+            // Keep the native prototype so `instanceof` and `.prototype` are
+            // unchanged.
+            // IMPROVEMENTS-M1: `Object.setPrototypeOf(wrapped, OrigCtor)` used
+            // to stand in for inheritance, which gave the wrapper a [[Prototype]]
+            // of the native constructor instead of `Function.prototype`. The one
+            // static these constructors own (`supportedLocalesOf`) is copied on
+            // instead, as a non-enumerable own property, so
+            // `Object.getOwnPropertyNames(Intl.NumberFormat)` still reports the
+            // four names a clean realm does.
             wrapped.prototype = OrigCtor.prototype;
+            try {
+              Object.defineProperty(wrapped, 'supportedLocalesOf', {
+                value: OrigCtor.supportedLocalesOf,
+                writable: true,
+                enumerable: false,
+                configurable: true
+              });
+            } catch (e) { /* keep the wrapper without the static */ }
             // GAP-60: the shared prototype must name the wrapper as its owner.
             pointConstructorAt(wrapped.prototype, wrapped);
             Object.defineProperty(wrapped, 'name', { value: ctorName, configurable: true });
@@ -4350,8 +4365,21 @@
             // above; this wrapper only applies the relay policy and counts.
             return new OrigRTCPeerConnection(effectiveConfiguration, constraints);
           };
-          Object.setPrototypeOf(window.RTCPeerConnection, OrigRTCPeerConnection);
+          // IMPROVEMENTS-M1: no `Object.setPrototypeOf(wrapper, Orig)` here -
+          // a native constructor's [[Prototype]] is `Function.prototype`, and
+          // re-pointing it at the native is a one-expression "this realm is
+          // patched" probe. `RTCPeerConnection` has exactly one static
+          // (`generateCertificate`), so it is copied on as a non-enumerable own
+          // property instead of being inherited through the prototype chain.
           window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
+          try {
+            Object.defineProperty(window.RTCPeerConnection, 'generateCertificate', {
+              value: OrigRTCPeerConnection.generateCertificate,
+              writable: true,
+              enumerable: false,
+              configurable: true
+            });
+          } catch (e) { /* keep the wrapper without the static */ }
           // GAP-60: `new RTCPeerConnection().constructor` has to answer this
           // wrapper, not the native it replaced.
           pointConstructorAt(window.RTCPeerConnection.prototype, window.RTCPeerConnection);
@@ -5394,10 +5422,27 @@
             // is the exact tell this policy exists to remove. A host OLDER than the
             // whole table therefore yields no candidate and `null`, which both
             // callers already read as "keep the host's real, shipped version".
-            candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
-              return Number(v.split('.')[0]) <= hostMajor;
-            });
-            if (candidates.length === 0) return null;
+            // IMPROVEMENTS-C1: the two branches core/chrome-versions.js has and
+            // this copy lacked. Above the table the only answer that is both a
+            // shipped release and never newer than the host is the newest entry;
+            // filtering `<= hostMajor` instead handed back all sixteen entries and
+            // `hash % 16` then advertised a build the ISOLATED consumers
+            // (client hints, worker UA) never chose - two versions for one seed in
+            // one document, the SHAPE-11 oracle this policy exists to remove. A
+            // host below the table returns null, as the filter's empty result
+            // already did.
+            const newestRelease = CHROME_STABLE_VERSIONS.slice(-1)[0];
+            const floorMajor = Number(CHROME_STABLE_VERSIONS[0].split('.')[0]);
+            if (hostMajor > Number(newestRelease.split('.')[0])) {
+              candidates = [newestRelease];
+            } else if (hostMajor < floorMajor) {
+              return null;
+            } else {
+              candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
+                return Number(v.split('.')[0]) <= hostMajor;
+              });
+              if (candidates.length === 0) return null;
+            }
           }
           const idx = Math.abs(Number(hash) || 0) % candidates.length;
           const full = candidates[idx];
@@ -6029,7 +6074,16 @@
             }
           };
           try {
-            Object.setPrototypeOf(Wrapped, Orig);
+            // IMPROVEMENTS-M1: this used to call
+            // `Object.setPrototypeOf(Wrapped, Orig)` so the wrapper inherited the
+            // native's statics. A WebIDL constructor's own [[Prototype]] is
+            // `Function.prototype`, so the call replaced it with the native
+            // constructor object and `Object.getPrototypeOf(Worker) ===
+            // Function.prototype` - true in a clean Chromium, false here - became
+            // a one-expression detector on a default-on surface. `Worker` and
+            // `SharedWorker` declare no statics, so there is nothing to inherit:
+            // the prototype is shared (instanceof, member lookup) and the statics
+            // are simply absent, exactly as they are natively.
             Wrapped.prototype = Orig.prototype;
             // GAP-60: sharing the native prototype is what keeps `instanceof`
             // and the member lookup honest; `constructor` on it has to name the
@@ -6703,21 +6757,16 @@
         // The honest signal is the worker/permissions/storage consistency below,
         // which changes real values instead of the shape of a native object.
 
-        // P1 4.1: performance.getEntriesByType was ISOLATED-only, so the page
-        // could read the untouched native list (owner/patch-state oracle) and
-        // the surface was unprotected in MAIN. Re-assert it here.
-        //
-        // B4: this wrapper used to call globalThis.ssTimingUtils for jitter,
-        // which only exists in the ISOLATED world - the guard was always false,
-        // so the "timing resistance" the comment advertised never ran. Timing
-        // jitter is an ISOLATED-world concern (core/timing.js); a MAIN-world
-        // wrapper that silently did nothing was worse than no comment at all.
-        if (window.performance && performance.getEntriesByType) {
-          const origGetEntriesByType = performance.getEntriesByType;
-          defineProtoMethod(performance, 'getEntriesByType', function (type) {
-            return origGetEntriesByType.call(this, type);
-          });
-        }
+        // IMPROVEMENTS-M5: the `performance.getEntriesByType` wrapper that stood
+        // here was a pure pass-through - it returned
+        // `origGetEntriesByType.call(this, type)` unchanged, counted nothing and
+        // consulted no toggle beyond the enclosing block - so it protected no
+        // value while adding a replaced function identity that has to stay masked
+        // forever. The ISOLATED twin was deleted for exactly this reason (IMP-87);
+        // this copy is deleted for the same one.
+        // IMPROVEMENTS-M5: the `Atomics.wait` wrapper below is the second
+        // pass-through of the same shape (its timing jitter was removed in B4
+        // because `ssTimingUtils` does not exist in MAIN), so it goes too.
 
         if (navigator.permissions && navigator.permissions.query) {
           const origQuery = navigator.permissions.query;
@@ -6812,7 +6861,14 @@
           // native method is on DeprecatedStorageQuota.prototype, so the shim
           // goes there - non-enumerable - and never on
           // navigator.webkitTemporaryStorage itself.
-          if (!defineProtoMethod(navigator.webkitTemporaryStorage, 'queryUsageAndQuota', function (success) {
+          // IMPROVEMENTS-M4: the wrapper declared `success`, so
+          // `queryUsageAndQuota.length` was 1 where the IDL is
+          // `queryUsageAndQuota(optional successCallback, optional errorCallback)`
+          // - both optional, i.e. length 0. The second argument was already read
+          // off `arguments`, so only the declared arity was wrong; no parameter is
+          // declared now, exactly like `setLocalDescription` above.
+          if (!defineProtoMethod(navigator.webkitTemporaryStorage, 'queryUsageAndQuota', function () {
+            const success = arguments[0];
             const error = arguments[1];
             if (typeof success !== 'function') return origQuota.apply(this, arguments);
             return origQuota.call(this, function (used, granted) {
@@ -6833,25 +6889,11 @@
         // the extension in one expression. The values are untouched by design
         // (rewriting them breaks every visibility-driven app), so the honest
         // answer is not to redefine them at all.
-        // FEAT-8: when SharedArrayBuffer is available (cross-origin isolated
-        // documents), Atomics.wait becomes a high-resolution timing primitive.
-        // Wrap it so it goes through a non-enumerable native-shaped shim instead
-        // of the bare intrinsic.
-        // B4: the previous body only called globalThis.ssTimingUtils, which does
-        // not exist in MAIN, so the wrapper was a pass-through whose only effect
-        // was to make `Atomics.wait` look patched. The guard is unconditional on
-        // purpose: if SAB is never enabled the code path never fires.
-        if (typeof SharedArrayBuffer !== 'undefined' && globalThis.Atomics && globalThis.Atomics.wait) {
-          const origAtomicsWait = globalThis.Atomics.wait;
-          // Round 6 (IMP-14): the wrapper declared `timeout` as a formal
-          // parameter, so `Atomics.wait.length` was 4 where the intrinsic is 3
-          // (ECMA-262 makes `timeout` optional) - a bare integer comparison that
-          // fingerprints the extension on every cross-origin-isolated page. The
-          // arg is still forwarded, just not declared.
-          globalThis.Atomics.wait = function (typedArray, index, value) {
-            return origAtomicsWait.call(this, typedArray, index, value, arguments[3]);
-          };
-        }
+        // IMPROVEMENTS-M5: the `Atomics.wait` pass-through that stood here is
+        // deleted with the `getEntriesByType` one above - it forwarded every
+        // argument unchanged, so the only thing it added was a patched identity.
+        // The arity note that justified its parameter list (IMP-14: `length` 3,
+        // not 4) goes with it.
 
         log('[shapeshift][page][detection] Hooks installed');
       } catch (e) {
@@ -6949,10 +6991,15 @@
       // Every name here is a data property on a real Chrome navigator whose
       // value this extension replaces, so a page probing any of them must see
       // the native-looking accessor source.
+      // IMPROVEMENTS-M6: `'webdriver'` was listed here although the MAIN world
+      // has not patched it since P2 (see the note at the top of the detection
+      // block). The registry is documented as "exactly the members that are
+      // ours", and an entry that is not ours makes that invariant false for the
+      // shape and toString passes that read it.
       registerAccessors(navProto, [
         'hardwareConcurrency', 'deviceMemory', 'plugins', 'mimeTypes',
         'maxTouchPoints', 'userAgent', 'appVersion', 'platform',
-        'userAgentData', 'webdriver',
+        'userAgentData',
         // BUG-04: the shared language persona is an accessor pair on
         // Navigator.prototype too, so both getters must answer the native
         // `get language() { [native code] }` shape.
@@ -7008,12 +7055,9 @@
         window.GeolocationPosition.prototype, POSITION_FIELDS);
       registerAccessors(performance.memory && Object.getPrototypeOf(performance.memory),
         ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize']);
-      // SHAPE-05: `Atomics.wait` is a pure pass-through (B4), so its arity and
-      // behaviour already match native - but it was the one patched function
-      // missing from this list, so on a cross-origin-isolated page
-      // `Atomics.wait.toString()` printed the hook source. That is the same
-      // "cleanest tell of all" the passes below exist to close.
-      registerNative(globalThis.Atomics, 'wait');
+      // IMPROVEMENTS-M5: `registerNative(globalThis.Atomics, 'wait')` stood here
+      // for the pass-through deleted above; with the wrapper gone the intrinsic
+      // keeps its own identity and needs no mask.
       registerNative(window.GeolocationCoordinates && window.GeolocationCoordinates.prototype, 'toJSON');
       registerNative(window.GeolocationPosition && window.GeolocationPosition.prototype, 'toJSON');
       registerAccessors(window.VisualViewport && window.VisualViewport.prototype,
@@ -7057,7 +7101,8 @@
       registerNative(window.SpeechSynthesis && window.SpeechSynthesis.prototype, 'getVoices');
       registerNative(window.RTCRtpSender, 'getCapabilities');
       registerNative(window.RTCRtpReceiver, 'getCapabilities');
-      registerNative(performance, 'getEntriesByType');
+      // IMPROVEMENTS-M5: `registerNative(performance, 'getEntriesByType')` went
+      // with the pass-through it masked.
       // GAP-74: the Date wrappers are page-visible methods, so their toString
       // must answer the native form like every other hook.
       registerNative(Date.prototype, 'toString');

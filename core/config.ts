@@ -211,6 +211,11 @@
     // the fold-target guard below - which is what protects the nested value.
     const isPersistedDefault = (key: string, value: unknown): boolean =>
       Object.prototype.hasOwnProperty.call(defaults, key) && defaults[key] === value;
+    // IMPROVEMENTS-C5: the flat aliases this run of the preset branch actually
+    // wrote. The PROP-07 rule below drops a flat alias whenever the STORED
+    // nested group owns the sub-key, which is right for a user's alias and wrong
+    // for one the preset just produced from a nested value still at its default.
+    const presetApplied = new Set<string>();
     if (profileName && PROFILE_PRESETS[profileName] && profileName !== 'balanced') {
       const preset = PROFILE_PRESETS[profileName];
       for (const pk in preset) {
@@ -229,9 +234,24 @@
         if (foldTarget) {
           const group = out[foldTarget[0]];
           if (group && typeof group === 'object' && !Array.isArray(group) &&
-              Object.prototype.hasOwnProperty.call(group, foldTarget[1])) continue;
+              Object.prototype.hasOwnProperty.call(group, foldTarget[1])) {
+            // IMPROVEMENTS-C5: the guard skipped the preset key whenever the
+            // stored group owned the sub-key - and Options persists the WHOLE
+            // nested group, so it always does. `light` (`webrtcMode: 'off'`) and
+            // `maximum` (`'relay-only'`) were therefore both no-ops for the one
+            // surface where the WebRTC policy actually lives, while the toast
+            // said the profile was applied. A stored sub-key that still equals
+            // the nested schema default is a persisted default, not a choice -
+            // the same rule `isPersistedDefault` applies to top-level keys - so
+            // only a value that differs is protected.
+            const groupDefaults = defaults[foldTarget[0]];
+            const nestedDefault = (groupDefaults && typeof groupDefaults === 'object')
+              ? groupDefaults[foldTarget[1]] : undefined;
+            if (group[foldTarget[1]] !== nestedDefault) continue;
+          }
         }
         out[pk] = preset[pk];
+        presetApplied.add(pk);
       }
     }
 
@@ -268,7 +288,8 @@
       // changes nothing, and reporting it would toast "Dropped invalid keys" on
       // an ordinary save.
       const storedTarget = stored[pair[0]];
-      if (storedTarget && typeof storedTarget === 'object' && !Array.isArray(storedTarget) &&
+      if (!presetApplied.has(flatKey) &&
+          storedTarget && typeof storedTarget === 'object' && !Array.isArray(storedTarget) &&
           Object.prototype.hasOwnProperty.call(storedTarget, pair[1])) {
         if (storedTarget[pair[1]] !== out[flatKey]) refuse(flatKey);
         delete out[flatKey];
@@ -1140,6 +1161,16 @@
       chrome.storage.sync && ownsSyncMirror()) {
     try {
       chrome.storage.local.get(['ssConfig', 'ssConfigResetAt'], function (local) {
+        // IMPROVEMENTS-C3: a failed read hands back an empty object, which is
+        // indistinguishable from "a fresh machine" - so one transient error
+        // wrote the synced replica over this device's real settings (pauses,
+        // per-site overrides and all). Every other read in this file checks
+        // lastError; this one has to as well, before the emptiness is believed.
+        const readError = chrome.runtime && chrome.runtime.lastError;
+        if (readError) {
+          reportSyncFailure(readError);
+          return;
+        }
         if (local && local.ssConfig) return;
         // BUG-01: "Reset all" clears both areas and then writes the defaults
         // back to local. If that final write fails, local stays empty - which

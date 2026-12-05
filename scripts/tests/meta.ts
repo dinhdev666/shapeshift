@@ -1088,6 +1088,15 @@ export function run (h) {
     h.assert('IP-56 an --out directory that does not exist is not packageable',
       !bg.isPackageableOut(resolve(join(h.ROOT, 'no-such-dir-xyz')), root),
       'a missing directory is copied into, so step 5 would package nothing');
+    // IMPROVEMENTS-T1: `.git` exists, is not in the old source-root list and is
+    // never read by the build, so `--out .git` reached the recursive delete and
+    // erased the history. The positive control is the scratch directory above:
+    // an existing non-source directory must still be packageable, or this
+    // assertion would pass on a guard that refuses everything.
+    h.assert('IMPROVEMENTS-T1 --out .git is refused although the directory exists',
+      !bg.isPackageableOut(resolve(join(h.ROOT, '.git')), root) &&
+        !bg.isPackageableOut(resolve(join(h.ROOT, '.github')), root),
+      '--out .git names an existing directory and was packageable');
     h.assert('IP-57 the emit step only accepts build/ or a missing directory',
       bg.isCompilableOut(resolve(h.BUILD), root) &&
         !bg.isCompilableOut(root, root) &&

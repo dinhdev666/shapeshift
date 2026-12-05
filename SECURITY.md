@@ -16,10 +16,9 @@ Please do not open a public issue for anything that lets a page:
 
 ## Threat model
 
-ShapeShift defends against **passive fingerprinting**: a site reading Canvas,
-WebGL, Audio, WebRTC, Navigator, Screen, Fonts, Timezone, Sensor, Touch, Media,
-Geolocation, User-Agent, WebGPU, Keyboard, Viewport, Display capabilities, Speech
-and Detection APIs in order to build a stable device identifier.
+ShapeShift defends against **passive fingerprinting**: a site reading the
+surfaces listed in the **Protected surfaces** table in `README.md` in order to
+build a stable device identifier.
 
 It does **not** defend against:
 
