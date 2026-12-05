@@ -774,7 +774,9 @@ export async function run (h) {
 
   // GAP-35: the retry control belongs to the diagnostics card HEAD, so it is
   // reachable the moment the strip appears instead of only after the tail of a
-  // long popup is scrolled to.
+  // long popup is scrolled to. Every shipped state fits inside the 380x600
+  // contract now, and this pins the head so a later layout change cannot move
+  // the only actionable control of the panel back to its tail.
   const diagnosticsHead = sliceFrom(
     popupHtml,
     '<div class="panel-head"><h2>Hook diagnostics</h2>',
@@ -789,7 +791,7 @@ export async function run (h) {
     diagnosticsHead.indexOf('id="retryHooksBtn"') !== -1 &&
     diagnosticsSection.indexOf('id="retryHooksBtn"') <
       diagnosticsSection.indexOf('class="diagnostics-row"'),
-    'the retry button is still the last element of a popup that can be 705px tall');
+    'the retry button is the last element of the diagnostics panel instead of a control in its head');
 
   const popupRotateOrigin = sliceFrom(popupJs, "const rotateOrigin = $('rotateOriginBtn');", 'if (document.readyState');
   h.assert('CORE-06 the popup checks res.success too',
