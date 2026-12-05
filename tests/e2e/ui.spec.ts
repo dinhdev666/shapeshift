@@ -194,6 +194,63 @@ test.describe('control-room write paths', () => {
     await popup.close();
   });
 
+  // The default popup is documented as not scrolling, and it measured 599-606px
+  // of content inside a 600px cap: one line of difference in the host's font
+  // metrics was enough to show a scrollbar and clip the footer, on a page that
+  // has neither optional strip. The strips test below still needs the shell to
+  // scroll, so this pins the default state only.
+  test('the default popup fits the 380x600 contract without scrolling', async ({
+    context,
+    extensionId,
+  }) => {
+    const worker = await serviceWorker(context);
+    await worker.evaluate(async () => {
+      await chrome.storage.local.set({
+        ssConfig: { autoRotateFingerprint: false },
+        ss_rotation_info: undefined,
+      });
+      await chrome.storage.session.set({ ss_diagnostics: {} });
+    });
+
+    const popup = await context.newPage();
+    await popup.setViewportSize({ width: 380, height: 600 });
+    await stubActiveTab(
+      popup,
+      (target) => target + '/index.html',
+      'https://popup-default-fit.test'
+    );
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await expect(popup.locator('#currentSite')).toHaveText(
+      'popup-default-fit.test'
+    );
+
+    const shell = await popup.evaluate(() => {
+      const node = document.querySelector('.shell')!;
+      return {
+        scroll: node.scrollHeight,
+        client: node.clientHeight,
+        doc: document.documentElement.scrollHeight,
+      };
+    });
+    expect(
+      shell.doc,
+      'the popup document grows past the 600px cap'
+    ).toBeLessThanOrEqual(600);
+    expect(
+      shell.scroll,
+      'the default popup scrolls without either optional strip'
+    ).toBeLessThanOrEqual(shell.client);
+
+    // The footer is the tail of the default state: it has to be inside the
+    // window, not merely reachable by a gesture.
+    const footer = (await popup.locator('.footer').boundingBox())!;
+    expect(
+      footer.y + footer.height,
+      'the footer sits below the 600px popup window'
+    ).toBeLessThanOrEqual(600);
+    await popup.close();
+  });
+
   // GAP-35: the popup is documented as 380x600 with no scrolling, but the two
   // optional strips can push it to ~705px while body{overflow:hidden} removed
   // the scrollbar - the tail, including #retryHooksBtn, was unreachable.
