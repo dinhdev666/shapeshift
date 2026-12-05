@@ -2033,6 +2033,10 @@ if (existsSync(join(ROOT, '.prettierignore'))) {
 // `ssStealth.unpatchAll()` (no such method). Both directions are checked, so a
 // new global cannot be published undeclared and a declaration cannot outlive its
 // implementation.
+// IMPROVEMENTS-M9: the SHAPE-36 block below used to be skipped silently when
+// the file was gone, so the whole ambient-type comparison could pass vacuously -
+// the same hole round 5 closed for .prettierignore. The file is in the
+// project-files list above now, so this is a second line, not the only one.
 if (existsSync(join(ROOT, 'core/global-types.d.ts'))) {
   // The declarations are read without their comments: the file names the
   // removed APIs when it explains why they went.
@@ -3730,7 +3734,7 @@ section('project files');
 // SECURITY.md and PRIVACY.md are part of the contract, not optional docs: the
 // extension touches every page the user visits and stores data locally, so a
 // missing policy file must fail the gate rather than silently disappear.
-['README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE', 'CHANGELOG.md', 'BUILD.md', 'SECURITY.md', 'PRIVACY.md', 'package.json', '.gitignore', '.prettierignore'].forEach((file) => {
+['README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE', 'CHANGELOG.md', 'BUILD.md', 'SECURITY.md', 'PRIVACY.md', 'package.json', '.gitignore', '.prettierignore', 'core/global-types.d.ts'].forEach((file) => {
   existsSync(join(ROOT, file)) ? ok(file + ' present') : fail(file + ' present');
 });
 

@@ -60,7 +60,7 @@ runtime itself still has zero dependencies — `tsx`, `typescript-eslint` and
 | `pnpm run typecheck:scripts` | `tsc -p tsconfig.scripts.json` — the tooling under `scripts/` and the two root configs. |
 | `pnpm run typecheck:e2e` | `tsc -p tsconfig.e2e.json` — the Playwright suite under `tests/e2e` alone. |
 | `pnpm run lint:eslint` | Compiles, then ESLint alone, over the same scope as `pnpm run lint`. |
-| `pnpm run lint:prettier` | Prettier alone, over the checked set (the Playwright suite and the root JSON/YAML). |
+| `pnpm run lint:prettier` | Prettier alone, over the checked set (the Playwright suite and the root `tsconfig*.json`). |
 | `pnpm run lint:commits` | Conventional Commits check over every commit reachable from `HEAD`. |
 | `pnpm run format` | `prettier --write` over the checked set. |
 | `pnpm run regen:zones` | Rebuilds the timezone alias table from the host tz database (`--check` to diff). |
@@ -70,7 +70,7 @@ runtime itself still has zero dependencies — `tsx`, `typescript-eslint` and
 
 ```bash
 pnpm run build           # -> dist/
-node --import tsx scripts/build.ts --out some/other/dir
+node --import tsx scripts/build.ts --out /tmp/shapeshift-dist   # any existing non-source directory
 node --import tsx scripts/build.ts --zip   # -> dist/ + shapeshift-<version>.zip
 ```
 
@@ -81,9 +81,13 @@ TypeScript: `manifest.json`, `popup/popup.css`, `popup/popup.html`,
 `options/options.css`, `options/options.html`, `images/` and `_locales/` — plus
 `README.md`, `LICENSE` and `CHANGELOG.md` into `dist/`. `dist/` is git-ignored.
 
-`--out` names the package directory, and a value that names any OTHER existing
-directory is refused before the gate runs (IP-56): `--out core` used to pass the
-name guard, delete the TypeScript sources and still produce a green build.
+`--out` names the package directory, and the guard (`scripts/lib/out-guard.ts`)
+applies three rules before the gate runs (IP-56, IMPROVEMENTS-M7): `dist` is
+always accepted; a value that does not name an existing directory is refused
+(there is nothing to package into yet - create it first); and an existing
+directory is refused only when it is a source root, `node_modules`, `build` or
+`.git`. `--out core` used to pass the name guard, delete the TypeScript sources
+and still produce a green build.
 
 ### The store archive
 

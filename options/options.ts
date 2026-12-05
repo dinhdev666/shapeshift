@@ -1394,11 +1394,19 @@ async function renderDiagnostics() {
   clearBtn.addEventListener('click', async function () {
     // UI-16: the removal used to resolve before the callback ran and the toast
     // claimed success unconditionally, so a refused clear still read as done.
+    //
+    // IMPROVEMENTS-L3: the clear is a MESSAGE now, not a direct
+    // `storage.session.remove`. AGENTS.md section 6 and README name
+    // background/service-worker.ts as the sole writer of `ss_diagnostics`, and a
+    // second writer also raced an in-flight merge from a page that was reporting
+    // a failure at that moment.
     let cleared = false;
     try {
       cleared = await new Promise<boolean>(function (resolve) {
-        chrome.storage.session.remove(['ss_diagnostics'], function () {
-          const message = storageErrorMessage();
+        chrome.runtime.sendMessage({ type: 'CLEAR_DIAGNOSTICS' }, function (reply) {
+          const message = chrome.runtime.lastError
+            ? String(chrome.runtime.lastError.message || '')
+            : (reply && reply.success === false ? 'diagnostics-write-failed' : '');
           if (message) lastStorageError = message;
           resolve(message === '');
         });
