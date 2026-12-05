@@ -314,6 +314,24 @@ test.describe('control-room write paths', () => {
       'the fixture did not reproduce the overflow the fix is for'
     ).toBeGreaterThan(shellOverflows.client);
 
+    // The shell is a flex column, so its items shrink by default and the cards
+    // were squashed instead of the shell scrolling: the hero collapsed to its
+    // own padding (~26px) and, because it clips, cut the three lines of the
+    // "cannot be protected" copy against its top and bottom edges. A child that
+    // hides more than it shows is that bug coming back.
+    const squashed = await popup.evaluate(() =>
+      [...document.querySelectorAll('.shell > *')]
+        .filter((node) => node.scrollHeight > node.clientHeight + 1)
+        .map(
+          (node) =>
+            `${node.className || node.tagName} ${node.clientHeight}/${node.scrollHeight}`
+        )
+    );
+    expect(
+      squashed,
+      'a card was shrunk by the flex layout and clipped its own content'
+    ).toEqual([]);
+
     // The retry control lives at the tail of the popup: it has to be scrollable
     // into view and clickable, not merely present in the DOM.
     const retry = popup.locator('#retryHooksBtn');
