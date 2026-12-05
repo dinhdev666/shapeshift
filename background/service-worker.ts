@@ -698,13 +698,13 @@ function originEnabled (entry: any, now?: number): boolean {
   return untilMs <= reference;
 }
 
-// Read-side helper for the notification copy above: the entry that survived the
-// merge is the source of truth for what the user now has.
-async function isOriginEnabled (origin: string): Promise<boolean> {
-  // GAP-86: validated read, so a corrupt map never answers from a character.
-  const store = await readSiteSettingsMap();
-  return originEnabled(store[origin]);
-}
+// Read-side helper kept for the notification copy above: the entry that survived
+// the merge is the source of truth for what the user now has.
+// IMPROVEMENTS-B1: the hot loop (applyStatistics) reads the map ONCE and calls
+// originEnabled() per origin, instead of paying one storage read per origin
+// through a helper like this. Nothing else needed the async wrapper, so it is
+// gone rather than kept unused - ESLint's no-unused-vars is right that a helper
+// nobody calls is a lie about what the module does.
 
 // Diagnostics (P2): which hook installers failed on the most recent page load,
 // and when. Lives in storage.session so it is per-browser-session state, never
@@ -1359,11 +1359,33 @@ function statsDelta (value) {
   return Math.min(n, 100000);
 }
 
+// Whitelist of stat delta keys the worker accepts.
+// IMPROVEMENTS-B2: accumulateStatistics() used to accept any key, so a forged or
+// buggy sender could grow pending.deltas without bound inside the 5 s window.
+//
+// The list is a local literal, NOT a read of `globalThis.ssStatCategories`: the
+// manifest loads this file as the only background script (no importScripts), so
+// core/config-schema.js is not present in this realm and the global is undefined
+// here. scripts/verify.ts holds this list to ssStatCategories and to the labels
+// content/stats_tracker.js increments, so a new counter still has one
+// declaration that all three sides are checked against.
+const STAT_DELTA_KEYS = [
+  'canvasReads', 'webglCalls', 'audioCalls', 'navigatorReads', 'webrtcCalls',
+  'screenReads', 'fontReads', 'timezoneReads', 'sensorReads', 'mediaCodecReads',
+  'drmReads', 'geolocationReads', 'touchReads'
+];
+const STAT_DELTA_KEY_SET = new Set(STAT_DELTA_KEYS);
+const MAX_STAT_DELTA_KEYS = STAT_DELTA_KEYS.length;
+const MAX_PENDING_ORIGINS = 500;
+
 function accumulateStatistics (data, tabUrl, senderUrl) {
   if (!pendingStats) pendingStats = { deltas: {}, origins: [] };
   const pending = pendingStats;
   if (data && typeof data === 'object') {
+    let keyCount = 0;
     for (const key in data) {
+      if (!STAT_DELTA_KEY_SET.has(key)) continue;
+      if (++keyCount > MAX_STAT_DELTA_KEYS) break;
       const add = statsDelta(data[key]);
       if (add === 0) continue;
       pending.deltas[key] = (Number(pending.deltas[key]) || 0) + add;
@@ -1377,6 +1399,9 @@ function accumulateStatistics (data, tabUrl, senderUrl) {
   // distinct origin instead of one per message.
   const sourceUrl = tabUrl || senderUrl;
   if (sourceUrl && pending.origins.indexOf(sourceUrl) === -1) {
+    // IMPROVEMENTS-B3: cap the pending window so a flood of distinct URLs
+    // cannot grow pending.origins without bound before the flush.
+    if (pending.origins.length >= MAX_PENDING_ORIGINS) pending.origins.shift();
     pending.origins.push(sourceUrl);
   }
   if (statsFlushTimer === null) {
@@ -1408,7 +1433,7 @@ async function applyStatistics(deltas, origins) {
     // Convert Set to Array for storage, then back to Set
     let sitesProtected = new Set(stats.sitesProtectedArray || []);
 
-    // Add the current origins to sites protected, one read per DISTINCT origin.
+    // Add the current origins to sites protected.
     // IMP-02: this used to add the origin unconditionally, and
     // getProtectedOrigins() then handed every entry of
     // ss_stats.sitesProtectedArray to chrome.browsingData.remove - so a
@@ -1416,8 +1441,13 @@ async function applyStatistics(deltas, origins) {
     // rotation wipe list and signed them out of it. The array is a record of
     // "origins this profile has visited", not of "origins to wipe", so the
     // pause is honoured here: one definition of the question
-    // (isOriginEnabled -> originEnabled, the worker's mirror of
+    // (originEnabled, the worker's mirror of
     // ssOriginEnabled) decides, and a paused origin never enters the array.
+    // IMPROVEMENTS-B1: read ss_site_settings ONCE per flush instead of once per
+    // origin. The old isOriginEnabled() helper did a fresh
+    // chrome.storage.local.get for every entry, so 20 tabs x 50 origins meant
+    // thousands of reads an hour for a map that does not change inside one tick.
+    const siteStore = await readSiteSettingsMap();
     for (let i = 0; i < (origins || []).length; i++) {
       let origin = '';
       try {
@@ -1428,7 +1458,13 @@ async function applyStatistics(deltas, origins) {
       } catch (e) {
         // Invalid URL, skip
       }
-      if (origin && await isOriginEnabled(origin)) sitesProtected.add(origin);
+      // IMPROVEMENTS-B5: Set.add() on an existing member keeps its original
+      // position, so the cap below used to evict by FIRST-visit order while the
+      // comment promised most-recent. delete+add bumps the entry to the end.
+      if (origin && originEnabled(siteStore[origin])) {
+        sitesProtected.delete(origin);
+        sitesProtected.add(origin);
+      }
     }
 
     // P2 BUG-4: cap the visited-origins array so a power user does not bloat

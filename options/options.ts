@@ -1124,20 +1124,29 @@ function collect(): Record<string, any> {
 // legacy keys are true in ssFlatDefaults and rendered nowhere, so switching
 // Canvas off never moved the Overview score while the popup - which scored the
 // new names - dropped. Every key below is one the Surfaces pane actually renders.
+// IMPROVEMENTS-B6: the list stopped at 13 keys while core/config-schema.ts
+// declared 18 `enable*Protection` surfaces, so the Overview score ignored five
+// surfaces the Surfaces pane renders. It must stay identical to popup/popup.ts
+// MODULES, in order - scripts/tests/options.ts asserts exactly that.
 const MODULE_KEYS = [
   'enableCanvasProtection',
   'enableWebGlProtection',
   'enableWebGPUProtection',
-  'enableKeyboardProtection',
-  'enableVisualViewportProtection',
   'enableAudioProtection',
-  'enableWebRTCProtection',
   'enableScreenProtection',
   'enableFontProtection',
   'enableTimezoneProtection',
-  'enableSensorProtection',
   'enableNavigatorFuzz',
-  'enableGeolocationProtection'
+  'enableWebRTCProtection',
+  'enableGeolocationProtection',
+  'enableSensorProtection',
+  'enableMediaDeviceProtection',
+  'enableMediaProtection',
+  'enableTouchProtection',
+  'enableKeyboardProtection',
+  'enableVisualViewportProtection',
+  'enableUserAgentProtection',
+  'enableDetectionResistance'
 ];
 
 // IMP-95: `switchKeys()` was a pass-through for MODULE_KEYS with one caller. The

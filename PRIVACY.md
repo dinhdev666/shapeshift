@@ -11,12 +11,15 @@ Settings are stored locally; nothing leaves the device unless you turn on
 ## What the extension stores
 
 Everything is kept inside your browser's own extension storage. Two areas hold
-your data: `chrome.storage.local` for anything that has to survive a restart, and
-`chrome.storage.session` for counters that only describe the current browser
-session. `chrome.storage.sync` is used for exactly one thing — a mirror of
-`ssConfig` — and only while the **Sync settings** switch (`syncConfig`) is on.
-That switch ships off: with it off, nothing is written to sync and nothing is
-adopted from it. A local copy always wins over a synced one when sync is on.
+your data: `chrome.storage.local` for anything that has to survive a restart —
+your settings, the salt, the read counters and the per-site pause list — and
+`chrome.storage.session` for the state that only describes the current browser
+session: the hook diagnostics and the two internal markers the stale-tab guard
+and the opaque-frame injector use. `chrome.storage.sync` is used for exactly
+one thing — a mirror of `ssConfig` — and only while the **Sync settings** switch
+(`syncConfig`) is on. That switch ships off: with it off, nothing is written to
+sync and nothing is adopted from it. A local copy always wins over a synced one
+when sync is on.
 
 | Key | Area | What it is |
 |---|---|---|
@@ -58,7 +61,6 @@ single, local purpose, and none of them sends anything off your device:
 | Permission | Reason |
 |---|---|
 | `storage` | Save your settings, the salt, the counters, and the per-site pause list. |
-| `tabs` | Read the active tab origin so the popup can show the current site and reload tabs after an identity rotation. |
 | `alarms` | Schedule the automatic fingerprint rotation interval. |
 | `notifications` | Announce that an automatic rotation happened. |
 | `browsingData` | Clear the site data an identity was tied to when you rotate, so the new identity starts on a clean slate. |
@@ -67,7 +69,9 @@ single, local purpose, and none of them sends anything off your device:
 It also declares `host_permissions: ["<all_urls>"]`. That is the content script
 injection a fingerprint shield cannot work without: the extension has to run
 before the page's own scripts on every site you visit. It is not used to fetch,
-read, or upload page content.
+read, or upload page content. No other permission is requested: the origin of
+the site you are looking at and the reload after a rotation both come from that
+same host access, so nothing beyond it is granted.
 
 ## Removing your data
 

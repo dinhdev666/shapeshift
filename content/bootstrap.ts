@@ -289,15 +289,26 @@
       // itself, exactly like config.js already does.
       if (typeof chrome !== 'undefined' && chrome?.storage?.local) {
         try {
+          // IMPROVEMENTS-B4: the read used to trust the stored value blindly.
+          // `ss_site_settings` can be a string, an array or null (the worker
+          // already records that as `corruptSiteSettings`), and indexing such a
+          // value answered `undefined` for every origin - a paused site silently
+          // installed its hooks again with no diagnostic anywhere. A non-object
+          // store is treated as "no entry", and an unresolvable origin is never
+          // looked up at all: `scope` used to be `null` on a non-http(s) frame,
+          // so the key became the string "null".
           const siteResult: any = await new Promise((resolve) => {
             chrome.storage.local.get(['ss_site_settings'], (result) => {
               resolve(result);
             });
           });
 
-          const siteSettings = siteResult.ss_site_settings || {};
+          const rawSettings = siteResult ? siteResult.ss_site_settings : undefined;
+          const siteSettings = rawSettings && typeof rawSettings === 'object' && !Array.isArray(rawSettings)
+            ? rawSettings
+            : {};
           const currentOrigin = scope;
-          const siteSetting = siteSettings[currentOrigin];
+          const siteSetting = currentOrigin ? siteSettings[currentOrigin] : undefined;
 
           // CORE-03: ask ssOriginEnabled() instead of re-deriving the rule here.
           // This block used to parse `pausedUntil` on its own: it accepted only a
@@ -498,6 +509,26 @@
       // noiseOverrides.timingJitter apply at all (CORE-14).
       if (globalThis.ssTimingUtils) {
         globalThis.ssTimingUtils.init(prngFor('timing'), config);
+      }
+
+      // IMPROVEMENTS-B7: the per-origin persona / noiseOverrides merges above
+      // rebind the LOCAL `config`; `globalThis.ssConfig` kept the base object, so
+      // any ISOLATED consumer that reads the global (stats_tracker's debug flag,
+      // the audio / navigator debug logs) saw the un-merged values. Publish the
+      // effective config back onto the live object, in place, exactly the way
+      // core/config.js publishConfig() does: the identity every installed hook
+      // holds survives and the keys the merge did not produce are dropped.
+      const liveConfig = globalThis.ssConfig;
+      if (liveConfig && typeof liveConfig === 'object' && !Array.isArray(liveConfig) && liveConfig !== config) {
+        for (const liveKey in liveConfig) {
+          if (Object.prototype.hasOwnProperty.call(config, liveKey)) continue;
+          try { delete liveConfig[liveKey]; } catch (e) { /* frozen in a test sandbox */ }
+        }
+        for (const configKey in config) {
+          try { liveConfig[configKey] = config[configKey]; } catch (e) { /* frozen */ }
+        }
+      } else if (!liveConfig) {
+        globalThis.ssConfig = config;
       }
 
       const env = { salt, seed, prng, prngFor, noise, gaussianNoise, uniformNoise, config };

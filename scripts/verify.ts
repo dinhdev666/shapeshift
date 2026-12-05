@@ -2227,6 +2227,56 @@ lineRefLines.length === 0
         : 'no suite files found under scripts/tests/');
 }
 
+// T4: the ISOLATED load-order block in ARCHITECTURE.md is the map an agent
+// follows when it adds a surface (AGENTS.md §4 points at it), and it had drifted:
+// `core/shared-tables.js` was missing, `content/stats_tracker.js` was shown after
+// `bootstrap.js` instead of before the hooks, and `content/test_fingerprint.js`
+// was listed as a document_start script when options injects it on demand. The
+// manifest is the fact, so the doc's inline-code block is compared to it.
+{
+  const manifestList = (manifest && Array.isArray(manifest.content_scripts) && manifest.content_scripts[0] &&
+    Array.isArray(manifest.content_scripts[0].js)) ? manifest.content_scripts[0].js : [];
+  const archSrc = text(join(ROOT, 'ARCHITECTURE.md'));
+  // The block is fenced and introduced by the sentence above it; it ends at the
+  // MAIN-world line, which is a different array.
+  const blockStart = archSrc.indexOf('The ISOLATED script array runs in');
+  const fenceStart = blockStart === -1 ? -1 : archSrc.indexOf('```', blockStart);
+  const fenceEnd = fenceStart === -1 ? -1 : archSrc.indexOf('```', fenceStart + 3);
+  const block = fenceStart === -1 ? '' : archSrc.slice(fenceStart + 3, fenceEnd);
+  const mainAt = block.indexOf('MAIN script array');
+  const isolatedBlock = mainAt === -1 ? block : block.slice(0, mainAt);
+  // Names are compared by basename: the doc writes `hooks_canvas.js` where the
+  // manifest writes `content/hooks_canvas.js`, and both name the same file.
+  const base = (rel) => String(rel).split('/').pop();
+  const docOrder = (isolatedBlock.match(/[A-Za-z0-9_/.-]+\.js/g) || []).map(base);
+  const manifestBases = manifestList.map(base);
+  // The doc elides the middle of the hook list with an ellipsis (`hooks_canvas.js
+  // → … → hooks_detection.js`); that is documentation, not drift, so the
+  // completeness half only applies to a block that lists every script.
+  const elided = /…|\.\.\./.test(isolatedBlock);
+  const missingFromDoc = elided ? [] : manifestBases.filter((rel) => docOrder.indexOf(rel) === -1);
+  const notInManifest = docOrder.filter((rel) => manifestBases.indexOf(rel) === -1);
+  // Order: the doc's names must appear in the manifest in the same relative order.
+  let cursor = -1;
+  let orderBroken = false;
+  docOrder.forEach((rel) => {
+    const at = manifestBases.indexOf(rel, cursor + 1);
+    if (at === -1) orderBroken = true;
+    else cursor = at;
+  });
+  // A doc that elides must still name both ends of the array, or it says nothing.
+  const endsNamed = !elided || (docOrder.indexOf(manifestBases[0]) !== -1 &&
+    docOrder.indexOf(manifestBases[manifestBases.length - 1]) !== -1);
+  manifestBases.length > 0 && missingFromDoc.length === 0 && notInManifest.length === 0 &&
+    !orderBroken && endsNamed
+    ? ok('ARCHITECTURE.md load order matches the manifest ISOLATED array (' + manifestBases.length + ' scripts)')
+    : fail('ARCHITECTURE.md load order matches the manifest ISOLATED array',
+      (missingFromDoc.length ? 'not in the doc: ' + missingFromDoc.join(', ') + ' ' : '') +
+      (notInManifest.length ? 'in the doc but not in the manifest: ' + notInManifest.join(', ') + ' ' : '') +
+      (orderBroken ? 'the doc lists them out of order' : '') ||
+      'the doc quotes no load-order block - the scan is not reading it');
+}
+
 // IP-65: the README's console block quoted a line no source prints
 // (`[shapeshift][page][timezone] Real offset: ...`), while the other three were
 // real - so a reader who enabled debug logging and looked for that line found
@@ -3005,6 +3055,19 @@ const statContractChecks = [
   ['the shared list matches the tracker labels',
     ssStatIds.length === trackerLocalIds.length && ssStatIds.every((id, i) => id === trackerLocalIds[i])],
   ['the summing helper is exported', typeof schemaSandbox.ssSumStats === 'function'],
+  // IMPROVEMENTS-B2: accumulateStatistics() now drops any key outside this list,
+  // so the worker's copy has to be the schema's list. The worker realm loads no
+  // core/ file (the manifest declares a single background script), which is why
+  // the list is a literal there and a gate here.
+  ['the worker accepts exactly the shared delta keys',
+    (() => {
+      const block = (serviceWorkerSrc.match(/const STAT_DELTA_KEYS = \[([\s\S]*?)\];/) || [])[1] || '';
+      const workerIds = (block.match(/'([A-Za-z0-9_]+)'/g) || []).map((t) => t.slice(1, -1));
+      return workerIds.length === ssStatIds.length &&
+        workerIds.every((id, i) => id === ssStatIds[i]);
+    })()],
+  ['the worker caps the pending origins window',
+    /const MAX_PENDING_ORIGINS = \d+;/.test(serviceWorkerSrc)],
   ['the popup sums through the shared helper', text(rt('popup/popup.js')).includes('ssSumStats(stats)')],
   ['the options page sums through the shared helper', text(rt('options/options.js')).includes('ssSumStats(stats)')],
   ['neither UI hand-sums the totals',
@@ -3505,6 +3568,33 @@ if (!existsSync(join(ROOT, 'README.md'))) {
       undocumentedPermissionsIn(probePolicy, ['storage']).length === 0
       ? ok('the permission check flags a policy that omits one')
       : fail('the permission check flags a policy that omits one', JSON.stringify(probePermissions));
+    // The reverse direction. The check above only proves the manifest is a subset
+    // of the policy, so a permission the manifest does NOT declare could be named
+    // in PRIVACY.md or the README forever: `tabs` was documented in both while
+    // the manifest never asked for it (the tab URL arrives with host_permissions).
+    // A user reading a permission the extension does not hold is told the wrong
+    // thing about their own browser.
+    const declaredSet = new Set(declaredPermissions);
+    const knownChromeApis = new Set(['tabs', 'scripting', 'storage', 'alarms', 'notifications', 'browsingData']);
+    const phantomPermissions = (doc) => {
+      const named = (String(doc).match(/`([a-z][a-z0-9_-]*)`/g) || [])
+        .map((token) => token.slice(1, -1))
+        .filter((token) => knownChromeApis.has(token) && !declaredSet.has(token));
+      return Array.from(new Set(named));
+    };
+    const phantomPrivacy = phantomPermissions(privacyText);
+    const readmeText = text(join(ROOT, 'README.md'));
+    const phantomReadme = phantomPermissions(readmeText);
+    phantomPrivacy.length === 0 && phantomReadme.length === 0
+      ? ok('no doc names a permission the manifest does not declare')
+      : fail('no doc names a permission the manifest does not declare',
+        'PRIVACY.md: ' + (phantomPrivacy.join(', ') || '-') + ' | README.md: ' + (phantomReadme.join(', ') || '-'));
+    // Positive control: the same scan must flag a policy that names `tabs` while
+    // the manifest declares only `storage`.
+    phantomPermissions('`tabs` reads the tab URL.').join() === 'tabs' &&
+      phantomPermissions('`storage` saves settings.').length === 0
+      ? ok('the phantom-permission check flags an undeclared permission')
+      : fail('the phantom-permission check flags an undeclared permission', 'the scan is vacuous');
   }
   // Positive control: the parse must be able to fail. A parser that silently
   // returned [] for a table it did not understand would make the check above

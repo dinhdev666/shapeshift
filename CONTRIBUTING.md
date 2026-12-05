@@ -38,20 +38,26 @@ The rules below are absolute; [`AGENTS.md`](AGENTS.md) section 3 lists the archi
 git clone git@github.com:dinhdev666/shapeshift.git
 cd shapeshift
 
-# 2. Verify the working tree is healthy
+# 2. Install the tooling
+pnpm install --frozen-lockfile
+
+# 3. Verify the working tree is healthy
 pnpm run verify
 
-# 3. Load it in Chrome
+# 4. Load it in Chrome
 #    chrome://extensions -> Developer mode -> Load unpacked -> select build/
 ```
 
 There are no runtime dependencies. Chrome loads `build/` (or `dist/` for the
 packaged tree), which `pnpm run compile` produces; the dev dependencies
 (`pnpm install`) exist only for the tooling — ESLint with `typescript-eslint`,
-Prettier, `tsc`, `tsx` and Playwright. The
+Prettier, `tsc`, `tsx` and Playwright. Step 2 is not optional on a clean clone:
+every script runs through `tsx` (`node --import tsx scripts/<name>.ts`), so
+`pnpm run verify` fails before it reaches the first check until `tsx` is
+installed. The
 scripts in `scripts/` are TypeScript and are TypeScript-only at the type level:
 they still use nothing but Node's standard library, and `tsx` is the loader that
-lets Node run them (`node --import tsx scripts/<name>.ts`).
+lets Node run them.
 
 ### Commands
 
@@ -121,7 +127,7 @@ The UI is opinionated: deep-space glass, aurora accents, Inter for text, JetBrai
 1. Create `content/hooks_<surface>.ts` following the existing file shape.
 2. Add it to the ISOLATED `content_scripts[0].js` array in `manifest.json`, **before** `bootstrap.js`.
 3. If the page must observe the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. The manifest declares no `web_accessible_resources` at all (IP-20, `SECURITY.md`, Known limitations), so nothing is injected by URL.
-4. Add a toggle and default in `options/options.ts` and a chip in `popup/popup.ts` if it deserves one.
+4. Add the default to `core/config-schema.ts`, a `GROUPS` entry (which renders the toggle) in `options/options.ts`, and a chip in `popup/popup.ts` if it deserves one.
 5. Document it in `README.md` (feature list + Protected surfaces table).
 
 ---
@@ -169,7 +175,7 @@ Use a scope when the change is confined to one area. Omit it when the change is 
 | Scope | Area |
 |---|---|
 | `canvas`, `webgl`, `audio`, `webrtc`, `fonts`, `screen`, `navigator`, `useragent`, `timezone`, `sensors`, `touch`, `media`, `geolocation`, `detection` | A single protected surface (`content/hooks_*.ts`). |
-| `core` | `core/` — PRNG, hashing, salts, stealth, timing. |
+| `core` | `core/` — PRNG, hashing, salts, stealth, timing, persona, config, antibot, shared-tables, chrome-versions. |
 | `content` | Content-script infrastructure that is not a single surface. |
 | `background` | The service worker. |
 | `popup` | The toolbar popup. |
