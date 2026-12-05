@@ -42,7 +42,7 @@
     // GAP-24: cross-device config sync is now an explicit choice. The
     // storage.sync mirror and the adopt/pull path both run only when this is
     // true, so the default keeps every setting on this device - which is what
-    // PRIVACY.md claimed all along while the mirror ran unconditionally.
+    // the policy doc claimed all along while the mirror ran unconditionally.
     syncConfig: false,
     enableWebRTCProtection: true,
     // P2 7.2: one explicit tri-state replaces the three overlapping WebRTC

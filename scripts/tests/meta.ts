@@ -17,7 +17,6 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
-import { releaseChangelog } from '../bump-version.ts';
 import { validateMessage } from '../commit-msg.ts';
 import { zipBuffer } from '../lib/zip.ts';
 
@@ -222,20 +221,9 @@ export function run (h) {
     noReleases.released.length === 0 && noReleases.manifestBehind === false
   );
 
-  // The live file must satisfy the invariant too. This mirrors the gate, so a
-  // suite run reports the drift as well.
-  const manifest = JSON.parse(h.read('manifest.json'));
-  const live = vh.changelogVersionDrift(h.read('CHANGELOG.md'), manifest.version);
-  h.assert(
-    'the shipped CHANGELOG is never ahead of manifest.json',
-    live.manifestBehind === false,
-    'CHANGELOG.md newest release is ' + live.newest + ' but manifest.json ships ' + manifest.version
-  );
-  h.assert(
-    'the shipped CHANGELOG is ordered newest first',
-    live.outOfOrder.length === 0,
-    live.outOfOrder.join(', ')
-  );
+  // The repository ships no CHANGELOG.md (removed with the round 6 audit
+  // document set), so only the helper's own behaviour is pinned above; the
+  // live-file invariant went with the file.
 
   // ---------------------------------------------------------------------
   // README storage table (IMP-12)
@@ -349,51 +337,6 @@ export function run (h) {
     !/\bradiusX\b|\bradiusY\b/.test(touchCode),
     'a radius field is now referenced in code: re-read the P-2 rationale in hooks_touch.js'
   );
-
-  // ---------------------------------------------------------------------
-  // CHANGELOG write path (IMP-11, scripts/bump-version.ts)
-  // ---------------------------------------------------------------------
-  const openChangelog = [
-    '# Changelog',
-    '',
-    '## [Unreleased]',
-    '',
-    '### Fixed',
-    '',
-    '- a fix',
-    '',
-    '## [1.0.0] - 2024-12-01',
-    '',
-    '- first release'
-  ].join(EOL);
-  const bumped = releaseChangelog(openChangelog, '1.1.0', '2026-01-02');
-  h.assert('the bump releases [Unreleased] under a dated heading',
-    bumped.changed === true && bumped.text.indexOf('## [1.1.0] - 2026-01-02') !== -1, bumped.reason);
-  h.assert('the bump keeps a fresh [Unreleased] above the new release',
-    bumped.text.indexOf('## [Unreleased]') !== -1 &&
-      bumped.text.indexOf('## [Unreleased]') < bumped.text.indexOf('## [1.1.0] - 2026-01-02'));
-  h.assert('the bump moves the accumulated entries under the new heading',
-    bumped.text.split('## [1.1.0] - 2026-01-02')[1].indexOf('- a fix') !== -1);
-  h.assert('the bump preserves the older release sections',
-    bumped.text.indexOf('## [1.0.0] - 2024-12-01') !== -1 &&
-      bumped.text.indexOf('- first release') !== -1);
-  const bumpedAgain = releaseChangelog(bumped.text, '1.1.0', '2026-01-02');
-  h.assert('the bump is idempotent and never duplicates a heading',
-    bumpedAgain.changed === false &&
-      bumpedAgain.text === bumped.text &&
-      bumped.text.split('## [1.1.0]').length === 2,
-    bumpedAgain.reason);
-  const emptyUnreleased = releaseChangelog(
-    '## [Unreleased]' + EOL + EOL + '## [1.0.0] - 2024-12-01' + EOL,
-    '1.1.0',
-    '2026-01-02'
-  );
-  h.assert('the bump invents no empty release for an empty [Unreleased]',
-    emptyUnreleased.changed === false && emptyUnreleased.text.indexOf('1.1.0') === -1,
-    emptyUnreleased.reason);
-  const noSection = releaseChangelog('# Changelog' + EOL, '1.1.0', '2026-01-02');
-  h.assert('the bump leaves a changelog without [Unreleased] alone',
-    noSection.changed === false && noSection.text === '# Changelog' + EOL, noSection.reason);
 
   // ---------------------------------------------------------------------
   // CI workflow (IMP-10)
@@ -654,8 +597,8 @@ export function run (h) {
   //
   // The walk compared runtime .js/.css/.html/.json, images/*.png,
   // _locales/*.json and manifest.json, while scripts/build.ts step 3 also
-  // copies README.md, LICENSE and CHANGELOG.md - so a dist/ carrying last
-  // month's CHANGELOG compared equal to a fresh build. The doc list is
+  // copies README.md and LICENSE - so a dist/ missing one of them, or holding
+  // a document the build dropped, compared equal to a fresh build. The doc list is
   // pinned against build.ts's own DOCS array, and the residue direction
   // (a file in dist/ that build/ never produced) is driven on seeded lists.
   // ---------------------------------------------------------------------
@@ -666,10 +609,10 @@ export function run (h) {
     ? (docsArray[1].match(/'[^']+'/g) || []).map((m) => m.slice(1, -1))
     : [];
   h.assert('IMP-77: the packaged doc list matches scripts/build.ts DOCS',
-    buildDocs.length === 3 && vh.packagedDocs().join() === buildDocs.join(),
+    buildDocs.length === 2 && vh.packagedDocs().join() === buildDocs.join(),
     'verify=' + vh.packagedDocs().join() + ' build=' + buildDocs.join());
-  h.assert('IMP-77: the doc list names the three shipped documents',
-    vh.packagedDocs().join() === 'README.md,LICENSE,CHANGELOG.md',
+  h.assert('IMP-77: the doc list names the two shipped documents',
+    vh.packagedDocs().join() === 'README.md,LICENSE',
     JSON.stringify(vh.packagedDocs()));
   // A stale doc and a stale logo are the same comparison as a stale .js: the
   // file is present in both trees and the bytes differ. That comparison is
@@ -916,12 +859,9 @@ export function run (h) {
 
   // The live documents are checked against the live sources by verify.ts; here
   // only the claims that a reviewer reads as prose are pinned.
-  const privacy = h.read('PRIVACY.md');
   const security = h.read('SECURITY.md');
-  h.assert('PRIVACY.md says settings are stored locally unless sync is on',
-    privacy.indexOf('Settings are stored locally; nothing leaves the device unless you turn on') !== -1);
-  h.assert('PRIVACY.md no longer claims every key lives in local storage',
-    privacy.indexOf('ss_salt_generation` | local') !== -1);
+  // PRIVACY.md was removed with the round 6 audit document set; README.md
+  // carries the storage claim and verify.ts compares the live area table.
   // IMP-16: the handshake no longer carries the config, so the old "cannot
   // authenticate its sender" limitation is gone; what the page can and cannot
   // reach is the port transfer.
@@ -977,12 +917,6 @@ export function run (h) {
       runtimeSources.some((rel) => rel.indexOf('background/') === 0) &&
       typecheckUncovered.length === 0,
     'the scope is still core/-only');
-  const buildTypecheckDoc = h.read('BUILD.md');
-  const typecheckUndocumented = runtimeSources.filter((rel) => buildTypecheckDoc.indexOf('`' + rel + '`') === -1);
-  h.assert('BUILD.md names every typechecked module in its typecheck section',
-    typecheckUndocumented.length === 0,
-    'missing: ' + typecheckUndocumented.join(', '));
-
   // ---------------------------------------------------------------------
   // Packaging --out guard (IMP-01)
   //
@@ -1123,8 +1057,6 @@ export function run (h) {
     ['README.md', /alias for verify/i, '`pnpm test` is not an alias for verify'],
     ['AGENTS.md', /alias for verify/i, 'AGENTS.md no longer calls pnpm test an alias'],
     ['CONTRIBUTING.md', /alias for `pnpm run verify`/i, 'CONTRIBUTING.md documents what pnpm test runs'],
-    ['ARCHITECTURE.md', /`switch` on/i, 'the router is not documented as a switch'],
-    ['ARCHITECTURE.md', /\*\*Gaps:\*\*\s*None/i, 'the testing strategy no longer claims no gaps'],
     ['CONTRIBUTING.md', /nothing to install/i, 'CONTRIBUTING.md states the dev dependencies'],
     ['CONTRIBUTING.md', /only automated gate/i, 'CONTRIBUTING.md lists the full CI gate'],
     ['AGENTS.md', /only automated gate/i, 'AGENTS.md lists the full CI gate']
@@ -1133,38 +1065,9 @@ export function run (h) {
     h.assert(label, !re.test(h.read(rel)));
   });
 
-  const architecture = h.read('ARCHITECTURE.md');
-  ['GET_STATS', 'RESET_STATS', 'GET_DIAGNOSTICS', 'UPDATE_ROTATION_CONFIG'].forEach((type) => {
-    h.assert('ARCHITECTURE.md documents ' + type, architecture.indexOf('`' + type + '`') !== -1);
-  });
-  h.assert('ARCHITECTURE.md describes the dispatch as an if/else chain',
-    architecture.indexOf('`if`/`else` chain') !== -1);
-  // GATE-07: this used to REQUIRE the two claims that had become false - the
-  // rotation queue and installer failures are executed by
-  // scripts/tests/rotation.ts (concurrent rotations, the salt-guard sweep, a
-  // failed bootstrap, ss_diagnostics), so the document listed covered ground as
-  // untested and this assertion kept it that way. The remaining true gap is the
-  // storage path inside core/config.js, and the stale claims are now banned
-  // rather than required.
-  h.assert('ARCHITECTURE.md names the one real remaining testing gap',
-    architecture.indexOf('Storage-path execution') !== -1 &&
-      architecture.indexOf('core/config.js') !== -1 &&
-      architecture.indexOf('Rotation-queue behaviour') === -1 &&
-      architecture.indexOf('Installer failure') === -1,
-    [
-      architecture.indexOf('Storage-path execution') === -1 ? 'the real gap is not named' : '',
-      architecture.indexOf('Rotation-queue behaviour') !== -1 ? 'rotation-queue behaviour is still listed as untested' : '',
-      architecture.indexOf('Installer failure') !== -1 ? 'installer failure is still listed as untested' : ''
-    ].filter(Boolean).join(' | '));
-
   const contributing = h.read('CONTRIBUTING.md');
-  const buildDoc = h.read('BUILD.md');
   h.assert('CONTRIBUTING.md says the browser tests need a build first',
     /test:e2e/.test(contributing) && /build\.ts/.test(contributing));
-  h.assert('BUILD.md says the browser tests need a build first',
-    /test:e2e/.test(buildDoc) && /build\.ts/.test(buildDoc));
-  h.assert('BUILD.md keeps the correct `pnpm test` wording',
-    /core unit tests/i.test(buildDoc));
 
   // The dist/ claim lives in the freshness section of verify.ts; dist/ is
   // git-ignored build output. The rule table in that file necessarily quotes
@@ -1335,25 +1238,6 @@ export function run (h) {
       (versionTable[versionTable.length - 1] ? majorOf(versionTable[versionTable.length - 1]) : -1) === newestMajor,
     'duplicates or the newest major is not the last entry: ' + JSON.stringify(versionTable.slice(-3)));
 
-  // PROP-34: ARCHITECTURE §9 is the map a maintainer uses to find a tool, and it
-  // had drifted twice - the layout listed neither `worker_shim.js` nor six of the
-  // scripts, and pointed at a section that quotes line counts. The script list is
-  // derived from the directory instead of restated.
-  const archDoc = h.read('ARCHITECTURE.md');
-  const layoutAt = archDoc.indexOf('## 9. File layout');
-  const layoutEnd = layoutAt === -1 ? -1 : archDoc.indexOf('## 10.', layoutAt);
-  const layout = layoutAt === -1 ? '' : archDoc.slice(layoutAt, layoutEnd === -1 ? undefined : layoutEnd);
-  const scriptNames = readdirSync(join(h.ROOT, 'scripts'))
-    .filter((file) => file.endsWith('.ts'))
-    .sort();
-  const layoutlessScripts = scriptNames.filter((file) => layout.indexOf('── ' + file) === -1);
-  h.assert('PROP-34: ARCHITECTURE.md §9 lists every script',
-    scriptNames.length >= 10 && layoutlessScripts.length === 0,
-    'unnamed in the layout: ' + layoutlessScripts.join(', '));
-  h.assert('PROP-34: the layout names the worker shim and the ambient types',
-    layout.indexOf('worker_shim.ts') !== -1 && layout.indexOf('global-types.d.ts') !== -1,
-    'the MAIN-world shim or the declaration file is missing from §9');
-
   // The "never invent a build number" half. IP-07 (core half) inverted the
   // fallback: the pick is the newest release that is NOT NEWER than the host, so
   // a host past the table is served the table's newest entry (a downgrade claim -
@@ -1463,28 +1347,11 @@ export function run (h) {
   // IP-64 / IP-65 / IP-66: the documentation gates, asserted on the gate itself.
   {
     const verifySrc = readText('scripts/verify.ts');
-    h.assert('IP-64 the gate requires BUILD.md to name every suite',
-      verifySrc.indexOf('BUILD.md names all ') !== -1 &&
-        verifySrc.indexOf('not named in BUILD.md: ') !== -1,
-      'the suite-list gate is gone');
     h.assert('IP-65 the gate checks the README console lines against build/',
       verifySrc.indexOf('[shapeshift]') !== -1 &&
         verifySrc.indexOf('every console line the README quotes is printed by the runtime') !== -1,
       'the console-claim gate is gone');
-    h.assert('IP-66 the gate checks the CHANGELOG for a hard assertion count',
-      /COUNT_CLAIM/.test(verifySrc) &&
-        verifySrc.indexOf('the CHANGELOG quotes no assertion count nothing computes') !== -1,
-      'the assertion-count gate is gone');
-    const changelog = readText('CHANGELOG.md');
-    const unreleasedAt = changelog.indexOf('## [Unreleased]');
-    const unreleased = unreleasedAt === -1 ? '' :
-      changelog.slice(unreleasedAt, changelog.indexOf('## [', unreleasedAt + 5) === -1
-        ? undefined : changelog.indexOf('## [', unreleasedAt + 5));
-    h.assert('IP-66 the Unreleased section states no assertion count',
-      unreleased.length > 0 && !/\b\d[\d,]*\s+(?:unit\s+)?assertions\b/.test(unreleased),
-      'a numeral in Unreleased rots on the next assertion that is added');
   }
-
   // IP-67: `'^.*$'` matches every name, so the pattern beside `caughtErrors`
   // used to switch the rule off instead of narrowing it.
   {
