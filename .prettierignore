@@ -16,7 +16,7 @@ blob-report/
 # style Prettier cannot express (a space before every function's parameter list,
 # which the substring-based gates in scripts/ depend on), so those directories
 # are excluded deliberately and permanently. What IS checked is the Playwright
-# suite under tests/, plus the JSON/YAML config at the root - see the
+# suite under tests/, plus the root `tsconfig*.json` files - see the
 # "formatting scope" check in scripts/verify.ts, which fails if this file grows
 # an inert `!` line or if that checked set ever becomes empty.
 core/

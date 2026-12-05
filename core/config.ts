@@ -425,6 +425,16 @@
   // the fields it knows about and the worker - the only writer of the key -
   // merges them under its queue. Nothing here touches session storage.
   let diagnosticReportWarned = false;
+  // CORE-04: a diagnostic that never reaches the worker is exactly the blind
+  // spot these fields exist to close, so a dead channel - or a worker that
+  // answered `success: false` - is logged once per page context, because this
+  // runs on every page load.
+  const warnOnce = (error?: unknown): void => {
+    if (diagnosticReportWarned) return;
+    diagnosticReportWarned = true;
+    console.warn('[shapeshift][config] Could not report a diagnostic to the worker:',
+      (error && (error as Error).message) ? (error as Error).message : String(error));
+  };
   /**
    * Ask the worker to merge a diagnostics patch into ss_diagnostics.
    * @param {Record<string, unknown>} patch - Fields to record; the worker
@@ -436,15 +446,15 @@
       if (typeof chrome === 'undefined' || !chrome.runtime) return;
       if (typeof chrome.runtime.sendMessage !== 'function') return;
       const pending = chrome.runtime.sendMessage({ type: 'SS_DIAGNOSTIC', patch: patch });
-      if (!pending || typeof pending.catch !== 'function') return;
-      pending.catch(function (error) {
-        // CORE-04: a diagnostic that never reaches the worker is exactly the
-        // blind spot these fields exist to close, so the dead channel is logged
-        // - once per page context, because this runs on every page load.
-        if (diagnosticReportWarned) return;
-        diagnosticReportWarned = true;
-        console.warn('[shapeshift][config] Could not report a diagnostic to the worker:',
-          (error && error.message) ? error.message : String(error));
+      if (!pending || typeof pending.then !== 'function') return;
+      // IMPROVEMENTS-L4: a REFUSAL is a resolved promise, so `.catch()` alone
+      // never fired for the one failure this warning exists for - the worker
+      // answered `{success:false, code:'diagnostics-write-failed'}` because the
+      // session area would not take the write. Read the flag.
+      pending.then(function (reply) {
+        if (reply && reply.success === false) warnOnce();
+      }).catch(function (error) {
+        warnOnce(error);
       });
     } catch (e) { /* diagnostics are best-effort */ }
   };

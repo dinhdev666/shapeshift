@@ -42,6 +42,9 @@
   // The sampler is only invoked under the debug flag. Passing a no-op keeps the
   // call sites below simple without paying for two fingerprint sweeps a load.
 
+  // IMPROVEMENTS-L4: one warning per page context for a refused install report.
+  let diagnosticReportWarned = false;
+
   // C1: `ready` cannot reject (bootstrap catches everything), but this callback
   // can - the debug sampler, `cleanupGlobals()` or any unexpected throw. Without
   // a handler that produced an unhandled rejection AND skipped the cleanup, so
@@ -189,7 +192,19 @@
           // message exactly as before.
           failedSurfaces: failedSurfaces
         });
-        if (report && typeof report.catch === 'function') report.catch(() => {});
+        // IMPROVEMENTS-L4: the worker answers `{success:false}` when the
+        // diagnostics write itself failed. That is a resolved promise, so the
+        // `.catch()` below never saw it and the install report's one failure
+        // mode was silent. Log it once per page context.
+        if (report && typeof report.then === 'function') {
+          report.then((reply) => {
+            if (reply && reply.success === false && !diagnosticReportWarned) {
+              diagnosticReportWarned = true;
+              console.warn('[shapeshift] The worker refused the hook-status report:',
+                reply.code || 'diagnostics-write-failed');
+            }
+          }).catch(() => {});
+        }
       }
     } catch (e) {
       // Diagnostics are optional; installation already succeeded.

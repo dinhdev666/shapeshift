@@ -60,9 +60,10 @@ reports the same values as its parent, which is what stops a page from using
 
 ShapeShift is fully offline. It makes no network requests, contains no
 analytics, and has no remote code. Everything it stores stays in this browser
-profile, in one of two `chrome.storage` areas — `local` for anything that is part
-of your persistent identity, `session` for the record of the current browser
-session:
+profile, in one of two local `chrome.storage` areas — `local` for anything that
+is part of your persistent identity, `session` for the record of the current
+browser session — plus one mirror while **Sync settings** is on (see below; it
+ships off, and only `ssConfig` travels):
 
 | Key | Area | Contents |
 |---|---|---|

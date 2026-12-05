@@ -81,7 +81,15 @@
           // ss-lint-allow: wall-clock (a diagnostic timestamp, never a seed input)
           patch: { corruptSalt: label, corruptSaltAt: new Date().toISOString() }
         });
-        if (sent && typeof sent.catch === 'function') sent.catch(function () { });
+        if (sent && typeof sent.then === 'function') {
+          // IMPROVEMENTS-L4/L5: a refusal is a resolved promise, and the latch
+          // above is set before the send - so release it when the worker says
+          // the record was not stored, and the next corrupt salt is reported
+          // again instead of being swallowed for the page's lifetime.
+          sent.then(function (reply) {
+            if (reply && reply.success === false) corruptSaltReported = null;
+          }).catch(function () { });
+        }
       }
     } catch (e) {
       // Best effort; fail-closed is the contract.

@@ -17,7 +17,7 @@ Built from the ground up with a premium control-room interface: deep-space glass
 
 - **Deterministic by design** — one persistent salt plus the page origin seeds a Xoshiro128** PRNG, so the same site always sees the same spoofed values until you rotate.
 - **Per-origin identities** — each origin gets its own noise profile; a tracker cannot correlate two sites.
-- **Offline and silent** — no network calls, no telemetry, nothing leaves the browser.
+- **Offline and silent** — no network calls, no telemetry, nothing leaves the browser unless you turn on **Sync settings** (off by default, and then one setting is mirrored through your own browser profile).
 - **Reversible hooks** — every patch is tracked, keeps the descriptor flags of the member it replaces, and the `ss*` globals it installs are non-enumerable, so neither the wrapper nor the tracking shows up in a key count.
 
 ## Protected surfaces

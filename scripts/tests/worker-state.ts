@@ -468,17 +468,36 @@ export async function run (h) {
 
     // Validation: unknown keys, bad values and junk origins are dropped, not
     // stored; the response says which.
+    // A delta with one usable field and two refused ones applies the field and
+    // reports the rest (IMPROVEMENTS-M1: the refusal below is the all-dropped
+    // case, which GAP-33 already refused for a junk ORIGIN).
+    const partial = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin,
+      patch: { persona: 'solaris', nonsense: true, rotationHours: 2 }
+    });
+    await settle();
+    assert('CORE-02: invalid fields are dropped and reported',
+      !!partial && partial.success === true && Array.isArray(partial.dropped) &&
+      partial.dropped.length === 2 &&
+      !Object.prototype.hasOwnProperty.call(
+        w.local.store.ss_site_settings[origin], 'nonsense'),
+      JSON.stringify(partial));
+
+    // IMPROVEMENTS-M1: a delta whose EVERY field is refused used to answer
+    // `success: true` (the all-dropped test compares the bare origin, and a
+    // field refusal only pushed `origin:key`), so the popup toasted "saved" for
+    // a store that was never written.
     const dirty = await w.send({
       type: 'SS_UPDATE_SITE_SETTING',
       origin,
       patch: { persona: 'solaris', nonsense: true, rotationHours: 99999 }
     });
     await settle();
-    assert('CORE-02: invalid fields are dropped and reported',
-      !!dirty && dirty.success === true && Array.isArray(dirty.dropped) &&
-      dirty.dropped.length === 3 &&
-      !Object.prototype.hasOwnProperty.call(
-        w.local.store.ss_site_settings[origin], 'nonsense'),
+    assert('CORE-02: an all-dropped delta is refused, not saved',
+      !!dirty && dirty.success === false && dirty.code === 'invalid-origin' &&
+      Array.isArray(dirty.dropped) && dirty.dropped.length === 4 &&
+      dirty.dropped.indexOf(origin) !== -1,
       JSON.stringify(dirty));
 
     const junk = await w.send({ type: 'SS_UPDATE_SITE_SETTING', origin: 'chrome-extension://abc', patch: { enabled: false } });

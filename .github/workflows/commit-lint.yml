@@ -80,11 +80,15 @@ jobs:
       # else the second parent of the checked-out merge commit. Each step is
       # guarded: a fetch that fails must not paint a red X on valid commits.
       #
-      # Three cases have no usable `before`: a brand-new branch (all zeros), a
-      # manual run, and a force-push, whose `before` names a commit the pushed
-      # history no longer contains. All three fall back to the whole reachable
-      # history. Without that fallback a forced update - the very operation that
-      # needs its new messages checked - would resolve no range at all.
+      # Four cases have no range to judge: a brand-new branch (all zeros), a
+      # manual run, a force-push whose `before` names a commit the pushed history
+      # no longer contains, and a RESOLVABLE but empty range - a push that rewinds
+      # the branch to an ancestor, or a pull request whose head is already
+      # contained in its base. All four fall back to the whole reachable history.
+      # Without that fallback a forced update - the very operation that needs its
+      # new messages checked - would resolve no range at all, and since round 5 an
+      # empty explicit range makes the validator exit 2, so the job would paint a
+      # red X that no commit message can fix.
       - name: Pick the commit range
         id: range
         env:
@@ -95,6 +99,10 @@ jobs:
         run: |
           have_commit () { git rev-parse --verify --quiet "$1^{commit}" > /dev/null; }
           everything () { echo "args=--all" >> "$GITHUB_OUTPUT"; }
+          # IMPROVEMENTS-H3: `commit-msg.ts` exits 2 for an explicit range that
+          # resolves to no commits, so an empty range has to fall back like an
+          # unusable `before` does.
+          empty_range () { [ "$(git rev-list --count "$1..$2" 2>/dev/null || echo 1)" = "0" ]; }
 
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             everything
@@ -106,6 +114,11 @@ jobs:
             exit 0
           fi
           if [ "$EVENT" != "pull_request" ]; then
+            if empty_range "$BASE_SHA" "$HEAD_SHA"; then
+              echo "::notice::the pushed range resolves to no commits (a rewound branch); checking all of it"
+              everything
+              exit 0
+            fi
             echo "args=--range $BASE_SHA..$HEAD_SHA" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -119,6 +132,11 @@ jobs:
             else
               head=HEAD
             fi
+          fi
+          if empty_range "$BASE_SHA" "$head"; then
+            echo "::notice::the pull request range resolves to no commits; checking all of it"
+            everything
+            exit 0
           fi
           echo "args=--range $BASE_SHA..$head" >> "$GITHUB_OUTPUT"
 

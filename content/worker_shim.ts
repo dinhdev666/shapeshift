@@ -134,7 +134,12 @@
       '    var desc=Object.getOwnPropertyDescriptor(dp,k)||{};',
       '    if(typeof orig!=="function")return;',
       '    var body={};',
-      '    Object.assign(body,{["_"](){var t=orig.call(this);var lab=P.zoneLabels?P.zoneLabels[String(this.getTimezoneOffset())]:undefined;if(!lab)lab=P.zoneLabel;return typeof t==="string"&&lab?t.replace(/\\([^()]*\\)\\s*$/,"("+lab+")"):t;}});',
+      // IMPROVEMENTS-M5: the `if(!lab)lab=P.zoneLabel;` fallback used to stand
+      // in for an offset the persona has no label for, which the page answers by
+      // leaving the text alone (an ICU long name can be offset-only, e.g. a
+      // Ramadan date in Africa/Casablanca) - so the two realms printed different
+      // strings for the same date. Both now substitute only when a label exists.
+      '    Object.assign(body,{["_"](){var t=orig.call(this);var lab=P.zoneLabels?P.zoneLabels[String(this.getTimezoneOffset())]:undefined;return typeof t==="string"&&lab?t.replace(/\\([^()]*\\)\\s*$/,"("+lab+")"):t;}});',
       '    var fn=body._;',
       '    try{Object.defineProperty(fn,"name",{value:k,configurable:true});}catch(e){}',
       '    try{Object.defineProperty(dp,k,{value:fn,writable:desc.writable!==false,enumerable:desc.enumerable===true,configurable:desc.configurable!==false});}catch(e){}',
@@ -199,7 +204,12 @@
       '          if(usesDefault)return arguments.length<2?new orig(P.locale):new orig(P.locale,options);',
       '          return new orig(locales,options);',
       '        };',
+      // IMPROVEMENTS-M3: a native constructor's own `prototype` is non-writable,
+      // while a `function`'s is writable, so the assignment above left a one-line
+      // tell. `writable` may be flipped to false even though the property is
+      // non-configurable: only the value and `configurable` are fixed.
       '        try{cwrap.prototype=orig.prototype;}catch(e){}',
+      '        try{Object.defineProperty(cwrap,"prototype",{value:orig.prototype,writable:false,enumerable:false,configurable:false});}catch(e){}',
       '        try{Object.defineProperty(cwrap,"name",{value:name,configurable:true});}catch(e){}',
       '        try{Object.defineProperty(cwrap,"length",{value:orig.length,configurable:true});}catch(e){}',
       '        try{Object.defineProperty(cwrap,"supportedLocalesOf",{value:orig.supportedLocalesOf,writable:true,enumerable:false,configurable:true});}catch(e){}',
@@ -240,9 +250,11 @@
       '      var base=(ureal&&typeof ureal.getHighEntropyValues==="function")?ureal.getHighEntropyValues(hints):Promise.resolve({});',
       '      return base.then(function(v){',
       '        var out={};for(var k in v)out[k]=v[k];',
-      '        out.brands=ub.map(function(b){return{brand:b.brand,version:b.version}});',
-      '        out.platform=P.userAgentData.platform;',
-      '        out.mobile=false;',
+      '        out.brands=ub;',
+      '        out.platform=String(P.userAgentData.platform);',
+      '        out.mobile=!!P.userAgentData.mobile;',
+      '        if(P.userAgentData.platformVersion)out.platformVersion=String(P.userAgentData.platformVersion);',
+      '        if(P.userAgentData.fullVersionList)out.fullVersionList=P.userAgentData.fullVersionList;',
       '        return out;',
       '      });',
       '    }};',
@@ -251,9 +263,18 @@
       // its own-property list is `["length","name"]` like the native accessor.
       // A reference through `.k` would CALL the getter here, so the getter is
       // taken off the descriptor before it is installed.
-      '    var uacc={get ["userAgentData"](){',
-      '      return {brands:ub.map(function(b){return{brand:b.brand,version:b.version}}),mobile:false,platform:P.userAgentData.platform,getHighEntropyValues:uget};',
-      '    }};',
+      // IMPROVEMENTS-H2: the accessor used to build a FRESH object literal on
+      // every read, so `navigator.userAgentData === navigator.userAgentData`
+      // was false inside a worker where it is true in a clean realm - a
+      // one-line oracle, and the exact bug the page world fixed in IMP-18 by
+      // hoisting the proxy. The object is built once and returned by reference.
+      // IMPROVEMENTS-M2: the page also overrides `platformVersion` and
+      // `fullVersionList`; copying only the real ones made a worker answer a
+      // different platform beside an identical brand list.
+      '    var uobj={brands:ub,mobile:!!P.userAgentData.mobile,platform:String(P.userAgentData.platform),getHighEntropyValues:uget};',
+      '    if(P.userAgentData.platformVersion)uobj.platformVersion=String(P.userAgentData.platformVersion);',
+      '    if(P.userAgentData.fullVersionList)uobj.fullVersionList=P.userAgentData.fullVersionList;',
+      '    var uacc={get ["userAgentData"](){return uobj;}};',
       '    var ugetter=Object.getOwnPropertyDescriptor(uacc,"userAgentData").get;',
       '    try{Object.defineProperty(ugetter,"name",{value:"get userAgentData",configurable:true});}catch(e){}',
       '    labs.set(uget,nativeText("getHighEntropyValues"));',

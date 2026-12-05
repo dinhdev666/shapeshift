@@ -309,8 +309,10 @@ export function run (h) {
   h.assert('an empty explicit --range exits 2, not 0', equalsForm === 2, 'exit ' + equalsForm);
   // No `--all` counterpart here: on CI the checked-out commit is the merge of
   // the branch into its base, whose message is not a Conventional Commit, so
-  // `--all` legitimately exits 1 there and 0 on a branch. The passing cases
-  // below are the positive control for the range form.
+  // `--all` legitimately exits 1 there and 0 on a branch.
+  // IMPROVEMENTS-L11: the positive control for the range form is the case
+  // BELOW, not the one above - a non-conforming message through `--range HEAD`
+  // must exit 1 (a blanket exit 2 would fail it), while an empty range is 2.
 
 
   // The list rule must be the reason, not an accident of the kebab-case regex.
@@ -466,6 +468,16 @@ export function run (h) {
     /0000000000000000000000000000000000000000/.test(workflow) &&
       /rev-parse --verify --quiet/.test(workflow),
     'a new branch and a force-push both need the --all fallback'
+  );
+  // IMPROVEMENTS-H3: an explicit range that resolves to no commits is an error
+  // (exit 2) since round 5, and a rewind push or a pull request already contained
+  // in its base produces exactly that - a red X no commit message can fix.
+  h.assert(
+    'the CI workflow falls back when the range resolves to no commits',
+    /empty_range \(\)/.test(workflow) &&
+      /rev-list --count/.test(workflow) &&
+      (workflow.match(/empty_range "\$BASE_SHA"/g) || []).length === 2,
+    'both the push and the pull request range need the empty-range fallback'
   );
   const pkg = JSON.parse(h.read('package.json'));
   h.assert(
