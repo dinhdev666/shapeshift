@@ -42,7 +42,7 @@ if (!isPackageableOut(OUT, ROOT)) {
   process.exit(1);
 }
 
-const DOCS = ['README.md', 'LICENSE', 'CHANGELOG.md'];
+const DOCS = ['README.md', 'LICENSE'];
 
 function runGate (args) {
   console.log('Running verify gate' + (args.length ? ' (' + args.join(' ') + ')' : '') + '...');

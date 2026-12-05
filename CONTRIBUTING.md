@@ -161,7 +161,7 @@ This repository uses **[Conventional Commits v1.0.0](https://www.conventionalcom
 | `fix` | A bug fix that changes observable behavior. |
 | `perf` | A change that improves speed or memory without changing behavior. |
 | `refactor` | A change that neither fixes a bug nor adds a feature. |
-| `docs` | Documentation only — `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `BUILD.md`, `CHANGELOG.md`, code comments. |
+| `docs` | Documentation only — `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, code comments. |
 | `test` | Adding or correcting tests, including the self-test harness in `content/`. |
 | `build` | Build system, packaging, `scripts/build.ts`, `package.json` scripts. |
 | `ci` | Continuous integration configuration. |
@@ -357,7 +357,6 @@ chore/drop-legacy-namespace
 2. Make your change. Keep commits atomic and conventional.
 3. Run `pnpm run verify`. It must print `PASS - n/n checks passed`.
 4. Complete the manual checklist in [`AGENTS.md`](AGENTS.md) section 8 for any change that touches a hook.
-5. Update `CHANGELOG.md` under an `Unreleased` heading if the change is user-visible.
 6. Open the pull request against `main`. In the description, state what changed, why, and how you verified it.
 7. A maintainer reviews. Address feedback with new commits — do not force-push during review.
 

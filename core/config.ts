@@ -1142,7 +1142,7 @@
       //
       // GAP-24: and only when the user asked for it. `syncConfig` defaults to
       // false, so the mirror is off until it is switched on - which is what
-      // PRIVACY.md claimed while the mirror ran unconditionally. Turning the
+      // the policy doc claimed while the mirror ran unconditionally. Turning the
       // switch off stops every future write; the replica already in sync is
       // left alone (clearing it is Chrome's Sync UI, not ours).
       try {

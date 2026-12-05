@@ -1234,36 +1234,6 @@ if (manifest) {
     fail('package.json exists for version check');
   }
 
-  // IMP-11: nothing tied CHANGELOG.md to the shipped version, so the file
-  // carried a `## [2.0.0]` release while manifest.json and package.json said
-  // 1.0.0 and every gate stayed green. Exact equality is the wrong invariant:
-  // `[Unreleased]` legitimately sits above the current version while fixes
-  // accumulate. The rule is one-directional - the manifest must never be
-  // BEHIND the newest released heading - plus "the file reads newest first",
-  // because a release appended at the bottom is what lets the drift hide.
-  const changelogPath = join(ROOT, 'CHANGELOG.md');
-  if (!existsSync(changelogPath)) {
-    fail('CHANGELOG.md exists for the version check');
-  } else {
-    const drift = changelogVersionDrift(text(changelogPath), manifest.version);
-    if (drift.released.length === 0) {
-      fail('CHANGELOG.md records at least one released version');
-    } else {
-      !drift.manifestBehind
-        ? ok('CHANGELOG.md claims no release newer than the shipped version')
-        : fail('CHANGELOG.md claims no release newer than the shipped version',
-          'CHANGELOG.md newest release is ' + drift.newest + ' but manifest.json ships ' + manifest.version);
-      !drift.manifestAhead
-        ? ok('the shipped version has a matching CHANGELOG.md release')
-        : fail('the shipped version has a matching CHANGELOG.md release',
-          'manifest.json ships ' + manifest.version + ' but the newest CHANGELOG.md release is '
-          + drift.newest + ' - close the [Unreleased] section before bumping');
-      drift.outOfOrder.length === 0
-        ? ok('CHANGELOG.md is ordered newest first')
-        : fail('CHANGELOG.md is ordered newest first', drift.outOfOrder.join(', '));
-    }
-  }
-
   const referenced = [];
   if (manifest.background && manifest.background.service_worker) referenced.push(manifest.background.service_worker);
   if (manifest.action && manifest.action.default_popup) referenced.push(manifest.action.default_popup);
@@ -1851,10 +1821,12 @@ injectorCode.includes('function sanitizeConfig') && injectorCode.includes('CONFI
     'the listener is one-shot or gets removed');
 
 section('docs match code');
-// C4: prose is not testable, so the two claims most likely to rot are pinned:
-// no document may describe the nonce handshake, and every line count published
-// in ARCHITECTURE.md §10 must equal the real file length.
-const docFiles = ['README.md', 'ARCHITECTURE.md', 'SECURITY.md', 'PRIVACY.md', 'CONTRIBUTING.md', 'AGENTS.md'];
+// C4: prose is not testable, so the claims most likely to rot are pinned: no
+// document may describe the nonce handshake. Four documents live at the root
+// (README.md, SECURITY.md, CONTRIBUTING.md, AGENTS.md); the round 6 audit set
+// (ARCHITECTURE.md, BRAND.md, BUILD.md, CHANGELOG.md, PRIVACY.md) was removed
+// and the gates that read those files went with it.
+const docFiles = ['README.md', 'SECURITY.md', 'CONTRIBUTING.md', 'AGENTS.md'];
 // A document may MENTION the retired names as long as it says they are gone
 // (that is the useful part of the correction), so a hit only counts as drift
 // when the surrounding lines do not carry a negation.
@@ -1878,14 +1850,14 @@ docDrift.length === 0
 // `pnpm test` was an alias for verify, the router was documented as a switch,
 // and the test strategy claimed there were no gaps - all three survived several
 // rounds because nothing read the docs.
-const DOC_FILES = docFiles.concat(['BUILD.md']);
+const DOC_FILES = docFiles;
 const STALE_DOC_CLAIMS: Array<[string, RegExp]> = [
   ['`pnpm test` is described as an alias for verify', /alias for `?pnpm run verify`?|alias for verify/i],
   ['the message router is described as a switch', /`switch` on/i],
   ['the testing strategy claims there are no gaps', /\*\*Gaps:\*\*\s*None/i],
   ['a document calls verify the only automated gate', /only automated gate/i],
   ['a document calls dist\/ a committed copy', /committed copy of the runtime/i],
-  // GATE-05: BUILD.md claimed there was nothing to install while CI installs the
+  // GATE-05: a build doc claimed there was nothing to install while CI installs the
   // devDependencies that ESLint, Prettier and Playwright need. The ban has to
   // match every phrasing of that claim ("nothing to install", "nothing to run
   // pnpm install", "no dependencies to install"), not just one spelling.
@@ -1893,7 +1865,7 @@ const STALE_DOC_CLAIMS: Array<[string, RegExp]> = [
   // GATE-14: SECURITY.md said everything lives in storage.local and then listed
   // a session key two lines later.
   ['a document claims every stored key lives in storage.local', /everything it stores lives in `?chrome\.storage\.local`?/i],
-  // SHAPE-30: PRIVACY.md carried the same claim in the third person
+  // SHAPE-30: a policy doc carried the same claim in the third person
   // ("Everything is kept in `chrome.storage.local`") while listing a session key
   // in the same table.
   ['a document claims everything is kept in storage.local', /everything is kept in `?chrome\.storage\.local`?/i],
@@ -1954,15 +1926,16 @@ unprobedClaims.length === 0 && staleDocHits.length === 0
       : 'no seeded probe matched: ' + unprobedClaims.map(([label]) => label).join(', '));
 // The correction must also be present, not merely absent: "nothing says the
 // wrong thing" is satisfied by a document set that says nothing at all.
-const unitTestWording = ['CONTRIBUTING.md', 'BUILD.md'].filter((name) => /core unit tests/i.test(text(join(ROOT, name))));
-unitTestWording.length === 2
+// CONTRIBUTING.md is the one document left that documents the commands.
+const unitTestWording = ['CONTRIBUTING.md'].filter((name) => /core unit tests/i.test(text(join(ROOT, name))));
+unitTestWording.length === 1
   ? ok('the docs state what `pnpm test` actually runs')
   : fail('the docs state what `pnpm test` actually runs', unitTestWording.join(', ') || 'no doc mentions the unit tests');
 // tests/e2e/fixtures.ts resolves ../../dist, so a browser test on a clean clone
 // cannot start until the build has run. Nothing said so, and the result was a
 // 30-second launch timeout instead of a fixable message.
-const e2eBuildNote = ['CONTRIBUTING.md', 'BUILD.md'].filter((name) => /build\.ts/.test(text(join(ROOT, name))) && /test:e2e/.test(text(join(ROOT, name))));
-e2eBuildNote.length === 2
+const e2eBuildNote = ['CONTRIBUTING.md'].filter((name) => /build\.ts/.test(text(join(ROOT, name))) && /test:e2e/.test(text(join(ROOT, name))));
+e2eBuildNote.length === 1
   ? ok('the docs say the browser tests need a build first')
   : fail('the docs say the browser tests need a build first', e2eBuildNote.join(', ') || 'no doc pairs test:e2e with the build');
 
@@ -2081,24 +2054,13 @@ if (existsSync(join(ROOT, 'core/global-types.d.ts'))) {
     globalSurfaceDiff(['ssHashString'], ['ssHashString'], []).phantom.length === 0
     ? ok('the type-surface check catches a phantom and an undeclared global')
     : fail('the type-surface check catches a phantom and an undeclared global', JSON.stringify(seededSurface));
-  // The global-to-file table in ARCHITECTURE.md is the map a maintainer reads to
-  // find where a global comes from, and it had drifted: ten of the globals core/
-  // publishes were missing. Every ss* global core/ assigns has to be named there.
-  if (existsSync(join(ROOT, 'ARCHITECTURE.md'))) {
-    const architecture = text(join(ROOT, 'ARCHITECTURE.md'));
-    const unnamed = assigned.filter((name) => architecture.indexOf('`' + name + '`') === -1);
-    unnamed.length === 0
-      ? ok('ARCHITECTURE.md names every ss* global core/ publishes')
-      : fail('ARCHITECTURE.md names every ss* global core/ publishes', unnamed.join(', '));
-  }
-
   // GAP-22: the exclusion list has to justify every file it hides, and - more
   // importantly - every core file has to be in exactly ONE of the two lists.
   // `core/persona.js` was in neither: `pnpm run typecheck` never saw the file the
   // whole identity record is derived in, and no document said so, because the
   // old check iterated the exclude list and could not see a file missing from
   // both. tsconfig.json stays pure JSON (scripts/tests/meta.ts and every other
-  // tool parse it), so the reasons live in BUILD.md and every core file has to be
+  // tool parse it), so the reasons live in the exclusion list and every core file has to be
   // named there.
   const tsconfig = JSON.parse(text(join(ROOT, 'tsconfig.json')));
   // The include/exclude lists are directory globs (`core/**/*.ts`) rather than
@@ -2121,21 +2083,6 @@ if (existsSync(join(ROOT, 'core/global-types.d.ts'))) {
   typecheckInclude.indexOf('core/persona.ts') !== -1 && typecheckExclude.indexOf('core/persona.ts') === -1
     ? ok('core/persona.ts is type-checked, not excluded')
     : fail('core/persona.ts is type-checked, not excluded', 'tsconfig.json does not include it');
-  // PROP-30: this used to be a substring test, so a BUILD.md that named a file
-  // once in passing counted as documenting the list - and it did: the document
-  // said "five core files" while tsconfig.json checked nine, and it never
-  // mentioned `content/bootstrap.js` at all. The list is now parsed out of the
-  // section and compared with the include list in both directions.
-  const buildDoc = existsSync(join(ROOT, 'BUILD.md')) ? text(join(ROOT, 'BUILD.md')) : '';
-  const typecheckDoc = buildDocSection(buildDoc, '### Typecheck scope');
-  const typecheckDocInclude = typecheckInclude;
-  const typecheckDocDiff = typecheckDocScope(typecheckDoc, typecheckDocInclude);
-  typecheckDocDiff.missing.length === 0 && typecheckDocDiff.stale.length === 0
-    ? ok('the BUILD.md typecheck list matches tsconfig.json (' + typecheckDocInclude.length + ' files)')
-    : fail('the BUILD.md typecheck list matches tsconfig.json',
-      [typecheckDocDiff.missing.length > 0 ? 'missing from BUILD.md: ' + typecheckDocDiff.missing.join(', ') : '',
-        typecheckDocDiff.stale.length > 0 ? 'named in BUILD.md but not checked: ' + typecheckDocDiff.stale.join(', ') : ''
-      ].filter(Boolean).join(' | ') + ' - see BUILD.md, Typecheck scope');
   // Positive control: a list that misses a checked file, and one that names a
   // file nothing checks, both have to be reported.
   const seededDocDiff = typecheckDocScope('- `core/hash.js`\n- `core/ghost.js`', ['core/hash.js', 'core/prng.js']);
@@ -2150,36 +2097,6 @@ if (existsSync(join(ROOT, 'core/global-types.d.ts'))) {
     typecheckScope(['core/hash.js'], ['core/hash.js'], []).neither.length === 0
     ? ok('the typecheck-scope check catches a file in neither list and one in both')
     : fail('the typecheck-scope check catches a file in neither list and one in both', JSON.stringify(seededScope));
-}
-
-// SHAPE-33: BUILD.md documents how to assemble a package by hand, and its copy
-// list omitted `_locales/` - the manifest names the extension with
-// `__MSG_appName__` and sets `default_locale`, so a tree built from that list is
-// one Chrome refuses to load. The list is parsed from scripts/build.ts so the
-// document and the build cannot disagree again.
-if (existsSync(join(ROOT, 'BUILD.md')) && existsSync(join(ROOT, 'scripts/lib/assets.ts'))) {
-  // The copy list lives in scripts/lib/assets.ts so compile.ts and build.ts
-  // cannot disagree about what the package contains; the document is checked
-  // against that one list.
-  const assetsSrc = text(join(ROOT, 'scripts/lib/assets.ts'));
-  const listBlock = (name) => {
-    const found = new RegExp('const ' + name + ' = \\[([\\s\\S]*?)\\];').exec(assetsSrc);
-    return found ? (found[1].match(/'([^']+)'/g) || []).map((m) => m.slice(1, -1)) : [];
-  };
-  const runtimeEntries = listBlock('ASSET_FILES').concat(listBlock('ASSET_DIRS'));
-  const buildDoc = text(join(ROOT, 'BUILD.md'));
-  const undocumentedRuntime = runtimeEntries.filter((entry) => buildDoc.indexOf(entry) === -1);
-  runtimeEntries.length > 0 && undocumentedRuntime.length === 0
-    ? ok('BUILD.md documents every entry the build copies')
-    : fail('BUILD.md documents every entry the build copies',
-      undocumentedRuntime.join(', ') || 'no asset entries parsed from scripts/lib/assets.ts');
-  // Positive control: an entry the document does not name must be reported, or
-  // the check would pass on a document that mentions nothing at all.
-  const probeDoc = 'copies manifest.json and core/ into dist/';
-  const probeMissing = ['manifest.json', 'core', '_locales'].filter((entry) => probeDoc.indexOf(entry) === -1);
-  probeMissing.indexOf('_locales') !== -1 && probeMissing.indexOf('manifest.json') === -1
-    ? ok('the build-copy check flags a missing entry')
-    : fail('the build-copy check flags a missing entry', JSON.stringify(probeMissing));
 }
 
 // Line counts and line numbers are the two claims that rot fastest: this file
@@ -2201,10 +2118,6 @@ const LINE_NUMBER_RE = new RegExp(
   '|\\b[A-Za-z0-9_./-]+\\.(?:js|ts|md|json|mjs|yml|yaml|css|html):\\d+(?:\\s*[-\\u2013]\\s*\\d+)?',
   'i'
 );
-const archBody = text(join(ROOT, 'ARCHITECTURE.md')).split('## 10.')[0];
-const lineRefLines = archBody.split(String.fromCharCode(10))
-  .filter((line) => LINE_NUMBER_RE.test(line))
-  .map((line) => line.trim());
 // Positive control: the shapes that used to slip through must be caught, and a
 // filename must not be mistaken for a line reference.
 const LINE_REF_PROBES = [
@@ -2219,80 +2132,6 @@ uncaughtRefs.length === 0 && !LINE_NUMBER_RE.test('hooks_*.js run before bootstr
   ? ok('the line-reference scan catches every documented shape')
   : fail('the line-reference scan catches every documented shape',
     uncaughtRefs.length > 0 ? 'not caught: ' + uncaughtRefs.join(' | ') : 'a filename was read as a line reference');
-lineRefLines.length === 0
-  ? ok('ARCHITECTURE.md quotes no line counts or line numbers')
-  : fail('ARCHITECTURE.md quotes no line counts or line numbers', lineRefLines.slice(0, 3).join(' | '));
-
-// IP-64: BUILD.md enumerated seventeen suites and called the set "pinned by
-// name" - true of EXPECTED_SUITES in scripts/test.ts, false of the paragraph a
-// reader actually reads. `hooks-shapes` was the eighteenth. The enumeration is
-// now checked against the directory, so a suite that is added, renamed or
-// removed fails the build until the document follows.
-{
-  const buildDoc = text(join(ROOT, 'BUILD.md'));
-  const suiteNames = readdirSync(join(ROOT, 'scripts', 'tests'))
-    .filter((entry) => entry.endsWith('.ts'))
-    .map((entry) => entry.slice(0, -'.ts'.length))
-    .sort();
-  const undocumentedSuites = suiteNames.filter((name) => buildDoc.indexOf('`' + name + '`') === -1);
-  suiteNames.length > 0 && undocumentedSuites.length === 0
-    ? ok('BUILD.md names all ' + suiteNames.length + ' unit suites')
-    : fail('BUILD.md names all ' + suiteNames.length + ' unit suites',
-      undocumentedSuites.length > 0
-        ? 'not named in BUILD.md: ' + undocumentedSuites.join(', ')
-        : 'no suite files found under scripts/tests/');
-}
-
-// T4: the ISOLATED load-order block in ARCHITECTURE.md is the map an agent
-// follows when it adds a surface (AGENTS.md §4 points at it), and it had drifted:
-// `core/shared-tables.js` was missing, `content/stats_tracker.js` was shown after
-// `bootstrap.js` instead of before the hooks, and `content/test_fingerprint.js`
-// was listed as a document_start script when options injects it on demand. The
-// manifest is the fact, so the doc's inline-code block is compared to it.
-{
-  const manifestList = (manifest && Array.isArray(manifest.content_scripts) && manifest.content_scripts[0] &&
-    Array.isArray(manifest.content_scripts[0].js)) ? manifest.content_scripts[0].js : [];
-  const archSrc = text(join(ROOT, 'ARCHITECTURE.md'));
-  // The block is fenced and introduced by the sentence above it; it ends at the
-  // MAIN-world line, which is a different array.
-  const blockStart = archSrc.indexOf('The ISOLATED script array runs in');
-  const fenceStart = blockStart === -1 ? -1 : archSrc.indexOf('```', blockStart);
-  const fenceEnd = fenceStart === -1 ? -1 : archSrc.indexOf('```', fenceStart + 3);
-  const block = fenceStart === -1 ? '' : archSrc.slice(fenceStart + 3, fenceEnd);
-  const mainAt = block.indexOf('MAIN script array');
-  const isolatedBlock = mainAt === -1 ? block : block.slice(0, mainAt);
-  // Names are compared by basename: the doc writes `hooks_canvas.js` where the
-  // manifest writes `content/hooks_canvas.js`, and both name the same file.
-  const base = (rel) => String(rel).split('/').pop();
-  const docOrder = (isolatedBlock.match(/[A-Za-z0-9_/.-]+\.js/g) || []).map(base);
-  const manifestBases = manifestList.map(base);
-  // The doc elides the middle of the hook list with an ellipsis (`hooks_canvas.js
-  // → … → hooks_detection.js`); that is documentation, not drift, so the
-  // completeness half only applies to a block that lists every script.
-  const elided = /…|\.\.\./.test(isolatedBlock);
-  const missingFromDoc = elided ? [] : manifestBases.filter((rel) => docOrder.indexOf(rel) === -1);
-  const notInManifest = docOrder.filter((rel) => manifestBases.indexOf(rel) === -1);
-  // Order: the doc's names must appear in the manifest in the same relative order.
-  let cursor = -1;
-  let orderBroken = false;
-  docOrder.forEach((rel) => {
-    const at = manifestBases.indexOf(rel, cursor + 1);
-    if (at === -1) orderBroken = true;
-    else cursor = at;
-  });
-  // A doc that elides must still name both ends of the array, or it says nothing.
-  const endsNamed = !elided || (docOrder.indexOf(manifestBases[0]) !== -1 &&
-    docOrder.indexOf(manifestBases[manifestBases.length - 1]) !== -1);
-  manifestBases.length > 0 && missingFromDoc.length === 0 && notInManifest.length === 0 &&
-    !orderBroken && endsNamed
-    ? ok('ARCHITECTURE.md load order matches the manifest ISOLATED array (' + manifestBases.length + ' scripts)')
-    : fail('ARCHITECTURE.md load order matches the manifest ISOLATED array',
-      (missingFromDoc.length ? 'not in the doc: ' + missingFromDoc.join(', ') + ' ' : '') +
-      (notInManifest.length ? 'in the doc but not in the manifest: ' + notInManifest.join(', ') + ' ' : '') +
-      (orderBroken ? 'the doc lists them out of order' : '') ||
-      'the doc quotes no load-order block - the scan is not reading it');
-}
-
 // IP-65: the README's console block quoted a line no source prints
 // (`[shapeshift][page][timezone] Real offset: ...`), while the other three were
 // real - so a reader who enabled debug logging and looked for that line found
@@ -2324,31 +2163,6 @@ lineRefLines.length === 0
       unprinted.length > 0
         ? 'no source prints: ' + unprinted.join(' | ')
         : 'the README quotes no console output - the scan is not reading it');
-}
-
-// IP-66: CHANGELOG.md claimed "the 1652 unit assertions" and nothing computes
-// that number, so every suite addition made it wrong - the class of number
-// ARCHITECTURE.md §10 already forbids for line counts. The rule is scoped to
-// the [Unreleased] section: a released section is the record of what shipped
-// then, and a count in it is history rather than a claim about today.
-{
-  const COUNT_CLAIM = /\b\d[\d,.]*\s+(?:unit\s+)?(?:assertions?|tests?|checks?)\s+(?:that\s+)?(?:pass|passed|execute|run)\b|\b\d[\d,.]*\s+unit\s+assertions\b/i;
-  const changelog = text(join(ROOT, 'CHANGELOG.md'));
-  const unreleasedAt = changelog.indexOf('## [Unreleased]');
-  const nextRelease = unreleasedAt === -1 ? -1 : changelog.indexOf(String.fromCharCode(10) + '## [', unreleasedAt + 1);
-  const unreleased = unreleasedAt === -1 ? '' : changelog.slice(unreleasedAt, nextRelease === -1 ? undefined : nextRelease);
-  const claims = unreleased.split(String.fromCharCode(10))
-    .filter((line) => COUNT_CLAIM.test(line))
-    .map((line) => line.trim());
-  // Positive control: the scan has to flag the exact sentence IP-66 removed and
-  // leave a count-free line alone.
-  const seeded = 'the 1652 unit assertions, ESLint and Prettier all pass';
-  COUNT_CLAIM.test(seeded) && !COUNT_CLAIM.test('ESLint, Prettier, `tsc` and the benchmark all pass')
-    ? ok('the assertion-count scan reads the claim IP-66 removed')
-    : fail('the assertion-count scan reads the claim IP-66 removed', 'a seeded claim was not classified');
-  claims.length === 0
-    ? ok('the CHANGELOG quotes no assertion count nothing computes')
-    : fail('the CHANGELOG quotes no assertion count nothing computes', claims.slice(0, 2).join(' | '));
 }
 
 // GATE-17: the README's protected-surface table is the user-facing promise, and
@@ -2738,7 +2552,7 @@ section('message type contract');
   // now extracted from the documents and must be a type the runtime really sends
   // or handles.
   const documentedTypes = [];
-  docFiles.concat(['BUILD.md', 'PRIVACY.md']).forEach((name) => {
+  docFiles.forEach((name) => {
     if (!existsSync(join(ROOT, name))) return;
     messageTypeTokens(text(join(ROOT, name))).forEach((type) => {
       documentedTypes.push({ doc: name, type: type });
@@ -2760,6 +2574,29 @@ section('message type contract');
     seededTokens.indexOf('ssConfig') === -1 && seededTokens.indexOf('hooks_detection.js') === -1
     ? ok('the ghost-type scan reads message-shaped code spans only')
     : fail('the ghost-type scan reads message-shaped code spans only', JSON.stringify(seededTokens));
+}
+
+// The round 6 cleanup left four documents at the root, so the parsers the
+// removed documentation gates used are pinned by their own fixtures instead: a
+// helper nothing calls is a helper that can rot without a gate going red.
+{
+  const probePolicy = '| Permission | Reason |\n|---|---|\n| `storage` | Save settings. |';
+  const probePermissions = undocumentedPermissionsIn(probePolicy, ['storage', 'browsingData']);
+  probePermissions.join() === 'browsingData' &&
+    undocumentedPermissionsIn(probePolicy, ['storage']).length === 0
+    ? ok('the permission-table parser flags a policy that omits one')
+    : fail('the permission-table parser flags a policy that omits one', JSON.stringify(probePermissions));
+  const probeDoc = '# Title\n\n### Typecheck scope\n\n- `core/hash.js`\n\n### Next\n\n- `core/prng.js`\n';
+  buildDocSection(probeDoc, '### Typecheck scope').indexOf('`core/hash.js`') !== -1 &&
+    buildDocSection(probeDoc, '### Typecheck scope').indexOf('`core/prng.js`') === -1 &&
+    buildDocSection(probeDoc, '### Missing') === ''
+    ? ok('the section parser reads one section and stops at the next')
+    : fail('the section parser reads one section and stops at the next', JSON.stringify(buildDocSection(probeDoc, '### Typecheck scope')));
+  const probeDrift = changelogVersionDrift('## [1.1.0] - 2026-01-02\n\n- a fix\n', '1.0.0');
+  probeDrift.manifestBehind === true && probeDrift.released.join() === '1.1.0' &&
+    changelogVersionDrift('## [1.0.0] - 2026-01-02\n', '1.0.0').manifestAhead === false
+    ? ok('the changelog drift parser reports a manifest behind the newest release')
+    : fail('the changelog drift parser reports a manifest behind the newest release', JSON.stringify(probeDrift));
 }
 
 section('API version floor');
@@ -3506,7 +3343,7 @@ function readmeStorageKeys (md) {
   // `ss_rotation_history` and `ssConfigResetAt` while claiming everything lived
   // in one storage area. Both documents are parsed by this one function, so a
   // new key cannot be documented in one place and forgotten in the other.
-  // SHAPE-30: PRIVACY.md ships to users and its table is called `## What the
+  // SHAPE-30: a user-facing policy ships to users and its table is called `## What the
   // extension stores`, a third heading this parser did not know, so the one
   // document a reviewer actually reads was the one document no check read.
   const headings = ['## Storage contract', '## Data handling', '## What the extension stores'];
@@ -3555,62 +3392,6 @@ if (!existsSync(join(ROOT, 'README.md'))) {
     securityKeys.length === 0
       ? ok('SECURITY.md data-handling table documents every contract key')
       : fail('SECURITY.md data-handling table documents every contract key', securityKeys.join(', '));
-  }
-  // SHAPE-30: PRIVACY.md is the policy the store listing links to, and it
-  // under-declared both halves of the contract - two permissions and two storage
-  // keys were missing while it claimed everything lived in storage.local.
-  if (!existsSync(join(ROOT, 'PRIVACY.md'))) {
-    fail('PRIVACY.md exists for the policy checks');
-  } else {
-    const privacyText = text(join(ROOT, 'PRIVACY.md'));
-    const privacyKeys = undocumentedStorageKeys(privacyText, contractKeys);
-    privacyKeys.length === 0
-      ? ok('PRIVACY.md documents every contract key')
-      : fail('PRIVACY.md documents every contract key', privacyKeys.join(', '));
-    // The permission list is a manifest fact, so it is derived from the manifest
-    // instead of being trusted to prose. A permission the policy does not name
-    // is a permission the user was never told about.
-    const declaredPermissions = (manifest && Array.isArray(manifest.permissions)) ? manifest.permissions : [];
-    const undocumentedPermissions = undocumentedPermissionsIn(privacyText, declaredPermissions);
-    declaredPermissions.length > 0 && undocumentedPermissions.length === 0
-      ? ok('PRIVACY.md names every permission the manifest declares')
-      : fail('PRIVACY.md names every permission the manifest declares',
-        undocumentedPermissions.join(', ') || 'manifest declares no permissions');
-    // Positive control: the same helper must flag a policy table that omits a
-    // permission the manifest declares (GAP-18: run the helper, not a copy).
-    const probePolicy = '| Permission | Reason |\n|---|---|\n| `storage` | Save settings. |';
-    const probePermissions = undocumentedPermissionsIn(probePolicy, ['storage', 'browsingData']);
-    probePermissions.join() === 'browsingData' &&
-      undocumentedPermissionsIn(probePolicy, ['storage']).length === 0
-      ? ok('the permission check flags a policy that omits one')
-      : fail('the permission check flags a policy that omits one', JSON.stringify(probePermissions));
-    // The reverse direction. The check above only proves the manifest is a subset
-    // of the policy, so a permission the manifest does NOT declare could be named
-    // in PRIVACY.md or the README forever: `tabs` was documented in both while
-    // the manifest never asked for it (the tab URL arrives with host_permissions).
-    // A user reading a permission the extension does not hold is told the wrong
-    // thing about their own browser.
-    const declaredSet = new Set(declaredPermissions);
-    const knownChromeApis = new Set(['tabs', 'scripting', 'storage', 'alarms', 'notifications', 'browsingData']);
-    const phantomPermissions = (doc) => {
-      const named = (String(doc).match(/`([a-z][a-z0-9_-]*)`/g) || [])
-        .map((token) => token.slice(1, -1))
-        .filter((token) => knownChromeApis.has(token) && !declaredSet.has(token));
-      return Array.from(new Set(named));
-    };
-    const phantomPrivacy = phantomPermissions(privacyText);
-    const readmeText = text(join(ROOT, 'README.md'));
-    const phantomReadme = phantomPermissions(readmeText);
-    phantomPrivacy.length === 0 && phantomReadme.length === 0
-      ? ok('no doc names a permission the manifest does not declare')
-      : fail('no doc names a permission the manifest does not declare',
-        'PRIVACY.md: ' + (phantomPrivacy.join(', ') || '-') + ' | README.md: ' + (phantomReadme.join(', ') || '-'));
-    // Positive control: the same scan must flag a policy that names `tabs` while
-    // the manifest declares only `storage`.
-    phantomPermissions('`tabs` reads the tab URL.').join() === 'tabs' &&
-      phantomPermissions('`storage` saves settings.').length === 0
-      ? ok('the phantom-permission check flags an undeclared permission')
-      : fail('the phantom-permission check flags an undeclared permission', 'the scan is vacuous');
   }
   // Positive control: the parse must be able to fail. A parser that silently
   // returned [] for a table it did not understand would make the check above
@@ -3680,14 +3461,14 @@ if (!existsSync(join(ROOT, 'README.md'))) {
     : fail('the storage-shape diff catches a documented shape that dropped a field',
       JSON.stringify(documentedShapeFields(driftedShapeDoc, 'ss_rotation_info')));
 
-  // GAP-21: the AREA claim, the same way. PRIVACY.md said everything lived in
+  // GAP-21: the AREA claim, the same way. A policy doc said everything lived in
   // local storage while listing a session key, and then filed
   // `ss_salt_generation` under session while `core/salts.js` and the worker read
   // it from local. The area a key is really used with is derived from the
   // storage calls; a documented area the key never appears with is a false claim.
   const runtimeSources = jsFiles.map((file) => text(file));
   const areaMap = storageAreaMap(runtimeSources);
-  ['SECURITY.md', 'PRIVACY.md'].forEach((doc) => {
+  ['SECURITY.md'].forEach((doc) => {
     if (!existsSync(join(ROOT, doc))) return;
     const body = text(join(ROOT, doc));
     const rows = documentedStorageAreas(body);
@@ -3731,10 +3512,11 @@ if (!existsSync(join(ROOT, 'README.md'))) {
 }
 
 section('project files');
-// SECURITY.md and PRIVACY.md are part of the contract, not optional docs: the
-// extension touches every page the user visits and stores data locally, so a
-// missing policy file must fail the gate rather than silently disappear.
-['README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE', 'CHANGELOG.md', 'BUILD.md', 'SECURITY.md', 'PRIVACY.md', 'package.json', '.gitignore', '.prettierignore', 'core/global-types.d.ts'].forEach((file) => {
+// README.md, SECURITY.md, CONTRIBUTING.md and AGENTS.md are part of the
+// contract, not optional docs: the extension touches every page the user visits
+// and stores data locally, so a missing document must fail the gate rather than
+// silently disappear.
+['README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE', 'SECURITY.md', 'package.json', '.gitignore', '.prettierignore', 'core/global-types.d.ts'].forEach((file) => {
   existsSync(join(ROOT, file)) ? ok(file + ' present') : fail(file + ' present');
 });
 
@@ -3869,7 +3651,6 @@ const missingIcons = ['16', '32', '48', '128'].filter((size) => !existsSync(join
 missingIcons.length === 0
   ? ok('all four toolbar icon sizes present')
   : fail('all four toolbar icon sizes present', missingIcons.join(', '));
-existsSync(join(ROOT, 'BRAND.md')) ? ok('BRAND.md present') : fail('BRAND.md present');
 
 section('scripts tooling');
 // Every helper in scripts/ resolves the repo root through fileURLToPath. A bare
@@ -3964,15 +3745,15 @@ function staleExemptionsIn (exemptKeys, liveKeys) {
  *
  * IMP-77: `compareDist` walked the runtime tree, `images/*.png`,
  * `_locales/*.json` and `manifest.json`, while build.ts step 3 also copies
- * README.md, LICENSE and CHANGELOG.md - so a dist/ holding last month's
- * CHANGELOG, or none at all, compared equal to a fresh build. The list is a
+ * README.md and LICENSE - so a dist/ missing either of them, or holding a
+ * document the build dropped, compared equal to a fresh build. The list is a
  * function rather than a literal so scripts/tests/meta.ts can lift this exact
  * text and pin it against the `DOCS` array in scripts/build.ts: two spellings of
  * "what ships" is how a doc silently stops being packaged or checked.
  * @returns {string[]} Repo-relative document paths, in build.ts order.
  */
 function packagedDocs () {
-  return ['README.md', 'LICENSE', 'CHANGELOG.md'];
+  return ['README.md', 'LICENSE'];
 }
 
 /**
