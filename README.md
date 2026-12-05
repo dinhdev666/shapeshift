@@ -11,7 +11,7 @@ Built from the ground up with a premium control-room interface: deep-space glass
 - Repository: `git@github.com:dinhdev666/shapeshift.git`
 - Author: **Phạm Văn Định**
 - License: MIT
-- Privacy policy: [PRIVACY.md](PRIVACY.md) · Security policy: [SECURITY.md](SECURITY.md)
+- Security policy: [SECURITY.md](SECURITY.md)
 
 ## Highlights
 
@@ -304,7 +304,7 @@ Enable verbose logging in **Settings → Advanced → Debug logging**. Console o
 `scripts/verify.ts` fails the build if a line quoted here stops matching what the
 runtime prints (IP-65).
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor guide and the commit message standard, [AGENTS.md](AGENTS.md) for the full agent and architecture guide, [BUILD.md](BUILD.md) for packaging, and [CHANGELOG.md](CHANGELOG.md) for release history.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contributor guide and the commit message standard, and [AGENTS.md](AGENTS.md) for the full agent and architecture guide.
 
 ## Testing
 
