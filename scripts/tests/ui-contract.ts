@@ -793,6 +793,28 @@ export async function run (h) {
       diagnosticsSection.indexOf('class="diagnostics-row"'),
     'the retry button is the last element of the diagnostics panel instead of a control in its head');
 
+  // POPUP-02: the status card and the origin row were two panels that repeated a
+  // border and a gap to say one thing about one page; they are one card now. The
+  // merge is what pays for the roomier surface chips, so a later edit that splits
+  // them again has to find that budget somewhere.
+  const heroSection = sliceFrom(
+    popupHtml,
+    '<section class="hero" id="heroCard"',
+    '</section>'
+  );
+  h.assert('POPUP-02 the origin row is part of the hero card',
+    heroSection.indexOf('class="hero-origin"') !== -1 &&
+    heroSection.indexOf('id="currentSite"') !== -1 &&
+    heroSection.indexOf('id="siteToggle"') !== -1 &&
+    heroSection.indexOf('id="rotateOriginBtn"') !== -1 &&
+    popupHtml.indexOf('class="panel site-panel"') === -1 &&
+    popupCss.indexOf('.site-panel') === -1,
+    'the origin row is a second panel again');
+  h.assert('POPUP-02 the origin row still labels itself',
+    heroSection.indexOf('Current origin') !== -1 &&
+    heroSection.indexOf('class="site-host"') !== -1,
+    'the host name has no caption saying what it is');
+
   const popupRotateOrigin = sliceFrom(popupJs, "const rotateOrigin = $('rotateOriginBtn');", 'if (document.readyState');
   h.assert('CORE-06 the popup checks res.success too',
     popupRotateOrigin.indexOf('if (!res || res.success !== true)') !== -1 &&

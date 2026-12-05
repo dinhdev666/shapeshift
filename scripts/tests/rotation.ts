@@ -618,10 +618,17 @@ function loadPopup (seed, tabs) {
     popupCss.indexOf('.switch:active .switch-thumb') !== -1 &&
     popupCss.indexOf('.switch input:focus-visible + .switch-track') !== -1,
     'a switch state is missing');
-  assert('IMP-07: the footer link has active and focus-visible states',
-    popupCss.indexOf('.footer-link:active') !== -1 &&
-    popupCss.indexOf('.footer-link:focus-visible') !== -1,
-    'the only text link has no keyboard focus ring');
+  // POPUP-02: the popup footer ("Local only - nothing leaves the browser" /
+  // Repository) is gone - it cost a row of the 380x600 budget to repeat a claim
+  // the Options page states in full. The link's focus styles go with it, and the
+  // claim itself has to still be readable somewhere.
+  assert('POPUP-02: the popup carries no footer row',
+    popupHtml.indexOf('class="footer') === -1 &&
+    popupCss.indexOf('.footer-link') === -1,
+    'the footer row is back without a row of the vertical budget for it');
+  assert('POPUP-02: the "stays local" claim survives on the Options page',
+    h.read('options/options.html').indexOf('Local only, never uploaded') !== -1,
+    'the popup dropped the claim and nothing else states it');
   assert('IMP-07: the popup still respects reduced motion',
     /@media \(prefers-reduced-motion: reduce\)/.test(popupCss),
     'the reduced-motion block is gone');

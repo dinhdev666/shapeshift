@@ -1,18 +1,19 @@
 /* ShapeShift — popup surface
    Design language: obsidian glass, teal→indigo→violet aurora, tight typography.
-   Layout contract: the popup is 380 wide and never taller than 600 (Chrome
-   clips the action popup at that height). Every state the shipped code can paint
-   - both optional strips (auto rotation, hook diagnostics) at once, on the
-   multi-line "This page cannot be protected" hero - has to fit inside that 600
-   WITHOUT a scrollbar. A popup that scrolls reads as a broken window, and the
-   first fix (which let the strips overflow and made .shell the scroll container)
-   simply traded a clipped tail for a scrollbar in the two states users hit most:
-   a chrome:// tab with auto rotation on measured 627px, and with hook
-   diagnostics as well 712px.
-   The density below is what pays for that: the surface matrix is 9 rows of
-   chips, so a few pixels per row is most of the budget. .shell keeps its scroll
-   container as a fallback for a host whose font metrics are far off, but no
-   shipped state should reach it. */
+   Layout contract: the popup is 380 wide and never taller than 600 (Chrome clips
+   the action popup at that height), and it does not scroll. Every state the
+   shipped code can paint - both optional strips (auto rotation, hook
+   diagnostics) at once, on the multi-line "This page cannot be protected" copy -
+   fits inside that 600 with room to spare; the measured worst case is 574px.
+   Getting there took three rounds: overflowing the shell traded a clipped tail
+   for a scrollbar (627px on a chrome:// tab with auto rotation, 712px with the
+   diagnostics panel as well), then squeezing every block fit but left the
+   surface chips at 20px. The budget now comes from structure rather than
+   density: the hero and the origin row are one card, the footer row is gone, and
+   the 9-row surface matrix keeps a 24px chip with a 3px gap.
+   `.shell` keeps `overflow-y: auto` as a defensive fallback for a host whose
+   font metrics are far off - no shipped state reaches it, which is what
+   tests/e2e/ui.spec.ts asserts for the tallest states. */
 
 :root {
   --bg-0: #04060d;
@@ -67,7 +68,8 @@
   --score-ink: #dfe6ff;
   --pill-ok-ink: #c8f7e6;
   --thumb-on: #fff;
-  --link-hover: #c7d2fe;
+  /* POPUP-02: --link-hover belonged to the footer's Repository link. The footer
+     is gone, so the popup has no text link left to paint with it. */
   --ring-off: #3c4560;
   --pill-off-ink: #ffd9de;
   --glyph: #bfc7ff;
@@ -178,10 +180,17 @@ body {
 .icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .icon-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
 
-/* ---------- hero ---------- */
+/* ---------- hero (status card, origin row) ---------- */
+/* POPUP-02: the status card and the "Current origin" row were two panels that
+   repeated a border and a gap to say one thing about one page. They are one card
+   now - the copy block on top, a hairline, then the origin row carrying the
+   globe, the host, this site's switch and its reset. Merging them is most of what
+   pays for the roomier surface chips below, and it means the unprotectable state
+   reads as one statement instead of two. */
 .hero {
   position: relative;
-  display: flex; align-items: center; gap: 13px; padding: 12px 13px;
+  display: flex; flex-direction: column;
+  padding: 9px 11px 8px;
   border-radius: var(--radius-lg); border: 1px solid var(--stroke);
   background: linear-gradient(150deg, rgba(129, 140, 248, 0.15), rgba(8, 12, 23, 0.66) 58%);
   box-shadow: var(--shadow);
@@ -191,6 +200,7 @@ body {
   content: ""; position: absolute; inset: 0 0 auto 0; height: 1px;
   background: var(--edge); opacity: 0.7;
 }
+.hero-top { display: flex; align-items: center; gap: 13px; }
 .hero-ring { position: relative; display: grid; place-items: center; flex-shrink: 0; }
 .hero-ring svg { transform: rotate(-90deg); }
 .ring-track { fill: none; stroke: rgba(255, 255, 255, 0.08); stroke-width: 7; }
@@ -202,10 +212,10 @@ body {
 }
 .hero.off .ring-progress { stroke: var(--ring-off); filter: none; }
 .hero-score {
-  position: absolute; font-size: 15.5px; font-weight: 700; font-family: var(--mono);
+  position: absolute; font-size: 14.5px; font-weight: 700; font-family: var(--mono);
   letter-spacing: -0.5px; color: var(--score-ink);
 }
-.hero-copy { min-width: 0; }
+.hero-copy { min-width: 0; flex: 1; }
 .status-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 7px;
   border-radius: 999px; font-size: 10px; font-weight: 560; letter-spacing: 0.15px;
@@ -216,9 +226,22 @@ body {
 .status-pill.off .dot { background: var(--danger-grad); box-shadow: 0 0 0 3px rgba(251, 113, 133, 0.14); animation: none; }
 @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
 .hero-copy h1 { margin-top: 3px; font-size: 13.5px; font-weight: 620; letter-spacing: -0.15px; }
-/* The unprotectable hero is three lines of copy, the tallest card in the popup:
-   1.36 rather than the body's 1.42 keeps it to three lines and saves ~3px. */
-.hero-copy p { margin-top: 1px; font-size: 10.5px; line-height: 1.36; color: var(--text-dim); }
+/* The unprotectable hero is three lines of copy, the tallest text block in the
+   popup: 1.34 rather than the body's 1.42 keeps it to three lines. */
+.hero-copy p { margin-top: 1px; font-size: 10.5px; line-height: 1.34; color: var(--text-dim); }
+
+/* ---------- origin row (inside the hero card) ---------- */
+.hero-origin {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--stroke);
+}
+.hero-origin-label { flex-shrink: 0; }
+.site-glyph {
+  display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; flex-shrink: 0;
+  color: var(--glyph); background: rgba(129, 140, 248, 0.12); border: 1px solid rgba(129, 140, 248, 0.2);
+}
+.site-host { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hero-origin .switch, .hero-origin .icon-btn { flex-shrink: 0; }
 
 /* ---------- panels ---------- */
 .panel {
@@ -230,15 +253,6 @@ body {
 .panel-head h2 { font-size: 10px; font-weight: 620; letter-spacing: 0.75px; text-transform: uppercase; color: var(--text-dim); }
 .counter { font-size: 10px; font-family: var(--mono); color: var(--text-faint); }
 .micro { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--text-faint); font-weight: 560; }
-
-/* ---------- site row ---------- */
-.site-panel { display: flex; align-items: center; gap: 10px; padding: 4px 10px; }
-.site-glyph {
-  display: grid; place-items: center; width: 29px; height: 29px; border-radius: 9px; flex-shrink: 0;
-  color: var(--glyph); background: rgba(129, 140, 248, 0.12); border: 1px solid rgba(129, 140, 248, 0.2);
-}
-.site-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
-.site-host { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- switch ---------- */
 .switch { position: relative; flex-shrink: 0; cursor: pointer; }
@@ -274,14 +288,14 @@ body {
 .switch:has(input:disabled) input:focus-visible + .switch-track { outline-color: var(--text-faint); }
 
 /* ---------- surface matrix ---------- */
-/* The matrix is 9 rows tall, so it owns most of the popup's vertical budget: a
-   chip at 27px cost 267px of the 600 and pushed every state that showed an
-   optional strip past the contract. The chip is now 20px (a 16px glyph and 1px
-   of padding around it); it is a status readout, not a control, so density costs
-   nothing in reachability, and the row gap keeps the rows legible. */
-.matrix { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; padding: 0 10px 3px; }
+/* The matrix is 9 rows tall, so it owns most of the popup's vertical budget. The
+   squeeze that fit the popup inside 380x600 left the chips at 20px with a 2px
+   row gap, which read as a table rather than as chips: merging the hero and the
+   origin row and dropping the footer paid for a 24px chip, an 18px glyph and a
+   3px gap, and the labels grew with them. */
+.matrix { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 0 10px 4px; }
 .module {
-  display: flex; align-items: center; gap: 6px; padding: 1px 7px; min-height: 20px;
+  display: flex; align-items: center; gap: 7px; padding: 2px 8px; min-height: 24px;
   border-radius: var(--radius-sm); border: 1px solid var(--stroke); background: rgba(255, 255, 255, 0.026);
   transition: border-color 0.16s ease, background 0.16s ease;
 }
@@ -290,14 +304,14 @@ body {
    unreadable), so "off" is a colour treatment now, not a fade. */
 .module.off { opacity: 0.82; }
 .module.off .module-name { color: var(--text-dim); }
-.module-glyph { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 5px; flex-shrink: 0; color: var(--module-glyph); background: rgba(129, 140, 248, 0.12); }
+.module-glyph { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 6px; flex-shrink: 0; color: var(--module-glyph); background: rgba(129, 140, 248, 0.12); }
 .module.off .module-glyph { color: var(--text-faint); background: rgba(255, 255, 255, 0.05); }
-.module-name { font-size: 10.5px; font-weight: 540; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.module-name { font-size: 11px; font-weight: 540; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* UI-09: this was a 5px dot, so the chip's only state cue was colour. The dot is
    kept (it is the visual shorthand) and the word beside it is the accessible one. */
 .module-state {
   margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
-  font-size: 9.5px; font-weight: 600; letter-spacing: 0.3px; color: var(--ok);
+  font-size: 10px; font-weight: 600; letter-spacing: 0.3px; color: var(--ok);
 }
 .module-state::before {
   content: ""; width: 5px; height: 5px; border-radius: 50%;
@@ -330,14 +344,10 @@ body {
 .progress-track { display: block; flex: 1; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
 .progress-fill { display: block; height: 100%; width: 0%; border-radius: 999px; background: var(--edge); transition: width 0.6s cubic-bezier(0.22, 0.8, 0.24, 1); }
 
-/* ---------- footer + toast ---------- */
-.footer { display: flex; align-items: center; justify-content: space-between; padding: 0 3px; font-size: 9.5px; line-height: 1.3; color: var(--text-faint); }
-.footer-link { color: var(--accent); text-decoration: none; font-weight: 560; border-radius: 3px; }
-.footer-link:hover { color: var(--link-hover); text-decoration: underline; }
-.footer-link:active { color: var(--text); }
-/* IMP-07: the only text link in the popup had no keyboard focus ring at all. */
-.footer-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
+/* ---------- toast ---------- */
+/* POPUP-02: the popup footer ("Local only - nothing leaves the browser" /
+   Repository) is gone: it cost a row of the 600px budget to repeat a claim the
+   Options page states in full, in its Overview pane. */
 .toast {
   position: fixed; left: 50%; bottom: 11px; transform: translate(-50%, 16px);
   max-width: 300px; padding: 8px 13px; border-radius: 11px; font-size: 11px;
@@ -356,7 +366,7 @@ body {
    padding above the rule are 4px rather than 7px. The retry control is a 22px
    icon button: at 29px it set the head's height on its own and made this panel
    the second tallest block in the popup. */
-.diagnostics-panel { margin-top: 3px; border-top: 1px solid var(--stroke); padding-top: 3px; }
+.diagnostics-panel { margin-top: 2px; border-top: 1px solid var(--stroke); padding-top: 2px; }
 .diagnostics-panel .panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1px; }
 .diagnostics-panel .icon-btn { width: 22px; height: 22px; border-radius: 7px; }
 .diagnostics-panel h2 { font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }

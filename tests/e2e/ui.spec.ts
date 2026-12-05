@@ -241,12 +241,12 @@ test.describe('control-room write paths', () => {
       'the default popup scrolls without either optional strip'
     ).toBeLessThanOrEqual(shell.client);
 
-    // The footer is the tail of the default state: it has to be inside the
-    // window, not merely reachable by a gesture.
-    const footer = (await popup.locator('.footer').boundingBox())!;
+    // The stat strip is the tail of the default state now that the footer row is
+    // gone: it has to be inside the window, not merely reachable by a gesture.
+    const tail = (await popup.locator('.stat-strip').boundingBox())!;
     expect(
-      footer.y + footer.height,
-      'the footer sits below the 600px popup window'
+      tail.y + tail.height,
+      'the last card sits below the 600px popup window'
     ).toBeLessThanOrEqual(600);
     await popup.close();
   });
