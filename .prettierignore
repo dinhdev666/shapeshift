@@ -24,6 +24,7 @@ content/
 background/
 popup/
 options/
+ui/
 scripts/
 
 # Markdown is long-form prose with hand-tuned wrapping.

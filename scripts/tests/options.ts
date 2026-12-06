@@ -44,6 +44,9 @@ export async function run (h) {
   const css = h.read('options/options.css');
   const html = h.read('options/options.html');
   const popup = h.read('popup/popup.js');
+  const popupHtml = h.read('popup/popup.html');
+  // The helpers the two write surfaces share, in the module both pages load.
+  const sharedSource = h.read('ui/site-settings.js');
   // A sandbox of its own: loadCore returns the object it evaluated into, and the
   // inline suite loads the same file, so reusing its sandbox would let a mutation
   // here leak into another section.
@@ -112,6 +115,11 @@ export async function run (h) {
   const perOriginBlock = sliceBetween(js, '// --- per-origin state (BUG-13, IMP-09) begin ---', '// --- per-origin state (BUG-13, IMP-09) end ---');
   const writeBlock = sliceBetween(js, '// --- config write path (IMP-08, FEAT-03) begin ---', '// --- config write path (IMP-08, FEAT-03) end ---');
   const resetBlock = sliceBetween(js, '// --- reset (BUG-01) begin ---', '// --- reset (BUG-01) end ---');
+  // The delta helpers both write surfaces share, sliced out of the module both
+  // pages load. writeSiteSettings() calls them, so every factory below that
+  // compiles the Options blocks needs this block in scope.
+  const sharedDeltasBlock = sliceBetween(sharedSource,
+    '// --- site-settings delta (CORE-02) begin ---', '// --- site-settings delta (CORE-02) end ---');
   h.assert('IMP-08 the storage helpers are executable outside the browser',
     helpersBlock.length > 0 && perOriginBlock.length > 0 && writeBlock.length > 0 && resetBlock.length > 0,
     'the marked blocks are missing, so nothing below can run');
@@ -169,7 +177,7 @@ export async function run (h) {
   const coreSandbox: any = h.loadCore('core/config-schema.js');
   h.loadCore('core/config.js', coreSandbox);
   const resetFactory = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
-    helpersBlock + '\n' + perOriginBlock + '\n' + writeBlock + '\n' + resetBlock
+    sharedDeltasBlock + '\n' + helpersBlock + '\n' + perOriginBlock + '\n' + writeBlock + '\n' + resetBlock
     + '\nreturn { set: set, remove: remove, resetAllSettings: resetAllSettings,'
     + ' writeSiteSettings: writeSiteSettings, pauseEntry: pauseEntry,'
     + ' persistConfig: persistConfig };');
@@ -1550,71 +1558,86 @@ export async function run (h) {
       ' (the key belongs in core/config-schema.js defaults)');
 
   // -------------------------------------------------------------------------
-  // IMP-94: the site-settings delta logic exists in BOTH UIs.
+  // IMP-94: the site-settings delta logic has exactly ONE definition.
   //
-  // The two copies are ~120 lines each and only the formatters were covered, so
-  // one side could change its merge rule and the suites stayed green - the popup
-  // would then send a delta the worker reads differently from the one Options
-  // sends. Both bodies are sliced out of the shipped files, executed against the
-  // same table, and compared with each other AND with the expected delta.
+  // The two UIs used to carry a ~120-line copy each, kept in step by a suite
+  // that diffed their bodies. A second copy is a contract that can drift - the
+  // popup could send a delta the worker reads differently from the one Options
+  // sends - so the logic now lives in ui/site-settings.js and both pages load it
+  // before their controller. This section asserts that: the shared body is
+  // sliced out of the shipped file, executed against the table below, and
+  // neither controller may carry a private copy again.
   // -------------------------------------------------------------------------
-  const deltaTable: Array<[string, any, any]> = [
-    ['a new origin is a patch of the whole entry', { 'https://a': { enabled: false } }, null],
-    ['a removed origin is a clear', null, { 'https://a': { enabled: false } }],
-    ['an unchanged map yields no delta at all', { 'https://a': { enabled: false } }, { 'https://a': { enabled: false } }],
-    ['a changed field is a patch', { 'https://a': { enabled: false, persona: 'mac' } }, { 'https://a': { enabled: false } }],
-    ['a dropped field is an unset', { 'https://a': { enabled: false } }, { 'https://a': { enabled: false, persona: 'mac' } }],
+  // label, next map, previous map, the delta the worker must receive.
+  const deltaTable: Array<[string, any, any, any]> = [
+    ['a new origin is a patch of the whole entry',
+      { 'https://a': { enabled: false } }, null, { 'https://a': { patch: { enabled: false } } }],
+    ['a removed origin is a clear',
+      null, { 'https://a': { enabled: false } }, { 'https://a': { clear: true } }],
+    ['an unchanged map yields no delta at all',
+      { 'https://a': { enabled: false } }, { 'https://a': { enabled: false } }, {}],
+    ['a changed field is a patch',
+      { 'https://a': { enabled: false, persona: 'mac' } }, { 'https://a': { enabled: false } },
+      { 'https://a': { patch: { persona: 'mac' } } }],
+    ['a dropped field is an unset',
+      { 'https://a': { enabled: false } }, { 'https://a': { enabled: false, persona: 'mac' } },
+      { 'https://a': { unset: ['persona'] } }],
     ['two origins move independently',
       { 'https://a': { enabled: false }, 'https://b': { persona: 'win' } },
-      { 'https://a': { enabled: false }, 'https://b': {} }],
-    ['an empty map clears everything it held', {}, { 'https://a': {} }]
+      { 'https://a': { enabled: false }, 'https://b': {} },
+      { 'https://b': { patch: { persona: 'win' } } }],
+    ['an empty map clears everything it held',
+      {}, { 'https://a': {} }, { 'https://a': { clear: true } }]
   ];
-  function loadDeltas (source: string, label: string) {
-    // sliceBetween() excludes its end marker, so the closing brace goes back on.
-    const one = 'function siteSettingDelta'
-      + sliceBetween(source, 'function siteSettingDelta', '\n}\n') + '\n}';
-    const many = 'function siteSettingDeltas'
-      + sliceBetween(source, 'function siteSettingDeltas', '\n}\n') + '\n}';
-    if (!one || !many) return null;
+  h.assert('IMP-94 ui/site-settings.js carries the marked delta block',
+    sharedDeltasBlock.indexOf('function siteSettingDelta') !== -1 &&
+    sharedDeltasBlock.indexOf('function siteSettingDeltas') !== -1,
+    'the markers moved, so the assertions below would test nothing');
+  function loadSharedDeltas () {
     try {
-      return new Function(one + '\n' + many
+      return new Function(sharedDeltasBlock
         + '\nreturn { siteSettingDelta: siteSettingDelta, siteSettingDeltas: siteSettingDeltas };')();
     } catch (e) {
-      h.assert('IMP-94 the ' + label + ' delta helpers can be loaded', false, String(e));
+      h.assert('IMP-94 the shared delta helpers can be loaded', false, String(e));
       return null;
     }
   }
-  const optionsDeltas = loadDeltas(js, 'options');
-  const popupDeltas = loadDeltas(popup, 'popup');
-  h.assert('IMP-94 both UIs carry the delta helpers',
-    !!optionsDeltas && !!popupDeltas,
-    'a copy is missing, so the contract below cannot run');
-  if (optionsDeltas && popupDeltas) {
-    const disagreements: string[] = [];
-    for (let i = 0; i < deltaTable.length; i++) {
-      const row = deltaTable[i];
-      const fromOptions = JSON.stringify(optionsDeltas.siteSettingDeltas(row[1], row[2]));
-      const fromPopup = JSON.stringify(popupDeltas.siteSettingDeltas(row[1], row[2]));
-      if (fromOptions !== fromPopup) disagreements.push(row[0] + ': ' + fromOptions + ' != ' + fromPopup);
-    }
-    h.assert('IMP-94 the two copies answer every case in the table identically',
-      disagreements.length === 0, disagreements.join('; '));
-    const single = optionsDeltas.siteSettingDelta({ enabled: false, persona: 'mac' }, { enabled: false });
-    const singlePopup = popupDeltas.siteSettingDelta({ enabled: false, persona: 'mac' }, { enabled: false });
-    h.assert('IMP-94 the single-entry delta agrees across the two copies',
-      JSON.stringify(single) === JSON.stringify(singlePopup) &&
+  const sharedDeltas = loadSharedDeltas();
+  h.assert('IMP-94 the shared delta helpers load', !!sharedDeltas,
+    'the block is not self-contained');
+  if (sharedDeltas) {
+    const mismatches: string[] = [];
+    deltaTable.forEach(function (row) {
+      const actual = JSON.stringify(sharedDeltas.siteSettingDeltas(row[1], row[2]));
+      const expected = JSON.stringify(row[3]);
+      if (actual !== expected) mismatches.push(row[0] + ': ' + actual + ' != ' + expected);
+    });
+    h.assert('IMP-94 the shared delta answers every case in the table',
+      mismatches.length === 0, mismatches.join('; '));
+    const single = sharedDeltas.siteSettingDelta({ enabled: false, persona: 'mac' }, { enabled: false });
+    h.assert('IMP-94 the single-entry delta patches only the field that moved',
       JSON.stringify(single) === JSON.stringify({ patch: { persona: 'mac' } }),
-      JSON.stringify({ options: single, popup: singlePopup }));
-    // The textual half: a change to one body that keeps both green on the table
-    // above (a comment, a reordered guard) still has to be visible here.
-    const norm = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
-      .replace(/\s+/g, ' ').trim();
-    const optionsBody = norm(sliceBetween(js, 'function siteSettingDeltas', '\n}\n'));
-    const popupBody = norm(sliceBetween(popup, 'function siteSettingDeltas', '\n}\n'));
-    h.assert('IMP-94 the two siteSettingDeltas bodies are the same code',
-      optionsBody.length > 0 && optionsBody === popupBody,
-      'options: ' + optionsBody.slice(0, 120) + ' | popup: ' + popupBody.slice(0, 120));
+      JSON.stringify(single));
   }
+  // A private copy is what this section exists to prevent, so its absence is
+  // asserted rather than assumed - and both HTML entries have to load the shared
+  // module before their own controller, or the pages break at runtime.
+  const privateCopies = [
+    ['options/options.js', js],
+    ['popup/popup.js', popup]
+  ].filter(function (pair) {
+    return pair[1].indexOf('function siteSettingDelta') !== -1 ||
+      pair[1].indexOf('function siteSettingDeltas') !== -1;
+  }).map(function (pair) { return pair[0]; });
+  h.assert('IMP-94 neither controller keeps a private copy of the delta helpers',
+    privateCopies.length === 0, privateCopies.join(', '));
+  const loadsSharedBeforeController = [['options', html, 'options.js'], ['popup', popupHtml, 'popup.js']]
+    .filter(function (pair) {
+      return pair[1].indexOf('../ui/site-settings.js') === -1 ||
+        pair[1].indexOf('../ui/site-settings.js') > pair[1].indexOf('src="' + pair[2] + '"');
+    }).map(function (pair) { return pair[0]; });
+  h.assert('IMP-94 both pages load ui/site-settings.js before their controller',
+    loadsSharedBeforeController.length === 0, loadsSharedBeforeController.join(', '));
 
   // -------------------------------------------------------------------------
   // IMP-66 … IMP-100 / IMP-116: the control-room rows.
@@ -1624,7 +1647,6 @@ export async function run (h) {
   // pinned on the token that carries the behaviour, so a revert fails here.
   // -------------------------------------------------------------------------
   const popupCss = h.read('popup/popup.css');
-  const popupHtml = h.read('popup/popup.html');
 
   h.assert('IMP-66 every pane render is claimed by one token per host',
     js.indexOf('const paneRenderTokens') !== -1 &&
