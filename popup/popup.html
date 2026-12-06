@@ -21,24 +21,21 @@
 </div>
 </header>
 <section class="hero" id="heroCard" aria-busy="true">
-<div class="hero-ring"><svg aria-hidden="true" focusable="false" viewBox="0 0 96 96" width="52" height="52"><circle class="ring-track" cx="48" cy="48" r="40"/><circle class="ring-progress" id="ringProgress" cx="48" cy="48" r="40"/></svg><span class="hero-score" id="heroScore" role="img" aria-label="Surface coverage">—</span></div>
+<div class="hero-top" id="heroTop">
+<div class="hero-ring"><svg aria-hidden="true" focusable="false" viewBox="0 0 96 96" width="48" height="48"><circle class="ring-track" cx="48" cy="48" r="40"/><circle class="ring-progress" id="ringProgress" cx="48" cy="48" r="40"/></svg><span class="hero-score" id="heroScore" role="img" aria-label="Surface coverage">—</span></div>
 <div class="hero-copy"><span class="status-pill" id="heroPill"><span class="dot"></span><span id="heroStatus">Checking…</span></span><h1 id="heroHeadline">Checking this page</h1><p id="heroSub">Reading your settings.</p></div>
-</section>
-<section class="panel site-panel">
-<span class="site-glyph" aria-hidden="true"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c4.5 4.7 4.5 12.3 0 17-4.5-4.7-4.5-12.3 0-17Z"/></svg></span>
-<div class="site-meta"><span class="micro">Current origin</span><span class="site-host" id="currentSite">loading…</span></div>
+</div>
+<div class="hero-origin">
+<span class="site-glyph" aria-hidden="true"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c4.5 4.7 4.5 12.3 0 17-4.5-4.7-4.5-12.3 0-17Z"/></svg></span>
+<span class="micro hero-origin-label" id="originLabel">Current origin</span>
+<span class="site-host" id="currentSite">loading…</span>
 <label class="switch" title="Toggle protection for this site"><input type="checkbox" id="siteToggle" checked aria-label="Protection for this site"><span class="switch-track"><span class="switch-thumb"></span></span></label>
 <button class="icon-btn" id="rotateOriginBtn" type="button" title="Reset identity for this site only" aria-label="Reset identity for this site"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.35-5.65"/><path d="M20.7 4v4.6h-4.6"/><circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/></svg></button>
+</div>
 </section>
-<section class="panel matrix-panel">
-<div class="panel-head"><h2>Surfaces</h2><span class="counter" id="moduleCounter">—</span></div>
+<section class="panel matrix-panel" id="surfacesPanel">
+<div class="panel-head"><h2>Surfaces</h2><span class="status-pill off" id="pausedBadge" hidden title="Protection is paused for this site">Paused</span><span class="counter" id="moduleCounter">—</span></div>
 <div class="matrix" id="moduleGrid"></div>
-</section>
-<section class="stat-strip">
-<div class="stat"><span class="stat-value" id="sitesProtected">0</span><span class="stat-label">Sites shaped</span></div>
-<div class="stat"><span class="stat-value" id="totalCalls">0</span><span class="stat-label">Signals</span></div>
-<div class="stat"><span class="stat-value" id="rotationCount">0</span><span class="stat-label">Rotations</span></div>
-<div class="stat"><span class="stat-value" id="personaLabel">Auto</span><span class="stat-label">Persona</span></div>
 </section>
 <section class="rotation" id="rotationSection" hidden>
 <span class="micro">Auto rotation</span>
@@ -54,13 +51,9 @@
   </div>
   <div class="diagnostics-row">
     <span class="micro">Failed installers</span>
-    <span class="stat-value" id="failedHooks">0</span>
+    <span class="diag-value" id="failedHooks">0</span>
   </div>
 </section>
-<footer class="footer">
-<span class="footer-note">Local only · nothing leaves the browser</span>
-<a class="footer-link" href="https://github.com/dinhdev666/shapeshift" target="_blank" rel="noreferrer">Repository</a>
-</footer>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="../core/config-schema.js"></script>

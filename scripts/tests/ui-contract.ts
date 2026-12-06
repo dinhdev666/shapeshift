@@ -332,39 +332,20 @@ export async function run (h) {
     'the reset path still queries every tab and reloads it');
 
   // -------------------------------------------------------------------------
-  // SHAPE-21: the persona tile shows the persona this origin is shaped as.
+  // POPUP-06: the stat strip - sites shaped, signals, rotations and the persona
+  // tile - is gone from the popup. SHAPE-21 lived here: the persona tile was the
+  // one surface that said a per-origin pin overrode the global choice, so those
+  // assertions went with the tile (the pin is still shown, in full, on the
+  // Options page). This pins the removal so the four figures cannot creep back
+  // into a popup that keeps them on the Options page already.
   // -------------------------------------------------------------------------
-  const setPersonaSrc = sliceFrom(popupJs, 'function setPersona (config', 'async function loadStats');
-  const personaApi = new Function('document',
-    'const $ = function (id) { return document.getElementById(id); };\n'
-    + setPersonaSrc + '\nreturn setPersona;');
-  /**
-   * Render the persona label into a stub element.
-   * @param {object} config - Global flat config.
-   * @param {object|null} siteEntry - The origin's ss_site_settings entry.
-   * @returns {string} What the tile would print.
-   */
-  function personaLabelFor (config, siteEntry) {
-    const el = { textContent: '' };
-    personaApi({ getElementById: function (id) { return id === 'personaLabel' ? el : null; } })(config, siteEntry);
-    return el.textContent;
-  }
-  h.assert('SHAPE-21 a per-origin persona wins over the global one',
-    personaLabelFor({ persona: 'auto' }, { persona: 'mac' }) === 'macOS (this site)',
-    personaLabelFor({ persona: 'auto' }, { persona: 'mac' }));
-  h.assert('SHAPE-21 the tile says where the persona came from',
-    personaLabelFor({ persona: 'windows' }, { persona: 'linux' }).indexOf('(this site)') !== -1,
-    personaLabelFor({ persona: 'windows' }, { persona: 'linux' }));
-  h.assert('SHAPE-21 the global persona is still shown when the origin has none',
-    personaLabelFor({ persona: 'windows' }, null) === 'Windows',
-    personaLabelFor({ persona: 'windows' }, null));
-  h.assert('SHAPE-21 an origin with no pin does not pretend to be pinned',
-    personaLabelFor({ persona: 'auto' }, { persona: 'auto' }) === 'Auto' &&
-    personaLabelFor({ persona: 'auto' }, { enabled: false }) === 'Auto',
-    personaLabelFor({ persona: 'auto' }, { persona: 'auto' }));
-  h.assert('SHAPE-21 the call site hands the site entry over',
-    popupJs.indexOf('setPersona(config, siteEntry)') !== -1,
-    'the tile is still rendered from the global config alone');
+  h.assert('POPUP-06 the popup carries no stat strip',
+    popupHtml.indexOf('stat-strip') === -1 &&
+    popupHtml.indexOf('sitesProtected') === -1 &&
+    popupHtml.indexOf('personaLabel') === -1 &&
+    popupJs.indexOf('function setPersona (') === -1 &&
+    popupJs.indexOf('ssSumStats(stats)') === -1,
+    'the popup still renders the four figures the Options page owns');
 
   // -------------------------------------------------------------------------
   // UI-08: a destructive action asks first.
@@ -591,9 +572,10 @@ export async function run (h) {
   h.assert('UI-15 the range thumb is painted with the shared accent gradient',
     /::-webkit-slider-thumb \{[^}]*background: var\(--accent-grad\)/.test(optionsCss),
     'the slider thumb re-invents the accent gradient');
+  // POPUP-06: --stat-grad (and the --sky stop it read) went with the stat strip;
+  // the Options page still declares both for its About tiles.
   h.assert('UI-15 the popup mirrors those tokens',
-    cssVar(popupCss, '--accent-grad') !== '' && cssVar(popupCss, '--stat-grad') !== ''
-    && cssVar(popupCss, '--thumb') !== '',
+    cssVar(popupCss, '--accent-grad') !== '' && cssVar(popupCss, '--thumb') !== '',
     'the two surfaces can drift apart again');
 
   // -------------------------------------------------------------------------
@@ -633,8 +615,21 @@ export async function run (h) {
     'setSiteState() writes `enabled` unconditionally again');
   h.assert('GAP-65 the surface counter has an explicit no-claim branch',
     popupJs.indexOf("unsupported ? '0 / ' + MODULES.length") !== -1 &&
-    popupJs.indexOf('renderModules(config, protectable)') !== -1,
+    popupJs.indexOf('renderModules(config, protectable, paused)') !== -1,
     'an unprotectable page can still print a full "13 / 13"');
+  // POPUP-07: a paused origin installs no hook, so the surface card must not keep
+  // painting every chip as live coverage while the switch beside it is off. The
+  // pause is named in the head, the chips lose the live dot, and the toggle
+  // repaints the matrix instead of waiting for the popup to be reopened.
+  h.assert('POPUP-07 a paused site names the pause instead of painting live chips',
+    popupHtml.indexOf('id="pausedBadge"') !== -1 &&
+    /badge\.hidden = !stopped/.test(popupJs) &&
+    /const stopped = !noClaim && paused === true;/.test(popupJs) &&
+    /\.matrix\.paused \.module-state \{ color: var\(--text-faint\); \}/.test(popupCss),
+    'a paused origin still paints every surface chip as live coverage');
+  h.assert('POPUP-07 pausing repaints the surface matrix without a reopen',
+    popupJs.indexOf('renderModules(config, protectable, protectable && !next);') !== -1,
+    'the chips keep claiming coverage until the popup is reopened');
   h.assert('GAP-81 a failed storage read renders the unavailable state, not the defaults',
     popupJs.indexOf('const readFailed = !!lastStorageError;') !== -1 &&
     popupJs.indexOf('setHeroUnavailable()') !== -1 &&
@@ -792,6 +787,28 @@ export async function run (h) {
     diagnosticsSection.indexOf('id="retryHooksBtn"') <
       diagnosticsSection.indexOf('class="diagnostics-row"'),
     'the retry button is the last element of the diagnostics panel instead of a control in its head');
+
+  // POPUP-02: the status card and the origin row were two panels that repeated a
+  // border and a gap to say one thing about one page; they are one card now. The
+  // merge is what pays for the roomier surface chips, so a later edit that splits
+  // them again has to find that budget somewhere.
+  const heroSection = sliceFrom(
+    popupHtml,
+    '<section class="hero" id="heroCard"',
+    '</section>'
+  );
+  h.assert('POPUP-02 the origin row is part of the hero card',
+    heroSection.indexOf('class="hero-origin"') !== -1 &&
+    heroSection.indexOf('id="currentSite"') !== -1 &&
+    heroSection.indexOf('id="siteToggle"') !== -1 &&
+    heroSection.indexOf('id="rotateOriginBtn"') !== -1 &&
+    popupHtml.indexOf('class="panel site-panel"') === -1 &&
+    popupCss.indexOf('.site-panel') === -1,
+    'the origin row is a second panel again');
+  h.assert('POPUP-02 the origin row still labels itself',
+    heroSection.indexOf('Current origin') !== -1 &&
+    heroSection.indexOf('class="site-host"') !== -1,
+    'the host name has no caption saying what it is');
 
   const popupRotateOrigin = sliceFrom(popupJs, "const rotateOrigin = $('rotateOriginBtn');", 'if (document.readyState');
   h.assert('CORE-06 the popup checks res.success too',
@@ -954,7 +971,8 @@ export async function run (h) {
   const controlNodes = {
     siteToggle: { disabled: false, checked: true },
     rotateOriginBtn: { disabled: false },
-    currentSite: { textContent: 'a.example' }
+    currentSite: { textContent: 'a.example' },
+    originLabel: { textContent: 'Current origin' }
   };
   const protectApi = new Function('$', 'URL', protectBlock
     + '\nreturn { originOf: originOf, hostOf: hostOf, setProtectableControls: setProtectableControls };')(
@@ -983,16 +1001,24 @@ export async function run (h) {
   h.assert('GAP-33 an unprotectable page disables the switch and the rotation button',
     controlNodes.siteToggle.disabled === true && controlNodes.siteToggle.checked === false &&
     controlNodes.rotateOriginBtn.disabled === true &&
-    controlNodes.currentSite.textContent === 'Not a website',
+    controlNodes.currentSite.textContent === 'Not a website' &&
+    controlNodes.originLabel.textContent === 'Current page',
     JSON.stringify(controlNodes));
   protectApi.setProtectableControls(true);
   h.assert('GAP-33 a website re-enables both controls',
-    controlNodes.siteToggle.disabled === false && controlNodes.rotateOriginBtn.disabled === false,
+    controlNodes.siteToggle.disabled === false && controlNodes.rotateOriginBtn.disabled === false &&
+    controlNodes.originLabel.textContent === 'Current origin',
     JSON.stringify(controlNodes));
 
-  h.assert('GAP-33 the hero renders an explicit unsupported state',
-    sliceFrom(popupJs, 'function setHero ', 'function setSiteState').indexOf('This page cannot be protected') !== -1,
-    'a chrome:// page still reads "Fingerprint is being shaped"');
+  // POPUP-03: a page with no protectable origin has no fingerprint to shape, so
+  // setHero() drops the status block instead of explaining the absence.
+  // POPUP-05: a real website gets the same treatment, because the block only
+  // repeated what the surface chips and the module counter already print.
+  h.assert('POPUP-03/05 the hero drops the status block on every page it renders',
+    /heroTop\.hidden = true/.test(
+      sliceFrom(popupJs, 'function setHero ', 'function setSiteState')) &&
+    /\.hero-top\[hidden\] \{ display: none; \}/.test(popupCss),
+    'the hero still paints a status block the card below already carries');
   h.assert('GAP-33 main() feeds the protectable flag to the hero and the controls',
     /setProtectableControls\(protectable\);/.test(popupJs) &&
     /setHero\(enabled, config, protectable\);/.test(popupJs),
@@ -1255,15 +1281,16 @@ export async function run (h) {
     JSON.stringify(globalStrip));
 
   // -------------------------------------------------------------------------
-  // IP-42 / IP-55 - the stat strip and the palette
+  // POPUP-06 / IP-55 - the diagnostics row and the palette
   // -------------------------------------------------------------------------
   // IP-42: a failed read fell through and painted zeroes as facts, right under a
-  // hero that already said "Status unavailable".
-  h.assert('IP-42 the popup stat strip refuses to paint zeroes after a failed read',
-    /async function loadStats \(\) \{[\s\S]{0,900}if \(lastStorageError\) \{/.test(popupJs) &&
-    popupJs.indexOf("if ($('sitesProtected')) $('sitesProtected').textContent = '\u2014';") !== -1 &&
-    popupJs.indexOf("if ($('rotationCount')) $('rotationCount').textContent = '\u2014';") !== -1,
-    'a failed read still reads 0 sites / 0 signals / 0 rotations');
+  // hero that already said "Status unavailable". The popup's stat strip is gone
+  // (POPUP-06), and the one counter it still paints - the failed-installer count
+  // - keeps the same refusal: no read, no figure.
+  h.assert('IP-42 the popup refuses to paint a counter after a failed read',
+    /async function loadDiagnostics \(\) \{[\s\S]{0,400}if \(lastStorageError\) return;/.test(popupJs) &&
+    popupJs.indexOf('await loadDiagnostics();') !== -1,
+    'a failed read still lets the popup state a number it never read');
 
   // IP-55: the aurora stops and the ring length were the two values a markup
   // attribute or a stylesheet kept outside the token layer.
