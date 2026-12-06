@@ -544,7 +544,7 @@
               return prop in t;
             },
             ownKeys () { return entries.map((_, i) => String(i)); },
-            getOwnPropertyDescriptor (t, prop) {
+            getOwnPropertyDescriptor (_t, prop) {
               if (typeof prop === 'string' && /^\d+$/.test(prop) && Number(prop) < entries.length) {
                 return { value: entries[Number(prop)], writable: false, enumerable: true, configurable: true };
               }

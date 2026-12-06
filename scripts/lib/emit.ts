@@ -26,8 +26,12 @@ import { isCompilableOut } from './out-guard.ts';
 export const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
 // The directories that hold runtime TypeScript, in the order the manifest lists
-// them. Anything else in the repository is either tooling or documentation.
-export const RUNTIME_DIRS = ['core', 'content', 'background', 'popup', 'options'];
+// them, then the extension-page module both write surfaces load. `core/` and
+// `content/` are manifest content scripts; `background/` is the service worker;
+// `popup/` and `options/` are page controllers loaded by their own HTML;
+// `ui/` holds the helpers those two pages share. Anything else in the repository
+// is either tooling or documentation.
+export const RUNTIME_DIRS = ['core', 'content', 'background', 'popup', 'options', 'ui'];
 
 /**
  * Remove the whitespace the stripper leaves where a type annotation was.

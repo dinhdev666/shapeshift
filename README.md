@@ -183,7 +183,7 @@ an exported profile cannot clone this machine's identity on another browser.
 ShapeShift runs in two worlds:
 
 1. **ISOLATED world** — content scripts load configuration from storage, derive the seed and compute spoofed values.
-2. **MAIN world** — `page_world_injector.ts` applies the patches to the APIs the page actually reads.
+2. **MAIN world** — `content/page_world_injector.ts` applies the patches to the APIs the page actually reads.
 
 Every hook registers on `globalThis.ssHookInstallers`, guards itself with `ssStealth`, and derives its values from the seeded PRNG:
 
@@ -277,6 +277,11 @@ content/                      Content scripts (ISOLATED world) + MAIN-world patc
   hook_support.ts               Shared ssHookWrap every hook install body runs through
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
+ui/                           Extension-page module both write surfaces load:
+  site-settings.ts              The ss_site_settings delta protocol
+  copy.ts                       The counters and refusal wording both pages print
+  dom.ts                        The toast and the awaited tab reload
+  ui-globals.d.ts               Ambient types for the three files above
 scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
 tests/e2e/                    Playwright + axe coverage against the built dist/
 ```

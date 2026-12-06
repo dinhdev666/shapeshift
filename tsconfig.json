@@ -17,7 +17,8 @@
     "content/**/*.ts",
     "background/**/*.ts",
     "popup/**/*.ts",
-    "options/**/*.ts"
+    "options/**/*.ts",
+    "ui/**/*.ts"
   ],
   "exclude": ["dist/", "build/", "node_modules/"]
 }

@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { validateMessage } from '../commit-msg.ts';
 import { zipBuffer } from '../lib/zip.ts';
+import { RUNTIME_DIRS } from '../lib/emit.ts';
 
 export const name = 'project gates (WS-E)';
 
@@ -886,7 +887,12 @@ export function run (h) {
   // The sources are TypeScript, so the include list is directory globs. A
   // per-file list would let a new source escape the checker by being forgotten
   // in it, which is exactly the GAP-22 failure this section exists to prevent.
-  ['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
+  // RUNTIME_DIRS is the one list of runtime directories: scripts/lib/emit.ts
+  // walks it to compile, scripts/verify.ts walks it for the syntax, dist- and
+  // tsconfig-scope checks, and this suite checks the same list is type-checked.
+  // A directory added to the build but forgotten here used to be an invisible
+  // hole.
+  RUNTIME_DIRS.forEach((dir) => {
     h.assert('tsconfig includes ' + dir + '/**/*.ts',
       include.indexOf(dir + '/**/*.ts') !== -1,
       JSON.stringify(include));
@@ -895,7 +901,7 @@ export function run (h) {
     ['build/', 'dist/', 'node_modules/'].every((rel) => exclude.indexOf(rel) !== -1),
     JSON.stringify(exclude));
   const runtimeSources = [];
-  ['core', 'content', 'background', 'popup', 'options'].forEach((dir) => {
+  RUNTIME_DIRS.forEach((dir) => {
     let entries = [];
     try { entries = readdirSync(join(h.ROOT, dir)); } catch (_) { entries = []; }
     entries.forEach((entry) => {

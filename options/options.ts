@@ -270,50 +270,6 @@ async function notifyRotationConfigChanged(): Promise<boolean> {
     return false;
   }
 }
-// CORE-02: express "this origin changed from X to Y" as the smallest delta the
-// worker's merge understands: the keys that actually differ go in `patch`, the
-// keys that disappeared go in `unset`, and a removed entry is `clear`. A key the
-// user never touched is never in the delta, so a copy of the map that went stale
-// while the page was open cannot revert somebody else's edit.
-function siteSettingDelta(nextEntry: Record<string, any> | null, previousEntry: Record<string, any> | null): SiteSettingDelta | null {
-  if (!nextEntry) return previousEntry ? { clear: true } : null;
-  if (!previousEntry) return { patch: Object.assign({}, nextEntry) };
-  const patch: Record<string, unknown> = {};
-  const unset: string[] = [];
-  Object.keys(nextEntry).forEach(function (key) {
-    if (JSON.stringify(previousEntry[key]) !== JSON.stringify(nextEntry[key])) {
-      patch[key] = nextEntry[key];
-    }
-  });
-  Object.keys(previousEntry).forEach(function (key) {
-    if (!Object.prototype.hasOwnProperty.call(nextEntry, key)) unset.push(key);
-  });
-  if (Object.keys(patch).length === 0 && unset.length === 0) return null;
-  const delta: SiteSettingDelta = {};
-  if (Object.keys(patch).length) delta.patch = patch;
-  if (unset.length) delta.unset = unset;
-  return delta;
-}
-// Deltas for the whole map. `previous` is the snapshot the caller started from;
-// without it the caller is declaring a complete entry for each origin and the
-// delta may only add, never remove.
-function siteSettingDeltas(next: Record<string, any> | null, previous: Record<string, any> | null): Record<string, SiteSettingDelta> {
-  const after = next || {};
-  const before = previous || null;
-  const origins: Record<string, SiteSettingDelta> = {};
-  Object.keys(after).forEach(function (origin) {
-    const delta = siteSettingDelta(after[origin], before ? before[origin] : null);
-    if (delta && (delta.clear || Object.keys(delta.patch || {}).length || (delta.unset || []).length)) {
-      origins[origin] = delta;
-    }
-  });
-  if (before) {
-    Object.keys(before).forEach(function (origin) {
-      if (!Object.prototype.hasOwnProperty.call(after, origin)) origins[origin] = { clear: true };
-    });
-  }
-  return origins;
-}
 // Resolves the worker's reply, or null when the channel itself is gone (an
 // invalidated extension context, a sleeping worker). A reply with an explicit
 // success:false is NOT a dead channel and is never retried locally.
@@ -459,18 +415,9 @@ function mergePendingEdits(storedFlat: any, renderedFlat: any, editedFlat: any):
 // --- dirty tracking end ---
 
 // --- copy formatters (UI-13) begin ---
-// The popup prints "1.2M" for a six-figure counter and the control room printed
-// the raw integer, so the same number read differently in the two halves of one
-// product. formatCount mirrors popup/popup.js formatNumber exactly; the two are
-// kept in step by the contract suite rather than by a shared file, because the
-// page loads only the core engine and its own controller.
-function formatCount(value: unknown): string {
-  const n = Number(value) || 0;
-  if (n >= 1e6) return (n / 1e6).toFixed(1).replace('.0', '') + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(1).replace('.0', '') + 'K';
-  return String(n);
-}
-
+// `formatCount()` and `rotationRefusalMessage()` live in ui/copy.js: both pages
+// render the same counters and the same refusal wording, so they are one
+// definition rather than two copies kept in step by a contract suite.
 // "rotate every 0.5h" was a raw number next to a raw unit. Hours read as prose.
 function formatHours(hours: unknown): string {
   const n = Number(hours);
@@ -481,18 +428,6 @@ function formatHours(hours: unknown): string {
   if (n === 24) return 'Every day';
   if (n % 24 === 0) return 'Every ' + (n / 24) + ' days';
   return 'Every ' + n + ' hours';
-}
-
-// CORE-06: a refused rotation is a different event from a broken one, and the
-// common refusal is a setting the user can turn on. The UI used to toast success
-// for whatever the worker answered, so "Salt rotated" was shown for rotations
-// that never happened. One wording, mirrored in popup/popup.js.
-function rotationRefusalMessage(code: string, scope?: string): string {
-  if (code === 'per-origin-disabled') {
-    return 'Per-origin fingerprints are off - turn them on in Settings > Identity, or use "Generate new identity" to rotate every site';
-  }
-  if (code === 'invalid-origin') return 'No protectable origin to rotate' + (scope ? ' for ' + scope : '');
-  return 'Rotation failed for ' + (scope || 'this site');
 }
 
 // `persona: mac` was shown verbatim. The same four modes are named the way the
@@ -586,23 +521,9 @@ function buildDiagnosticsPayload(input: Record<string, any>): DiagnosticsPayload
 // One reload path for every pane. chrome.tabs.reload() returns a promise and the
 // uncaught ones used to surface as unhandled rejections (a tab closed between the
 // query and the reload, a chrome:// URL, a discarded tab) while the toast still
-// claimed the tabs had reloaded. Every reload goes through these, and the callers
-// word their toast from the count that actually came back.
-async function reloadTab(tabId: number | undefined): Promise<boolean> {
-  if (tabId == null) return false;
-  try {
-    // Round 6 (IMP-09): an inner `.catch(function () {})` swallowed the
-    // rejection and `true` was returned unconditionally, so a tab closed between
-    // the query and the reload, or a chrome:// URL rejected by the API, still
-    // counted as reloaded and reloadSummary() announced it. The popup's copy of
-    // this helper never had the swallow; both halves agree now.
-    await chrome.tabs.reload(tabId);
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
+// claimed the tabs had reloaded. `reloadTab()` itself lives in ui/dom.js, shared
+// with the popup, and the callers word their toast from the count that actually
+// came back.
 async function reloadTabsForOrigin(origin: string): Promise<number> {
   if (!origin) return 0;
   let tabs = [];
@@ -796,16 +717,6 @@ function restoreGroupKeys(groupId: string, flat: Record<string, any> | null): Re
   return next;
 }
 // --- group reset (FEAT-03) end ---
-
-let toastTimer: number | null = null;
-function toast(msg: string): void {
-  const el = $('toast');
-  if (!el) return;
-  el.textContent = msg;
-  el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.classList.remove('show'); }, 4000);
-}
 
 function isControl(item: any): boolean { return !!(item.range || item.select || item.number); }
 

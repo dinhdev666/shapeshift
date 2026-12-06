@@ -231,7 +231,7 @@
   // per-surface digests plus warnings for surfaces the sampler could not reach
   // on this tab (no WebGL, no Web Audio, ...).
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+    chrome.runtime.onMessage.addListener(function (message, _sender, sendResponse) {
       if (!message || message.type !== 'SS_RUN_SELF_TEST') return;
       const report = globalThis.ssTestFingerprintReport;
       if (typeof report !== 'function') {

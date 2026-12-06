@@ -138,9 +138,22 @@ export async function run (h) {
   const formattersBlock = sliceFrom(optionsJs, '// --- copy formatters (UI-13) begin ---', '// --- copy formatters end ---');
   const personaBlock = sliceFrom(optionsJs, '// --- site persona (FEAT-04) begin ---', '// --- site persona end ---');
   const payloadBlock = sliceFrom(optionsJs, '// --- diagnostics payload (FEAT-03) begin ---', '// --- diagnostics payload end ---');
+  // The helpers both write surfaces share, in the module both pages load. The
+  // suites execute them out of that file, so a change to the shared definition
+  // is exercised here rather than compared against a second copy.
+  const sharedCopySrc = h.read('ui/copy.js');
+  const sharedDeltaSrc = h.read('ui/site-settings.js');
+  const sharedDomSrc = h.read('ui/dom.js');
+  const sharedCopyBlock = sliceFrom(sharedCopySrc,
+    '// --- shared copy formatters (GAP-53) begin ---', '// --- shared copy formatters (GAP-53) end ---');
+  const sharedDeltaBlock = sliceFrom(sharedDeltaSrc,
+    '// --- site-settings delta (CORE-02) begin ---', '// --- site-settings delta (CORE-02) end ---');
+  const sharedReloadBlock = sliceFrom(sharedDomSrc,
+    '// --- shared tab reload begin ---', '// --- shared tab reload end ---');
 
   h.assert('UI-01 every executable block is present and marked',
-    [helpersBlock, perOriginBlock, dirtyBlock, formattersBlock, personaBlock, payloadBlock]
+    [helpersBlock, perOriginBlock, dirtyBlock, formattersBlock, personaBlock, payloadBlock,
+      sharedCopyBlock, sharedDeltaBlock, sharedReloadBlock]
       .every((block) => block.length > 0),
     'a marker comment was renamed, so the executed assertions below would test nothing');
 
@@ -149,7 +162,7 @@ export async function run (h) {
    * @returns {object} The exported helpers.
    */
   function makePure () {
-    return new Function(helpersBlock + '\n' + dirtyBlock + '\n' + formattersBlock + '\n'
+    return new Function(sharedCopyBlock + '\n' + helpersBlock + '\n' + dirtyBlock + '\n' + formattersBlock + '\n'
       + personaBlock + '\n' + payloadBlock
       + '\nreturn { changedKeys: changedKeys, pickKeys: pickKeys, sameFlat: sameFlat,'
       + ' mergePendingEdits: mergePendingEdits, formatCount: formatCount, formatHours: formatHours,'
@@ -259,15 +272,21 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // UI-06 / UI-07 / UI-16: a reload happens once, is awaited, and is described.
   // -------------------------------------------------------------------------
+  // `chrome.tabs.reload()` is called in exactly one place in the whole runtime:
+  // the shared reloadTab() in ui/dom.js. A private call site in either controller
+  // is the duplication this row exists to prevent.
   const optionsReloads = (stripComments(optionsJs).match(/chrome\.tabs\.reload\(/g) || []).length;
-  h.assert('UI-16 the options page has exactly one reload call site',
-    optionsReloads === 1, 'reload call sites: ' + optionsReloads);
+  const popupReloads = (stripComments(popupJs).match(/chrome\.tabs\.reload\(/g) || []).length;
+  const sharedReloads = (stripComments(sharedDomSrc).match(/chrome\.tabs\.reload\(/g) || []).length;
+  h.assert('UI-16 the runtime has exactly one chrome.tabs.reload call site',
+    optionsReloads === 0 && popupReloads === 0 && sharedReloads === 1,
+    'options: ' + optionsReloads + ', popup: ' + popupReloads + ', ui/dom.js: ' + sharedReloads);
   // IMP-09: the old form swallowed the rejection with an inner `.catch` and then
   // returned `true` unconditionally, so the count included tabs that never
   // reloaded. The promise must be awaited bare, inside the try.
   h.assert('UI-16 that call site awaits the promise so a refused reload is not counted',
-    /await chrome\.tabs\.reload\(tabId\);/.test(optionsJs) &&
-    !/chrome\.tabs\.reload\(tabId\)\s*\.catch/.test(optionsJs),
+    /await chrome\.tabs\.reload\(tabId\);/.test(sharedDomSrc) &&
+    !/chrome\.tabs\.reload\(tabId\)\s*\.catch/.test(sharedDomSrc),
     'a chrome:// tab makes the promise reject, so a swallowed rejection still counted as a reload');
   h.assert('UI-16 the toast is worded from the count that really reloaded',
     optionsJs.indexOf('function reloadSummary(') !== -1 &&
@@ -288,10 +307,9 @@ export async function run (h) {
     optionsJs.indexOf('merged.reloadTabsOnRotation === false') !== -1 &&
     optionsJs.indexOf("merged.rotationReloadScope === 'all'") !== -1,
     'the page reloads more tabs than the engine would');
-  const popupReloads = (stripComments(popupJs).match(/chrome\.tabs\.reload\(/g) || []).length;
-  h.assert('UI-16 the popup reloads through one awaited helper too',
-    popupReloads === 1 && popupJs.indexOf('async function reloadTab (tabId)') !== -1,
-    'popup reload call sites: ' + popupReloads);
+  h.assert('UI-16 the popup reloads through that same shared helper',
+    popupJs.indexOf('reloadTab(tab.id)') !== -1 || popupJs.indexOf('reloadTab(tab && tab.id)') !== -1,
+    'the popup no longer routes its reloads through the shared helper');
   h.assert('UI-16 the popup toast only claims a reload it performed',
     popupJs.indexOf("' - tab reloaded'") !== -1 &&
     popupJs.indexOf("' - reload the page to apply it'") !== -1,
@@ -818,16 +836,17 @@ export async function run (h) {
   h.assert('CORE-06 the popup words the refusal by code',
     /toast\(rotationRefusalMessage\(res && res\.code, host\)\)/.test(popupRotateOrigin),
     'the popup sends the user to the diagnostics panel for a setting they own');
-  h.assert('CORE-06 both surfaces agree that per-origin fingerprints can be off',
-    popupJs.indexOf("code === 'per-origin-disabled'") !== -1 &&
-    optionsJs.indexOf("code === 'per-origin-disabled'") !== -1 &&
-    popupJs.indexOf("code === 'invalid-origin'") !== -1,
-    'the two halves of one product word the same refusal differently');
+  h.assert('CORE-06 one shared definition handles both surfaces refusal codes',
+    sharedCopySrc.indexOf("code === 'per-origin-disabled'") !== -1 &&
+    sharedCopySrc.indexOf("code === 'invalid-origin'") !== -1 &&
+    popupJs.indexOf("code === 'per-origin-disabled'") === -1 &&
+    optionsJs.indexOf("code === 'per-origin-disabled'") === -1,
+    'a refusal code is handled in more than one place, so the two halves can drift');
 
   // -------------------------------------------------------------------------
   // CORE-02: per-origin writes are deltas the worker merges.
   // -------------------------------------------------------------------------
-  const siteFactory = new Function('chrome', 'toast', helpersBlock + '\n' + perOriginBlock
+  const siteFactory = new Function('chrome', 'toast', sharedDeltaBlock + '\n' + helpersBlock + '\n' + perOriginBlock
     + '\nreturn { writeSiteSettings: writeSiteSettings, siteSettingDelta: siteSettingDelta,'
     + ' siteSettingDeltas: siteSettingDeltas };');
 
@@ -919,7 +938,7 @@ export async function run (h) {
     popupStorageBlock.indexOf('async function writeSiteSettings (') !== -1 &&
     popupStorageBlock.indexOf('applySiteSettingDeltas') !== -1,
     'a marker moved, so the fallback assertions below would test nothing');
-  const popupWriteFactory = new Function('chrome', 'toast', popupStorageBlock
+  const popupWriteFactory = new Function('chrome', 'toast', sharedDeltaBlock + '\n' + popupStorageBlock
     + '\nreturn { writeSiteSettings: writeSiteSettings };');
   const gap14Chrome = makeChrome({ throwMessage: true });
   gap14Chrome.state.local.ss_site_settings = {
@@ -1046,7 +1065,11 @@ export async function run (h) {
   // GAP-50: the fallback rotation writes one honest toast.
   // -------------------------------------------------------------------------
   const resetBlock = sliceFrom(popupJs, "  const reset = $('resetBtn');", '  // IMP-6: Retry failed hooks');
-  const reloadTabBlock = sliceFrom(popupJs, 'async function reloadTab (', '// --- rotation fallback (SHAPE-18) begin ---');
+  // `reloadTab()` is shared with the Options page now, so the block under test is
+  // sliced out of ui/dom.js. Its `toast` block is left behind on purpose: this
+  // factory injects a capturing stub, and a declaration in the body would shadow
+  // it.
+  const reloadTabBlock = sharedReloadBlock;
   const fallbackBlock = sliceFrom(popupJs,
     '// --- rotation fallback (SHAPE-18) begin ---', '// --- rotation fallback (SHAPE-18) end ---');
   h.assert('GAP-50 the reset handler and the rotation fallback are executable',
@@ -1152,26 +1175,27 @@ export async function run (h) {
     JSON.stringify(cleanLog.toasts) + ' writes: ' + JSON.stringify(cleanLog.writes));
 
   // -------------------------------------------------------------------------
-  // GAP-53: the two copies of the user-facing copy agree, character for character.
+  // GAP-53: the shared copy is ONE definition, and both pages load it.
+  //
+  // The popup and the Options page used to carry a copy each, kept in step by
+  // the equality assertions that used to sit here - and the wording had already
+  // drifted once (the popup pointed at "the round button" while the control room
+  // said "Generate new identity"). The copies are gone; what is asserted now is
+  // that the definition is unique and that neither page can grow a private copy
+  // again without failing this section.
   // -------------------------------------------------------------------------
-  const popupFormatters = sliceFrom(popupJs,
-    '// --- copy formatters (GAP-53) begin ---', '// --- copy formatters (GAP-53) end ---');
-  h.assert('GAP-53 the popup copy block is marked and executable',
-    popupFormatters.indexOf('function rotationRefusalMessage (') !== -1 &&
-    popupFormatters.indexOf('function formatNumber (') !== -1,
-    'a marker moved, so the equality assertions below would test nothing');
-  const popupCopy = new Function(popupFormatters
-    + '\nreturn { rotationRefusalMessage: rotationRefusalMessage, formatNumber: formatNumber };')();
+  const sharedCopy = new Function(sharedCopyBlock
+    + '\nreturn { rotationRefusalMessage: rotationRefusalMessage, formatCount: formatCount };')();
 
   const numberInputs = [0, 1, 42, 999, 1000, 1200, 1500, 999999, 1000000, 2500000, 1234567,
     -5, 1e21, NaN, '12', 'abc', undefined, null, 0.5];
   const numberDrift = numberInputs.filter(function (value) {
-    return popupCopy.formatNumber(value) !== pure.formatCount(value);
+    return sharedCopy.formatCount(value) !== pure.formatCount(value);
   });
-  h.assert('GAP-53 the popup and the Options page format a count identically',
+  h.assert('GAP-53 the shared formatter is the one the Options blocks execute',
     numberDrift.length === 0,
     'drifted on ' + JSON.stringify(numberDrift.map(function (value) {
-      return [value, popupCopy.formatNumber(value), pure.formatCount(value)];
+      return [value, sharedCopy.formatCount(value), pure.formatCount(value)];
     })));
 
   const refusalInputs = [];
@@ -1181,47 +1205,35 @@ export async function run (h) {
     });
   });
   const refusalDrift = refusalInputs.filter(function (pair) {
-    return popupCopy.rotationRefusalMessage(pair[0], pair[1]) !==
+    return sharedCopy.rotationRefusalMessage(pair[0], pair[1]) !==
       pure.rotationRefusalMessage(pair[0], pair[1]);
   });
-  h.assert('GAP-53 the popup and the Options page word every refusal identically',
+  h.assert('GAP-53 the shared refusal wording is the one the Options blocks execute',
     refusalDrift.length === 0,
-    'drifted on ' + JSON.stringify(refusalDrift.map(function (pair) {
-      return [pair[0], pair[1]];
-    })));
-  const perOriginRefusal = popupCopy.rotationRefusalMessage('per-origin-disabled');
-  h.assert('GAP-53 the two copies name the same control in the refusal',
+    'drifted on ' + JSON.stringify(refusalDrift.map(function (pair) { return pair[0]; })));
+  const perOriginRefusal = sharedCopy.rotationRefusalMessage('per-origin-disabled');
+  h.assert('GAP-53 the shared copy names the control the user can actually press',
     perOriginRefusal.indexOf('Generate new identity') !== -1 &&
     perOriginRefusal.indexOf('round button') === -1,
-    'the popup still points at a control the control room does not have: ' + perOriginRefusal);
+    'the copy points at a control the control room does not have: ' + perOriginRefusal);
 
-  /**
-   * Normalise a function's source so two copies can be compared as text.
-   * @param {string} source The block the function lives in.
-   * @param {string} fnName The function to extract.
-   * @returns {string} Whitespace-collapsed source with the name erased.
-   */
-  function normalisedSource (source, fnName) {
-    const start = source.indexOf('function ' + fnName);
-    if (start === -1) return '';
-    const end = source.indexOf('\n}', start);
-    if (end === -1) return '';
-    return source.slice(start, end + 2)
-      .replace(/function\s+[A-Za-z_$]*/, 'function')
-      .replace(/\s+/g, ' ')
-      .replace(/function \(/g, 'function(')
-      .trim();
-  }
-  h.assert('GAP-53 rotationRefusalMessage is the same text in both files',
-    normalisedSource(formattersBlock, 'rotationRefusalMessage') ===
-      normalisedSource(popupFormatters, 'rotationRefusalMessage'),
-    'the two bodies differ: ' + normalisedSource(formattersBlock, 'rotationRefusalMessage')
-      + ' vs ' + normalisedSource(popupFormatters, 'rotationRefusalMessage'));
-  h.assert('GAP-53 formatNumber is the same text as formatCount',
-    normalisedSource(popupFormatters, 'formatNumber') ===
-      normalisedSource(formattersBlock, 'formatCount'),
-    'the two bodies differ: ' + normalisedSource(formattersBlock, 'formatCount')
-      + ' vs ' + normalisedSource(popupFormatters, 'formatNumber'));
+  // A private copy is what this section exists to prevent. `formatNumber` is the
+  // popup's old private name for formatCount(), so it is banned too.
+  const privateFormatters = [['options/options.js', optionsJs], ['popup/popup.js', popupJs]]
+    .filter(function (pair) {
+      return pair[1].indexOf('function formatCount') !== -1 ||
+        pair[1].indexOf('function formatNumber') !== -1 ||
+        pair[1].indexOf('function rotationRefusalMessage') !== -1;
+    }).map(function (pair) { return pair[0]; });
+  h.assert('GAP-53 neither controller keeps a private copy of the shared copy',
+    privateFormatters.length === 0, privateFormatters.join(', '));
+  const copyLoadedFirst = [['options/options.html', optionsHtml, 'options.js'], ['popup/popup.html', popupHtml, 'popup.js']]
+    .filter(function (pair) {
+      return pair[1].indexOf('../ui/copy.js') === -1 ||
+        pair[1].indexOf('../ui/copy.js') > pair[1].indexOf('src="' + pair[2] + '"');
+    }).map(function (pair) { return pair[0]; });
+  h.assert('GAP-53 both pages load ui/copy.js before their controller',
+    copyLoadedFirst.length === 0, copyLoadedFirst.join(', '));
 
   // -------------------------------------------------------------------------
   // P-1: the startup rotation schedule is rendered instead of hidden.

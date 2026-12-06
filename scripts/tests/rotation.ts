@@ -249,6 +249,13 @@ function loadPopup (seed, tabs) {
   };
   sandbox.window = sandbox;
   createContext(sandbox);
+  // The popup controller calls the helpers both pages share (toast, reloadTab,
+  // formatCount, the site-settings delta), and popup.html loads them before
+  // popup.js. The realm has to do the same or the controller runs against an
+  // undefined global.
+  ['ui/site-settings.js', 'ui/copy.js', 'ui/dom.js'].forEach(function (rel) {
+    runInContext(readFileSync(join(ROOT, 'build', rel), 'utf8'), sandbox, { filename: rel });
+  });
   runInContext(readFileSync(join(ROOT, 'build', 'popup/popup.js'), 'utf8'), sandbox, { filename: 'popup.js' });
   return {
     store: store,
