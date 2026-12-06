@@ -1640,8 +1640,8 @@ export async function run (h) {
 
   h.assert('IMP-67 the popup binds its controls before the status reads',
     popup.indexOf("const toggle = $('siteToggle');") <
-      popup.indexOf('await loadStats();') &&
-    /\/\/ IMP-67[\s\S]*await loadStats\(\);[\s\S]*await loadRotation\(\);\s*\}/.test(popup),
+      popup.indexOf('await loadDiagnostics();') &&
+    /\/\/ IMP-67[\s\S]*await loadDiagnostics\(\);[\s\S]*await loadRotation\(\);\s*\}/.test(popup),
     'a listener is still bound after the awaits');
 
   h.assert('IMP-68 a dropped key is reported by the caller, not erased by it',
