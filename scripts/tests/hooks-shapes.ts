@@ -70,68 +70,11 @@
 // derivation must not drift between the two worlds.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createContext, runInContext } from 'node:vm';
-import { loadHookSupport } from '../lib/hook-support.ts';
-import { loadPatchTracker } from '../lib/vm-realm.ts';
+import { runInContext } from 'node:vm';
+import { buildRealm, install, loadInto } from '../lib/isolated-realm.ts';
 import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'ISOLATED hook shapes';
-
-/**
- * Build one ISOLATED-shaped realm.
- *
- * Every fixture is defined INSIDE the context, for the reason spelled out in
- * hooks-mirrors.ts: a realm seeded with host-realm prototypes hands the hooks
- * the host's own `Object.prototype`, and every later suite in the same process
- * then shares the patched getters.
- * @returns {object} The vm sandbox, ready for `createContext`.
- */
-function buildRealm () {
-  return {
-    console: { log: function () { }, error: function () { }, warn: function () { } },
-    setTimeout,
-    clearTimeout,
-    queueMicrotask
-  };
-}
-
-/**
- * Evaluate the given runtime files into a realm.
- * @param {object} h - Host harness (`h.BUILD`).
- * @param {object} sandbox - Realm from `buildRealm()`.
- * @param {Array<string>} files - Repo-relative paths, in load order.
- * @param {string} natives - Source of the realm's native fixtures.
- * @returns {object} The realm.
- */
-function loadInto (h, sandbox, files, natives) {
-  createContext(sandbox);
-  runInContext(natives, sandbox, { filename: 'natives.js' });
-  // content/hook_support.js is a manifest dependency of every hook file, so the
-  // realm has to carry it before any hook is evaluated.
-  loadHookSupport(sandbox);
-  runInContext('globalThis.ssHookInstallers = [];', sandbox);
-  loadPatchTracker(sandbox);
-  runInContext('globalThis.ssStatsTracker = { increment: function () {} };', sandbox);
-  for (const file of files) {
-    runInContext(readFileSync(join(h.BUILD, file), 'utf8'), sandbox, { filename: file });
-  }
-  return sandbox;
-}
-
-/**
- * Run the registered installers N times, the way a double injection would.
- * @param {object} sandbox - Realm holding `ssHookInstallers`.
- * @param {string} envLiteral - Source of the `env` object.
- * @param {number} times - How many injections to simulate.
- * @returns {void}
- */
-function install (sandbox, envLiteral, times) {
-  const script = 'globalThis.ssHookInstallers.slice().forEach(function (installer) {' +
-    ' installer(' + envLiteral + '); });';
-  for (let i = 0; i < times; i++) {
-    runInContext(script, sandbox, { filename: 'drive-installers.js' });
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Realm A - navigator / screen / useragent / webgl
