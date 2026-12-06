@@ -435,6 +435,11 @@ function setProtectableControls (protectable: boolean): void {
   if (rotate) rotate.disabled = !protectable;
   const label = $('currentSite');
   if (label && !protectable) label.textContent = 'Not a website';
+  // POPUP-07: the row label read "CURRENT ORIGIN / Not a website" - the one place
+  // the popup contradicts itself in two adjacent words. The label moves with the
+  // value instead.
+  const originLabel = $('originLabel');
+  if (originLabel) originLabel.textContent = protectable ? 'Current origin' : 'Current page';
 }
 // --- protectable origin (GAP-33) end ---
 
@@ -443,12 +448,22 @@ function setProtectableControls (protectable: boolean): void {
 // is unknown rather than on. `protectable` is true (a real site), false (nothing
 // to protect here) or 'unavailable' (the store did not answer); the last two
 // states print an em dash instead of a fabricated "On" and a "13 / 13" total.
-function renderModules (config: Record<string, any>, protectable: Protectable): void {
+// POPUP-07: `paused` is the fourth state - a real site whose protection the user
+// turned off. It installs no hooks either, so every chip drops the green "live"
+// dot the active state paints (the On/Off word still describes the setting) and
+// the panel head names the pause.
+function renderModules (config: Record<string, any>, protectable: Protectable, paused?: boolean): void {
   const grid = $('moduleGrid');
   if (!grid) return;
   const unsupported = protectable === false;
   const unavailable = protectable === 'unavailable';
   const noClaim = unsupported || unavailable;
+  const stopped = !noClaim && paused === true;
+  grid.classList.toggle('paused', stopped);
+  const panel = $('surfacesPanel');
+  if (panel) panel.classList.toggle('paused', stopped);
+  const badge = $('pausedBadge');
+  if (badge) badge.hidden = !stopped;
   grid.textContent = '';
   let on = 0;
   MODULES.forEach(function (mod) {
@@ -459,7 +474,9 @@ function renderModules (config: Record<string, any>, protectable: Protectable): 
     // The chip's ::before paints a live green dot for a known "On"; an unknown
     // state keeps the dim treatment so colour cannot imply "active" either.
     row.title = mod.label + (unavailable ? ' - status unavailable'
-      : unsupported ? ' - not applicable' : enabled ? ' - active' : ' - off');
+      : unsupported ? ' - not applicable'
+        : stopped ? ' - paused for this site'
+          : enabled ? ' - active' : ' - off');
     const glyph = document.createElement('span');
     glyph.className = 'module-glyph';
     glyph.appendChild(svgIcon(mod.icon));
@@ -482,6 +499,9 @@ function renderModules (config: Record<string, any>, protectable: Protectable): 
     counter.textContent = unavailable ? '— / ' + MODULES.length
       : unsupported ? '0 / ' + MODULES.length
         : on + ' / ' + MODULES.length;
+    // POPUP-07: the count is the shipped setting, not this origin's coverage, so
+    // a paused site says which of the two the number is.
+    counter.title = stopped ? 'Surfaces enabled in your settings - protection is paused for this site' : '';
   }
 }
 
@@ -510,22 +530,24 @@ function setHero (enabled: boolean, config: Record<string, any>, protectable: Pr
   hero.classList.toggle('off', !shaping);
   const pill = $('heroPill');
   if (pill) pill.classList.toggle('off', !shaping);
-  const status = $('heroStatus');
-  const headline = $('heroHeadline');
-  const sub = $('heroSub');
-  if (unsupported) {
-    if (status) status.textContent = 'Not protected';
-    if (headline) headline.textContent = 'This page cannot be protected';
-    if (sub) sub.textContent = 'Chrome pages, extension pages and local files are not websites, so there is no fingerprint to shape here.';
-  } else if (!enabled) {
-    if (status) status.textContent = 'Paused here';
-    if (headline) headline.textContent = 'Protection paused for this site';
-    if (sub) sub.textContent = 'Your real fingerprint is visible on this origin.';
-  } else {
-    if (status) status.textContent = 'Protection active';
-    if (headline) headline.textContent = 'Fingerprint is being shaped';
-    if (sub) sub.textContent = activeCount + ' of ' + MODULES.length + ' modules shaping this origin.';
-  }
+  // POPUP-03: a page with no protectable origin has no fingerprint to shape, so
+  // the whole status block was dropped instead of explaining that: the card keeps
+  // the origin row and "Not a website" says what is left.
+  // POPUP-05: a real website gets the same treatment. "Protection active /
+  // Fingerprint is being shaped / N of 18 modules shaping this origin" said
+  // nothing the card below does not already print - the surface chips carry the
+  // per-module state and the module counter carries the same N - so the block was
+  // a second, larger copy of one line of the popup. The hero is the origin row on
+  // every page it can render; the block - and the ring and score inside it - is
+  // left to the one state nothing else can carry, a settings read that never
+  // landed (setHeroUnavailable shows it again and rewrites every line and
+  // number).
+  // POPUP-07: a paused site needs no paragraph here either, but the off switch
+  // alone was not enough - the chips below it went on claiming live coverage.
+  // They drop the green dot and the panel head carries the "Paused" pill, so the
+  // hero stays the origin row.
+  const heroTop = $('heroTop');
+  if (heroTop) heroTop.hidden = true;
 }
 
 // GAP-65: the switch is the popup's primary control and its only state
@@ -556,6 +578,11 @@ function setHeroUnavailable () {
     score.setAttribute('aria-label', 'Surface status unavailable');
   }
   if (hero) hero.classList.add('off');
+  // POPUP-03: the status block is the point of this path - a store that did not
+  // answer is a state the user has to see - so it is shown explicitly rather than
+  // left at whatever the previous render set.
+  const heroTop = $('heroTop');
+  if (heroTop) heroTop.hidden = false;
   const pill = $('heroPill');
   if (pill) pill.classList.add('off');
   if ($('heroStatus')) $('heroStatus').textContent = 'Status unavailable';
@@ -563,48 +590,19 @@ function setHeroUnavailable () {
   if ($('heroSub')) $('heroSub').textContent = 'The configuration that decides what this site sees did not load, so no protection state can be reported.';
 }
 
-function setPersona (config: Record<string, any>, siteEntry: Record<string, any> | null): void {
-  const label = $('personaLabel');
-  if (!label) return;
-  // P2 7.4: persona 'auto' keeps the seed-derived OS family. Show the raw
-  // selection so the user knows whether they pinned a platform or left it
-  // derived - the value is already validated against PERSONA_MODES in the
-  // injector.
-  //
-  // SHAPE-21: bootstrap.js lets a per-origin pin override config.persona, so an
-  // origin pinned to macOS while the global choice stayed Auto printed "Auto"
-  // about a page the engine was shaping as macOS. The per-origin value wins and
-  // the label says where it came from.
-  const pinned = siteEntry && siteEntry.persona && siteEntry.persona !== 'auto' ? siteEntry.persona : '';
-  const p = pinned || config.persona || 'auto';
-  const name = p === 'auto' ? 'Auto' :
-    (p === 'windows' ? 'Windows' : p === 'mac' ? 'macOS' : p === 'linux' ? 'Linux' : 'Auto');
-  label.textContent = pinned ? name + ' (this site)' : name;
-}
+// POPUP-06: the four stat tiles this used to paint (sites shaped, signals,
+// rotations, persona) are gone from the popup - the Options page owns those
+// figures, and the strip cost a fifth of the 600px budget to repeat them. The
+// persona tile went with them, so setPersona() went too: the per-origin pin it
+// labelled is shown in full on the Options page (SHAPE-21 there).
+async function loadDiagnostics (): Promise<void> {
+  // IP-42: after a failed read the popup reports the unknown state everywhere
+  // else, so it must not go on to paint a diagnostics figure it also cannot
+  // check. An unknown number is not a zero.
+  if (lastStorageError) return;
 
-async function loadStats (): Promise<void> {
-  const data = await storageGet(['ss_stats', 'ss_rotation_info']);
-  // IP-42: a failed read used to fall through and paint the zeroes as facts. The
-  // hero had already been set to "Status unavailable" by the readFailed branch,
-  // so the popup contradicted itself - "unavailable" above a strip reading
-  // 0 sites / 0 signals / 0 rotations. Leave the em dash placeholders in place
-  // instead: an unknown number is not a zero.
-  if (lastStorageError) {
-    if ($('sitesProtected')) $('sitesProtected').textContent = '—';
-    if ($('totalCalls')) $('totalCalls').textContent = '—';
-    if ($('rotationCount')) $('rotationCount').textContent = '—';
-    return;
-  }
-  const stats = data.ss_stats || {};
-  const rotation = data.ss_rotation_info || {};
-  // IMP-4: one shared list (core/config-schema.js) instead of a hand-written
-  // thirteen-term sum that had to be kept in sync in three files.
-  const total = typeof globalThis.ssSumStats === 'function' ? globalThis.ssSumStats(stats) : 0;
-  if ($('sitesProtected')) $('sitesProtected').textContent = formatNumber(stats.sitesProtected || 0);
-  if ($('totalCalls')) $('totalCalls').textContent = formatNumber(total);
-  if ($('rotationCount')) $('rotationCount').textContent = formatNumber(rotation.rotationCount || 0);
-
-  // IMP-6: surface failed-installer count from diagnostics so the user can act on it.
+  // IMP-6: surface the failed-installer count from diagnostics so the user can
+  // act on it.
   try {
     const diagRes = await chrome.runtime.sendMessage({ type: 'GET_DIAGNOSTICS' });
     if (diagRes && diagRes.success && diagRes.diagnostics) {
@@ -726,6 +724,9 @@ async function main (): Promise<void> {
   const siteEntry = origin ? siteSettings[origin] : null;
   // BUG-13: pause-aware. A timed pause that already lapsed is protection ON.
   const enabled = originEnabled(siteEntry);
+  // POPUP-07: a real site the user paused - the one state this popup could paint
+  // as fully active while nothing was running here.
+  const paused = protectable && !enabled;
 
   if (readFailed) {
     // GAP-81: report the failure as unknown instead of showing schema defaults.
@@ -737,16 +738,15 @@ async function main (): Promise<void> {
     setHeroUnavailable();
     toast('Could not read your settings: ' + lastStorageError);
   } else {
-    renderModules(config, protectable);
+    renderModules(config, protectable, paused);
     setProtectableControls(protectable);
     // GAP-65: pass the protectable flag so an unprotectable page can never
     // render the switch as on.
     setSiteState(enabled, protectable);
     setHero(enabled, config, protectable);
-    setPersona(config, siteEntry);
   }
-  // IMP-67: loadStats() and loadRotation() used to be awaited HERE, before any
-  // listener was attached, so every control was dead for as long as two storage
+  // IMP-67: loadDiagnostics() and loadRotation() used to be awaited HERE, before
+  // any listener was attached, so every control was dead for as long as those
   // reads took - and a click that landed in that window was silently dropped.
   // The listeners are bound first; the two reads are the last thing main() does.
 
@@ -808,6 +808,9 @@ async function main (): Promise<void> {
       }
       setSiteState(next, protectable);
       setHero(next, config, protectable);
+      // POPUP-07: the chips claimed live coverage for a site this click just
+      // paused, and only a reload of the popup would have repainted them.
+      renderModules(config, protectable, protectable && !next);
       // UI-16: the toast used to promise a reload it never waited for, so a
       // chrome:// tab or a discarded tab got "reloading tab" and no reload.
       const reloaded = await reloadTab(tab && tab.id);
@@ -936,7 +939,7 @@ async function main (): Promise<void> {
 
   // IMP-67: the status cards are the slowest thing on the page and nothing binds
   // to them, so they load after every control is already listening.
-  await loadStats();
+  await loadDiagnostics();
   await loadRotation();
 }
 

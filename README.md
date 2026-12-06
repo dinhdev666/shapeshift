@@ -69,14 +69,22 @@ Built from the ground up with a premium control-room interface: deep-space glass
 
 ### Popup
 
-- Per-site protection switch (whitelist trusted sites)
-- **Generate new identity** — rotate the salt immediately
-- **Rotate this site** — give one origin a new identity. It needs per-origin
-  fingerprints (Settings → Identity); with that off the whole profile shares one
-  salt, so the popup and the Sites panel both report that this site cannot be
-  rotated on its own and point at **Generate new identity** instead of doing
-  nothing
-- Live readout of active surfaces and intercepted reads
+- Per-site protection switch — turning it off pauses this origin (see
+  [When a site stops working](#when-a-site-stops-working))
+- **Generate new identity** — rotate the salt immediately, after a confirmation
+- **Reset identity for this site** — give one origin a new identity. It needs
+  per-origin fingerprints (Settings → Identity); with that off the whole profile
+  shares one salt, so the popup and the Sites panel both report that this site
+  cannot be rotated on its own and point at **Generate new identity** instead of
+  doing nothing
+- A chip per protected surface, each printing its shipped state (`On`, `Off`, or
+  `—` for a state the popup cannot check). A paused origin drops the live dot
+  from every chip and the card head carries a **Paused** badge, so the count can
+  never read as this origin's coverage while nothing is running here
+- The auto-rotation countdown, and a hook-diagnostics row with a reload button
+  when an installer failed
+- No counters of its own: sites shaped, signals intercepted, identities rotated
+  and the persona are all on the Options page
 
 ### Settings — the control room
 

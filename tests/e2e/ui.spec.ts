@@ -153,10 +153,14 @@ test.describe('control-room write paths', () => {
     await stubActiveTab(popup, (target) => target, 'chrome://extensions/');
     await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
 
+    // POPUP-03: an unprotectable page has no fingerprint to shape, so the status
+    // block (ring, pill, headline and the explanation) is not rendered at all -
+    // the card keeps the origin row and "Not a website" is the whole statement.
     await expect(
-      popup.locator('#heroHeadline'),
-      'a chrome:// page still reports a fingerprint being shaped'
-    ).toHaveText('This page cannot be protected');
+      popup.locator('#heroTop'),
+      'a chrome:// page still renders the status block it cannot back up'
+    ).toBeHidden();
+    await expect(popup.locator('#heroCard')).toBeVisible();
     await expect(popup.locator('#currentSite')).toHaveText('Not a website');
     await expect(popup.locator('#siteToggle')).toBeDisabled();
     await expect(popup.locator('#rotateOriginBtn')).toBeDisabled();
@@ -191,6 +195,55 @@ test.describe('control-room write paths', () => {
       stored,
       'an unprotectable origin was written into the site settings'
     ).toEqual({});
+    await popup.close();
+  });
+
+  // POPUP-07: a paused origin installs no hook either, but the popup used to
+  // paint the same green "live" chips it paints for a protected one - the only
+  // cue was the switch. The surface card names the pause now, drops the live dot
+  // from every chip, and the shipped switch repaints it without a reopen.
+  test('a paused origin is named and stops claiming live surface coverage', async ({
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://popup-paused-ui.test';
+    await setSiteEnabled(context, origin, true);
+
+    const popup = await context.newPage();
+    await stubActiveTab(popup, (target) => target + '/index.html', origin);
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+
+    const badge = popup.locator('#pausedBadge');
+    const panel = popup.locator('#surfacesPanel');
+    const liveChip = popup.locator('.module:not(.off) .module-state').first();
+    await expect(badge).toBeHidden();
+    await expect(panel).not.toHaveClass(/paused/);
+    await expect
+      .poll(() =>
+        liveChip.evaluate((el) => getComputedStyle(el, '::before').boxShadow)
+      )
+      .not.toBe('none');
+
+    // Pause through the shipped control, the way the user does.
+    await popup.locator('#siteToggle + .switch-track').click();
+    await expect(popup.locator('#siteToggle')).not.toBeChecked();
+    await expect(badge).toBeVisible();
+    await expect(badge).toHaveText('Paused');
+    await expect(panel).toHaveClass(/paused/);
+    // The chip keeps the shipped setting in words; the green dot is gone, so
+    // colour can no longer say "this surface is shaping this origin".
+    await expect(liveChip).toHaveText('On');
+    await expect
+      .poll(() =>
+        liveChip.evaluate((el) => getComputedStyle(el, '::before').boxShadow)
+      )
+      .toBe('none');
+    await expect(popup.locator('#moduleCounter')).toHaveAttribute(
+      'title',
+      /paused for this site/
+    );
+
+    await setSiteEnabled(context, origin, true);
     await popup.close();
   });
 
@@ -241,12 +294,18 @@ test.describe('control-room write paths', () => {
       'the default popup scrolls without either optional strip'
     ).toBeLessThanOrEqual(shell.client);
 
-    // The footer is the tail of the default state: it has to be inside the
-    // window, not merely reachable by a gesture.
-    const footer = (await popup.locator('.footer').boundingBox())!;
+    // The Surfaces card is the tail of the default state now that the footer row
+    // and the stat strip (POPUP-06) are gone: it has to be inside the window, not
+    // merely reachable by a gesture, and its last chip with it.
+    const tail = (await popup.locator('.matrix-panel').boundingBox())!;
     expect(
-      footer.y + footer.height,
-      'the footer sits below the 600px popup window'
+      tail.y + tail.height,
+      'the last card sits below the 600px popup window'
+    ).toBeLessThanOrEqual(600);
+    const lastChip = (await popup.locator('.module').last().boundingBox())!;
+    expect(
+      lastChip.y + lastChip.height,
+      'the last surface chip sits below the 600px popup window'
     ).toBeLessThanOrEqual(600);
     await popup.close();
   });
@@ -312,6 +371,14 @@ test.describe('control-room write paths', () => {
       await expect(popup.locator('#rotationSection')).toBeVisible();
       await expect(popup.locator('#failedHooksSection')).toBeVisible();
       await expect(popup.locator('#currentSite')).toHaveText(fixture.host);
+
+      // POPUP-03/05: the status block could not be backed up on an unprotectable
+      // page and only repeated the surface card on a real one, so the hero is the
+      // origin row in both shipped states.
+      await expect(
+        popup.locator('#heroTop'),
+        `the hero still paints a status block it cannot back up (${fixture.name})`
+      ).toBeHidden();
 
       const shell = await popup.evaluate(() => {
         const node = document.querySelector('.shell')!;

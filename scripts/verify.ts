@@ -2921,7 +2921,9 @@ const statContractChecks = [
     })()],
   ['the worker caps the pending origins window',
     /const MAX_PENDING_ORIGINS = \d+;/.test(serviceWorkerSrc)],
-  ['the popup sums through the shared helper', text(rt('popup/popup.js')).includes('ssSumStats(stats)')],
+  // POPUP-06: the popup no longer paints the stat strip, so the Options page is
+  // the only surface that sums the counters - the popup's half of this pair was
+  // dropped with the tiles rather than kept green over a dead call.
   ['the options page sums through the shared helper', text(rt('options/options.js')).includes('ssSumStats(stats)')],
   ['neither UI hand-sums the totals',
     !/totalCanvasReads \|\| 0\) \+/.test(text(rt('popup/popup.js'))) &&
