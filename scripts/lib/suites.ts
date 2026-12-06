@@ -88,15 +88,16 @@ export async function runSuites (parent): Promise<{ suites: number, names: strin
      * Read a repo-relative file as UTF-8.
      *
      * Runtime paths (`core/…`, `content/…`, `background/…`, `popup/…`,
-     * `options/…` ending in `.js`, `.css` or `.html`) resolve inside `build/`,
-     * because that is the tree the extension actually loads. Everything else -
+     * `options/…`, `ui/…` ending in `.js`, `.css` or `.html`) resolve inside
+     * `build/`, because that is the tree the extension actually loads - the same
+     * directories `RUNTIME_DIRS` names in scripts/lib/emit.ts. Everything else -
      * `core/global-types.d.ts`, the docs, `_locales/` - is read from the
      * repository root.
      * @param {string} rel - Path relative to the repository root.
      * @returns {string} File contents.
      */
     read: (rel) => {
-      const runtime = /^(core|content|background|popup|options)\//.test(rel) && /\.(?:js|css|html)$/.test(rel);
+      const runtime = /^(core|content|background|popup|options|ui)\//.test(rel) && /\.(?:js|css|html)$/.test(rel);
       return readFileSync(join(runtime ? h.BUILD : parent.ROOT, rel), 'utf8');
     }
   };

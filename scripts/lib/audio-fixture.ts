@@ -53,7 +53,7 @@ export function makeAudioBufferCtor (samples) {
 export function makeAudioContextCtor () {
   const AudioBuffer = makeAudioBufferCtor([]);
   function AudioContext () {}
-  AudioContext.prototype.createBuffer = function (channels, length) {
+  AudioContext.prototype.createBuffer = function (_channels, length) {
     const buffer = new AudioBuffer();
     buffer.__data = [new Float32Array(length), new Float32Array(length)];
     return buffer;

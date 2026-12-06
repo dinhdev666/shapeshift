@@ -94,6 +94,7 @@ core/                         Pure engine, no DOM assumptions
 content/                      Content scripts (ISOLATED world) + MAIN-world patches
 popup/                        Toolbar popup
 options/                      Full-page settings UI
+ui/                           Helpers both pages load (site-settings delta, copy, toast, reload)
 scripts/                      Node utilities (verify, compile, build, icons, migration)
   lib/                          Shared script helpers
   tests/                        One unit-test suite per area

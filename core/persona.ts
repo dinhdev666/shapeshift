@@ -50,10 +50,6 @@
   // and WebGL renderer tables IN THE SAME COMMIT - a persona that claims mobile,
   // touch and Roboto beside a `Win32` platform and a Windows renderer is a
   // harder tell than the desktop set it would replace.
-  interface OsProfile {
-    mobile: boolean;
-    memory: number[];
-  }
   const OS_PROFILES = {
     windows: { mobile: false, memory: [4, 8] },
     mac: { mobile: false, memory: [8] },

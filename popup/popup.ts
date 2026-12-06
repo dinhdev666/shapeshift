@@ -125,47 +125,6 @@ function storageErrorMessage (): string {
   return lastStorageError || 'storage write failed';
 }
 
-// CORE-02: express "this origin changed from X to Y" as the smallest delta the
-// worker's merge understands - the keys that differ in `patch`, the keys that
-// disappeared in `unset`, a removed entry as `clear`. A key this handler never
-// touched is never in the delta, so a map that went stale while the popup was
-// open cannot revert an edit another context made.
-function siteSettingDelta (nextEntry: Record<string, any> | null, previousEntry: Record<string, any> | null): SiteSettingDelta | null {
-  if (!nextEntry) return previousEntry ? { clear: true } : null;
-  if (!previousEntry) return { patch: Object.assign({}, nextEntry) };
-  const patch: Record<string, unknown> = {};
-  const unset: string[] = [];
-  Object.keys(nextEntry).forEach(function (key) {
-    if (JSON.stringify(previousEntry[key]) !== JSON.stringify(nextEntry[key])) patch[key] = nextEntry[key];
-  });
-  Object.keys(previousEntry).forEach(function (key) {
-    if (!Object.prototype.hasOwnProperty.call(nextEntry, key)) unset.push(key);
-  });
-  if (Object.keys(patch).length === 0 && unset.length === 0) return null;
-  const delta: SiteSettingDelta = {};
-  if (Object.keys(patch).length) delta.patch = patch;
-  if (unset.length) delta.unset = unset;
-  return delta;
-}
-
-function siteSettingDeltas (next: Record<string, any> | null, previous: Record<string, any> | null): Record<string, SiteSettingDelta> {
-  const after = next || {};
-  const before = previous || null;
-  const origins: Record<string, SiteSettingDelta> = {};
-  Object.keys(after).forEach(function (origin) {
-    const delta = siteSettingDelta(after[origin], before ? before[origin] : null);
-    if (delta && (delta.clear || Object.keys(delta.patch || {}).length || (delta.unset || []).length)) {
-      origins[origin] = delta;
-    }
-  });
-  if (before) {
-    Object.keys(before).forEach(function (origin) {
-      if (!Object.prototype.hasOwnProperty.call(after, origin)) origins[origin] = { clear: true };
-    });
-  }
-  return origins;
-}
-
 // GAP-14: the dead-channel fallback used to write the snapshot the click started
 // from, which reverted every origin Options, the popup's own rotation stamp or
 // the worker had edited in the meantime. AGENTS.md §6 is explicit: outside the
@@ -255,59 +214,6 @@ function originEnabled (entry) {
   return globalThis.ssOriginEnabled(entry);
 }
 
-// --- copy formatters (GAP-53) begin ---
-// CORE-06: the worker refuses a per-origin rotation with a machine-readable code
-// (per-origin fingerprints off is the common one). "Rotation failed - see
-// diagnostics" sent the user to look at hook health for a setting they own.
-//
-// GAP-53: this is the SAME function as options/options.js (# --- copy formatters
-// begin --- there). "one wording, mirrored in the popup" was the comment on the
-// Options copy while the two strings had already drifted - the popup pointed at
-// "the round button" and the control room at "Generate new identity", so the
-// printed instruction named different controls for the same refusal. The UI
-// contract suite now executes both copies over the same inputs.
-function rotationRefusalMessage (code: string, scope?: string): string {
-  if (code === 'per-origin-disabled') {
-    return 'Per-origin fingerprints are off - turn them on in Settings > Identity, or use "Generate new identity" to rotate every site';
-  }
-  if (code === 'invalid-origin') return 'No protectable origin to rotate' + (scope ? ' for ' + scope : '');
-  return 'Rotation failed for ' + (scope || 'this site');
-}
-
-// GAP-53: byte-for-byte the same body as formatCount() in the Options copy
-// block, down to the parameter names, so a change to one is visibly a change to
-// the other. The UI contract suite executes both over the same inputs and diffs
-// their normalised bodies.
-function formatNumber (value: unknown): string {
-  const n = Number(value) || 0;
-  if (n >= 1e6) return (n / 1e6).toFixed(1).replace('.0', '') + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(1).replace('.0', '') + 'K';
-  return String(n);
-}
-// --- copy formatters (GAP-53) end ---
-
-let toastTimer: number | null = null;
-function toast (message: string): void {
-  const el = $('toast');
-  if (!el) return;
-  el.textContent = message;
-  el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.classList.remove('show'); }, 4000);
-}
-
-// UI-16: chrome.tabs.reload() returns a promise and rejects on a chrome:// page,
-// a discarded tab or a tab that navigated away mid-call. Every reload here is
-// awaited so the toast describes what happened instead of promising it.
-async function reloadTab (tabId) {
-  if (tabId == null) return false;
-  try {
-    await chrome.tabs.reload(tabId);
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
 
 // --- rotation fallback (SHAPE-18) begin ---
 // SHAPE-18: the local fallback runs whenever the worker did not answer
@@ -609,7 +515,7 @@ async function loadDiagnostics (): Promise<void> {
       const diag = diagRes.diagnostics;
       const failed = diag.failedInstallers || 0;
       if ($('failedHooks')) {
-        $('failedHooks').textContent = formatNumber(failed);
+        $('failedHooks').textContent = formatCount(failed);
         $('failedHooksSection').hidden = failed === 0;
       }
     }

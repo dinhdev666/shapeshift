@@ -36,37 +36,12 @@
 // default), so a default install reported a persona `timeZone` beside the real
 // `navigator.language`. Both halves now read one predicate, and the last two
 // assertions here are that agreement.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
-import { loadHookSupport } from '../lib/hook-support.ts';
-import { loadPatchTracker } from '../lib/vm-realm.ts';
+import { buildRealm, install, loadInto } from '../lib/isolated-realm.ts';
 import { SEED } from '../lib/fixtures.ts';
 
 export const name = 'ISOLATED mirror hooks';
 
-
-/**
- * Build one ISOLATED-shaped realm with the natives these three hooks replace.
- *
- * Every fixture is defined INSIDE the context on purpose: a realm seeded with
- * host-realm objects hands the hooks the host's own `Object.prototype`, and
- * `Object.getPrototypeOf(navigator)` is then a prototype every later suite in the
- * same process shares. The touch hook defines `maxTouchPoints` on whatever owns
- * it, so a host-realm navigator leaked a getter-only `maxTouchPoints` onto the
- * host's `Object.prototype` and the next suite's `Object.assign(target, {...})`
- * threw "Cannot set property maxTouchPoints of #<Object> which has only a
- * getter". Native shapes, one realm.
- * @returns {object} The vm sandbox, ready for `createContext`.
- */
-function buildRealm () {
-  return {
-    console: { log: function () { }, error: function () { }, warn: function () { } },
-    setTimeout,
-    clearTimeout,
-    queueMicrotask
-  };
-}
 
 // Native fixtures, evaluated in the new realm. A real Chromium exposes
 // `sampleRate` as an ENUMERABLE accessor on the prototype, `canPlayType` on
@@ -147,42 +122,6 @@ const NATIVES = `(function () {
 })();`;
 
 /**
- * Evaluate the given runtime files into a realm and hand back the installers.
- * @param {object} h - Host harness (`h.read`, `h.ROOT`).
- * @param {object} sandbox - Realm from `buildRealm()`.
- * @param {Array<string>} files - Repo-relative paths, in load order.
- * @returns {object} The realm.
- */
-function loadInto (h, sandbox, files) {
-  createContext(sandbox);
-  runInContext(NATIVES, sandbox, { filename: 'natives.js' });
-  // content/hook_support.js is a manifest dependency of every hook file, so the
-  // realm has to carry it before any hook is evaluated.
-  loadHookSupport(sandbox);
-  runInContext('globalThis.ssHookInstallers = [];', sandbox);
-  loadPatchTracker(sandbox);
-  runInContext('globalThis.ssStatsTracker = { increment: function () {} };', sandbox);
-  for (const file of files) {
-    runInContext(readFileSync(join(h.BUILD, file), 'utf8'), sandbox, { filename: file });
-  }
-  return sandbox;
-}
-
-/**
- * Run the installer registered by a file, N times, the way a double injection
- * would.
- * @param {object} sandbox - Realm holding `ssHookInstallers`.
- * @param {string} envLiteral - Source of the `env` object.
- * @param {number} times - How many injections to simulate.
- * @returns {void}
- */
-function install (sandbox, envLiteral, times) {
-  const script = 'globalThis.ssHookInstallers.slice().forEach(function (installer) {' +
-    ' installer(' + envLiteral + '); });';
-  for (let i = 0; i < times; i++) runInContext(script, sandbox, { filename: 'drive-installers.js' });
-}
-
-/**
  * Read the UA-CH values a page sees once the useragent hook ran with `seed`.
  *
  * A realm per read, like every other block here: the hook replaces a prototype
@@ -195,7 +134,7 @@ function install (sandbox, envLiteral, times) {
  */
 async function uaChRead (h, seed) {
   const realm = buildRealm();
-  loadInto(h, realm, ['core/hash.js', 'content/hooks_useragent.js']);
+  loadInto(h, realm, ['core/hash.js', 'content/hooks_useragent.js'], NATIVES);
   const env = '{ seed: ' + seed + ', config: { debug: false, ' +
     'enableUserAgentProtection: true } }';
   install(realm, env, 1);
@@ -222,7 +161,7 @@ export async function run (h) {
   // ======================================================================
   {
     const mediaRealm = buildRealm();
-    loadInto(h, mediaRealm, ['content/hooks_media.js']);
+    loadInto(h, mediaRealm, ['content/hooks_media.js'], NATIVES);
     const nativeSampleRate = runInContext(
       "Object.getOwnPropertyDescriptor(AudioContext.prototype, 'sampleRate')", mediaRealm);
     const nativeIsTypeSupported = runInContext('MediaRecorder.isTypeSupported', mediaRealm);
@@ -258,7 +197,7 @@ export async function run (h) {
   // ======================================================================
   {
     const touchRealm = buildRealm();
-    loadInto(h, touchRealm, ['core/hash.js', 'core/persona.js', 'content/hooks_touch.js']);
+    loadInto(h, touchRealm, ['core/hash.js', 'core/persona.js', 'content/hooks_touch.js'], NATIVES);
     const nativeMatchMedia = runInContext('window.matchMedia', touchRealm);
     const touchEnv = '{ seed: ' + SEED + ', config: { debug: false, enableTouchProtection: true } }';
     install(touchRealm, touchEnv, 1);
@@ -286,7 +225,7 @@ export async function run (h) {
   // ======================================================================
   {
     const tzRealm = buildRealm();
-    loadInto(h, tzRealm, ['core/hash.js', 'core/persona.js', 'content/hooks_timezone.js']);
+    loadInto(h, tzRealm, ['core/hash.js', 'core/persona.js', 'content/hooks_timezone.js'], NATIVES);
     const persona = runInContext('ssCreatePersona(' + SEED + ', {})', tzRealm);
     // The locale mirror is gated on the same predicate the MAIN world uses
     // (ORACLE-04), so the handshake has to carry both switches.
@@ -329,7 +268,7 @@ export async function run (h) {
     // own hash rather than restating the formula here - a second copy of the
     // derivation is exactly what this suite exists to catch.
     const probe = buildRealm();
-    loadInto(h, probe, ['core/hash.js']);
+    loadInto(h, probe, ['core/hash.js'], NATIVES);
     const seedsBySlot = [null, null, null];
     for (let seed = 1; seedsBySlot.indexOf(null) !== -1 && seed < 5000; seed++) {
       const slot = runInContext(
@@ -397,7 +336,7 @@ export async function run (h) {
   {
     const tzRealm = buildRealm();
     loadInto(h, tzRealm, ['core/hash.js', 'core/persona.js',
-      'content/hooks_navigator.js', 'content/hooks_timezone.js']);
+      'content/hooks_navigator.js', 'content/hooks_timezone.js'], NATIVES);
     const persona = runInContext('ssCreatePersona(' + SEED + ', {})', tzRealm);
     const canonicalPersonaLocale = runInContext(
       'Intl.getCanonicalLocales(' + JSON.stringify(persona.locale) + ')[0]', tzRealm) ||
@@ -466,7 +405,7 @@ export async function run (h) {
     const read = (configLiteral) => {
       const realm = buildRealm();
       loadInto(h, realm, ['core/hash.js', 'core/persona.js',
-        'content/hooks_navigator.js', 'content/hooks_timezone.js']);
+        'content/hooks_navigator.js', 'content/hooks_timezone.js'], NATIVES);
       const hostZone = runInContext(
         'new Intl.DateTimeFormat().resolvedOptions().timeZone', realm);
       // A FIXED persona record instead of the seed-derived one: on a host in a

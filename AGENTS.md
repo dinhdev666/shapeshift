@@ -38,6 +38,11 @@ content/                      Content scripts (ISOLATED world unless noted)
   content-globals.d.ts          Ambient types for the globals content/ publishes
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
+ui/                           Extension-page module both write surfaces load before their controller
+  site-settings.ts              The one ss_site_settings delta protocol (CORE-02)
+  copy.ts                       The counters and refusal wording both pages print (GAP-53)
+  dom.ts                        The toast and the awaited tab reload
+  ui-globals.d.ts               Ambient types for the globals these three publish
 scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
 _locales/en/                  Message catalog the manifest's __MSG_*__ tokens resolve against
 images/                       Icon assets (16/32/48/128) + icon.png master + logo.svg
@@ -60,7 +65,7 @@ never commit them.
 
 ## 3. Non-negotiable rules
 
-1. **Namespace is `ss` / `ss`-prefixed.** The retired `fp`-prefixed namespace must not come back. New globals, storage keys, and message types must use the `ss` prefix.
+1. **Namespace is `ss` / `ss`-prefixed.** The retired `fp`-prefixed namespace must not come back. New globals, storage keys, and message types must use the `ss` prefix. This rule governs the content-script realm and the storage/message contracts; `ui/` is extension-page code only, and the plain function names it publishes are globals of the popup and options documents, which no page can observe.
    - Storage keys: `ssConfig`, `ss_salt`, `ss_stats`, `ss_site_settings`, `ss_rotation_info`, `ss_diagnostics` — the full contract is section 6
    - Globals: `ssConfig`, `ssPRNG`, `ssNoise`, `ssEnv`, `ssReady`, `ssStealth`, ...
    - Messages: `UPDATE_STATS` (ISOLATED → worker counters), `SS_STAT` (MAIN → ISOLATED statistics bridge, on the transferred port), `SS_CONFIG` (ISOLATED → MAIN config and seed, on that same port), `SS_INIT_PAGE_HOOKS` (ISOLATED → MAIN handshake: `{type, protocol}` plus the port transfer), `HOOK_STATUS` (install report), `SS_BOOTSTRAP_FAILED` (a page that could not build an environment), `SS_TAB_READY` (the generation a tab loaded under), `SS_UPDATE_SITE_SETTING` (a site-settings delta), `SS_INJECT_MAIN` (opaque-frame injection request), `SS_GET_SALT` (a frame asking the worker for the install salt)

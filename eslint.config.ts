@@ -41,6 +41,7 @@ export default [
       'background/**/*.ts',
       'popup/**/*.ts',
       'options/**/*.ts',
+      'ui/**/*.ts',
       'dist/**',
     ],
   },
@@ -179,6 +180,35 @@ export default [
       ],
       'no-redeclare': 'error',
       'no-fallthrough': 'error',
+    },
+  },
+  // The extension-page module ui/site-settings.js, ui/copy.js and ui/dom.js.
+  //
+  // popup.html and options.html load those three files before their controller,
+  // so a top-level `function` declaration in them is a property of the page's
+  // global object - the controllers call them by bare name, the same way they
+  // call their own top-level helpers. `no-unused-vars` cannot see across files
+  // in a script realm, and the declaration IS the exported surface here, so the
+  // rule is off for this one directory. The controllers get the names declared
+  // in the block below, which is what keeps `no-undef` meaningful for them.
+  {
+    files: ['build/ui/*.js'],
+    rules: { 'no-unused-vars': 'off' },
+  },
+  {
+    files: ['build/popup/*.js', 'build/options/*.js'],
+    languageOptions: {
+      globals: {
+        // ui/site-settings.js: the one ss_site_settings delta protocol.
+        siteSettingDelta: 'readonly',
+        siteSettingDeltas: 'readonly',
+        // ui/copy.js: the copy both write surfaces share.
+        formatCount: 'readonly',
+        rotationRefusalMessage: 'readonly',
+        // ui/dom.js: the toast and the awaited tab reload.
+        toast: 'readonly',
+        reloadTab: 'readonly',
+      },
     },
   },
   {
