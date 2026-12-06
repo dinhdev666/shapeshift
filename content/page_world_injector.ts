@@ -5027,7 +5027,7 @@
               return prop in t;
             },
             ownKeys () { return ownNames.slice(); },
-            getOwnPropertyDescriptor (t, prop) {
+            getOwnPropertyDescriptor (_t, prop) {
               // GAP-73 corrected: both webidl interfaces are declared
               // `[LegacyUnenumerableNamedProperties]`, so the INDEX keys are own
               // and enumerable while the NAME keys are own but NOT enumerable.
@@ -5103,7 +5103,7 @@
               const keyed = pdfMimeEntries.map((_, i) => String(i));
               return keyed.concat(PDF_MIME_TYPES.map((m) => m.type));
             },
-            getOwnPropertyDescriptor (t, prop) {
+            getOwnPropertyDescriptor (_t, prop) {
               if (typeof prop === 'string') {
                 if (INDEX_KEY_RE.test(prop) && Number(prop) < pdfMimeEntries.length) {
                   return { value: pdfMimeEntries[Number(prop)], writable: false, enumerable: true, configurable: true };
