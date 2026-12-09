@@ -932,6 +932,55 @@ function loadPopup (seed, tabs) {
   }
 
   // =====================================================================
+  // R3-12 - a schedule with no timestamp is anchored once, then fires
+  // =====================================================================
+  h.section('R3-12: a schedule without a timestamp is anchored instead of hanging');
+  {
+    // The origin Options writes when the user picks an interval has
+    // `rotationHours` and no `lastRotation` (and an imported entry could lose it
+    // - see R3-14). The checker re-anchored the missing timestamp to `now` on
+    // every tick, so `now - anchor` was 0 for ever and the site NEVER rotated,
+    // while `getRotationStatus` promised `now + interval` - the countdown the
+    // popup renders and the user watches slide. Anchor once, skip that tick.
+    const w = loadServiceWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: { 'https://sched.example': { rotationHours: 0.5, persona: 'mac' } }
+      }
+    });
+    await w.api('checkAndRotateFingerprint')();
+    await settle();
+    const anchored = (w.local.store.ss_site_settings || {})['https://sched.example'];
+    assert('R3-12: the first tick anchors the missing timestamp and does not rotate',
+      !!anchored && typeof anchored.lastRotation === 'string' &&
+      Number.isFinite(Date.parse(anchored.lastRotation)) &&
+      anchored.persona === 'mac' &&
+      w.local.store['ss_salt:https://sched.example'] === undefined,
+      JSON.stringify({ entry: anchored, salt: w.local.store['ss_salt:https://sched.example'] }));
+
+    // Measure from the anchor: age it past the interval and the rotation runs.
+    const settings = w.local.store.ss_site_settings;
+    settings['https://sched.example'] = Object.assign({}, settings['https://sched.example'], {
+      lastRotation: new Date(Date.now() - 8 * 3600 * 1000).toISOString()
+    });
+    await w.api('checkAndRotateFingerprint')();
+    await settle();
+    const rotatedSalt = w.local.store['ss_salt:https://sched.example'];
+    const rotatedEntry = (w.local.store.ss_site_settings || {})['https://sched.example'];
+    assert('R3-12: a lapsed interval rotates and re-stamps the schedule',
+      typeof rotatedSalt === 'string' && !!rotatedEntry &&
+      rotatedEntry.rotationHours === 0.5 && rotatedEntry.persona === 'mac',
+      JSON.stringify({ salt: rotatedSalt, entry: rotatedEntry }));
+
+    // A third tick must not rotate again: the anchor is fresh.
+    await w.api('checkAndRotateFingerprint')();
+    await settle();
+    assert('R3-12: an immediate second tick does not rotate twice',
+      w.local.store['ss_salt:https://sched.example'] === rotatedSalt,
+      JSON.stringify(w.local.store['ss_salt:https://sched.example']));
+  }
+
+  // =====================================================================
   // IMP-02 - the unattended rotation spares a paused origin
   // =====================================================================
   h.section('IMP-02: an unattended rotation spares the origins the user paused');

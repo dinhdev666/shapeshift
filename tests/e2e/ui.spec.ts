@@ -690,3 +690,77 @@ test.describe('manual rotation card', () => {
     });
   });
 });
+
+// R3-18 / R3-19: the Settings page has to act on the page the user is looking at,
+// but `chrome.tabs.query({ active: true, currentWindow: true })` answers the
+// Options page itself - a chrome-extension:// document, and the active tab of its
+// own window. The old self-test only fell back to a wider query when that result
+// was EMPTY (it never is), so "Run self-test" printed "No http(s) tab is open" on
+// a machine full of websites, and the copied diagnostics could never name the page
+// the report was about.
+test.describe('round 5 — the Settings page acts on a real page', () => {
+  const optionsUrl = (extensionId: string) =>
+    `chrome-extension://${extensionId}/options/options.html`;
+
+  test('Run self-test samples an open website', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://self-test.test';
+    const site = await context.newPage();
+    await openOrigin(site, origin);
+    await waitForHooks(site);
+
+    await page.goto(optionsUrl(extensionId));
+    await page.click('[data-panel="advanced"]');
+    await page.waitForSelector('#panel-advanced.active', { state: 'visible' });
+    await page.click('#runSelfTestBtn');
+    const body = page.locator('#selfTestBody');
+    await expect(body).toContainText('Composite', { timeout: 20000 });
+    await expect(body).toContainText(origin, { timeout: 20000 });
+    await expect(body).not.toContainText('No http(s) tab is open');
+    await site.close();
+  });
+
+  test('Copy diagnostics names the page it describes', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://diagnostics-scope.test';
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    const site = await context.newPage();
+    await openOrigin(site, origin);
+    await waitForHooks(site);
+
+    await page.goto(optionsUrl(extensionId));
+    await page.click('[data-panel="advanced"]');
+    await page.waitForSelector('#panel-advanced.active', { state: 'visible' });
+    await page.click('#copyDiagnosticsBtn');
+    // The write is asynchronous, so poll the clipboard until it holds the report
+    // rather than sleeping on it.
+    let scope: Record<string, unknown> | null = null;
+    await expect
+      .poll(
+        async () => {
+          const text = await page.evaluate(() =>
+            navigator.clipboard.readText()
+          );
+          try {
+            scope = JSON.parse(text).scope;
+          } catch {
+            scope = null;
+          }
+          return scope && scope.origin;
+        },
+        { timeout: 10000 }
+      )
+      .toBe(origin);
+    expect(scope, 'the report asserts protection about no page').toMatchObject({
+      origin,
+      protected: true,
+    });
+    await site.close();
+  });
+});

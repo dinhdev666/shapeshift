@@ -75,7 +75,7 @@ ships off, and only `ssConfig` travels):
 | `ss_rotation_history` | local | Retired: no rotation log is kept, and the key an earlier version wrote is deleted on startup |
 | `ss_salt_generation` | local | Integer generation counter for the bfcache staleness guard |
 | `ssConfigResetAt` | local | Timestamp of your last deliberate **Reset all** |
-| `ss_diagnostics` | session | Hook installer failure counts, the surface labels that installed or failed to install, the page-side reports (invalid config keys, a corrupt pause, a corrupt salt, unreadable site settings), the last worker error and the last bootstrap failure |
+| `ss_diagnostics` | session | Hook installer failure counts, the surface labels that installed or failed to install, the page-side reports (invalid config keys, a config read that failed, a corrupt pause, a corrupt salt, unreadable site settings), the last worker error and the last bootstrap failure |
 | `ss_tab_gen_<tabId>` | session | The generation each tab was loaded under (staleness guard) |
 | `ss_inject_<documentId>` | session | Short-lived marker that stops one opaque-origin document being injected twice |
 

@@ -826,8 +826,16 @@ function buildWebrtcRealm () {
     this.setLocalDescription = function () { return Promise.resolve(); };
     this.addIceCandidate = function () { return Promise.resolve(); };
   }
+  // R3-03/R3-08: `getUserMedia` and `enumerateDevices` are PROTOTYPE members of
+  // MediaDevices natively, so a hook that assigns onto the holder leaves an own
+  // enumerable key, and one that guards the captured native re-wraps on a second
+  // install. The realm carries the prototype shape so both can be measured.
+  function MediaDevices () {}
+  MediaDevices.prototype.getUserMedia = function () { return Promise.resolve({}); };
+  MediaDevices.prototype.enumerateDevices = function () { return Promise.resolve([]); };
   sandbox.RTCPeerConnection = RTCPeerConnection;
-  sandbox.navigator = {};
+  sandbox.MediaDevices = MediaDevices;
+  sandbox.navigator = { mediaDevices: new MediaDevices() };
   sandbox.__RTCPeerConnection = RTCPeerConnection;
   return sandbox;
 }
@@ -1523,10 +1531,72 @@ export async function run (h) {
   h.assert('GAP-41: the geolocation no-op stays silent when it installs',
     geoClean.length === 0, JSON.stringify(geoClean));
 
+  // R3-11: the useragent and sensors installers caught their own failures and
+  // returned normally, so content_main.js counted the whole surface as installed
+  // while the page kept the real platform / userAgent / battery. They now push
+  // the failure onto the shared channel (ssHookWrap), like audio and webgl above.
+  // The prototype is a fresh object created here and frozen: every
+  // `Object.defineProperty` the hook performs on it throws, which is exactly the
+  // inner failure the file used to swallow.
+  const uaNavProto = {};
+  const uaPersona = {
+    platform: 'Win32', userAgent: 'persona-ua', appVersion: 'persona-app',
+    brands: [{ brand: 'Chromium', version: '156' }],
+    languages: ['en-US'], locale: 'en-US', zone: null,
+    userAgentData: { brands: [{ brand: 'Chromium', version: '156' }], mobile: false, platform: 'Windows' }
+  };
+  const frozenUaRealm = realmBase({
+    navigator: Object.create(uaNavProto),
+    ssCreatePersona: function () { return uaPersona; }
+  });
+  Object.freeze(uaNavProto);
+  const uaFailures = failuresAfterInstall(h.ROOT, 'hooks_useragent.js', frozenUaRealm, {
+    config: { debug: false, enableUserAgentProtection: true },
+    seed: SEED,
+    noise: () => 0
+  });
+  h.assert('R3-11: a useragent patch that cannot install is reported, not swallowed',
+    uaFailures.indexOf('useragent') !== -1, JSON.stringify(uaFailures));
+
+  // The sensors half: `defineNavMethod` answers null on a frozen prototype and
+  // the installer used to log "hooked" over that no-op. The control realm is the
+  // identical fixture without the freeze, so `sensors` on the channel can only
+  // come from a patch that could not install.
+  const sensorRealm = (freeze: boolean) => {
+    const proto = { getBattery: function () { return Promise.resolve({}); } };
+    const realm = realmBase({
+      navigator: Object.create(proto),
+      performance: {},
+      ssCreatePersona: function () { return uaPersona; }
+    });
+    if (freeze) Object.freeze(proto);
+    return realm;
+  };
+  const sensorControl = failuresAfterInstall(h.ROOT, 'hooks_sensors.js', sensorRealm(false), {
+    config: { debug: false, enableSensorProtection: true },
+    seed: SEED,
+    noise: () => 0
+  });
+  h.assert('R3-11: the sensors control install reports no failure',
+    sensorControl.indexOf('sensors') === -1, JSON.stringify(sensorControl));
+  const sensorFailures = failuresAfterInstall(h.ROOT, 'hooks_sensors.js', sensorRealm(true), {
+    config: { debug: false, enableSensorProtection: true },
+    seed: SEED,
+    noise: () => 0
+  });
+  h.assert('R3-11: a battery patch that cannot install is reported, not swallowed',
+    sensorFailures.indexOf('sensors') !== -1, JSON.stringify(sensorFailures));
+
   // GAP-44: the RTCPeerConnection swap was the one patch in hooks_webrtc.js
   // without the ssStealth guard, so a second ISOLATED run wrapped it twice.
   const rtcEnv = {
-    config: { debug: false, enableWebRTCProtection: true, webrtc: { mode: 'block-host-srflx' } },
+    config: {
+      debug: false,
+      enableWebRTCProtection: true,
+      webrtc: { mode: 'block-host-srflx' },
+      enableMediaDeviceProtection: true,
+      mediaDevices: { randomizeDeviceIds: true, spoofDeviceLabels: true }
+    },
     seed: SEED,
     noise: () => 0
   };
@@ -1535,10 +1605,64 @@ export async function run (h) {
   h.assert('GAP-44: the RTCPeerConnection constructor is replaced once',
     rtcWrapped !== rtcRealm.__RTCPeerConnection,
     'hooks_webrtc.js did not patch RTCPeerConnection');
+  // R3-03 / R3-08: the shared device methods are installed on the PROTOTYPE and
+  // marked as INSTALLED values, so the second install below must not replace
+  // them again (the old guard marked the captured native, which a second install
+  // read as "already wrapped" - so on the FIRST install the wrapper was skipped
+  // for every later connection, and on the second it was layered).
+  const mediaBefore = runInContext(`(function () {
+    return {
+      user: MediaDevices.prototype.getUserMedia,
+      enumerate: MediaDevices.prototype.enumerateDevices
+    };
+  })()`, rtcRealm);
   runInContext('globalThis.ssHookInstallers[0](globalThis.__env)', rtcRealm);
   h.assert('GAP-44: a second ISOLATED install does not wrap RTCPeerConnection again',
     rtcRealm.RTCPeerConnection === rtcWrapped,
     'the constructor was wrapped a second time');
+  const mediaAfter = runInContext(`(function () {
+    return {
+      user: MediaDevices.prototype.getUserMedia,
+      enumerate: MediaDevices.prototype.enumerateDevices,
+      ownKeys: Object.keys(navigator.mediaDevices).length,
+      ownUser: Object.prototype.hasOwnProperty.call(navigator.mediaDevices, 'getUserMedia'),
+      ownEnumerate: Object.prototype.hasOwnProperty.call(navigator.mediaDevices, 'enumerateDevices'),
+      userMarked: ssStealth.isPatched(MediaDevices.prototype.getUserMedia),
+      enumerateMarked: ssStealth.isPatched(MediaDevices.prototype.enumerateDevices)
+    };
+  })()`, rtcRealm);
+  h.assert('R3-03: a second install does not stack another device-method layer',
+    mediaAfter.user === mediaBefore.user && mediaAfter.enumerate === mediaBefore.enumerate &&
+    mediaAfter.userMarked === true && mediaAfter.enumerateMarked === true,
+    'user same=' + (mediaAfter.user === mediaBefore.user) +
+    ' enumerate same=' + (mediaAfter.enumerate === mediaBefore.enumerate) +
+    ' marked=' + mediaAfter.userMarked + '/' + mediaAfter.enumerateMarked);
+  h.assert('R3-08: the device methods live on the prototype, not on the holder',
+    mediaAfter.ownKeys === 0 && mediaAfter.ownUser === false && mediaAfter.ownEnumerate === false,
+    'own keys=' + mediaAfter.ownKeys + ' ownUser=' + mediaAfter.ownUser +
+    ' ownEnumerate=' + mediaAfter.ownEnumerate);
+
+  // R3-03: the per-connection hooks used to guard on - and mark - the CAPTURED
+  // native. On a real connection that native is the shared
+  // `RTCPeerConnection.prototype.createOffer`, so the guard went true for every
+  // LATER connection and only connection #1 was ever wrapped: the second one
+  // silently kept the native methods (no candidate stripping, no relay pin, no
+  // timing resistance). Guard the INSTALLED wrapper instead.
+  const secondConnection = runInContext(`(function () {
+    var pc = new RTCPeerConnection({});
+    var members = ['createOffer', 'createAnswer', 'setLocalDescription',
+      'setRemoteDescription', 'addIceCandidate'];
+    var missing = [];
+    for (var i = 0; i < members.length; i++) {
+      if (typeof pc[members[i]] !== 'function' || !ssStealth.isPatched(pc[members[i]])) {
+        missing.push(members[i]);
+      }
+    }
+    return missing.join(',');
+  })()`, rtcRealm);
+  h.assert('R3-03: a second RTCPeerConnection gets the same hooked methods',
+    secondConnection === '',
+    'unpatched on the second connection: ' + secondConnection);
   const rtcBefore = rtcRealm.ssStatsTracker.counts.webrtcCalls || 0;
   runInContext('new RTCPeerConnection({})', rtcRealm);
   const rtcAfter = rtcRealm.ssStatsTracker.counts.webrtcCalls || 0;

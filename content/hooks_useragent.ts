@@ -132,7 +132,12 @@
         });
         log('[shapeshift][useragent] navigator.platform hooked');
       } catch (e) {
-        if (debug) console.error('[shapeshift][useragent] Failed to hook platform:', e);
+        // R3-11: this was swallowed, so the installer returned normally and
+        // content_main.js counted the whole `useragent` surface as installed
+        // while the page kept the real platform. Route the failure through the
+        // shared channel (which also owns the debug line) so HOOK_STATUS names
+        // it instead of reporting coverage that is not there.
+        safeWrap(() => { throw e; });
       }
     });
 
@@ -208,7 +213,9 @@
         });
         log('[shapeshift][useragent] navigator.userAgent hooked');
       } catch (e) {
-        if (debug) console.error('[shapeshift][useragent] Failed to hook userAgent:', e);
+        // R3-11: report the failure instead of swallowing it - the page keeps
+        // the real userAgent otherwise while the surface counts as installed.
+        safeWrap(() => { throw e; });
       }
     });
 
@@ -255,7 +262,9 @@
         });
         log('[shapeshift][useragent] navigator.appVersion hooked');
       } catch (e) {
-        if (debug) console.error('[shapeshift][useragent] Failed to hook appVersion:', e);
+        // R3-11: same rule as the two above - a swallowed failure here left the
+        // real appVersion in place while the surface reported coverage.
+        safeWrap(() => { throw e; });
       }
     });
 
@@ -283,7 +292,10 @@
         });
         log('[shapeshift][useragent] navigator.oscpu hooked');
       } catch (e) {
-        // May not be configurable
+        // R3-11: deliberately NOT reported. This wrapper is a pass-through - it
+        // returns the host's own value with a timing delay - so a locked
+        // prototype costs a jitter, not a spoofed surface. The four blocks that
+        // DO change a value report their failures.
       }
     });
 
@@ -305,7 +317,8 @@
         });
         log('[shapeshift][useragent] navigator.vendor hooked');
       } catch (e) {
-        // May not be configurable
+        // R3-11: deliberately NOT reported - see the oscpu block above. This
+        // wrapper returns the host's own vendor, so nothing is left unspoofed.
       }
     });
 
@@ -422,7 +435,10 @@
         });
         log('[shapeshift][useragent] navigator.userAgentData hooked');
       } catch (e) {
-        if (debug) console.error('[shapeshift][useragent] Failed to hook userAgentData:', e);
+        // R3-11: the client-hint surface is the one this file exists for; a
+        // swallowed failure here left the real brand list and platform in place
+        // while the installer reported success.
+        safeWrap(() => { throw e; });
       }
     });
   });

@@ -228,22 +228,34 @@
         try {
           const desc = Object.getOwnPropertyDescriptor(PrecisionProto, key);
           if (!desc || typeof desc.get !== 'function') return;
+          // R3-09: this block runs at installer-body time, BEFORE `patchSelf`
+          // below installs its own guard, so nothing protected it: a second
+          // ISOLATED install stacked one more getter layer per key and
+          // `isPatched` never answered true for a value this file had installed.
+          // Guard on the getter in place and mark the one installed - the
+          // GAP-85 shape the rest of this file uses.
+          if (globalThis.ssStealth && globalThis.ssStealth.isPatched(desc.get)) return;
           const nativeGetter = desc.get;
           // IMP-19: the native accessor is named `get rangeMin` (likewise
-          // rangeMax / precision); an anonymous wrapper answers ''.
-          const wrapper = function () {
-            const held = precisionShadows.get(this);
-            if (held && Object.prototype.hasOwnProperty.call(held, key)) return held[key];
-            return nativeGetter.call(this);
+          // rangeMax / precision); an anonymous wrapper answers ''. ACCESSOR
+          // SHORTHAND gives exactly that name AND no own `prototype` - a
+          // function expression cannot avoid one, because its `prototype` is
+          // non-configurable, so a single `'prototype' in wrapper` probe
+          // separated the patched accessor from every real one.
+          const holder = {
+            get [key]() {
+              const held = precisionShadows.get(this);
+              if (held && Object.prototype.hasOwnProperty.call(held, key)) return held[key];
+              return nativeGetter.call(this);
+            }
           };
-          Object.defineProperty(wrapper, 'name', {
-            value: 'get ' + key
-          });
+          const wrapper = Object.getOwnPropertyDescriptor(holder, key).get;
           Object.defineProperty(PrecisionProto, key, {
             get: wrapper,
             enumerable: desc.enumerable,
             configurable: true
           });
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(wrapper);
         } catch (e) { reportFailure(e); /* a locked prototype leaves the value real */ }
       });
     }

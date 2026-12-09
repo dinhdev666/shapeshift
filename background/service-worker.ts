@@ -138,6 +138,7 @@ function respond (promise, sendResponse, label, ok) {
 chrome.runtime.onInstalled.addListener(() => guardListener('onInstalled', async () => {
   await initializeStorage();
   await sweepExpiredPauses();
+  await sweepOrphanInjectStamps();
   await checkAndRotateFingerprint();
   await setupRotationAlarm();
   await setupSaltGuardAlarm();
@@ -148,6 +149,11 @@ chrome.runtime.onStartup.addListener(() => guardListener('onStartup', async () =
   // a partial sync, or a manual wipe must not leave the UI with undefined keys.
   await initializeStorage();
   await sweepExpiredPauses();
+  // R3-16: markers are per document and the session area has no TTL, so a
+  // previous worker lifetime's `ss_inject_*` keys are unreachable by the
+  // in-memory prune below and would otherwise live until the browser session
+  // ends.
+  await sweepOrphanInjectStamps();
   await checkRotateOnStartup();
   await setupRotationAlarm();
   await setupSaltGuardAlarm();
@@ -635,8 +641,14 @@ chrome.commands.onCommand.addListener((command) => {
         const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
         const tab = tabs[0];
         if (!tab || !tab.url) return;
-        let origin;
-        try { origin = new URL(tab.url).origin; } catch (e) { return; }
+        // R3-15: `new URL('chrome://extensions/').origin` and
+        // `new URL('file:///C:/notes.txt').origin` are both the string `"null"`,
+        // and this path used to write it into `ss_site_settings` as a site named
+        // `null` reading "Protection paused". Every other write path runs the
+        // value through `normalizeOrigin`, so the shortcut does too - and a page
+        // there is nothing to protect, so it simply returns.
+        const origin = normalizeOrigin(tab.url);
+        if (!origin) return;
 
         // CORE-02: the toggle is a merge inside the site-settings queue, so it
         // cannot revert a popup/Options save that lands at the same moment.
@@ -1002,6 +1014,18 @@ const PAGE_DIAGNOSTIC_FIELDS = {
     tab: diagnosticConfigKeys
   },
   invalidConfigAt: { page: diagnosticTimestamp, tab: diagnosticTimestamp },
+  // R3-10: the "this document could not read the stored ssConfig and ran every
+  // hook against the schema defaults" flag. It used to travel as a prose
+  // sentinel inside `invalidConfigKeys`, whose TAB profile filters everything
+  // that is not a camelCase config key - so from a content-script frame (the
+  // normal web page) the sentinel was dropped, the filter answered `[]` rather
+  // than `null`, and that empty array overwrote a real rejected-key list
+  // recorded a moment earlier. A boolean field cannot be filtered into
+  // nothing.
+  configReadFailed: {
+    page: function (value) { return value === true ? true : null; },
+    tab: function (value) { return value === true ? true : null; }
+  },
   corruptPauseUntil: {
     page: function (value) { return typeof value === 'string' ? value.slice(0, 80) : null; },
     tab: function (value) { return describeDiagnosticValue(value); }
@@ -1341,13 +1365,41 @@ async function recordMainInject (key) {
   }
 }
 
+// R3-16: `chrome.storage.session` has no TTL - `MAIN_INJECT_WINDOW_MS` only makes
+// an old marker READ as "not run", it never removes the key - and the in-memory
+// set the prune above uses is recreated empty on every MV3 cold start, so every
+// marker written by a previous worker lifetime was unreachable forever. Opaque
+// guards use `SS_INJECT_MAIN` on a page-controllable path, so a page churning
+// frames could mint one permanent key per document until the session quota
+// (10 MB) made the diagnostics and generation writes fail. One full-family sweep
+// per worker lifetime, from onInstalled/onStartup, bounds it.
+let mainInjectStampsSwept = false;
+async function sweepOrphanInjectStamps () {
+  if (mainInjectStampsSwept) return;
+  mainInjectStampsSwept = true;
+  try {
+    const all = await chrome.storage.session.get(null);
+    if (!all || typeof all !== 'object') return;
+    const stale = [];
+    const now = Date.now();
+    for (const key in all) {
+      if (key.indexOf(MAIN_INJECT_STAMP_PREFIX) !== 0) continue;
+      const at = all[key];
+      if (typeof at !== 'number' || (now - at) > MAIN_INJECT_WINDOW_MS) stale.push(key);
+    }
+    if (stale.length > 0) await chrome.storage.session.remove(stale);
+  } catch (e) {
+    // Best effort: an unreadable session area must not stop a frame being protected.
+  }
+}
 // IMP-49: the prune read the WHOLE session area (`get(null)`) every 32nd
 // injection - every `ss_tab_gen_*` stamp, `ss_diagnostics` and every other
 // frame's marker came back with it, for a key set this worker had written
 // itself moments earlier. The keys are tracked in memory now, so the read is
 // scoped to them and a worker that has stamped nothing prunes nothing. A marker
-// written by a previous worker lifetime is not in the set; it expires on its own
-// within MAIN_INJECT_WINDOW_MS and the session area drops it with the session.
+// written by a previous worker lifetime is not in the set, which is what
+// `sweepOrphanInjectStamps()` above is for - the session area has no TTL of its
+// own (R3-16).
 async function pruneMainInjectStamps () {
   if (mainInjectStampKeys.size === 0) return;
   try {
@@ -1923,6 +1975,10 @@ function sameSiteEntry (a: any, b: any) {
 // the shortcut toggle). The mutator receives the freshly-read entry and returns
 // the next one, or null to delete it.
 function mutateSiteSetting (origin: string, mutator: (current: any, store: Record<string, any>) => any) {
+  // R3-15: second belt behind the shortcut path. An origin that is not a real
+  // http(s) origin must never create a row - the literal `"null"` a privileged
+  // page produced is unremovable from Settings -> Sites once it exists.
+  if (!normalizeOrigin(origin)) return Promise.resolve(null);
   return enqueueSiteSettingsWrite(async function () {
     const store = await readSiteSettingsMap();
     const previous = store[origin];
@@ -2120,9 +2176,29 @@ async function checkAndRotateFingerprint(): Promise<void> {
     // `rotationHours` override - which the Options page writes without a
     // lastRotation - counted as ~56 years overdue and rotated the site on the
     // very next check instead of waiting the interval the user chose.
+    //
+    // R3-12: the fix for that - re-anchoring a missing timestamp to `now` on
+    // every tick - made the schedule dead instead. `originTimeSince` became
+    // exactly 0 forever, so the origin was never due, while `getRotationStatus`
+    // promised `now + interval` (the countdown the popup renders and the user
+    // watches slide). Anchor the missing (or unparseable) timestamp ONCE,
+    // through the settings queue so it cannot interleave with a UI merge, and
+    // skip this tick - from the next tick on the interval is measured from a
+    // timestamp that exists.
     const parsedLastRotation = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
-    const originLastRotation = Number.isFinite(parsedLastRotation) ? parsedLastRotation : nowMs;
-    const originTimeSince = nowMs - originLastRotation;
+    if (!entry.lastRotation || !Number.isFinite(parsedLastRotation)) {
+      await enqueueSiteSettingsWrite(async function () {
+        const latestSettings = await readSiteSettingsMap();
+        const latestEntry = latestSettings[origin];
+        if (!latestEntry || typeof latestEntry !== 'object') return;
+        const latestParsed = latestEntry.lastRotation ? Date.parse(latestEntry.lastRotation) : NaN;
+        if (latestEntry.lastRotation && Number.isFinite(latestParsed)) return;
+        const updated = Object.assign({}, latestEntry, { lastRotation: new Date().toISOString() });
+        await chrome.storage.local.set({ ss_site_settings: Object.assign({}, latestSettings, { [origin]: updated }) });
+      });
+      continue;
+    }
+    const originTimeSince = nowMs - parsedLastRotation;
 
     if (originTimeSince < originIntervalMs) continue;
 
@@ -2607,7 +2683,11 @@ async function getRotationStatus(): Promise<Record<string, any>> {
     const hours = Math.max(0.5, Number(entry.rotationHours));
     if (!Number.isFinite(hours) || hours >= perOriginHours) continue;
     perOriginHours = hours;
-    // A missing timestamp is "due now", the same rule the checker uses.
+    // R3-12: a missing timestamp is anchored ONCE by checkAndRotateFingerprint()
+    // on its next tick, and the origin is due one full interval after that
+    // anchor - so `now + interval` is the honest "not before" answer, and it is
+    // no longer a promise the checker breaks (it used to re-anchor every tick
+    // and never rotate at all).
     const parsedLast = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
     const lastMs = Number.isFinite(parsedLast) ? parsedLast : Date.now();
     perOriginNext = new Date(lastMs + hours * 60 * 60 * 1000);

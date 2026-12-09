@@ -922,6 +922,27 @@ export async function run (h) {
       workerSrc.indexOf('function updateDiagnostics') !== -1 &&
       (workerSrc.match(/chrome\.storage\.session\.set\(\{ \[DIAGNOSTICS_KEY\]/g) || []).length === 1,
       'more than one direct write of the diagnostics key');
+
+    // R3-10: a content-script frame is a "tab" sender, and the old failure
+    // travelled as a prose sentinel inside `invalidConfigKeys` - whose TAB
+    // profile keeps only camelCase config keys. The sentinel was dropped, the
+    // reducer answered `[]` (not null) and that empty array OVERWROTE a real
+    // rejected-key list. The dedicated boolean field survives both profiles, and
+    // this case writes a real key first so the second half is measured too.
+    const tabSender = { tab: { id: 1, url: 'https://x.example/' }, frameId: 0 };
+    await w.send({ type: 'SS_DIAGNOSTIC', patch: { invalidConfigKeys: ['canvasNoiseStrength'] } }, tabSender);
+    await settle();
+    await w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { configReadFailed: true, invalidConfigAt: new Date().toISOString() }
+    }, tabSender);
+    await settle();
+    const tabDiagnostics = w.session.store.ss_diagnostics || {};
+    assert('R3-10: the config-read failure survives the tab sender profile',
+      tabDiagnostics.configReadFailed === true &&
+      Array.isArray(tabDiagnostics.invalidConfigKeys) &&
+      tabDiagnostics.invalidConfigKeys.indexOf('canvasNoiseStrength') !== -1,
+      JSON.stringify(tabDiagnostics));
   }
 
   // =====================================================================
@@ -2010,6 +2031,50 @@ export async function run (h) {
     assert('PROP-12: the resume notification is the matching one',
       active.notifications.length === 1 && /resumed/i.test(active.notifications[0].message),
       JSON.stringify(active.notifications));
+
+    // R3-15: `new URL('chrome://extensions/').origin` - and
+    // `new URL('file:///C:/notes.txt').origin` - are both the literal string
+    // "null". The shortcut resolved the origin with the URL API and wrote it
+    // straight into the map, so a keypress on a privileged or file:// page
+    // stored `ss_site_settings["null"] = { enabled: false, ... }` - a row
+    // Settings -> Sites renders verbatim and no control can remove (the message
+    // path rejects a non-origin key, and the pause sweep needs a `pausedUntil`
+    // that entry never had). Nothing to protect means nothing to write.
+    const privileged = loadWorker({ local: {} });
+    privileged.setTabs([{ active: true, id: 9, url: 'chrome://extensions/' }]);
+    await settle();
+    privileged.listeners.commands[0]('toggle-protection');
+    await settle();
+    assert('R3-15: the shortcut writes nothing for a non-http(s) page',
+      !Object.prototype.hasOwnProperty.call(privileged.local.store.ss_site_settings || {}, 'null') &&
+      Object.keys(privileged.local.store.ss_site_settings || {}).length === 0,
+      JSON.stringify(privileged.local.store.ss_site_settings));
+    assert('R3-15: and it does not notify about a site it never touched',
+      privileged.notifications.length === 0,
+      JSON.stringify(privileged.notifications));
+
+    // R3-16: `chrome.storage.session` has no TTL - MAIN_INJECT_WINDOW_MS only
+    // makes an old marker READ as "not run" - and the in-memory key set the
+    // periodic prune walks is recreated empty on every MV3 cold start, so a
+    // marker written by a previous worker lifetime was unreachable and lived
+    // until the browser session ended. One sweep per lifetime, from onStartup.
+    const orphanKey = 'ss_inject_orphan-document';
+    const orphan = loadWorker({ local: {}, session: { [orphanKey]: Date.now() - 10 * 60 * 1000 } });
+    await settle();
+    await orphan.listeners.startup[0]();
+    await settle();
+    assert('R3-16: startup drops an orphan inject marker from an earlier lifetime',
+      !Object.prototype.hasOwnProperty.call(orphan.session.store, orphanKey),
+      JSON.stringify(orphan.session.store));
+    const liveKey = 'ss_inject_live-document';
+    const live = loadWorker({ local: {}, session: {} });
+    await settle();
+    live.session.store[liveKey] = Date.now();
+    await live.listeners.startup[0]();
+    await settle();
+    assert('R3-16: a marker inside the window survives the sweep',
+      Object.prototype.hasOwnProperty.call(live.session.store, liveKey),
+      JSON.stringify(live.session.store));
 
     // The worker cannot import core/config.js, so its local mirror is pinned
     // against the shipped predicate on the same table of entries - including the

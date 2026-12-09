@@ -142,7 +142,17 @@
 
       const installedGetBattery = defineNavMethod('getBattery', spoofedGetBattery);
       if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedGetBattery);
-      log('[shapeshift][sensors] Battery API hooked');
+      // R3-11: `defineNavMethod` answers null when the prototype could not be
+      // patched (a frozen or locked Navigator), which leaves the real battery in
+      // place. The installer still returned normally, so `sensors` counted as
+      // installed while nothing was spoofed - report it on the shared channel
+      // instead of logging "hooked" over a no-op.
+      if (!installedGetBattery) {
+        safeWrap(() => { throw new Error('getBattery could not be installed'); });
+        log('[shapeshift][sensors] Battery API left native: getBattery is not configurable');
+      } else {
+        log('[shapeshift][sensors] Battery API hooked');
+      }
     });
 
     // Performance memory protection
@@ -449,7 +459,15 @@
 
       const installedGetGamepads = defineNavMethod('getGamepads', spoofedGetGamepads);
       if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedGetGamepads);
-      log('[shapeshift][sensors] Gamepad API hooked');
+      // R3-11: same rule as the battery block above - a null answer means the
+      // real gamepad list is still readable, so the surface must not report
+      // itself as installed.
+      if (!installedGetGamepads) {
+        safeWrap(() => { throw new Error('getGamepads could not be installed'); });
+        log('[shapeshift][sensors] Gamepad API left native: getGamepads is not configurable');
+      } else {
+        log('[shapeshift][sensors] Gamepad API hooked');
+      }
     });
 
     // Plugin enumeration (legacy, but still used).

@@ -1096,13 +1096,16 @@ assert('MAIN-world derives the WebRTC tri-state, not the legacy booleans',
 // `get userAgent() { [native code] }` are tells. The guard must register
 // accessors separately from methods, remember the `get `/`set ` prefix per
 // function, and emit the exact accessor shape measured from the browser.
+// R3-04: the SETTER half carries no parameter list - V8 prints
+// `function set onicecandidate() { [native code] }` - so a `(v)` there was a
+// one-expression detector.
 assert('MAIN-world toString guard keeps the accessor get/set prefix',
   injectorSrc.includes('const nativeLabels = new WeakMap()') &&
   injectorSrc.includes('registerAccessors') &&
   injectorSrc.includes("nativeLabels.set(desc.get, 'get ' + key)") &&
   injectorSrc.includes("nativeLabels.set(desc.set, 'set ' + key)") &&
   injectorSrc.includes("'function get ' + parts[1] + '() { [native code] }'") &&
-  injectorSrc.includes("'function set ' + parts[1] + '(v) { [native code] }'"),
+  injectorSrc.includes("'function set ' + parts[1] + '() { [native code] }'"),
   'an accessor shim would print without the native `function` keyword in MAIN');
 // P2 5.3 (toString prefix, completeness): the screen block patches MORE
 // accessors than the navigator block - availLeft/availTop are pinned to 0 by
@@ -1721,6 +1724,19 @@ assert('hooks_sensors uses the MAIN sensor keys',
   sensorsSrc6.includes("fieldNoise('mt'") && sensorsSrc6.includes("fieldNoise('mu'"),
   'battery level and heap sizes differ between worlds');
 
+// R3-01: the ISOLATED timezone mirror reads the ZONE predicate the page world
+// reads (`enableTimezoneProtection` plus a coherent persona zone), and only the
+// LOCALE mirror adds `shuffleLanguages`. Gating the zone on the language toggle
+// too made this world answer the HOST zone while the page answered the
+// persona's - one identity, two zones - and the Options self-test samples THIS
+// world, so Diagnostics printed the zone the page was not using.
+const tzSrc6 = readFileSync(rt('content/hooks_timezone.js'), 'utf8');
+assert('R3-01: the ISOLATED zone follows the page predicate, not the language one',
+  /const zoneSpoofEnabled = !!config\.enableTimezoneProtection &&/.test(tzSrc6) &&
+  /const localeSpoofEnabled = zoneSpoofEnabled &&\s*langConfig\.shuffleLanguages !== false/.test(tzSrc6) &&
+  /const spoofedTimezone = zoneSpoofEnabled \? persona\.zone : null/.test(tzSrc6),
+  'the timezone mirror is gated on the language toggle again');
+
 // K: the phantom flat `mode` alias used to overwrite the real webrtcMode.
 const folded = config.ssNormalizeConfig({ mode: 'block-host-srflx', webrtcMode: 'relay-only' });
 assert('webrtcMode wins over the phantom mode alias',
@@ -1735,9 +1751,17 @@ const bgSrc6 = readFileSync(rt('background/service-worker.js'), 'utf8');
 assert('the rotation alarm arms without the global auto-rotate switch',
   /let shortestHours = Infinity;/.test(bgSrc6) && /entry\.rotationHours == null/.test(bgSrc6),
   'a per-site rotationHours override is inert while auto-rotate is off');
-assert('a rotation schedule with no timestamp is not treated as overdue since 1970',
-  /Number\.isFinite\(parsedLastRotation\) \? parsedLastRotation : nowMs/.test(bgSrc6),
-  'saving an override rotates the site immediately');
+// R3-12: a missing timestamp used to be re-anchored to `now` on every tick, so
+// `now - anchor` was 0 forever and the origin never rotated - while the popup's
+// countdown promised `now + interval` and slid. The checker now writes the anchor
+// ONCE (through the site-settings queue) and skips that tick, so the next tick
+// measures from a timestamp that exists. Pin the anchor write, not a ternary that
+// never fires.
+assert('a rotation schedule with no timestamp is anchored once instead of firing or hanging',
+  bgSrc6.includes('if (!entry.lastRotation || !Number.isFinite(parsedLastRotation))') &&
+  /lastRotation: new Date\(\)\.toISOString\(\)/.test(bgSrc6) &&
+  !/Number\.isFinite\(parsedLastRotation\) \? parsedLastRotation : nowMs/.test(bgSrc6),
+  'a schedule without a timestamp either rotates immediately or never rotates');
 assert('rotation paths are serialised through one queue',
   bgSrc6.includes('function enqueueRotation') && /rotateFingerprintNowInner/.test(bgSrc6) &&
   /rotateOriginSaltInner/.test(bgSrc6),

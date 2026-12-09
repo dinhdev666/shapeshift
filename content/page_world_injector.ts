@@ -416,9 +416,19 @@
         // `function () { [native code] }` where native prints
         // `function getGamepads() { [native code] }`. Keep the label and set
         // `.name` so both agree. Symbol keys have no printable name.
-        if (typeof key !== 'string') return;
-        nativeLabels.set(fn, key);
-        Object.defineProperty(fn, 'name', { value: key, configurable: true });
+        //
+        // R3-05: a symbol key must still reach `nativeShapedTargets` below -
+        // that pass is the only thing that strips an own `prototype`, and
+        // returning here left `navigator.plugins[Symbol.iterator]`,
+        // `navigator.mimeTypes[Symbol.iterator]` and
+        // `document.fonts[Symbol.iterator]` constructible with an own
+        // `prototype`: `Object.getOwnPropertyNames(it)` answered
+        // ['length','name','prototype'] and `new it()` succeeded where the
+        // native iterator has neither.
+        if (typeof key === 'string') {
+          nativeLabels.set(fn, key);
+          Object.defineProperty(fn, 'name', { value: key, configurable: true });
+        }
         // Only a member readable at `obj[key]` can be re-shaped in place. A
         // hoisted closure handed out by a proxy has no property to replace, and
         // the proxy's own descriptors keep the native shape anyway.
@@ -803,9 +813,18 @@
       const fn = isAccessor
         ? Object.getOwnPropertyDescriptor(holder, key)[kind]
         : holder[key];
+      // R3-05: `'' + Symbol.iterator` throws, and the shorthand form would name
+      // a symbol-keyed member `[Symbol.iterator]` where V8 names the native one
+      // `values` (the method a PluginArray / MimeTypeArray / FontFaceSet
+      // iterator really is). Keep the string path unchanged and reuse the
+      // implementation's own name for a symbol key.
+      let label = '';
+      try {
+        label = typeof key === 'string' ? key : (typeof impl.name === 'string' ? impl.name : '');
+      } catch (e) { label = ''; }
       try {
         Object.defineProperty(fn, 'name', {
-          value: (isAccessor ? kind + ' ' : '') + key, configurable: true
+          value: (isAccessor ? kind + ' ' : '') + label, configurable: true
         });
       } catch (e) { /* frozen function object: the shape is the fix that matters */ }
       if (!isAccessor) {
@@ -919,8 +938,13 @@
             };
             if (!next.set) delete next.set;
             Object.defineProperty(holder, target.key, next);
-            if (reshapeGet) { nativeFns.add(next.get); nativeLabels.set(next.get, 'get ' + target.key); }
-            if (reshapeSet) { nativeFns.add(next.set); nativeLabels.set(next.set, 'set ' + target.key); }
+            // R3-05: a symbol key has no printable name - `'get ' + Symbol()`
+            // throws - and the closures installed for one are already named the
+            // way V8 names the native (an iterator method is `values`), so the
+            // toString guard's no-label fallback prints the right text.
+            const printable = typeof target.key === 'string';
+            if (reshapeGet) { nativeFns.add(next.get); if (printable) nativeLabels.set(next.get, 'get ' + target.key); }
+            if (reshapeSet) { nativeFns.add(next.set); if (printable) nativeLabels.set(next.set, 'set ' + target.key); }
             reshaped++;
           } else if (reshapeValue) {
             if (isEngineNative(desc.value)) continue;
@@ -933,7 +957,8 @@
               configurable: desc.configurable !== false
             });
             nativeFns.add(shaped);
-            nativeLabels.set(shaped, target.key);
+            // R3-05: same symbol rule as the accessor branch above.
+            if (typeof target.key === 'string') nativeLabels.set(shaped, target.key);
             reshaped++;
           } else if (typeof desc.value === 'function' || typeof desc.get === 'function') {
             // Already shaped, or a member this pass cannot repair.
@@ -1567,6 +1592,13 @@
     // alone.
     const spoofedLanguages = persona.languages ? persona.languages.slice() : null;
     const spoofedLocale = spoofedLanguages ? spoofedLanguages[0] : null;
+    // R3-06: the native `navigator.languages` is ONE frozen array, so
+    // `languages === languages` is true, `Object.isFrozen` is true and
+    // `languages.push('x')` throws. Handing out a fresh mutable copy per read -
+    // here and in the worker shim - was three one-line tells. Freeze the list
+    // once and return that same instance from both the accessor and the persona
+    // the worker receives.
+    const frozenLanguages = spoofedLanguages ? Object.freeze(spoofedLanguages.slice()) : null;
     // IMP-04: `resolvedOptions()` reports locale, calendar and numberingSystem
     // as one coherent triple. Every locale in the persona table is a Gregorian
     // Latin-digit locale, so those two values are correct for all of them -
@@ -4957,26 +4989,44 @@
         // function is built ONCE (ORACLE-13): returning a fresh closure per read
         // made `plugins.item === plugins.item` false, which is true natively.
         const makeIndexedView = (entries, names, tag, proto) => {
-          const item = function item (index) {
-            const i = Number(index);
-            return Number.isInteger(i) && i >= 0 && i < entries.length ? entries[i] : null;
+          // R3-05: METHOD SHORTHAND, not `const item = function item () {}`. The
+          // get trap below hands these closures to the page, and the shape pass
+          // cannot repair a hoisted closure: it walks the prototype chain for the
+          // descriptor, the proxy's `getOwnPropertyDescriptor` answers
+          // `undefined` for a symbol key, and the chain ends at the real
+          // `Array.prototype[Symbol.iterator]` - a different (native) function
+          // than the one the trap returns. A function expression therefore kept
+          // its own non-configurable `prototype` and stayed constructible, which
+          // is exactly the P2 class of tell the pass exists to close: a method
+          // shorthand has neither.
+          const methods = {
+            item (index) {
+              const i = Number(index);
+              return Number.isInteger(i) && i >= 0 && i < entries.length ? entries[i] : null;
+            },
+            namedItem (name) {
+              const i = names.indexOf(String(name));
+              return i === -1 ? null : entries[i];
+            },
+            values () { return entries[Symbol.iterator](); },
+            keys () { return entries.keys(); },
+            forEach (callback, thisArg) {
+              for (let i = 0; i < entries.length; i++) callback.call(thisArg, entries[i], i);
+            },
+            // GAP-62: `refresh()` is the one member a real PluginArray answers
+            // from its prototype, and the get trap below handed it out `.bind()`ed
+            // - so `navigator.plugins.refresh.name` was 'bound refresh' and its
+            // source printed a native+native wrapper: two one-expression tells.
+            // It is a documented no-op, so answer it with this named, arity-0
+            // shim (registered as native with the rest of the block).
+            refresh () { return undefined; }
           };
-          const namedItem = function namedItem (name) {
-            const i = names.indexOf(String(name));
-            return i === -1 ? null : entries[i];
-          };
-          const values = function values () { return entries[Symbol.iterator](); };
-          const keys = function keys () { return entries.keys(); };
-          const forEach = function forEach (callback, thisArg) {
-            for (let i = 0; i < entries.length; i++) callback.call(thisArg, entries[i], i);
-          };
-          // GAP-62: `refresh()` is the one member a real PluginArray answers
-          // from its prototype, and the get trap below handed it out `.bind()`ed
-          // - so `navigator.plugins.refresh.name` was 'bound refresh' and its
-          // source printed a native+native wrapper: two one-expression tells.
-          // It is a documented no-op, so answer it with this named, arity-0
-          // shim (registered as native with the rest of the block).
-          const refresh = function refresh () { return undefined; };
+          const item = methods.item;
+          const namedItem = methods.namedItem;
+          const values = methods.values;
+          const keys = methods.keys;
+          const forEach = methods.forEach;
+          const refresh = methods.refresh;
           // GAP-73: a real PluginArray/MimeTypeArray reports its indices AND its
           // names from getOwnPropertyNames - measured on Chromium 156:
           // ['0','1','2','3','4','PDF Viewer','Chrome PDF Viewer', …] for
@@ -5070,15 +5120,24 @@
             description: 'Portable Document Format',
             length: pdfMimeEntries.length
           };
-          const item = function item (index) {
-            const n = Number(index);
-            return Number.isInteger(n) && n >= 0 && n < pdfMimeEntries.length ? pdfMimeEntries[n] : null;
+          // R3-05: method shorthand for the same reason as `makeIndexedView` -
+          // these three are handed to the page by the proxy traps below and a
+          // function expression keeps an own `prototype` the shape pass cannot
+          // reach.
+          const methods = {
+            item (index) {
+              const n = Number(index);
+              return Number.isInteger(n) && n >= 0 && n < pdfMimeEntries.length ? pdfMimeEntries[n] : null;
+            },
+            namedItem (type) {
+              const n = PDF_MIME_TYPES.map((m) => m.type).indexOf(String(type));
+              return n === -1 ? null : pdfMimeEntries[n];
+            },
+            values () { return pdfMimeEntries[Symbol.iterator](); }
           };
-          const namedItem = function namedItem (type) {
-            const n = PDF_MIME_TYPES.map((m) => m.type).indexOf(String(type));
-            return n === -1 ? null : pdfMimeEntries[n];
-          };
-          const values_ = function values_ () { return pdfMimeEntries[Symbol.iterator](); };
+          const item = methods.item;
+          const namedItem = methods.namedItem;
+          const values_ = methods.values;
           return new Proxy(pluginProto ? Object.create(pluginProto) : {}, {
             get (t, prop) {
               if (Object.prototype.hasOwnProperty.call(values, prop)) return values[prop];
@@ -5571,6 +5630,12 @@
             brand: b.brand,
             version: b.version === greaseVersion ? greaseVersion + '.0.0.0' : uaVersionString
           }));
+          // R3-06: both native arrays are frozen - `Object.isFrozen(
+          // navigator.userAgentData.brands)` is true and `brands.push(...)`
+          // throws in a clean realm, while this shim's were plain mutable arrays
+          // handed out by identity.
+          Object.freeze(brands);
+          Object.freeze(fullVersionList);
           const uadPlatform = persona.platform === 'MacIntel' ? 'macOS'
             : (persona.platform === 'Win32' ? 'Windows' : 'Linux');
           // IMPROVEMENTS-M2: publish both for the worker shim's persona.
@@ -5653,13 +5718,14 @@
             enumerable: nativeEnumerable(navProto, 'language'), configurable: true
           });
           Object.defineProperty(navProto, 'languages', {
-            get: () => { bumpStat('navigatorReads'); return spoofedLanguages.slice(); },
+            // R3-06: one frozen instance, exactly like the native accessor.
+            get: () => { bumpStat('navigatorReads'); return frozenLanguages; },
             enumerable: nativeEnumerable(navProto, 'languages'), configurable: true
           });
           // Published for the worker shim, which must repeat the SAME list: a
           // worker realm that answers the host locale next to the page's spoofed
           // one is a one-round-trip oracle (the ssNavCores pattern).
-          ssNavLanguages = spoofedLanguages.slice();
+          ssNavLanguages = frozenLanguages;
         }
 
         log('[shapeshift][page][ua] Hooks installed, platform:', persona.platform);
@@ -7269,9 +7335,12 @@
             const label = nativeLabels.get(this);
             if (label) {
               const parts = label.split(' ');
-              // V8 prints a setter as `set NAME(v) { [native code] }`; the
-              // parameter name is not observable through toString for a native
-              // accessor, so the canonical `(v)` form is used.
+              // R3-04: V8 prints a native setter with NO parameter list -
+              // `function set devicePixelRatio() { [native code] }` - so the
+              // `(v)` this branch used to emit was itself a universal tell: one
+              // expression over any registered accessor pair separated every
+              // patched setter from the real ones. The comment here used to
+              // claim the opposite.
               // GAP-57: V8 prints an accessor WITH the `function ` keyword -
               // `function get userAgent() { [native code] }` - and this branch
               // emitted `get userAgent() { [native code] }`. The missing keyword
@@ -7279,7 +7348,7 @@
               // `getOwnPropertyDescriptor(Navigator.prototype, k).get.toString()`
               // separated every patched accessor from the real ones.
               if (parts[0] === 'set' && parts.length === 2) {
-                return 'function set ' + parts[1] + '(v) { [native code] }';
+                return 'function set ' + parts[1] + '() { [native code] }';
               }
               if (parts[0] === 'get' && parts.length === 2) {
                 return 'function get ' + parts[1] + '() { [native code] }';

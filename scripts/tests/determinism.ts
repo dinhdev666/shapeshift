@@ -513,12 +513,17 @@ export async function run (h) {
   const failedLoad = failingConfigRealm(h, null);
   const defaults = await failedLoad.box.ssLoadConfig();
   const loadReports = failedLoad.reports.filter((m) => m && m.type === 'SS_DIAGNOSTIC');
-  h.assert('GAP-36: a failed config read reaches the worker diagnostics record',
+  // R3-10: the failure travels as a boolean field the worker whitelists for BOTH
+  // sender profiles. It used to travel as a prose sentinel inside
+  // `invalidConfigKeys`, whose tab profile keeps only camelCase config keys - so
+  // from a normal web frame the sentinel was dropped, the reducer answered `[]`
+  // and that empty array overwrote a real rejected-key list. The assertion pins
+  // the field and its type, and that the old sentinel is gone.
+  h.assert('R3-10: a failed config read reaches the worker diagnostics record',
     loadReports.length === 1 &&
-    Array.isArray(loadReports[0].patch.invalidConfigKeys) &&
-    loadReports[0].patch.invalidConfigKeys.length === 1 &&
-    String(loadReports[0].patch.invalidConfigKeys[0]).indexOf('ssConfig') === 0 &&
-    typeof loadReports[0].patch.invalidConfigAt === 'string',
+    loadReports[0].patch.configReadFailed === true &&
+    typeof loadReports[0].patch.invalidConfigAt === 'string' &&
+    loadReports[0].patch.invalidConfigKeys === undefined,
     'the failure vanished: ' + JSON.stringify(loadReports));
   h.assert('GAP-36: the resolved config is still usable after a failed read',
     defaults && typeof defaults.canvasNoiseStrength === 'number' &&

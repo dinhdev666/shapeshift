@@ -34,8 +34,10 @@
 // IMP-30 (hooks_timezone.js): the zone needed only `enableTimezoneProtection`
 // while the locale mirror also needed `enableUserAgentProtection` (false by
 // default), so a default install reported a persona `timeZone` beside the real
-// `navigator.language`. Both halves now read one predicate, and the last two
-// assertions here are that agreement.
+// `navigator.language`. R3-01 split the two gates for good: the ZONE follows
+// `enableTimezoneProtection` alone (the predicate the page world has always
+// used), and only the LOCALE mirror follows `shuffleLanguages`. The assertions
+// here pin both halves on the schema defaults.
 import { createContext, runInContext } from 'node:vm';
 import { buildRealm, install, loadInto } from '../lib/isolated-realm.ts';
 import { SEED } from '../lib/fixtures.ts';
@@ -426,14 +428,16 @@ export async function run (h) {
       };
     };
 
-    // The schema defaults: the language persona ships off, so nothing on this
-    // surface may claim a machine the navigator does not describe.
+    // The schema defaults: the language persona ships off, so `navigator.language`
+    // stays the host's - but the ZONE is the `enableTimezoneProtection` surface
+    // and IS spoofed (R3-01). The page world has always answered the persona zone
+    // here, so the mirror has to match it instead of reporting the host zone.
     const defaults = read('{ debug: false, enableNavigatorFuzz: true, ' +
       'enableTimezoneProtection: true, enableUserAgentProtection: false, ' +
       'navigator: { shuffleLanguages: false } }');
-    h.assert('IMP-30: with the default config the reported zone and navigator.language agree',
-      defaults.zone === defaults.hostZone && defaults.language === 'en-US',
-      'zone ' + defaults.zone + ' (host ' + defaults.hostZone + '), ' +
+    h.assert('R3-01: with the default config the zone is the persona zone and the language stays the host one',
+      defaults.zone === defaults.personaZone && defaults.language === 'en-US',
+      'zone ' + defaults.zone + ' (persona ' + defaults.personaZone + '), ' +
       'navigator.language ' + defaults.language + ' (host en-US)');
 
     // Both switches on: the two halves move together, and they move to the SAME

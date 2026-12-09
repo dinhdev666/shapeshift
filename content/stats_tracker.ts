@@ -33,6 +33,11 @@
   // failure), so a rejected send is retried by the next flush unchanged.
   let mutationSeq = 0;
   let pendingSeq = -1;
+  // R3-17: the batches that are on the wire and have not settled yet. A flush
+  // subtracts their counts from the batch it builds, so an overlapping flush
+  // cannot re-post (and the worker cannot double-count) a delivery that is still
+  // in flight. Usually empty; an entry lives only for one round trip.
+  const inFlightBatches = new Set();
   // P2: 2 s per tab meant 20 open tabs sent 10 messages/s, each waking the
   // service worker for a storage read-modify-write. 15 s keeps the counters
   // useful while cutting the wakeups by ~7x; beforeunload still flushes.
@@ -135,10 +140,23 @@
     // event has nothing new to add. Re-posting it is what doubled every counter.
     if (pendingSeq === mutationSeq) return;
 
-    // Create a copy of current stats. The counters are NOT zeroed yet: the old
-    // order reset them before sendMessage, so a rejected send (service worker
-    // restarting, extension reloading) silently discarded the whole batch.
+    // R3-17: every batch that is on the wire but has not settled yet.
+    // `pendingSeq` records only THAT a batch was posted, never which counts it
+    // carried - so a flush that started before the previous send settled
+    // re-posted counters that were already delivered and the worker added them
+    // twice (GAP-45 covers only the identical-batch case). The next batch is
+    // built as what is left after every in-flight delta, which keeps the
+    // subtract-on-settle rule below idempotent for overlapping flushes too.
     const statsToSend = { ...localStats };
+    if (inFlightBatches.size > 0) {
+      inFlightBatches.forEach((batch) => {
+        Object.keys(batch).forEach((key) => {
+          statsToSend[key] = Math.max(0, (statsToSend[key] || 0) - batch[key]);
+        });
+      });
+      // Everything outstanding was already counted: nothing left to post.
+      if (!Object.keys(statsToSend).some((key) => statsToSend[key] > 0)) return;
+    }
     // PROP-09: a read that lands while this batch is in flight bumps the
     // counter, so `localStats[key] === statsToSend[key]` was FALSE and the
     // already-delivered count survived into the next batch: 4 -> flush(4) ->
@@ -162,14 +180,19 @@
 
     // Send to background
     pendingSeq = mutationSeq;
+    let batchTracked = false;
     try {
       const sent = chrome.runtime.sendMessage({
         type: 'UPDATE_STATS',
         data: statsToSend
       });
       if (sent && typeof sent.then === 'function') {
-        sent.then(() => { clearCounters(); releaseBatch(); }).catch(error => {
+        // R3-17: tracked from the moment it is on the wire until it settles.
+        inFlightBatches.add(statsToSend);
+        batchTracked = true;
+        sent.then(() => { clearCounters(); inFlightBatches.delete(statsToSend); releaseBatch(); }).catch(error => {
           // Keep the counters so the next flush retries them.
+          inFlightBatches.delete(statsToSend);
           releaseBatch();
           if (globalThis.ssConfig?.debug) {
             console.warn('[shapeshift][stats] Failed to send stats:', error);
@@ -182,6 +205,7 @@
       }
     } catch (error) {
       // Keep the counters; the extension context may just be reloading.
+      if (batchTracked) inFlightBatches.delete(statsToSend);
       releaseBatch();
       if (globalThis.ssConfig?.debug) {
         console.warn('[shapeshift][stats] Failed to send stats:', error);

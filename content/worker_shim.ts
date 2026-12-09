@@ -60,11 +60,10 @@
       '  var oUserAgent=okv(P.userAgent)?P.userAgent:undefined;',
       '  var oAppVersion=okv(P.appVersion)?P.appVersion:undefined;',
       '  var oLanguage=okv(P.language)?P.language:undefined;',
-      // A fresh copy per read: the native accessor returns a new frozen array,
-      // so returning one shared instance would be both an identity oracle and
-      // mutable by the worker. The thunk is what makes `P.languages.slice()`
-      // run on every read rather than once at install.
-      '  var oLanguages=okv(P.languages)?function(){return P.languages.slice();}:undefined;',
+      // R3-06: the native accessor hands back ONE frozen array - stable
+      // identity, `Object.isFrozen` true, `push` throws. A fresh mutable copy
+      // per read was three one-line tells.
+      '  var oLanguages=okv(P.languages)?Object.freeze(P.languages.slice()):undefined;',
       // These two went through their own `Object.defineProperty` and kept the
       // `function` expression shape the helper above no longer produces; they are
       // routed through the same helper now, so the shape rule has one home.
@@ -160,6 +159,15 @@
       // every Intl constructor that exposes it; formatting stays on the host
       // zone, which is offset-identical to the persona by construction.
       '  var IC=["DateTimeFormat","NumberFormat","Collator","PluralRules","RelativeTimeFormat","ListFormat","DisplayNames","Segmenter"];',
+      // R3-02: the realm's own defaults, read from the UNPATCHED natives. A
+      // request that names a locale or a zone resolves to these, so they are the
+      // value that means "the caller named nothing" - the same marker the MAIN
+      // world reads (`hostZone` / `hostLocale` in page_world_injector.js). Without
+      // them this loop rewrote a request that named one, so inside one realm
+      // `new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/Paris"}).resolvedOptions()
+      // .timeZone` answered the persona zone while `.format()` still printed Paris.
+      '  var iHost={locale:null,timeZone:null};',
+      '  try{iHost.locale=new Intl.DateTimeFormat().resolvedOptions().locale||null;iHost.timeZone=new Intl.DateTimeFormat().resolvedOptions().timeZone||null;}catch(e){}',
       '  for(var ci=0;ci<IC.length;ci++){',
       '    var ICtor=(typeof Intl!=="undefined")?Intl[IC[ci]]:null;',
       '    var ipr=ICtor&&ICtor.prototype;',
@@ -168,7 +176,7 @@
       '      var iorig=proto.resolvedOptions;',
       '      var ihold={["resolvedOptions"](){',
       '        var o=iorig.call(this);',
-      '        try{if(P.locale)o.locale=P.locale;if(P.timeZone&&"timeZone" in o)o.timeZone=P.timeZone;}catch(e){}',
+      '        try{if(P.locale&&(!o.locale||o.locale===iHost.locale))o.locale=P.locale;if(P.timeZone&&"timeZone" in o&&(!o.timeZone||o.timeZone===iHost.timeZone))o.timeZone=P.timeZone;}catch(e){}',
       '        return o;',
       '      }};',
       '      var ires=ihold.resolvedOptions;',
@@ -243,7 +251,7 @@
       // Shadow instead of inventing: the name already exists natively.
       '  var ublock=function(){',
       '    if(!P.userAgentData)return;',
-      '    var ub=P.userAgentData.brands.map(function(b){return{brand:String(b.brand),version:String(b.version)};});',
+      '    var ub=Object.freeze(P.userAgentData.brands.map(function(b){return{brand:String(b.brand),version:String(b.version)};}));',
       '    var ureal=null;',
       '    try{ureal=navigator.userAgentData;}catch(e){}',
       '    var uhold={["getHighEntropyValues"](hints){',
@@ -271,13 +279,52 @@
       // IMPROVEMENTS-M2: the page also overrides `platformVersion` and
       // `fullVersionList`; copying only the real ones made a worker answer a
       // different platform beside an identical brand list.
-      '    var uobj={brands:ub,mobile:!!P.userAgentData.mobile,platform:String(P.userAgentData.platform),getHighEntropyValues:uget};',
-      '    if(P.userAgentData.platformVersion)uobj.platformVersion=String(P.userAgentData.platformVersion);',
-      '    if(P.userAgentData.fullVersionList)uobj.fullVersionList=P.userAgentData.fullVersionList;',
+      // R3-07: a plain object literal is not a `NavigatorUAData`. Measured
+      // against a clean realm: `instanceof NavigatorUAData` was false, the
+      // prototype identity was false, `Object.keys()` listed five own members
+      // where the native object owns none, and `typeof toJSON` was undefined.
+      // Mirror the page world (IMP-18): proxy the realm's REAL object and hoist
+      // the members that carry the persona, so `instanceof`, the prototype, the
+      // empty own-property list and the stable member identities are the
+      // native ones. `toJSON` has to be hoisted too, because the prototype's
+      // native one reads internal slots and would answer the host's real hints.
+      '    var utoj={["toJSON"](){',
+      '      var base=(ureal&&typeof ureal.toJSON==="function")?ureal.toJSON():{};',
+      '      var out={};for(var k in base)out[k]=base[k];',
+      '      out.brands=ub;out.mobile=!!P.userAgentData.mobile;out.platform=String(P.userAgentData.platform);',
+      '      if(P.userAgentData.platformVersion)out.platformVersion=String(P.userAgentData.platformVersion);',
+      '      if(P.userAgentData.fullVersionList)out.fullVersionList=P.userAgentData.fullVersionList;',
+      '      return out;',
+      '    }};',
+      '    var utojson=utoj.toJSON;',
+      '    var uplain={brands:ub,mobile:!!P.userAgentData.mobile,platform:String(P.userAgentData.platform),getHighEntropyValues:uget,toJSON:utojson};',
+      '    if(P.userAgentData.platformVersion)uplain.platformVersion=String(P.userAgentData.platformVersion);',
+      '    if(P.userAgentData.fullVersionList)uplain.fullVersionList=P.userAgentData.fullVersionList;',
+      '    var ubound=new Map();',
+      '    var uobj=(ureal&&typeof Proxy==="function")?new Proxy(ureal,{',
+      '      get:function(t,prop){',
+      '        if(prop==="brands")return ub;',
+      '        if(prop==="mobile")return !!P.userAgentData.mobile;',
+      '        if(prop==="platform")return String(P.userAgentData.platform);',
+      '        if(prop==="platformVersion"&&P.userAgentData.platformVersion)return String(P.userAgentData.platformVersion);',
+      '        if(prop==="fullVersionList"&&P.userAgentData.fullVersionList)return P.userAgentData.fullVersionList;',
+      '        if(prop==="getHighEntropyValues")return uget;',
+      '        if(prop==="toJSON")return utojson;',
+      '        var v=Reflect.get(t,prop,t);',
+      '        if(typeof v!=="function")return v;',
+      '        var b=ubound.get(prop);',
+      '        if(!b){b=v.bind(t);ubound.set(prop,b);}',
+      '        return b;',
+      '      },',
+      // The native object owns nothing, so the proxy reports nothing: this is
+      // the half a plain object could not hide.
+      '      ownKeys:function(){return [];}',
+      '    }):uplain;',
       '    var uacc={get ["userAgentData"](){return uobj;}};',
       '    var ugetter=Object.getOwnPropertyDescriptor(uacc,"userAgentData").get;',
       '    try{Object.defineProperty(ugetter,"name",{value:"get userAgentData",configurable:true});}catch(e){}',
       '    labs.set(uget,nativeText("getHighEntropyValues"));',
+      '    labs.set(utojson,nativeText("toJSON"));',
       '    labs.set(ugetter,"function get userAgentData() { [native code] }");',
       '    var udesc=Object.getOwnPropertyDescriptor(N,"userAgentData")||{};'
         + '    Object.defineProperty(N,"userAgentData",{get:ugetter,'

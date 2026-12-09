@@ -866,13 +866,14 @@
   //
   // Two decisions here are deliberate:
   //
-  //   * The report field is `invalidConfigKeys`, the one page-side field the
-  //     worker's PAGE_DIAGNOSTIC_FIELDS already whitelists and renders as
-  //     "Rejected settings". A dedicated `configLoadFailed` field would be the
-  //     clearer name, but the whitelist lives in background/service-worker.js
-  //     and adding a field the worker discards would be a second silent sink.
-  //     A failed read rejects the WHOLE stored object for this document, so
-  //     naming `ssConfig` there is exactly what happened.
+  //   * R3-10: the report field is `configReadFailed`, a boolean the worker's
+  //     PAGE_DIAGNOSTIC_FIELDS whitelists for BOTH profiles. GAP-36 sent this as
+  //     a prose sentinel inside `invalidConfigKeys`; that field's tab profile
+  //     keeps only camelCase config keys, so from a normal web frame the sentinel
+  //     was dropped, the reducer answered `[]` (not `null`) and the empty array
+  //     overwrote a real rejected-key list. The whole failure was invisible
+  //     again - the one thing this report exists to prevent. A boolean has no
+  //     text to filter.
   //   * The console line is gated on the LIVE flag, read off
   //     globalThis.ssConfig at call time - never the parse-time snapshot that
   //     made the old log unreachable. The worker report above it is
@@ -899,7 +900,9 @@
       console.warn('[shapeshift][config] Failed to load stored config, running on defaults:', message);
     }
     reportDiagnostic({
-      invalidConfigKeys: ['ssConfig (unreadable: this document ran on defaults)'],
+      // R3-10: the boolean field, not a prose sentinel in `invalidConfigKeys` -
+      // see the comment above `reportConfigLoadFailure`.
+      configReadFailed: true,
       // ss-lint-allow: wall-clock (a diagnostic timestamp, never a seed input)
       invalidConfigAt: new Date().toISOString()
     });
