@@ -212,21 +212,25 @@
       const origRequestMediaKeySystemAccess = navigator.requestMediaKeySystemAccess;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.requestMediaKeySystemAccess)) {
-        navigator.requestMediaKeySystemAccess = function(keySystem, supportedConfigurations) {
-          // Track statistics
-          globalThis.ssHookTrack('drmReads');
+        // R3-08: assignment left an own enumerable `requestMediaKeySystemAccess`
+        // on `navigator`, where the native method lives on `Navigator.prototype`.
+        const installedRequestMediaKeySystemAccess = defineInterfaceMethod(
+          navigator, 'requestMediaKeySystemAccess',
+          function requestMediaKeySystemAccess (keySystem, supportedConfigurations) {
+            // Track statistics
+            globalThis.ssHookTrack('drmReads');
 
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+            if (globalThis.ssTimingUtils) {
+              globalThis.ssTimingUtils.randomDelaySync();
+            }
 
-          log(`[shapeshift][media] requestMediaKeySystemAccess called for ${keySystem}`);
+            log(`[shapeshift][media] requestMediaKeySystemAccess called for ${keySystem}`);
 
-          // Don't modify behavior, just add timing resistance and logging
-          // Modifying DRM can break video playback
-          return origRequestMediaKeySystemAccess.call(this, keySystem, supportedConfigurations);
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(navigator.requestMediaKeySystemAccess);
+            // Don't modify behavior, just add timing resistance and logging
+            // Modifying DRM can break video playback
+            return origRequestMediaKeySystemAccess.call(this, keySystem, supportedConfigurations);
+          });
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedRequestMediaKeySystemAccess);
 
         log('[shapeshift][media] navigator.requestMediaKeySystemAccess hooked');
       }

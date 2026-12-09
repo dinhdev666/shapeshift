@@ -1574,11 +1574,40 @@ export async function run (h) {
   // BUG-04 - one language persona, one key, both worlds.
   // =========================================================================
   const languages = w.navigator.languages;
-  h.assert('BUG-04: navigator.language is languages[0] and the list is a copy',
+  // R3-06: the native accessor hands back ONE frozen array - stable identity,
+  // `Object.isFrozen` true, `push` throws. This assertion used to pin the
+  // opposite ("the list is a copy"), which was itself three one-line tells.
+  let languagesFrozen = false;
+  let languagesPushThrew = false;
+  try { languagesFrozen = Object.isFrozen(languages); } catch { languagesFrozen = false; }
+  const languagesLengthBeforePush = languages.length;
+  try { languages.push('zz-R3'); } catch { languagesPushThrew = true; }
+  // A realm that failed to freeze must not carry the probe into the assertions
+  // below; drop it again when the push silently succeeded.
+  if (!languagesPushThrew && languages.length > languagesLengthBeforePush) languages.pop();
+  h.assert('R3-06: navigator.languages is one frozen array, not a fresh copy',
     Array.isArray(languages) && languages.length > 0 &&
     w.navigator.language === languages[0] &&
-    w.navigator.languages !== languages,
-    'language/languages disagreed or handed out the same array');
+    w.navigator.languages === languages &&
+    languagesFrozen && languagesPushThrew,
+    'language/languages disagreed, the list was not frozen, or push() did not throw');
+  // R3-06 (second half): `navigator.userAgentData.brands` is a frozen array too -
+  // `Object.isFrozen` true and `push` throws in a clean realm, while this shim's
+  // was a plain mutable array handed out by identity. Only asserted when the
+  // realm carries the surface at all.
+  if (w.navigator.userAgentData && Array.isArray(w.navigator.userAgentData.brands)) {
+    const brands = w.navigator.userAgentData.brands;
+    let brandsFrozen = false;
+    let brandsPushThrew = false;
+    try { brandsFrozen = Object.isFrozen(brands); } catch { brandsFrozen = false; }
+    const brandsLengthBeforePush = brands.length;
+    try { brands.push('zz-R3'); } catch { brandsPushThrew = true; }
+    if (!brandsPushThrew && brands.length > brandsLengthBeforePush) brands.pop();
+    h.assert('R3-06: navigator.userAgentData.brands is frozen and stable',
+      brandsFrozen && brandsPushThrew &&
+      w.navigator.userAgentData.brands === brands,
+      'brands frozen=' + brandsFrozen + ' pushThrew=' + brandsPushThrew);
+  }
   // ORACLE-22 changed what "a real tuple" can be: the locale is paired with the
   // zone, and the zone is now pinned to the host zone's own COUNTRY, so the
   // persona language may legitimately BE the host's (a Vietnamese host answers
@@ -1965,9 +1994,11 @@ export async function run (h) {
       iceDescriptor.get.length === 0 && iceDescriptor.set.length === 1 &&
       // GAP-57: Chromium 156 prints an accessor WITH the `function` keyword -
       // measured with @playwright/test against the shipped build - so the
-      // registry's output has to match that byte for byte.
+      // registry's output has to match that byte for byte. R3-04: a native
+      // SETTER prints no parameter list at all - the `(v)` this branch used to
+      // emit was one expression away from naming the extension.
       iceGetSource === 'function get onicecandidate() { [native code] }' &&
-      iceSetSource === 'function set onicecandidate(v) { [native code] }',
+      iceSetSource === 'function set onicecandidate() { [native code] }',
       'get=' + (iceDescriptor && iceDescriptor.get && iceDescriptor.get.name) +
       ' set=' + (iceDescriptor && iceDescriptor.set && iceDescriptor.set.name) +
       ' src=' + iceGetSource);
@@ -2597,6 +2628,58 @@ export async function run (h) {
       runInContext('Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator),' +
         ' "userAgentData").enumerable', uadSandbox) === true,
       runInContext(uadGetter, uadSandbox));
+    // R3-07: the plain object literal this replaced was not a NavigatorUAData.
+    // Measured in a clean worker: `instanceof` false, prototype identity false,
+    // `Object.keys()` answered five own members where the native object owns
+    // none, and `typeof toJSON` was 'undefined'. The shim proxies the realm's
+    // real object now, and `toJSON` is hoisted because the prototype's native one
+    // reads internal slots and would answer the host's real hints.
+    h.assert('R3-07: the worker client-hint object keeps the native own-key shape',
+      runInContext('Object.keys(navigator.userAgentData).length', uadSandbox) === 0 &&
+      runInContext('Object.getOwnPropertyNames(navigator.userAgentData).length', uadSandbox) === 0 &&
+      runInContext('navigator.userAgentData === navigator.userAgentData', uadSandbox) === true &&
+      runInContext('typeof navigator.userAgentData.toJSON', uadSandbox) === 'function' &&
+      runInContext('String(navigator.userAgentData.toJSON)', uadSandbox) ===
+        'function toJSON() { [native code] }',
+      runInContext('JSON.stringify(Object.keys(navigator.userAgentData))', uadSandbox));
+    h.assert('R3-07: toJSON reports the persona, not the internal slots',
+      runInContext('navigator.userAgentData.toJSON().platform', uadSandbox) === 'PersonaOS' &&
+      runInContext('navigator.userAgentData.toJSON().brands[0].brand', uadSandbox) === 'Chromium',
+      runInContext('JSON.stringify(navigator.userAgentData.toJSON())', uadSandbox));
+    h.assert('R3-06: the worker client-hint arrays are frozen like the native ones',
+      runInContext('Object.isFrozen(navigator.userAgentData.brands)', uadSandbox) === true,
+      runInContext('String(Object.isFrozen(navigator.userAgentData.brands))', uadSandbox));
+
+    // R3-06: the native `navigator.languages` accessor hands back ONE frozen
+    // array - stable identity, `push` throws. The shim built a fresh mutable copy
+    // on every read, which was three tells in a realm a page reaches in one
+    // round trip.
+    h.assert('R3-06: the worker languages list is one frozen array',
+      runInContext('Object.isFrozen(navigator.languages)', uadSandbox) === true &&
+      runInContext('navigator.languages === navigator.languages', uadSandbox) === true &&
+      runInContext("(function () { try { navigator.languages.push('x'); return 'mutable'; }" +
+        " catch { return 'threw'; } })()", uadSandbox) === 'threw' &&
+      runInContext('navigator.languages[0]', uadSandbox) === 'en-GB',
+      runInContext('JSON.stringify(navigator.languages)', uadSandbox));
+
+    // R3-02: the realm's Intl rewriter overrode a locale or a zone the caller had
+    // NAMED, so inside one worker
+    // `new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Paris' })
+    //  .resolvedOptions().timeZone` answered the persona zone while `.format()`
+    // still printed Paris time - a self-contradiction, and a one-round-trip
+    // oracle against the page, which has always kept a named request.
+    h.assert('R3-02: a named zone keeps its zone inside the worker',
+      runInContext("new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Paris' })" +
+        '.resolvedOptions().timeZone', uadSandbox) === 'Europe/Paris',
+      runInContext("new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Paris' })" +
+        '.resolvedOptions().timeZone', uadSandbox));
+    h.assert('R3-02: a request that names nothing still reports the persona zone',
+      runInContext('new Intl.DateTimeFormat().resolvedOptions().timeZone', uadSandbox) === 'Europe/London',
+      runInContext('new Intl.DateTimeFormat().resolvedOptions().timeZone', uadSandbox));
+    h.assert('R3-02: a named locale keeps its locale inside the worker',
+      runInContext("new Intl.NumberFormat('de-DE').resolvedOptions().locale", uadSandbox) === 'de-DE' &&
+      runInContext('new Intl.NumberFormat().resolvedOptions().locale', uadSandbox) === 'en-GB',
+      runInContext("new Intl.NumberFormat('de-DE').resolvedOptions().locale", uadSandbox));
   }
 
   // PROP-06: the proxy-backed surfaces answered a FRESH anonymous closure (or a
@@ -2977,6 +3060,34 @@ export async function run (h) {
     h.assert('IMP-32: the mime dictionary answers the same way',
       mimeKeys.length > 0 && mimeKeys.every((key) => /^\d+$/.test(key)),
       'mime keys=' + JSON.stringify(mimeKeys));
+
+    // R3-05: `registerNative` returned early for a symbol key, BEFORE the
+    // registry entry that `reshapeRegisteredMembers()` walks - so the iterators
+    // it installed kept the own non-configurable `prototype` a function
+    // expression carries and stayed constructible:
+    // `Object.getOwnPropertyNames(navigator.plugins[Symbol.iterator])` answered
+    // ['length','name','prototype'] and `new it()` succeeded, where the native
+    // iterator has neither.
+    const iterators: Record<string, any> = {
+      'navigator.plugins': w.navigator.plugins[Symbol.iterator],
+      'navigator.mimeTypes': w.navigator.mimeTypes[Symbol.iterator]
+    };
+    if (w.document && w.document.fonts) iterators['document.fonts'] = w.document.fonts[Symbol.iterator];
+    const iteratorShapeProblems = [];
+    Object.keys(iterators).forEach((label) => {
+      const it = iterators[label];
+      if (typeof it !== 'function') { iteratorShapeProblems.push(label + ' is not callable'); return; }
+      if (Object.prototype.hasOwnProperty.call(it, 'prototype')) {
+        iteratorShapeProblems.push(label + ' owns a prototype');
+      }
+      if ('prototype' in it) iteratorShapeProblems.push(label + " answers 'prototype' in it");
+      let constructible = false;
+      try { new it(); constructible = true; } catch { constructible = false; }
+      if (constructible) iteratorShapeProblems.push(label + ' is constructible');
+    });
+    h.assert('R3-05: the symbol-keyed iterators keep the native non-constructor shape',
+      iteratorShapeProblems.length === 0,
+      iteratorShapeProblems.join(' | '));
   }
 
   // =========================================================================

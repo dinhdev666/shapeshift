@@ -237,6 +237,28 @@ export async function run (h) {
     twiceTotal === 7,
     'seven calls were reported as ' + twiceTotal + ': ' + JSON.stringify(twice.flushed));
 
+  // --- R3-17: a flush that starts BEFORE the previous send settles ----------
+  // PROP-09 covers a flush that starts after the first batch settled. The other
+  // half of the race is a second flush while the first is still on the wire:
+  // `pendingSeq !== mutationSeq` (the new read bumped it) and `clearCounters`
+  // has not run, so the batch was built from a `localStats` that still held the
+  // counts already delivered - the worker added them twice. Every in-flight
+  // delta is subtracted when the next batch is built now.
+  let releaseRace = null;
+  const race = loadTracker(h, {
+    respond: () => new Promise((resolve) => { releaseRace = resolve; })
+  });
+  race.deliver({ type: 'SS_STAT', protocol: 1, counts: { fontReads: 3 } });
+  race.flush();               // batch A (3) is on the wire and unsettled
+  race.deliver({ type: 'SS_STAT', protocol: 1, counts: { fontReads: 1 } });
+  race.flush();               // batch B must carry the 1 new read, not 4
+  releaseRace();
+  await new Promise((done) => setTimeout(done, 0));
+  const raceTotal = race.flushed.reduce((sum, data) => sum + (data.fontReads || 0), 0);
+  h.assert('R3-17: an overlapping flush posts only the reads the first batch did not carry',
+    race.flushed.length === 2 && race.flushed[1].fontReads === 1 && raceTotal === 4,
+    'four reads were reported as ' + raceTotal + ': ' + JSON.stringify(race.flushed));
+
   // --- PROP-10: the HOOK_STATUS bridge forwards names, not a report --------
   // The channel is page-writable (`event.source === window` and
   // `event.origin === location.origin` are both satisfied by page script), so the

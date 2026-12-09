@@ -1246,6 +1246,21 @@ async function renderDiagnostics() {
     }
   }
 
+  // R3-10: core/config.js records that a document could not read the stored
+  // ssConfig and ran every hook against the schema defaults. GAP-36 sent that as
+  // a prose sentinel inside `invalidConfigKeys`, which the worker's tab profile
+  // filters down to camelCase config keys - so on a normal web page the row
+  // above never appeared at all. The failure has its own field and its own row
+  // now; it is the difference between "your settings are active" and "this page
+  // ignored them".
+  if (diagnostics.configReadFailed === true) {
+    host.appendChild(diagnosticRow('Config read failed',
+      'A page could not read the stored settings and ran on the schema defaults'));
+    if (diagnostics.invalidConfigAt) {
+      host.appendChild(diagnosticRow('Config read failed at', new Date(diagnostics.invalidConfigAt).toLocaleString()));
+    }
+  }
+
   // SHAPE-17: three failure channels were written to ss_diagnostics (by the
   // worker and by core/config.js) and never rendered, so a page whose bootstrap
   // failed said only "1 of 2 installers failed" - the reason that distinguishes
@@ -1341,33 +1356,40 @@ async function renderDiagnostics() {
 // The tab answers with one digest per surface plus a warning for every surface
 // it could not reach, so a tab without WebGL or Web Audio no longer reports a
 // healthy-looking composite hash that proved nothing.
+// R3-18: `active` + `currentWindow` always answers the Options page itself,
+// because the control room IS the active tab of its own window - and it is a
+// chrome-extension:// document. The old fallback only ran when that query came
+// back EMPTY, which it never does, so "Run self-test" printed "No http(s) tab is
+// open" on a machine full of websites and never reached the sampler at all. Ask
+// the browser for the candidate set instead, and prefer the active tab among the
+// pages that can actually be sampled.
+async function queryHttpTabs(): Promise<chrome.tabs.Tab[]> {
+  try {
+    return await new Promise<chrome.tabs.Tab[]>(function (resolve) {
+      chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] }, function (list) { resolve(list || []); });
+    });
+  } catch (e) {
+    return [];
+  }
+}
+
+function preferredHttpTab(tabs: chrome.tabs.Tab[]): chrome.tabs.Tab | null {
+  const candidates = (tabs || []).filter(function (t) {
+    return t && t.id != null && /^https?:/i.test(t.url || '');
+  });
+  for (let i = 0; i < candidates.length; i++) {
+    if (candidates[i].active) return candidates[i];
+  }
+  return candidates[0] || null;
+}
+
 async function renderSelfTest(): Promise<void> {
   const host = $('selfTestBody');
   if (!host) return;
   host.textContent = '';
   host.appendChild(diagnosticRow('Status', 'Running...'));
 
-  let tabs = [];
-  try {
-    tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
-      chrome.tabs.query({ active: true, currentWindow: true }, function (list) { resolve(list || []); });
-    });
-    if (!tabs.length) {
-      tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
-        chrome.tabs.query({}, function (list) { resolve(list || []); });
-      });
-    }
-  } catch (e) { /* tabs permission unavailable */ }
-
-  // The options page itself is chrome-extension://, so it never qualifies.
-  const candidates = tabs.filter(function (t) {
-    return t && t.id != null && /^https?:/i.test(t.url || '');
-  });
-  let tab = null;
-  for (let i = 0; i < candidates.length; i++) {
-    if (candidates[i].active) { tab = candidates[i]; break; }
-  }
-  if (!tab) tab = candidates[0] || null;
+  const tab = preferredHttpTab(await queryHttpTabs());
 
   host.textContent = '';
   if (!tab) {
@@ -1580,6 +1602,19 @@ function sanitizeSiteSettings(raw: any): Record<string, any> {
     if (typeof entry.rotationHours === 'number' && Number.isFinite(entry.rotationHours)) {
       cleaned.rotationHours = Math.min(SITE_ROTATION_HOURS[1], Math.max(SITE_ROTATION_HOURS[0], entry.rotationHours));
     }
+    // R3-14: `lastRotation` is part of the documented `ss_site_settings` shape
+    // (AGENTS.md section 6, README) and the worker's delta path accepts it, but
+    // the sanitizer dropped it while the exporter copied entries verbatim - so a
+    // restored profile silently restarted every per-origin schedule (and, before
+    // R3-12, killed it outright). It travels with the same ISO validation
+    // `pausedUntil` gets above.
+    if (typeof entry.lastRotation === 'string' && entry.lastRotation.length <= 40) {
+      const lastRotationMs = Date.parse(entry.lastRotation);
+      if (Number.isFinite(lastRotationMs)) cleaned.lastRotation = new Date(lastRotationMs).toISOString();
+    }
+    // An anchor without a schedule is inert state the worker skips (it needs
+    // `rotationHours`); never import one.
+    if (cleaned.lastRotation && typeof cleaned.rotationHours !== 'number') delete cleaned.lastRotation;
     if (typeof entry.persona === 'string' && SITE_PERSONA_MODES.indexOf(entry.persona) !== -1) {
       cleaned.persona = entry.persona;
     }
@@ -1955,13 +1990,14 @@ async function readDiagnosticsForClipboard() {
 async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope'], 'default'>> {
   const scope = { origin: null, protected: true, persona: 'automatic', pausedSites: 0, overrides: 0 };
   try {
-    const tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
-      chrome.tabs.query({ active: true, currentWindow: true }, function (list) { resolve(list || []); });
-    });
-    for (const tab of tabs) {
-      if (!tab || !/^https?:/i.test(tab.url || '')) continue;
+    // R3-19: same query bug as the self-test - from the Options page,
+    // `active` + `currentWindow` is the Options page itself, so this skipped
+    // every tab it was given and always answered `origin: null`. A bug report
+    // then could not say which page it was about while still asserting
+    // `protected: true` about no page at all.
+    const tab = preferredHttpTab(await queryHttpTabs());
+    if (tab && tab.url) {
       try { scope.origin = new URL(tab.url).origin; } catch (e) { scope.origin = null; }
-      break;
     }
   } catch (e) { /* no tabs permission result */ }
   const store = (await get(['ss_site_settings'])).ss_site_settings || {};
@@ -2189,11 +2225,14 @@ async function renderSites() {
       refreshStats();
     });
     const rotBtn = document.createElement('button');
-    rotBtn.className = 'btn';
+    rotBtn.className = 'btn ghost';
     rotBtn.type = 'button';
     rotBtn.textContent = 'Rotate this site';
     // IMP-99: same ambiguity as the pause button - name the origin.
-    rotBtn.setAttribute('aria-label', 'Rotate the identity for ' + origin);
+    // R3-20 (WCAG 2.5.3): the accessible name has to CONTAIN the visible text,
+    // so a speech-input user who says "Rotate this site" targets this control.
+    // The old label named the origin and dropped the visible words entirely.
+    rotBtn.setAttribute('aria-label', 'Rotate this site - ' + origin);
     rotBtn.dataset.focusKey = 'sites:' + origin + ':rotate';
     rotBtn.addEventListener('click', async function () {
       // CORE-06: the worker answers {success:false, code} when it refuses, and
@@ -2232,7 +2271,7 @@ async function renderSites() {
       timedBtn.type = 'button';
       timedBtn.textContent = 'Pause 1h';
       timedBtn.title = 'Pause protection here for one hour';
-      timedBtn.setAttribute('aria-label', 'Pause protection on ' + origin + ' for one hour');
+      timedBtn.setAttribute('aria-label', 'Pause 1h on ' + origin);
       timedBtn.dataset.focusKey = 'sites:' + origin + ':pause-hour';
       timedBtn.addEventListener('click', async function () {
         const current = (await get(['ss_site_settings'])).ss_site_settings || {};
@@ -2313,6 +2352,12 @@ function withoutOverrides(store: Record<string, any>, origin: string): Record<st
   if (!entry || typeof entry !== 'object') return next;
   const kept = Object.assign({}, entry);
   OVERRIDE_FIELDS.forEach(function (key) { delete kept[key]; });
+  // R3-13: `lastRotation` is the anchor of the rotation schedule, not a
+  // user-facing override - it is not in OVERRIDE_FIELDS because the
+  // confirmation must not promise to delete a field the user never set. Leaving
+  // it behind kept the entry alive as an inert `{ lastRotation }` row that
+  // Settings -> Sites listed with no control able to remove it.
+  delete kept.lastRotation;
   // If no other state remains, drop the entry entirely: absence means
   // protection is ON for this origin, which is the documented default.
   const keys = Object.keys(kept);
@@ -2589,7 +2634,9 @@ function installSyncPull() {
   btn.id = 'pullSyncBtn';
   btn.type = 'button';
   btn.textContent = 'Pull settings from sync';
-  btn.setAttribute('aria-label', 'Pull settings from browser sync');
+  // R3-20 (WCAG 2.5.3): no `aria-label` here. The visible text already names the
+  // control, and an accessible name that does not contain it ("Pull settings
+  // from browser sync") is exactly what the rule fails on.
   btn.addEventListener('click', async function () {
     btn.disabled = true;
     const pulled = await pullConfigFromSync();
@@ -2662,7 +2709,10 @@ function installGroupResets(): void {
     btn.type = 'button';
     btn.dataset.groupReset = groupId;
     btn.textContent = 'Restore defaults';
-    btn.setAttribute('aria-label', 'Restore the default ' + label + ' settings');
+    // R3-20 (WCAG 2.5.3): the accessible name must contain the visible text. The
+    // group is still named, so five identical "Restore defaults" buttons stay
+    // distinguishable to a screen reader.
+    btn.setAttribute('aria-label', 'Restore defaults (' + label + ')');
     btn.addEventListener('click', function () { restoreGroup(groupId); });
     actions.appendChild(btn);
     card.appendChild(actions);

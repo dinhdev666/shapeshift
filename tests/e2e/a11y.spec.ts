@@ -42,6 +42,12 @@ const RULES = [
   'aria-valid-attr-value',
   'image-alt',
   'label',
+  // R3-20 (WCAG 2.5.3, Label in Name): four shipped controls named themselves
+  // only in `aria-label`, so the words on the button ("Rotate this site",
+  // "Pause 1h", "Restore defaults", "Pull settings from sync") were absent from
+  // the accessible name and a speech-input user could not target them. The rule
+  // was simply not in this list, so the gate never saw it.
+  'label-content-name-mismatch',
   'focus-order-semantics',
   'scrollable-region-focusable',
 ];
@@ -79,10 +85,18 @@ const PANELS = [
   'about',
 ];
 
-// The panels whose rows are rendered from the loaded config. Every other panel
-// is static markup, so "it has rows" is not a signal that applies to it - the
-// explicit assertion below is that the panel itself is on screen.
-const PANELS_WITH_ROWS = ['surfaces'];
+// The panels whose rows are rendered from loaded/seed data, with the selector
+// that proves they rendered. Every other panel is static markup, so "it has
+// rows" is not a signal that applies to it - the explicit assertion below is
+// that the panel itself is on screen.
+//
+// R3-20: the Sites pane was audited against an EMPTY store, so its per-origin
+// rows - the two controls this round had to rename - never existed during the
+// audit. The store is seeded below and the pane now waits for its rows.
+const PANELS_WITH_ROWS: Record<string, string> = {
+  surfaces: '#groupSurfaces [data-key]',
+  sites: '#siteList .site-item',
+};
 
 /**
  * Open one options panel and wait for it to be the active one.
@@ -112,10 +126,11 @@ async function activatePanel(page: Page, name: string): Promise<void> {
  * @returns Resolves once the panel is auditable.
  */
 async function waitForRenderedPanel(page: Page, name: string): Promise<void> {
-  if (PANELS_WITH_ROWS.indexOf(name) !== -1) {
+  const rowSelector = PANELS_WITH_ROWS[name];
+  if (rowSelector) {
     await page.waitForFunction(
-      () => document.querySelectorAll('#groupSurfaces [data-key]').length > 0,
-      undefined,
+      (selector) => document.querySelectorAll(selector).length > 0,
+      rowSelector,
       { timeout: 10000 }
     );
     return;
@@ -142,6 +157,28 @@ test.describe('Accessibility audit', () => {
     // The nav is static markup, so its presence is the signal that the page
     // parsed; the panels' contents are rendered from the loaded config, which
     // the per-panel selector waits below cover.
+    await page.waitForSelector('[data-panel="overview"]', {
+      state: 'attached',
+    });
+    // R3-20: seed the two per-origin shapes the Sites pane renders rows from -
+    // a pause and an override-only entry - so the audit sees the controls the
+    // Label-in-Name rule applies to, then reload so the pane renders them.
+    await page.evaluate(async () => {
+      await chrome.storage.local.set({
+        ss_site_settings: {
+          'https://paused.a11y.test': {
+            enabled: false,
+            reason: 'Paused for the audit',
+          },
+          'https://override.a11y.test': {
+            persona: 'mac',
+            rotationHours: 6,
+            lastRotation: new Date().toISOString(),
+          },
+        },
+      });
+    });
+    await page.reload();
     await page.waitForSelector('[data-panel="overview"]', {
       state: 'attached',
     });

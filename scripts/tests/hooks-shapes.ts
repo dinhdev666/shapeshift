@@ -205,6 +205,19 @@ const NATIVES_B = `(function () {
       enumerable: true, configurable: true
     });
   });
+  // R3-08: the DRM entry point and the deprecated storage-quota pair are
+  // PROTOTYPE members natively - a hook that assigns onto the instance leaves an
+  // own ENUMERABLE key no real Chrome object has.
+  Navigator.prototype.requestMediaKeySystemAccess = function (keySystem, configurations) {
+    return Promise.resolve({ keySystem: keySystem, configurations: configurations });
+  };
+  function DeprecatedStorageQuota () {}
+  DeprecatedStorageQuota.prototype.queryUsageAndQuota = function (success) { success(1, 2); };
+  var quota = new DeprecatedStorageQuota();
+  Object.defineProperty(Navigator.prototype, 'webkitTemporaryStorage', {
+    get: function () { return quota; }, enumerable: true, configurable: true
+  });
+  g.DeprecatedStorageQuota = DeprecatedStorageQuota;
   g.navigator = new Navigator();
   g.performance = new Performance();
   g.window = g;
@@ -558,6 +571,31 @@ export async function run (h) {
       runInContext("Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get",
         realm) === userAgentAfterOne,
       'the second injection installed a different accessor');
+
+    // R3-09: the precision getters were the one block in hooks_webgl.js installed
+    // at installer-body time, BEFORE `patchSelf()` installs its own guard - so
+    // nothing guarded them and a second ISOLATED install stacked one more getter
+    // layer per key, with `ssStealth.isPatched` never true for a value the file
+    // had installed. The getter identity must survive the second install, and the
+    // value must still be the shadowed one.
+    const precisionBefore = runInContext(
+      "Object.getOwnPropertyDescriptor(WebGLShaderPrecisionFormat.prototype, 'rangeMin').get", realm);
+    install(realm, env, 1);
+    const precisionAfter = runInContext(`(function () {
+      var desc = Object.getOwnPropertyDescriptor(WebGLShaderPrecisionFormat.prototype, 'rangeMin');
+      return {
+        get: desc.get,
+        marked: ssStealth.isPatched(desc.get),
+        name: desc.get.name,
+        len: Object.getOwnPropertyNames(desc.get).sort().join(',')
+      };
+    })()`, realm);
+    h.assert('R3-09: a second injection does not stack another precision getter',
+      precisionAfter.get === precisionBefore && precisionAfter.marked === true,
+      'getter replaced by the second install, marked=' + precisionAfter.marked);
+    h.assert('R3-09: the precision getter keeps the native accessor shape',
+      precisionAfter.name === 'get rangeMin' && precisionAfter.len === 'length,name',
+      'name=' + JSON.stringify(precisionAfter.name) + ' own=' + precisionAfter.len);
   }
 
   // ======================================================================
@@ -631,6 +669,38 @@ export async function run (h) {
       capabilities.marked === true,
       'own keys ' + capabilities.instanceKeys + ', prototype index ' +
       capabilities.protoKeys + ', marked ' + capabilities.marked);
+
+    // R3-08: two more instance-vs-prototype sites in the same two files. Both
+    // used plain assignment, so `Object.keys(navigator)` and
+    // `Object.keys(navigator.webkitTemporaryStorage)` answered a name real
+    // Chrome never puts there - and `navigator` owning anything at all is the
+    // oracle the IMP-20 assertions above exist for.
+    const drmShape = runInContext(`(function () {
+      return {
+        instanceKeys: Object.keys(navigator).length,
+        hasOwn: Object.prototype.hasOwnProperty.call(navigator, 'requestMediaKeySystemAccess'),
+        protoKeys: Object.keys(Navigator.prototype).indexOf('requestMediaKeySystemAccess'),
+        marked: ssStealth.isPatched(Navigator.prototype.requestMediaKeySystemAccess)
+      };
+    })()`, realm);
+    h.assert('R3-08: the DRM entry point lives on the prototype, not on navigator',
+      drmShape.instanceKeys === 0 && drmShape.hasOwn === false &&
+      drmShape.protoKeys !== -1 && drmShape.marked === true,
+      JSON.stringify(drmShape));
+
+    const quotaShape = runInContext(`(function () {
+      return {
+        instanceKeys: Object.keys(navigator.webkitTemporaryStorage).length,
+        hasOwn: Object.prototype.hasOwnProperty.call(
+          navigator.webkitTemporaryStorage, 'queryUsageAndQuota'),
+        protoKeys: Object.keys(DeprecatedStorageQuota.prototype).indexOf('queryUsageAndQuota'),
+        marked: ssStealth.isPatched(DeprecatedStorageQuota.prototype.queryUsageAndQuota)
+      };
+    })()`, realm);
+    h.assert('R3-08: the deprecated quota pair lives on the prototype too',
+      quotaShape.instanceKeys === 0 && quotaShape.hasOwn === false &&
+      quotaShape.protoKeys !== -1 && quotaShape.marked === true,
+      JSON.stringify(quotaShape));
 
     // IMP-35: Atomics.wait is left completely alone.
     const atomics = runInContext(`(function () {

@@ -49,6 +49,29 @@
 
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'webrtc');
 
+    // R3-08: a native method lives on its interface PROTOTYPE, so assigning onto
+    // the instance leaves an own enumerable key real Chrome never owns - one
+    // `Object.keys(navigator.mediaDevices)` away from naming the extension.
+    // Define on the prototype, copy the replaced flags, and fall back to the
+    // instance only when the prototype is locked (the IMP-20 shape
+    // hooks_media.js uses for `decodingInfo`).
+    function defineInterfaceMethod (holder, prop, wrapper) {
+      const proto = Object.getPrototypeOf(holder) || holder;
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      const flags = {
+        value: wrapper,
+        writable: desc ? desc.writable : true,
+        enumerable: desc ? desc.enumerable : false,
+        configurable: true
+      };
+      try {
+        Object.defineProperty(proto, prop, flags);
+      } catch (e) {
+        Object.defineProperty(holder, prop, flags);
+      }
+      return wrapper;
+    }
+
     // P1 2.2/2.3: SDP fingerprint bytes, ICE credential suffixes and device
     // labels used to be drawn from the streaming PRNG inside each call, so two
     // setLocalDescription/enumerateDevices calls disagreed and the same SDP in
@@ -102,8 +125,14 @@
 
         // Hook createOffer
         const origCreateOffer = pc.createOffer;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origCreateOffer)) {
-          globalThis.ssStealth.markPatched(origCreateOffer);
+        // R3-03: `pc.createOffer` on a fresh connection is the SHARED
+        // `RTCPeerConnection.prototype.createOffer`, so marking the captured
+        // native made this guard true for every LATER connection: the wrappers
+        // were installed on connection #1 only and every later one silently kept
+        // the native methods (no candidate stripping, no relay pin, no timing
+        // resistance). Guard on the value in place and mark the INSTALLED
+        // wrapper - the GAP-85 shape hooks_sensors.js already uses.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.createOffer)) {
           pc.createOffer = function (options) {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
@@ -118,12 +147,13 @@
             log('[shapeshift][webrtc] createOffer called');
             return origCreateOffer.apply(this, arguments);
           };
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.createOffer);
         }
 
         // Hook createAnswer
         const origCreateAnswer = pc.createAnswer;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origCreateAnswer)) {
-          globalThis.ssStealth.markPatched(origCreateAnswer);
+        // R3-03: mark the installed wrapper, not the shared prototype native.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.createAnswer)) {
           pc.createAnswer = function (_options) {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
@@ -132,12 +162,13 @@
             log('[shapeshift][webrtc] createAnswer called');
             return origCreateAnswer.apply(this, arguments);
           };
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.createAnswer);
         }
 
         // Hook setLocalDescription to filter SDP
         const origSetLocalDescription = pc.setLocalDescription;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origSetLocalDescription)) {
-          globalThis.ssStealth.markPatched(origSetLocalDescription);
+        // R3-03: mark the installed wrapper, not the shared prototype native.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.setLocalDescription)) {
           pc.setLocalDescription = function (description) {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
@@ -199,12 +230,13 @@
 
             return origSetLocalDescription.apply(this, arguments);
           };
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.setLocalDescription);
         }
 
         // Hook setRemoteDescription
         const origSetRemoteDescription = pc.setRemoteDescription;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origSetRemoteDescription)) {
-          globalThis.ssStealth.markPatched(origSetRemoteDescription);
+        // R3-03: mark the installed wrapper, not the shared prototype native.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.setRemoteDescription)) {
           pc.setRemoteDescription = function () {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
@@ -213,12 +245,13 @@
             log('[shapeshift][webrtc] setRemoteDescription called');
             return origSetRemoteDescription.apply(this, arguments);
           };
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.setRemoteDescription);
         }
 
         // Hook addIceCandidate to filter candidates
         const origAddIceCandidate = pc.addIceCandidate;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origAddIceCandidate)) {
-          globalThis.ssStealth.markPatched(origAddIceCandidate);
+        // R3-03: mark the installed wrapper, not the shared prototype native.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.addIceCandidate)) {
           pc.addIceCandidate = function (candidate) {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
@@ -249,6 +282,7 @@
 
             return origAddIceCandidate.apply(this, arguments);
           };
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.addIceCandidate);
         }
 
         return pc;
@@ -271,15 +305,21 @@
     safeWrap(() => {
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
         const origGetUserMedia = navigator.mediaDevices.getUserMedia;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origGetUserMedia)) {
-          globalThis.ssStealth.markPatched(origGetUserMedia);
-          navigator.mediaDevices.getUserMedia = function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
-            log('[shapeshift][webrtc] getUserMedia called');
-            return origGetUserMedia.apply(this, arguments);
-          };
+        // R3-03/R3-08: guard on the INSTALLED value (which is the prototype
+        // member this helper replaces) and define it on the prototype, so a
+        // second ISOLATED install returns here instead of stacking a second
+        // wrapper, and the realm owns no key its native does not.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(navigator.mediaDevices.getUserMedia)) {
+          const installedGetUserMedia = defineInterfaceMethod(
+            navigator.mediaDevices, 'getUserMedia',
+            function getUserMedia () {
+              if (globalThis.ssTimingUtils) {
+                globalThis.ssTimingUtils.randomDelaySync();
+              }
+              log('[shapeshift][webrtc] getUserMedia called');
+              return origGetUserMedia.apply(this, arguments);
+            });
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedGetUserMedia);
         }
       }
     });
@@ -290,10 +330,11 @@
         if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
 
         const origEnumerateDevices = navigator.mediaDevices.enumerateDevices;
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(origEnumerateDevices)) {
-          globalThis.ssStealth.markPatched(origEnumerateDevices);
-
-          navigator.mediaDevices.enumerateDevices = async function () {
+        // R3-03/R3-08: guard on the INSTALLED member and define the wrapper on
+        // the prototype, so a second ISOLATED install returns here instead of
+        // stacking a second layer, and the realm owns no key its native does not.
+        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(navigator.mediaDevices.enumerateDevices)) {
+          const installedEnumerateDevices = async function enumerateDevices () {
             if (globalThis.ssTimingUtils) {
               globalThis.ssTimingUtils.randomDelaySync();
             }
@@ -429,6 +470,8 @@
             log(`[shapeshift][media] enumerateDevices: ${devices.length} devices, IDs randomized: ${randomizeIds}, labels spoofed: ${spoofLabels}`);
             return modifiedDevices;
           };
+          defineInterfaceMethod(navigator.mediaDevices, 'enumerateDevices', installedEnumerateDevices);
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedEnumerateDevices);
 
           log('[shapeshift][media] enumerateDevices hooked successfully');
         }
