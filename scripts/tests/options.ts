@@ -1449,6 +1449,19 @@ export async function run (h) {
     JSON.stringify(clearApi.withoutOverrides(siteStore, 'https://missing.example')) === siteStoreBefore,
     'a clear invented an entry for an origin the user never visited');
 
+  // R3-13: `lastRotation` is the schedule's anchor, not an override the
+  // confirmation names - but leaving it behind kept the entry alive as an inert
+  // `{ lastRotation }` row that Settings -> Sites listed and no control could
+  // remove (the worker skips an entry without `rotationHours`, and the pause
+  // sweep needs a `pausedUntil` it never had).
+  const anchoredStore = {
+    'https://anchored.example': { rotationHours: 6, lastRotation: '2026-01-01T00:00:00.000Z' }
+  };
+  const clearedAnchored = clearApi.withoutOverrides(anchoredStore, 'https://anchored.example');
+  h.assert('R3-13 clearing the overrides also drops the rotation anchor',
+    clearedAnchored['https://anchored.example'] === undefined,
+    JSON.stringify(clearedAnchored));
+
   // -------------------------------------------------------------------------
   // GAP-66: an untouched Settings page is not dirty, and no slider moves the
   // value it renders. Two causes: the KDF slider's lattice did not contain the
@@ -1750,8 +1763,15 @@ export async function run (h) {
 
   h.assert('IMP-99 the site row buttons name their origin',
     js.indexOf("btn.setAttribute('aria-label', (paused ? 'Resume protection on ' : 'Pause protection on ') + origin)") !== -1 &&
-    js.indexOf("rotBtn.setAttribute('aria-label', 'Rotate the identity for ' + origin)") !== -1,
-    'a screen reader still lists identical Pause buttons');
+    js.indexOf("rotBtn.setAttribute('aria-label', 'Rotate this site - ' + origin)") !== -1 &&
+    // R3-20 (WCAG 2.5.3): the accessible name has to CONTAIN the visible text.
+    // The old labels dropped it ("Rotate the identity for ...", "Pause
+    // protection on ... for one hour"), which is what the axe rule
+    // `label-content-name-mismatch` fails on for a speech-input user.
+    js.indexOf("timedBtn.setAttribute('aria-label', 'Pause 1h on ' + origin)") !== -1 &&
+    js.indexOf("btn.setAttribute('aria-label', 'Restore defaults (' + label + ')')") !== -1 &&
+    js.indexOf("btn.setAttribute('aria-label', 'Pull settings from browser sync')") === -1,
+    'a screen reader still lists identical Pause buttons, or a visible label is missing from the accessible name');
 
   h.assert('IMP-100 filtering moves focus to the filter box, not to <body>',
     js.indexOf('if (!visible && active && (row === active || row.contains(active))) activeHidden = true;') !== -1 &&
@@ -1771,7 +1791,8 @@ export async function run (h) {
   h.assert('IP-44 the origin key normaliser is a marked, executable block',
     originBlock.length > 0 && originBlock.indexOf('function normalizeOriginKey') !== -1,
     'the import path is back to keying on the literal string');
-  const originApi = new Function(originBlock + '\nreturn { normalizeOriginKey: normalizeOriginKey };')();
+  const originApi = new Function(originBlock
+    + '\nreturn { normalizeOriginKey: normalizeOriginKey, sanitizeSiteSettings: sanitizeSiteSettings };')();
   h.assert('IP-44 an imported origin is keyed canonically',
     originApi.normalizeOriginKey('https://example.com:443') === 'https://example.com' &&
     originApi.normalizeOriginKey('  https://example.com/path  ') === 'https://example.com' &&
@@ -1786,6 +1807,25 @@ export async function run (h) {
     js.indexOf('const origin = normalizeOriginKey(rawOrigin);') !== -1 &&
     js.indexOf("if (!/^https?:\/\/[^\/]+$/i.test(origin)) continue;") === -1,
     'one import path still keys on the raw string');
+
+  // R3-14: the exporter copies site entries verbatim, so this sanitizer is the
+  // only place `lastRotation` can survive an export -> import round trip. It was
+  // dropped (while the worker's delta path accepts it and both documents list it
+  // in the entry shape), so restoring a profile silently restarted every
+  // per-origin schedule - and before R3-12 a missing anchor meant the schedule
+  // never fired again. The anchor travels with the same ISO validation as
+  // `pausedUntil`, and an anchor without a schedule is dropped as inert state.
+  const roundTripped = originApi.sanitizeSiteSettings({
+    'https://kept.example': { rotationHours: 6, lastRotation: '2026-01-02T03:04:05.000Z', persona: 'mac' },
+    'https://garbage.example': { rotationHours: 6, lastRotation: 'not a date' },
+    'https://inert.example': { lastRotation: '2026-01-02T03:04:05.000Z' }
+  });
+  h.assert('R3-14 an imported rotation anchor survives the round trip',
+    roundTripped['https://kept.example'].lastRotation === '2026-01-02T03:04:05.000Z' &&
+    roundTripped['https://kept.example'].rotationHours === 6 &&
+    roundTripped['https://garbage.example'].lastRotation === undefined &&
+    roundTripped['https://inert.example'].lastRotation === undefined,
+    JSON.stringify(roundTripped));
 
   h.assert('IP-43 both site panes refuse to assert protection after a failed read',
     (js.match(/Site settings could not be read \(' \+ lastReadError/g) || []).length === 2 &&

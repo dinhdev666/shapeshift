@@ -41,29 +41,29 @@
     // persona filters candidate zones by their DST RULES (offsets on two fixed
     // instants) and pairs the pick with a locale from that zone's own region.
     //
-    // IMP-30: the zone and the locale are ONE surface and now read ONE
-    // predicate. The zone used to need only `enableTimezoneProtection` while
-    // the locale mirror also needed `enableUserAgentProtection` (false by
-    // default), so a default install reported a persona `timeZone` beside the
-    // real `navigator.language` - two machines in one read, and exactly the
-    // contradiction README's Timezone row promises cannot happen.
-    // `enableTimezoneProtection` is therefore the toggle for the whole
-    // zone+locale bundle: with it off, the real zone and the real locale are
-    // the only pair guaranteed to agree, so neither is spoofed.
+    // IMP-30 / R3-01: the zone and the locale are two halves of one persona, but
+    // they do NOT share one gate. The ZONE is the `enableTimezoneProtection`
+    // surface - README's Timezone row: a zone is only replaced by one whose DST
+    // signature and ISO country both match the host's, so it cannot contradict
+    // the request's IP - and the MAIN world has always patched it on that
+    // predicate alone (`zoneSpoofEnabled` in page_world_injector.js). IMP-30
+    // folded the mirror into the language predicate, so with the schema defaults
+    // (`shuffleLanguages: false`) this world answered the HOST zone while the
+    // page answered the persona's: one identity, two zones, and the Options
+    // self-test - which samples THIS world - printed the host one. The LOCALE
+    // mirror keeps the extra gate, because the locale is the surface
+    // `navigator.language` describes and it has to move with it.
     const langConfig: any = config.navigator || {};
-    const localeSpoofEnabled = !!config.enableTimezoneProtection &&
-      langConfig.shuffleLanguages !== false &&
-      persona && persona.locale;
-    const spoofedTimezone = config.enableTimezoneProtection &&
-      localeSpoofEnabled && persona.zone
-      ? persona.zone
-      : null;
+    const zoneSpoofEnabled = !!config.enableTimezoneProtection &&
+      !!persona && !!persona.zone && !!persona.locale;
+    const localeSpoofEnabled = zoneSpoofEnabled &&
+      langConfig.shuffleLanguages !== false;
+    const spoofedTimezone = zoneSpoofEnabled ? persona.zone : null;
 
     if (config.enableTimezoneProtection && !spoofedTimezone) {
-      // Coherence beats coverage: the real zone and the real locale are the only
-      // pair guaranteed to agree, so nothing is spoofed for this host - either
-      // the host has no coherent zone, or the language persona this zone has to
-      // agree with is off (IMP-30).
+      // Coherence beats coverage: with no zone that shares the host's country and
+      // DST signature there is nothing to report, so the real zone stays - which
+      // is the only value guaranteed to agree with the real locale.
       log('[shapeshift][timezone] No coherent zone for this host, protection left off');
     }
     if (spoofedTimezone) {
@@ -151,9 +151,9 @@
     //
     // The gate is the same single predicate the navigator accessors and the MAIN
     // world use (ORACLE-04), including `shuffleLanguages`: with the toggle off,
-    // the locale must stay real on BOTH surfaces instead of only one. IMP-30:
-    // the zone block above reads that same predicate, so the two halves of the
-    // persona can no longer be half-applied.
+    // the locale must stay real on BOTH surfaces instead of only one. R3-01: the
+    // LOCALE half is the one that reads `shuffleLanguages` - the zone half above
+    // is the `enableTimezoneProtection` surface and follows the page world.
     // ========================================================================
     safeWrap(() => {
       if (!localeSpoofEnabled) return;

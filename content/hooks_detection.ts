@@ -91,32 +91,40 @@
         // ISOLATED injection (the "original" is then the previous wrapper), so
         // every read paid the wrapper chain twice.
         if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.webkitTemporaryStorage.queryUsageAndQuota)) {
-          navigator.webkitTemporaryStorage.queryUsageAndQuota = function(successCallback, errorCallback) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
-
-            log('[shapeshift][detection] queryUsageAndQuota called');
-
-            // Wrap success callback to normalize quota values
-            const wrappedSuccess = function(usedBytes, grantedBytes) {
-              // Normalize quota to appear as normal browsing
-              // Incognito typically has lower quota
-              // ORACLE-19: same helpers, same keys as the MAIN world, so this
-              // surface and navigator.storage.estimate() report one figure.
-              const normalizedGranted = normalizeQuota(grantedBytes);
-              const normalizedUsed = normalizeUsage(usedBytes);
-
-              log(`[shapeshift][detection] Normalized quota: ${grantedBytes} → ${normalizedGranted}`);
-
-              if (successCallback) {
-                successCallback(normalizedUsed, normalizedGranted);
+          // R3-08: assignment put an own ENUMERABLE property on the storage
+          // object where the native method lives on its prototype, so
+          // `Object.keys(navigator.webkitTemporaryStorage)` answered
+          // ['queryUsageAndQuota'] in this realm instead of []. The helper
+          // defines on the prototype and copies the replaced flags, exactly like
+          // `estimate` below.
+          const installedQuery = defineInterfaceMethod(
+            navigator.webkitTemporaryStorage, 'queryUsageAndQuota',
+            function queryUsageAndQuota (successCallback, errorCallback) {
+              if (globalThis.ssTimingUtils) {
+                globalThis.ssTimingUtils.randomDelaySync();
               }
-            };
 
-            return origQuery.call(this, wrappedSuccess, errorCallback);
-          };
-          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(navigator.webkitTemporaryStorage.queryUsageAndQuota);
+              log('[shapeshift][detection] queryUsageAndQuota called');
+
+              // Wrap success callback to normalize quota values
+              const wrappedSuccess = function(usedBytes, grantedBytes) {
+                // Normalize quota to appear as normal browsing
+                // Incognito typically has lower quota
+                // ORACLE-19: same helpers, same keys as the MAIN world, so this
+                // surface and navigator.storage.estimate() report one figure.
+                const normalizedGranted = normalizeQuota(grantedBytes);
+                const normalizedUsed = normalizeUsage(usedBytes);
+
+                log(`[shapeshift][detection] Normalized quota: ${grantedBytes} → ${normalizedGranted}`);
+
+                if (successCallback) {
+                  successCallback(normalizedUsed, normalizedGranted);
+                }
+              };
+
+              return origQuery.call(this, wrappedSuccess, errorCallback);
+            });
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedQuery);
 
           log('[shapeshift][detection] webkitTemporaryStorage.queryUsageAndQuota hooked');
         }
