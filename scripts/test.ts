@@ -199,9 +199,14 @@ assert('out-of-range numbers are dropped', oob.dropped.indexOf('canvasNoiseStren
 assert('out-of-range not in valid', oob.valid.canvasNoiseStrength === undefined);
 
 // Booleans: wrong type dropped, booleans pass.
-const bools = config.ssValidateConfig({ debug: 'yes', enableCanvasNoise: false, enableWebGLMasking: true });
+// BUG-28: this used the legacy `enableCanvasNoise`/`enableWebGLMasking` keys as
+// the "booleans pass" sample. Those are no longer schema keys - they are folded
+// into their enable<X>Protection masters at read time (core/config.ts
+// LEGACY_FLAG_MAP), and scripts/tests/config.ts asserts that fold - so the
+// sample uses two keys the schema really declares.
+const bools = config.ssValidateConfig({ debug: 'yes', useStrongKDF: true });
 assert('non-boolean dropped', bools.dropped.indexOf('debug') !== -1);
-assert('booleans pass', bools.valid.enableCanvasNoise === false && bools.valid.enableWebGLMasking === true);
+assert('booleans pass', bools.valid.useStrongKDF === true && bools.valid.debug === undefined);
 
 // String enum persona: valid passes, invalid dropped.
 const enumOk = config.ssValidateConfig({ persona: 'linux' });
@@ -1780,10 +1785,17 @@ assert('the popup reads the master surface flags',
   popupSrc6.includes("key: 'enableWebGlProtection'") &&
   popupSrc6.includes("key: 'enableAudioProtection'"),
   'the module chips report a surface that is switched off');
-assert('the hooks honour an explicit false on either surface flag',
-  ['content/hooks_canvas.js', 'content/hooks_webgl.js', 'content/hooks_audio.js'].every((f) =>
-    readFileSync(rt(f), 'utf8').includes('=== false')),
-  'turning the legacy switch off leaves the surface patched');
+// BUG-28: the surface is gated on its master and nothing else. The retired
+// per-surface flags are folded into the master by core/config.js and removed, so
+// a hook that also read one would be an override no control can reach; an
+// explicit `false` still leaves the surface patched because the master gate is
+// falsy for it.
+assert('the hooks gate each surface on its master switch alone',
+  [['content/hooks_canvas.js', 'enableCanvasProtection'],
+    ['content/hooks_webgl.js', 'enableWebGlProtection'],
+    ['content/hooks_audio.js', 'enableAudioProtection']].every((pair) =>
+    readFileSync(rt(pair[0]), 'utf8').includes('if (!env.config?.' + pair[1] + ') return;')),
+  'a surface switched off in the control room is still patched');
 assert('the Sites-shaped tile counts protected sites, not paused ones',
   /const sites = Number\(stats\.sitesProtected\) \|\| 0;/.test(optionsSrc),
   'a fresh install shows 0 shaped sites');
