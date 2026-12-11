@@ -54,8 +54,24 @@
       // the MAIN world copies it: WorkerNavigator's accessors ARE enumerable, so
       // redefining them as non-enumerable removes names from
       // `Object.keys(WorkerNavigator.prototype)` that a real worker reports.
+      // BUG-07: the accessor labels live in the realm's toString guard, so the
+      // three declarations they need are hoisted ABOVE `mkget`/`shadow`. The
+      // guard used to know only the functions passed to `labs.set`, and the
+      // getter `shadow` installed was never one of them - so a worker running
+      // `String(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator),
+      // 'userAgent').get)` was answered `get [k](){return read();}` where native
+      // answers `function get userAgent() { [native code] }`. This file's own
+      // comments require both the shape AND the source to look native.
+      // `nts` is still captured before anything is patched, and `nativeText`
+      // takes the whole `get <name>` label so the accessor form is expressible
+      // with the same helper.
+      '  var nts=Function.prototype.toString;',
+      '  var labs=new WeakMap();',
+      '  function nativeText(k){return "function "+k+"() { [native code] }";}',
       '  var mkget=function(k,read){var h={get [k](){return read();}};return Object.getOwnPropertyDescriptor(h,k).get;};',
-      '  var shadow=function(N,k,v){if(v===undefined)return;try{var d=Object.getOwnPropertyDescriptor(N,k);Object.defineProperty(N,k,{get:mkget(k,function(){return typeof v==="function"?v():v;}),enumerable:d?d.enumerable===true:false,configurable:true});}catch(e){}};',
+      // BUG-07: the installed getter is labelled in the SAME try as its
+      // defineProperty, so a getter the engine refused is never registered.
+      '  var shadow=function(N,k,v){if(v===undefined)return;try{var d=Object.getOwnPropertyDescriptor(N,k);var g=mkget(k,function(){return typeof v==="function"?v():v;});Object.defineProperty(N,k,{get:g,enumerable:d?d.enumerable===true:false,configurable:true});labs.set(g,nativeText("get "+k));}catch(e){}};',
       '  var oPlatform=okv(P.platform)?P.platform:undefined;',
       '  var oUserAgent=okv(P.userAgent)?P.userAgent:undefined;',
       '  var oAppVersion=okv(P.appVersion)?P.appVersion:undefined;',
@@ -105,9 +121,6 @@
       // recognises the function. `toString` itself is the third label, or the
       // guard would name itself.
       '  var dp=Date.prototype;',
-      '  var nts=Function.prototype.toString;',
-      '  var labs=new WeakMap();',
-      '  function nativeText(k){return "function "+k+"() { [native code] }";}',
       // SHAPE-07: every replacement in this realm used to be a `function`
       // expression, and a function expression owns a non-configurable
       // `prototype`. Native WebIDL operations and accessors are not
@@ -251,6 +264,13 @@
       // Shadow instead of inventing: the name already exists natively.
       '  var ublock=function(){',
       '    if(!P.userAgentData)return;',
+      // BUG-10: the dictionary used to be the REAL one with a handful of fields
+      // overwritten, so `getHighEntropyValues(["architecture","bitness","wow64",
+      // "model"])` answered the WORKER HOST's machine from inside a realm that
+      // reported a different platform. Derived from the persona platform
+      // instead, and `model` is dropped: a desktop Chrome does not answer it.
+      // This mirrors the same rule in content/page_world_injector.js.
+      '    var uPersonaHints=function(out){var pl=String(P.userAgentData.platform);if(pl==="Windows"||pl==="macOS"||pl==="Linux"){out.architecture="x86";out.bitness="64";out.wow64=false;}delete out.model;};',
       '    var ub=Object.freeze(P.userAgentData.brands.map(function(b){return{brand:String(b.brand),version:String(b.version)};}));',
       '    var ureal=null;',
       '    try{ureal=navigator.userAgentData;}catch(e){}',
@@ -258,6 +278,7 @@
       '      var base=(ureal&&typeof ureal.getHighEntropyValues==="function")?ureal.getHighEntropyValues(hints):Promise.resolve({});',
       '      return base.then(function(v){',
       '        var out={};for(var k in v)out[k]=v[k];',
+      '        uPersonaHints(out);',
       '        out.brands=ub;',
       '        out.platform=String(P.userAgentData.platform);',
       '        out.mobile=!!P.userAgentData.mobile;',
@@ -291,6 +312,7 @@
       '    var utoj={["toJSON"](){',
       '      var base=(ureal&&typeof ureal.toJSON==="function")?ureal.toJSON():{};',
       '      var out={};for(var k in base)out[k]=base[k];',
+      '      uPersonaHints(out);',
       '      out.brands=ub;out.mobile=!!P.userAgentData.mobile;out.platform=String(P.userAgentData.platform);',
       '      if(P.userAgentData.platformVersion)out.platformVersion=String(P.userAgentData.platformVersion);',
       '      if(P.userAgentData.fullVersionList)out.fullVersionList=P.userAgentData.fullVersionList;',

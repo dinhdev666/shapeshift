@@ -124,9 +124,13 @@ export async function run (h) {
     createContext(sandbox);
     runInContext('globalThis.ssHookInstallers = [];', sandbox);
     loadPatchTracker(sandbox);
-    runInContext('globalThis.ssSensorReads = 0;', sandbox);
+    // BUG-05 needs both categories: `performance.memory` must land on
+    // sensorReads and `navigator.plugins` on navigatorReads, and the assertion
+    // is the DIFFERENCE between them.
+    runInContext('globalThis.ssSensorReads = 0; globalThis.ssNavigatorReads = 0;', sandbox);
     runInContext('globalThis.ssStatsTracker = { increment: function (category) { ' +
-      'if (category === "sensorReads") globalThis.ssSensorReads++; } };', sandbox);
+      'if (category === "sensorReads") globalThis.ssSensorReads++; ' +
+      'if (category === "navigatorReads") globalThis.ssNavigatorReads++; } };', sandbox);
     runInContext('globalThis.ssHashString = ' + hashString + ';', sandbox);
     loadHookSupport(sandbox);
     runInContext(h.read('content/hooks_sensors.js'), sandbox, {
@@ -217,6 +221,34 @@ export async function run (h) {
   h.assert('GAP-06: the memory triple is noised',
     runInContext('performance.memory.usedJSHeapSize', sandbox) !== 20000000,
     'the heap size was reported verbatim');
+
+  // --- BUG-05: the two read counters name the surface they belong to -------
+  // The ISOLATED copy of `performance.memory` returned the same shaped triple
+  // as the MAIN world without counting anything, while the MAIN copy counts a
+  // read of the object as `sensorReads` (`page_world_injector.js`, the `memory`
+  // accessor). One README-listed surface, two answers about whether it had been
+  // read. Separately, `navigator.plugins`/`mimeTypes` are NAVIGATOR-surface
+  // reads and must not inflate the sensor number.
+  {
+    const before = runInContext(
+      '({ sensor: globalThis.ssSensorReads, navigator: globalThis.ssNavigatorReads })', sandbox);
+    runInContext('performance.memory.usedJSHeapSize', sandbox);
+    const afterMemory = runInContext(
+      '({ sensor: globalThis.ssSensorReads, navigator: globalThis.ssNavigatorReads })', sandbox);
+    h.assert('BUG-05: a performance.memory read is counted as a sensor read',
+      afterMemory.sensor === before.sensor + 1 && afterMemory.navigator === before.navigator,
+      'sensorReads ' + before.sensor + ' -> ' + afterMemory.sensor +
+      ', navigatorReads ' + before.navigator + ' -> ' + afterMemory.navigator);
+
+    runInContext('navigator.plugins.length + navigator.mimeTypes.length', sandbox);
+    const afterPlugins = runInContext(
+      '({ sensor: globalThis.ssSensorReads, navigator: globalThis.ssNavigatorReads })', sandbox);
+    h.assert('BUG-05: a navigator.plugins read is counted as a navigator read, not a sensor read',
+      afterPlugins.navigator === afterMemory.navigator + 2 &&
+      afterPlugins.sensor === afterMemory.sensor,
+      'navigatorReads ' + afterMemory.navigator + ' -> ' + afterPlugins.navigator +
+      ', sensorReads ' + afterMemory.sensor + ' -> ' + afterPlugins.sensor);
+  }
   h.assert('GAP-06: getBattery/getGamepads live on Navigator.prototype',
     runInContext(
       "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), 'getBattery').enumerable",
@@ -310,11 +342,18 @@ export async function run (h) {
   h.assert('PROP-15: a second injection does not wrap getGamepads again',
     runInContext('navigator.getGamepads', twice) === gamepadsFirst,
     'the second injection installed a different getGamepads');
+  // BUG-05 put a counter on the `performance.memory` accessor, and the
+  // assertions above read the triple several times, so the total is no longer
+  // "0 before this block". Measure the DELTA around the battery read instead:
+  // the property under test is exactly one increment per call, however many
+  // reads preceded it.
+  const sensorReadsBefore = runInContext('globalThis.ssSensorReads', twice);
   await runInContext('navigator.getBattery()', twice);
   runInContext('navigator.getGamepads()', twice);
   h.assert('PROP-15: one battery read is still counted once after two injections',
-    runInContext('globalThis.ssSensorReads', twice) === 1,
-    'the read was counted ' + runInContext('globalThis.ssSensorReads', twice) + ' times');
+    runInContext('globalThis.ssSensorReads', twice) === sensorReadsBefore + 1,
+    'the read was counted ' + (runInContext('globalThis.ssSensorReads', twice) - sensorReadsBefore) +
+    ' times (' + sensorReadsBefore + ' -> ' + runInContext('globalThis.ssSensorReads', twice) + ')');
   h.assert('PROP-15: the installed wrapper is the value that is marked as patched',
     runInContext('globalThis.ssStealth.isPatched(navigator.getBattery)', twice) === true &&
     runInContext('globalThis.ssStealth.isPatched(navigator.getGamepads)', twice) === true,

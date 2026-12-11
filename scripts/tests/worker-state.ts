@@ -147,7 +147,13 @@ function loadWorker (options) {
           const found = tabs.filter((t) => t.id === tabId)[0];
           return Promise.resolve(found ? clone(found) : { id: tabId, url: 'https://unknown.example/' });
         },
-        reload (tabId) { reloads.push(tabId); return Promise.resolve(); }
+        reload (tabId) {
+          // BUG-19: a suite can hold the reload open (a rotation that takes
+          // longer than the salt request's budget) and can observe the call.
+          reloads.push(tabId);
+          if (opts.onReload) opts.onReload(tabId);
+          return opts.tabsReload ? opts.tabsReload(tabId) : Promise.resolve();
+        }
       },
       action: {
         setBadgeBackgroundColor () { return Promise.resolve(); },
@@ -739,6 +745,229 @@ export async function run (h) {
       !!keptEntry && typeof keptEntry.lastRotation === 'string' &&
       keptEntry.rotationHours === 6 && keptEntry.persona === 'mac',
       JSON.stringify(keptEntry));
+
+    // BUG-21: a stored count that is a STRING (a hand edit, a partially
+    // restored profile) made `('5' || 0) + 1` a concatenation: the record held
+    // '51' after one rotation and got worse every time, and GET_ROTATION_STATUS
+    // handed the UI a string. The writer coerces now.
+    const stringy = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: false, notifyOnRotation: false, reloadTabsOnRotation: false },
+        ss_rotation_info: { lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: '5' }
+      }
+    });
+    await stringy.api('rotateFingerprintNow')();
+    await settle();
+    const counted = stringy.local.store.ss_rotation_info || {};
+    assert('BUG-21: a string rotationCount is incremented, not concatenated',
+      counted.rotationCount === 6 && typeof counted.rotationCount === 'number',
+      JSON.stringify(counted));
+    const stringyStatus = await stringy.api('getRotationStatus')();
+    assert('BUG-21: the status reply carries the number too',
+      stringyStatus.rotationCount === 6 && typeof stringyStatus.rotationCount === 'number',
+      JSON.stringify(stringyStatus));
+
+    // A corrupt counter is not a number at all: it reads as 0, and one rotation
+    // makes it 1 rather than NaN.
+    const corruptCount = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: false, notifyOnRotation: false, reloadTabsOnRotation: false },
+        ss_rotation_info: { lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: 'not-a-number' }
+      }
+    });
+    await corruptCount.api('rotateFingerprintNow')();
+    await settle();
+    assert('BUG-21: an unusable rotationCount reads as 0 before the increment',
+      (corruptCount.local.store.ss_rotation_info || {}).rotationCount === 1,
+      JSON.stringify(corruptCount.local.store.ss_rotation_info));
+  }
+
+  // =====================================================================
+  // FEAT-02 - per-origin rotations are recorded, so the counters add up
+  // =====================================================================
+  h.section('FEAT-02: a per-origin rotation is recorded exactly once');
+  {
+    // The per-origin path wrote nothing: ROTATE_ORIGIN answered `success: true`
+    // while "identities rotated" and the recorded date stayed unchanged, so the
+    // UI under-reported half of the rotations the product performs. The count
+    // gets its own field - the global `lastRotation` still drives the global
+    // schedule, so a per-origin rotation must not move it.
+    const w = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: true },
+        ss_rotation_info: {
+          lastRotation: '2026-01-01T00:00:00.000Z',
+          rotationCount: 4,
+          perOriginRotationCount: 2,
+          lastOriginRotation: '2026-01-02T00:00:00.000Z'
+        }
+      }
+    });
+    const reply = await w.send({ type: 'ROTATE_ORIGIN', origin: 'https://per.example' });
+    await settle();
+    const info = w.local.store.ss_rotation_info || {};
+    assert('FEAT-02: ROTATE_ORIGIN moves the per-origin count exactly once',
+      !!reply && reply.success === true &&
+      info.perOriginRotationCount === 3 &&
+      typeof info.lastOriginRotation === 'string' &&
+      Number.isFinite(Date.parse(info.lastOriginRotation)),
+      JSON.stringify({ reply, info }));
+    assert('FEAT-02: a per-origin rotation does not move the global schedule',
+      info.rotationCount === 4 && info.lastRotation === '2026-01-01T00:00:00.000Z',
+      JSON.stringify(info));
+    const status = await w.api('getRotationStatus')();
+    assert('FEAT-02: the status reply carries the recorded fields',
+      status.perOriginRotationCount === 3 &&
+      status.lastOriginRotation === info.lastOriginRotation,
+      JSON.stringify(status));
+
+    // Both rotations in one tick: the queue serialises them, so neither
+    // increment is lost and the global write does not erase the per-origin one.
+    const both = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: true, notifyOnRotation: false, reloadTabsOnRotation: false },
+        ss_rotation_info: { lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: 0 }
+      }
+    });
+    await Promise.all([
+      both.send({ type: 'ROTATE_ORIGIN', origin: 'https://one.example' }),
+      both.send({ type: 'ROTATE_ORIGIN', origin: 'https://two.example' })
+    ]);
+    await both.send({ type: 'ROTATE_NOW' });
+    await settle();
+    const combined = both.local.store.ss_rotation_info || {};
+    assert('FEAT-02: ROTATE_ORIGIN and ROTATE_NOW in one tick lose no increment',
+      combined.perOriginRotationCount === 2 && combined.rotationCount === 1,
+      JSON.stringify(combined));
+
+    // A refused rotation records nothing: `per-origin-disabled` is not a
+    // rotation, and counting it would inflate the counter the UI prints.
+    const refused = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: false },
+        ss_rotation_info: { lastRotation: '2026-01-01T00:00:00.000Z', rotationCount: 1 }
+      }
+    });
+    await refused.send({ type: 'ROTATE_ORIGIN', origin: 'https://off.example' });
+    await settle();
+    assert('FEAT-02: a refused per-origin rotation records nothing',
+      (refused.local.store.ss_rotation_info || {}).perOriginRotationCount === undefined &&
+      (refused.local.store.ss_rotation_info || {}).rotationCount === 1,
+      JSON.stringify(refused.local.store.ss_rotation_info));
+  }
+
+  // =====================================================================
+  // BUG-23 - a paused origin is not on any rotation schedule
+  // =====================================================================
+  h.section('BUG-23: a paused origin with rotationHours does not rotate');
+  {
+    // The scheduled loop checked `entry.rotationHours` and never
+    // `originEnabled(entry)`, although the same file honours the pause in
+    // applyStatistics() and getProtectedOrigins(). A site the user paused that
+    // still carried a `rotationHours` override (a pause keeps the overrides)
+    // rotated forever: a salt was written, the profile-wide generation was
+    // bumped and every unrelated tab was re-stamped on every interval, for a
+    // site the user asked to be left alone.
+    const longAgo = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+
+    // An indefinite pause (`enabled: false`, no deadline).
+    const held = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_salt_generation: 3,
+        ss_site_settings: {
+          'https://held.example': { enabled: false, reason: 'Paused from popup', rotationHours: 0.5, lastRotation: longAgo }
+        },
+        ss_rotation_info: { lastRotation: longAgo, rotationCount: 0 }
+      }
+    });
+    await held.api('checkAndRotateFingerprint')();
+    await settle();
+    assert('BUG-23: a paused origin is not rotated on the alarm',
+      !Object.prototype.hasOwnProperty.call(held.local.store, 'ss_salt:https://held.example'),
+      JSON.stringify(Object.keys(held.local.store)));
+    assert('BUG-23: a paused origin does not move the salt generation',
+      held.local.store.ss_salt_generation === 3,
+      String(held.local.store.ss_salt_generation));
+    await held.api('setupRotationAlarm')();
+    await settle();
+    assert('BUG-23: a paused origin does not arm the alarm',
+      held.alarms.has('fingerprint-rotation-check') === false,
+      JSON.stringify(Array.from(held.alarms.keys())));
+    // The pause is untouched: skipping it must not sweep the entry either.
+    assert('BUG-23: the pause itself is left exactly as it was',
+      (held.local.store.ss_site_settings['https://held.example'] || {}).enabled === false &&
+      (held.local.store.ss_site_settings['https://held.example'] || {}).reason === 'Paused from popup',
+      JSON.stringify(held.local.store.ss_site_settings));
+
+    // A timed pause whose deadline has NOT passed.
+    const timed = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_salt_generation: 5,
+        ss_site_settings: {
+          'https://timed.example': {
+            enabled: false,
+            pausedUntil: new Date(Date.now() + 3600 * 1000).toISOString(),
+            rotationHours: 0.5,
+            lastRotation: longAgo
+          }
+        }
+      }
+    });
+    await timed.api('checkAndRotateFingerprint')();
+    await settle();
+    assert('BUG-23: a live timed pause is not rotated either',
+      !Object.prototype.hasOwnProperty.call(timed.local.store, 'ss_salt:https://timed.example') &&
+      timed.local.store.ss_salt_generation === 5,
+      JSON.stringify(timed.local.store.ss_salt_generation));
+
+    // The guard must not stop a RESUMED origin: a lapsed pause counts as
+    // protected (AGENTS.md section 6), and a live schedule keeps rotating.
+    const lapsed = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: {
+          'https://lapsed.example': {
+            enabled: false,
+            pausedUntil: new Date(Date.now() - 60000).toISOString(),
+            rotationHours: 0.5,
+            lastRotation: longAgo
+          }
+        }
+      }
+    });
+    await lapsed.api('checkAndRotateFingerprint')();
+    await settle();
+    assert('BUG-23: a lapsed pause is resumed and still rotates',
+      typeof lapsed.local.store['ss_salt:https://lapsed.example'] === 'string',
+      JSON.stringify(Object.keys(lapsed.local.store)));
+    const resumedEntry = (lapsed.local.store.ss_site_settings || {})['https://lapsed.example'];
+    assert('BUG-23: a resumed rotation re-stamps the schedule',
+      !!resumedEntry && typeof resumedEntry.lastRotation === 'string' &&
+      Date.parse(resumedEntry.lastRotation) > Date.parse(longAgo),
+      JSON.stringify(resumedEntry));
+
+    // A genuinely running schedule is unaffected: it rotates and arms.
+    const live = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: {
+          'https://live.example': { rotationHours: 0.5, lastRotation: longAgo }
+        }
+      }
+    });
+    await live.api('checkAndRotateFingerprint')();
+    await settle();
+    assert('BUG-23: an unprotected origin still rotates',
+      typeof live.local.store['ss_salt:https://live.example'] === 'string',
+      JSON.stringify(Object.keys(live.local.store)));
+    await live.api('setupRotationAlarm')();
+    await settle();
+    const armed = live.alarms.get('fingerprint-rotation-check');
+    assert('BUG-23: a live schedule still arms the alarm at its interval',
+      !!armed && armed.periodInMinutes === 15,
+      JSON.stringify(armed));
   }
 
   // =====================================================================
@@ -865,6 +1094,44 @@ export async function run (h) {
       JSON.stringify(stats));
     assert('CORE-09: the reset still stamps lastReset',
       typeof stats.lastReset === 'string', JSON.stringify(stats.lastReset));
+
+    // BUG-18: the reset used to lose to a window that had already been captured.
+    // `flushStatistics` pulls `pendingStats` out and drops it BEFORE it queues
+    // the write, so a reset that lands while that write is still waiting its
+    // turn zeroes the store and the captured deltas are then applied on top:
+    // `RESET_STATS` answered `success: true` while the counter still read the
+    // pre-reset total. The window now carries the generation it was accumulated
+    // under and `applyStatistics` drops a stale one.
+    const raced = loadWorker({ local: { ss_stats: { totalCanvasReads: 5, sitesProtected: 1 } } });
+    await settle();
+    // Accumulate a window WITHOUT letting its 5 s timer flush it, then steal the
+    // exact pair (deltas, generation) flushStatistics would have captured.
+    await raced.api('updateStatistics')({ canvasReads: 9 }, 'https://race.example/', null);
+    const staleGeneration = raced.api('_pendingStatsGeneration')();
+    assert('BUG-18: the pending window carries the generation it was built under',
+      typeof staleGeneration === 'number', String(staleGeneration));
+    const resetReply = await raced.send({ type: 'RESET_STATS' }, {});
+    await raced.api('applyStatistics')({ canvasReads: 9 }, [], staleGeneration);
+    await settle();
+    const zeroed = raced.local.store.ss_stats || {};
+    assert('BUG-18: RESET_STATS answers success',
+      !!resetReply && resetReply.success === true, JSON.stringify(resetReply));
+    assert('BUG-18: a reset is not undone by a window captured before it',
+      zeroed.totalCanvasReads === 0 && zeroed.sitesProtected === 0,
+      JSON.stringify(zeroed));
+
+    // The guard must not swallow a window the reset did not race: the next
+    // flush carries the CURRENT generation and still lands.
+    const after = loadWorker({ local: { ss_stats: { totalCanvasReads: 5 } } });
+    await settle();
+    await after.send({ type: 'UPDATE_STATS', data: { canvasReads: 4 } }, {});
+    await settle();
+    const currentGeneration = after.api('_pendingStatsGeneration')();
+    await after.api('applyStatistics')({ canvasReads: 4 }, [], currentGeneration);
+    await settle();
+    assert('BUG-18: a window from the current generation still lands',
+      (after.local.store.ss_stats || {}).totalCanvasReads === 9,
+      JSON.stringify(after.local.store.ss_stats));
   }
 
   // =====================================================================
@@ -1841,6 +2108,58 @@ export async function run (h) {
       !(w3.session.store.ss_diagnostics || {}).corruptSiteSettings,
       JSON.stringify(w3.session.store.ss_diagnostics));
     assert('GAP-86: no extra warning storm on a corrupt read', reported >= 0, String(reported));
+
+    // BUG-22: GAP-86 fixed a corrupt MAP but never a corrupt ENTRY. A valid map
+    // holding `"garbage"` for one origin was `Object.assign`-spread character by
+    // character, so a pause patch wrote `{"0":"g","1":"a",…,"enabled":false}`
+    // back and echoed it as `applied` - seven junk fields became permanent state
+    // of that origin.
+    const entry = loadWorker({
+      local: { ss_site_settings: { 'https://stringy.example': 'garbage' } }
+    });
+    await settle();
+    const entryReply = await entry.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://stringy.example',
+      patch: { enabled: false }
+    }, {});
+    await settle();
+    const storedEntry = (entry.local.store.ss_site_settings || {})['https://stringy.example'];
+    assert('BUG-22: a string entry is not spread into index keys',
+      !!storedEntry && Object.keys(storedEntry).join(',') === 'enabled' &&
+      storedEntry.enabled === false,
+      JSON.stringify({ reply: entryReply, entry: storedEntry }));
+    assert('BUG-22: the reply echoes the clean entry, not the smear',
+      !!entryReply && entryReply.success === true && !!entryReply.entry &&
+      Object.keys(entryReply.entry).join(',') === 'enabled',
+      JSON.stringify(entryReply));
+    const entryDiagnostics = entry.session.store.ss_diagnostics || {};
+    assert('BUG-22: the replaced entry is reported',
+      entryDiagnostics.corruptSiteEntry === 'garbage' &&
+      typeof entryDiagnostics.corruptSiteEntryAt === 'string',
+      JSON.stringify(entryDiagnostics));
+
+    // The other merge points take the same guard: the shortcut toggle (which
+    // reads the entry through `originEnabled`) and a scheduled rotation. A
+    // number entry is refused exactly like a string one.
+    const numeric = loadWorker({
+      local: { ss_site_settings: { 'https://numeric.example': 7 } }
+    });
+    await settle();
+    await numeric.send({
+      type: 'SS_UPDATE_SITE_SETTING',
+      origin: 'https://numeric.example',
+      patch: { rotationHours: 6 }
+    }, {});
+    await settle();
+    const numericEntry = (numeric.local.store.ss_site_settings || {})['https://numeric.example'];
+    assert('BUG-22: a numeric entry is refused the same way',
+      !!numericEntry && Object.keys(numericEntry).join(',') === 'rotationHours' &&
+      numericEntry.rotationHours === 6,
+      JSON.stringify(numericEntry));
+    assert('BUG-22: a numeric entry is reported too',
+      (numeric.session.store.ss_diagnostics || {}).corruptSiteEntry === '7',
+      JSON.stringify(numeric.session.store.ss_diagnostics));
   }
 
   // =====================================================================
@@ -2231,6 +2550,161 @@ export async function run (h) {
       cappedArray[499] === 'https://new.example',
       'len=' + cappedArray.length + ' first=' + cappedArray[0] +
       ' last=' + cappedArray[499]);
+  }
+
+  // =====================================================================
+  // IMP-02 - an identical report is not written again
+  // =====================================================================
+  h.section('IMP-02: an unchanged report writes nothing and re-badges nothing');
+  {
+    // manifest.json loads the ISOLATED array with `all_frames: true`, so a page
+    // with 50 iframes produces 50 serialised `storage.session` read-modify-writes
+    // and ~100 `chrome.action` IPC calls for one page load, almost all writing
+    // the value that is already there. A report that changes nothing answers the
+    // record that is already stored.
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    let sessionWrites = 0;
+    const originalSessionSet = w.session.set;
+    w.session.set = function (items, callback) {
+      if (items && Object.prototype.hasOwnProperty.call(items, 'ss_diagnostics')) sessionWrites += 1;
+      return originalSessionSet.call(w.session, items, callback);
+    };
+    const report = {
+      type: 'HOOK_STATUS', failed: 0, total: 12,
+      origin: 'https://quiet.example', surfaces: ['ss-canvas']
+    };
+    const first = await w.send(report, {});
+    await settle();
+    const writesAfterFirst = sessionWrites;
+    const badgeAfterFirst = w.badgeTexts.length;
+    const second = await w.send(report, {});
+    await settle();
+    assert('IMP-02: the first report is still stored and answered',
+      !!first && first.success === true && writesAfterFirst === 1 &&
+      (w.session.store.ss_diagnostics || {}).installedSurfaceCount === 1,
+      JSON.stringify({ first: first, writes: writesAfterFirst }));
+    assert('IMP-02: the second identical report writes nothing',
+      sessionWrites === writesAfterFirst, 'writes: ' + String(sessionWrites));
+    assert('IMP-02: the second identical report calls no badge API',
+      w.badgeTexts.length === badgeAfterFirst,
+      JSON.stringify(w.badgeTexts));
+    assert('IMP-02: the no-op report still answers with the record',
+      !!second && second.success === true &&
+      !!second.diagnostics && second.diagnostics.installedSurfaceCount === 1,
+      JSON.stringify(second));
+
+    // A report that CHANGES the record still writes and still re-badges.
+    const failing = await w.send({
+      type: 'HOOK_STATUS', failed: 2, total: 12,
+      origin: 'https://quiet.example', failedSurfaces: ['fonts']
+    }, {});
+    await settle();
+    assert('IMP-02: a changed report is written and answered',
+      sessionWrites === writesAfterFirst + 1 &&
+      !!failing && failing.success === true &&
+      (w.session.store.ss_diagnostics || {}).failedInstallers === 2,
+      JSON.stringify({ writes: sessionWrites, failing: failing }));
+    assert('IMP-02: a failure still paints the badge',
+      w.badgeTexts.indexOf('!') !== -1, JSON.stringify(w.badgeTexts));
+    assert('IMP-02: the badge is painted once for one state change',
+      w.badgeTexts.length === badgeAfterFirst + 1, JSON.stringify(w.badgeTexts));
+
+    // The comparison is structural, not a "same sender" shortcut: a third
+    // identical report after the failure is a no-op again.
+    const badgeAfterFailure = w.badgeTexts.length;
+    const writesAfterFailure = sessionWrites;
+    await w.send({
+      type: 'HOOK_STATUS', failed: 2, total: 12,
+      origin: 'https://quiet.example', failedSurfaces: ['fonts']
+    }, {});
+    await settle();
+    assert('IMP-02: a repeated failure report is a no-op too',
+      sessionWrites === writesAfterFailure && w.badgeTexts.length === badgeAfterFailure,
+      JSON.stringify({ writes: sessionWrites, badges: w.badgeTexts }));
+
+    // The record still merges fields from different reporters that change it.
+    const pageDiagnostic = await w.send({
+      type: 'SS_DIAGNOSTIC',
+      patch: { invalidConfigKeys: ['canvasNoiseStrength'], invalidConfigAt: '2026-03-03T00:00:00.000Z' }
+    }, {});
+    await settle();
+    assert('IMP-02: a page diagnostic still merges while a report is unchanged',
+      !!pageDiagnostic && pageDiagnostic.success === true &&
+      (w.session.store.ss_diagnostics || {}).invalidConfigKeys.join(',') === 'canvasNoiseStrength' &&
+      (w.session.store.ss_diagnostics || {}).failedInstallers === 2,
+      JSON.stringify(w.session.store.ss_diagnostics));
+  }
+
+  // =====================================================================
+  // IMP-03 - one site-settings write-back, no dead context field
+  // =====================================================================
+  h.section('IMP-03: the scheduled write-backs use the one mutator');
+  {
+    // `context.siteSettings` was assigned and never read, which read as state
+    // the rotation depended on when it did not; and both scheduled write-backs
+    // did `readSiteSettingsMap()` → merge one field → `set(whole map)` inline,
+    // so the next fix (BUG-22's entry guard, IMP-49's no-op skip) had to be
+    // applied three times.
+    assert('IMP-03: the dead context.siteSettings field is gone',
+      workerSrc.indexOf('context.siteSettings') === -1 &&
+      workerSrc.indexOf('siteSettings: {} as Record<string, any>') === -1,
+      'the unused context field is still assigned');
+    const loopBody = workerSrc.slice(
+      workerSrc.indexOf('async function checkAndRotateFingerprint()'),
+      workerSrc.indexOf('async function setupRotationAlarm()')
+    );
+    assert('IMP-03: the rotation loop writes no whole map itself',
+      loopBody.indexOf('chrome.storage.local.set') === -1 &&
+      loopBody.indexOf('readSiteSettingsMap()') !== -1,
+      'the loop still open-codes a site-settings write');
+    assert('IMP-03: both scheduled write-backs go through the one mutator',
+      (loopBody.match(/mutateSiteSetting\(origin, /g) || []).length === 2,
+      JSON.stringify((loopBody.match(/mutateSiteSetting\(origin, /g) || []).length));
+    // The behaviour the deleted copies implemented must be unchanged: R3-12's
+    // anchor, BUG-10's fresh rebuild and PROP-16's no-entry-no-merge are pinned
+    // by their own sections above and below, and this one drives the BUG-10
+    // window directly to pin the mutator's contract.
+    const w = loadWorker({
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: {
+          'https://anchor.example': { rotationHours: 0.5 },
+          'https://kept.example': {
+            rotationHours: 0.5,
+            lastRotation: new Date(Date.now() - 8 * 3600 * 1000).toISOString(),
+            persona: 'mac'
+          }
+        }
+      }
+    });
+    // The flag is assigned inside a storage callback, which control-flow
+    // analysis does not see: a `false` literal initializer would stay narrowed
+    // to `false` and make `editLanded === true` a no-overlap comparison (TS2367).
+    let editLanded = false as boolean;
+    w.local.onCall = function (op, keys) {
+      if (editLanded) return;
+      if (op !== 'set' || !Array.isArray(keys) ||
+          keys.indexOf('ss_salt:https://kept.example') === -1) return;
+      editLanded = true;
+      const settings = w.local.store.ss_site_settings;
+      settings['https://kept.example'] = Object.assign({}, settings['https://kept.example'],
+        { persona: 'windows' });
+    };
+    await w.api('checkAndRotateFingerprint')();
+    await settle();
+    const anchored = (w.local.store.ss_site_settings || {})['https://anchor.example'];
+    const kept = (w.local.store.ss_site_settings || {})['https://kept.example'];
+    assert('IMP-03: the anchor mutator still anchors exactly once',
+      !!anchored && typeof anchored.lastRotation === 'string' &&
+      Number.isFinite(Date.parse(anchored.lastRotation)) &&
+      anchored.rotationHours === 0.5,
+      JSON.stringify(anchored));
+    assert('IMP-03: the post-rotation mutator still keeps a concurrent edit',
+      editLanded === true && !!kept && kept.persona === 'windows' &&
+      typeof kept.lastRotation === 'string' &&
+      Date.parse(kept.lastRotation) > Date.now() - 60000,
+      JSON.stringify({ landed: editLanded, kept: kept }));
   }
 
   // =====================================================================
@@ -2800,7 +3274,11 @@ export async function run (h) {
     // `sender.tab` when they are open in a tab - the control room's own writes
     // were refused as if a web page had sent them, which is the "not authorized"
     // toast on the per-site switch and a rotation that never ran.
-    const roomUrl = 'chrome-extension://ours/options/options.html';
+    // BUG-20: the control room's own URL is used here, not a literal with a
+    // made-up extension id: the worker identifies an extension page by this
+    // extension's `chrome.runtime.id`, so a sender built from any other id is a
+    // foreign context and is refused on purpose (the assertion below covers it).
+    const roomUrl = 'chrome-extension://' + w.sandbox.chrome.runtime.id + '/options/options.html';
     const roomInTab = { tab: { id: 13, url: roomUrl }, url: roomUrl };
     const roomRotate = await w.send({ type: 'ROTATE_NOW' }, roomInTab);
     const roomPause = await w.send({ type: 'SS_UPDATE_SITE_SETTING',
@@ -2890,6 +3368,101 @@ export async function run (h) {
       (ui.local.store.ss_site_settings['https://bank.example'] || {}).enabled === false &&
       (ui.local.store.ss_site_settings['https://one.example'] || {}).persona === 'linux',
       JSON.stringify(ui.local.store));
+  }
+
+  // =====================================================================
+  // BUG-20 - a tab is a tab whatever its scheme
+  // =====================================================================
+  h.section('BUG-20: an extension page is identified positively, not by scheme');
+  {
+    // `isWebTabSender()` used to be "a tab whose URL has no http(s) origin", and
+    // senderOrigin() answers '' for EVERY other scheme - so a content script on
+    // a file:// document (which "Allow access to file URLs" enables) satisfied
+    // `isWebTabSender() === false` and was granted the extension-page exemption:
+    // it could rotate the profile, reset the counters and write another origin's
+    // site settings. The four controls below have to hold together, or the fix
+    // has traded one authorization bug for the other.
+    const FILE_URL = 'file:///Users/someone/notes.html';
+    const fileSender = { id: 'unit-test', tab: { id: 31, url: FILE_URL }, frameId: 0, url: FILE_URL };
+    const webUrl = 'https://tab.example/page';
+    const webSender = { id: 'unit-test', tab: { id: 32, url: webUrl }, frameId: 0, url: webUrl };
+    const popupSender = { id: 'unit-test', url: 'chrome-extension://unit-test/popup.html' };
+    const w = loadWorker({ local: { ssConfig: { perOriginFingerprint: true } }, session: {} });
+    await settle();
+
+    // 1. A file:// tab is a tab: every control-room action is refused.
+    const fileRotate = await w.send({ type: 'ROTATE_NOW' }, fileSender);
+    const fileReset = await w.send({ type: 'RESET_STATS' }, fileSender);
+    const fileRearm = await w.send({ type: 'UPDATE_ROTATION_CONFIG' }, fileSender);
+    const fileClear = await w.send({ type: 'CLEAR_DIAGNOSTICS' }, fileSender);
+    await settle();
+    assert('BUG-20: a file:// sender cannot rotate the profile',
+      !!fileRotate && fileRotate.success === false && fileRotate.code === 'extension-page-only',
+      JSON.stringify(fileRotate));
+    assert('BUG-20: a file:// sender cannot reset the counters',
+      !!fileReset && fileReset.success === false && fileReset.code === 'extension-page-only',
+      JSON.stringify(fileReset));
+    assert('BUG-20: a file:// sender cannot re-arm the alarms or clear diagnostics',
+      !!fileRearm && fileRearm.success === false && fileRearm.code === 'extension-page-only' &&
+      !!fileClear && fileClear.success === false && fileClear.code === 'extension-page-only',
+      JSON.stringify([fileRearm, fileClear]));
+
+    // 2. ...and it is origin-scoped like any other tab, so it reaches no site.
+    const fileCross = await w.send({
+      type: 'ROTATE_ORIGIN', origin: 'https://bank.example'
+    }, fileSender);
+    const filePause = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING', origin: 'https://bank.example', patch: { enabled: false }
+    }, fileSender);
+    await settle();
+    assert('BUG-20: a file:// sender cannot rotate another origin',
+      !!fileCross && fileCross.success === false && fileCross.code === 'origin-mismatch',
+      JSON.stringify(fileCross));
+    assert('BUG-20: a file:// sender cannot write another origin\'s settings',
+      !!filePause && filePause.success === false && filePause.code === 'origin-mismatch',
+      JSON.stringify(filePause));
+    assert('BUG-20: the refused file:// writes land nowhere',
+      !Object.prototype.hasOwnProperty.call(w.local.store, 'ss_salt:https://bank.example') &&
+      Object.keys(w.local.store.ss_site_settings || {}).length === 0,
+      JSON.stringify({ local: Object.keys(w.local.store), sites: w.local.store.ss_site_settings }));
+
+    // 3. A real http(s) content script keeps its documented rules.
+    const ownRotate = await w.send({ type: 'ROTATE_ORIGIN', origin: 'https://tab.example' }, webSender);
+    const ownPause = await w.send({
+      type: 'SS_UPDATE_SITE_SETTING', origin: 'https://tab.example', patch: { persona: 'mac' }
+    }, webSender);
+    const webGlobal = await w.send({ type: 'ROTATE_NOW' }, webSender);
+    await settle();
+    assert('BUG-20: a real content script still rotates and configures its own origin',
+      !!ownRotate && ownRotate.success === true &&
+      typeof w.local.store['ss_salt:https://tab.example'] === 'string' &&
+      !!ownPause && ownPause.success === true &&
+      (w.local.store.ss_site_settings['https://tab.example'] || {}).persona === 'mac',
+      JSON.stringify({ ownRotate, ownPause }));
+    assert('BUG-20: a real content script is still refused the global actions',
+      !!webGlobal && webGlobal.success === false && webGlobal.code === 'extension-page-only',
+      JSON.stringify(webGlobal));
+
+    // 4. The popup / Options page keeps working, both with and without a tab.
+    const roomUrl = 'chrome-extension://' + w.sandbox.chrome.runtime.id + '/options/options.html';
+    const roomInTab = { id: 'unit-test', tab: { id: 33, url: roomUrl }, url: roomUrl };
+    const popupRotate = await w.send({ type: 'ROTATE_NOW' }, popupSender);
+    const roomReset = await w.send({ type: 'RESET_STATS' }, roomInTab);
+    await settle();
+    assert('BUG-20: the popup and the Options page in a tab keep their access',
+      !!popupRotate && popupRotate.success === true &&
+      !!roomReset && roomReset.success === true,
+      JSON.stringify([popupRotate, roomReset]));
+
+    // 5. A foreign chrome-extension:// URL is not this extension's page.
+    const foreignPage = { id: 'unit-test', tab: { id: 34, url: 'chrome-extension://other/ext.html' },
+      url: 'chrome-extension://other/ext.html' };
+    const foreignRotate = await w.send({ type: 'ROTATE_NOW' }, foreignPage);
+    await settle();
+    assert('BUG-20: another extension\'s page is treated as a tab',
+      !!foreignRotate && foreignRotate.success === false &&
+      foreignRotate.code === 'extension-page-only',
+      JSON.stringify(foreignRotate));
   }
 
   // =====================================================================
@@ -3046,6 +3619,65 @@ export async function run (h) {
       trusted.corruptPauseUntil === hostile.slice(0, 80) &&
       trusted.corruptSalt === 'not-hex-at-all',
       JSON.stringify({ pause: trusted.corruptPauseUntil, salt: trusted.corruptSalt }));
+
+    // BUG-25: `bootstrapFailureReason` was the ONE tab-supplied diagnostics
+    // field with no reduction - `typeof reason === 'string' && reason` stored it
+    // verbatim, so a `tab` sender could put a 50 000 character string into
+    // chrome.storage.session that Diagnostics then renders. IMP-12's premise is
+    // that a tab's copy of this record is reduced to a fixed vocabulary.
+    const flood = 'x'.repeat(50000);
+    const longReason = loadWorker({ local: {}, session: {} });
+    await settle();
+    await longReason.send({
+      type: 'SS_BOOTSTRAP_FAILED',
+      reason: flood,
+      origin: 'https://long.example'
+    }, tabSender);
+    await settle();
+    const bounded = longReason.session.store.ss_diagnostics || {};
+    assert('BUG-25: a 50 KB tab reason is stored bounded',
+      typeof bounded.bootstrapFailureReason === 'string' &&
+      bounded.bootstrapFailureReason.length <= 80 &&
+      bounded.bootstrapFailureReason === flood.slice(0, 80),
+      'length=' + String(bounded.bootstrapFailureReason && bounded.bootstrapFailureReason.length));
+    assert('BUG-25: nothing past the bound reaches the session record',
+      JSON.stringify(longReason.session.store.ss_diagnostics).length < 2000,
+      'record size=' + String(JSON.stringify(longReason.session.store.ss_diagnostics).length));
+
+    // A newline cannot reach the one-row Diagnostics field, and an empty label
+    // is still the documented 'unknown'.
+    const newline = loadWorker({ local: {}, session: {} });
+    await settle();
+    await newline.send({
+      type: 'SS_BOOTSTRAP_FAILED', reason: 'line one\nline two', origin: 'https://long.example'
+    }, tabSender);
+    await newline.send({
+      type: 'SS_BOOTSTRAP_FAILED', reason: '', origin: 'https://long.example'
+    }, tabSender);
+    await newline.send({
+      type: 'SS_BOOTSTRAP_FAILED', reason: 42, origin: 'https://long.example'
+    }, tabSender);
+    await settle();
+    const labelled = newline.session.store.ss_diagnostics || {};
+    assert('BUG-25: the newlines are stripped and an empty reason stays unknown',
+      labelled.bootstrapFailureReason === 'unknown',
+      JSON.stringify(labelled.bootstrapFailureReason));
+
+    // The legitimate sender keeps its label intact: content/bootstrap.js
+    // classifies the failure before it sends it, and every one of those labels
+    // is far shorter than the bound.
+    const real = loadWorker({ local: {}, session: {} });
+    await settle();
+    await real.send({
+      type: 'SS_BOOTSTRAP_FAILED', reason: 'salt-scope-unresolved', origin: 'https://real.example'
+    }, tabSender);
+    await real.send({
+      type: 'SS_BOOTSTRAP_FAILED', reason: 'ss-crypto: no subtle', origin: 'https://real.example'
+    }, tabSender);
+    await settle();
+    assert('BUG-25: the real bootstrap label survives the bound',
+      (real.session.store.ss_diagnostics || {}).bootstrapFailureReason === 'ss-crypto: no subtle',
+      JSON.stringify(real.session.store.ss_diagnostics));
   }
 
   // =====================================================================
@@ -3558,6 +4190,57 @@ export async function run (h) {
         rotated.local.store.ss_salt === afterRotation.salt,
         JSON.stringify({ before: beforeRotation, after: afterRotation,
           stored: rotated.local.store.ss_salt }));
+
+      // BUG-19: the read is outside the rotation queue. A rotation reloads tabs
+      // sequentially, which legitimately takes longer than the 2 s a content
+      // script waits for SS_GET_SALT - and while that read stood behind the
+      // rotation, core/salts.js timed out and minted a PAGE-LOCAL salt, the
+      // second writer CORE-14b exists to eliminate. The rotation is parked on an
+      // unresolved `chrome.tabs.reload` here, so a read that still queued behind
+      // it could not answer at all.
+      // Widened for the same reason as the flag above: `parked` is assigned
+      // inside the reload callback.
+      let parked = false as boolean;
+      let started;
+      let release;
+      const parkedAtReload = new Promise(function (resolve) { started = resolve; });
+      const blocked = loadWorker({
+        local: {
+          ss_salt: EXISTING_SALT,
+          ssConfig: { reloadTabsOnRotation: true, notifyOnRotation: false }
+        },
+        tabs: [{ id: 21, url: 'https://held.example/page' }],
+        tabsReload: function () {
+          parked = true;
+          if (started) started();
+          // Held open for as long as the test needs the rotation in flight, then
+          // released at the end so no promise chain is left dangling.
+          return new Promise(function (resolve) { release = resolve; });
+        }
+      });
+      await settle();
+      // The rotation has minted the replacement salt and is now parked on the
+      // reload, so anything still reading through the rotation queue hangs here.
+      void blocked.api('rotateFingerprintNow')();
+      await Promise.race([
+        parkedAtReload,
+        new Promise(function (resolve) { setTimeout(resolve, 2000); })
+      ]);
+      assert('BUG-19: the rotation really is parked on the reload',
+        parked === true, String(parked));
+      const answer = await Promise.race([
+        blocked.send({ type: 'SS_GET_SALT' }),
+        new Promise(function (resolve) { setTimeout(function () { resolve('timed-out'); }, 500); })
+      ]);
+      assert('BUG-19: SS_GET_SALT answers while a rotation is in flight',
+        answer !== 'timed-out' && !!answer && answer.success === true &&
+        typeof answer.salt === 'string' && /^[0-9a-f]{32,128}$/i.test(answer.salt),
+        JSON.stringify(answer));
+      assert('BUG-19: the answered salt is the one the rotation stored',
+        !!answer && answer !== 'timed-out' && answer.salt === blocked.local.store.ss_salt,
+        JSON.stringify({ answered: answer, stored: blocked.local.store.ss_salt }));
+      if (release) release();
+      await settle();
     }
   }
 

@@ -31,14 +31,15 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Fonts | Measurement substitution — a masked family is measured through the same substitute in both worlds |
 | Screen | Resolution spoofing plus `availLeft` / `availTop` / color depth |
 | Navigator | Hardware concurrency, memory, plugins, mime types and the opt-in language persona (`navigator.language` / `languages`, mirrored into worker realms and `Intl`, off by default) |
-| User-Agent | One persona-chosen Chrome version and platform family across `navigator.userAgent`, `appVersion`, `navigator.platform`, `userAgentData` brands and the `Chrome/…` token, so the string and the client hints cannot contradict each other (off by default) |
+| User-Agent | One persona-chosen Chrome version and platform family across `navigator.userAgent`, `appVersion`, `navigator.platform`, `userAgentData` brands and the `Chrome/…` token, so the string and the client hints cannot contradict each other, including the high-entropy
+hints `getHighEntropyValues()` answers (`architecture`, `bitness`, `wow64`; a `model` the persona cannot answer is dropped) (off by default) |
 | Timezone | IANA zone switching that keeps the host's UTC offset **and its country**: a zone is only replaced by one whose DST signature and ISO country both match the host's, and the reported name is the canonical one the engine itself answers, with `Intl.DateTimeFormat.resolvedOptions()` reporting a matching locale, calendar and numbering system. A machine in a single-zone country therefore keeps its own zone name, because an offset-compatible zone from another country contradicts the request's IP |
 | WebRTC | Tri-state policy (`block-host-srflx` / `relay-only` / `off`), candidate filtering, device enumeration masking |
 | Sensors | Battery, network and `performance.memory` / `measureUserAgentSpecificMemory` shaping |
 | Touch | Touch-capability and pointer-type masking (`maxTouchPoints`, `ontouchstart`, `pointer` / `hover` queries) |
 | Media | Device enumeration masking, `MediaSource` / `MediaRecorder` codec upgrade-only |
 | Geolocation | Coarse coordinate perturbation |
-| Keyboard | `navigator.keyboard.getLayoutMap()` reports a layout that matches the UA persona |
+| Keyboard | `navigator.keyboard.getLayoutMap()` reports a layout that matches the UA persona, with native-shaped `maplike` members (`forEach`, `size`, stable identity) |
 | Viewport | `visualViewport` accessors re-asserted on the prototype, real values preserved (guarded by `enableVisualViewportProtection`) |
 | Display capabilities | `matchMedia` and `CSS.supports` answers for `color-gamut`, `dynamic-range`, `forced-colors`, `inverted-colors`, contrast, reduced transparency and reduced data, derived from the same persona as the screen |
 | Speech | `speechSynthesis.getVoices()` filtered and rotated to the persona's platform family |
@@ -94,8 +95,8 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Surfaces | Canvas / WebGL / WebGPU masking, keyboard layout, VisualViewport, audio, fonts and the masked font list |
 | Network & media | WebRTC policy, media devices, geolocation offset, sensors and gamepads |
 | Identity | Per-origin fingerprints, protection profile, persona (OS family), Gaussian noise, navigator fuzzing, screen, timezone, auto-rotation and rotate-on-startup |
-| Sites | Per-origin enable/pause list, plus per-origin persona, rotation interval and geolocation overrides |
-| Advanced | KDF strength, touch, user agent, codecs, detection resistance, timing jitter, sync across devices, block service workers, rotation reload scope, salt guard check, clear site data on rotation, notifications, debug logging, hook health, live self-test, shortcuts, configuration backup |
+| Sites | Per-origin enable/pause list, plus per-origin persona, rotation interval, geolocation and timing-jitter overrides |
+| Advanced | KDF strength, touch, user agent, codecs, detection resistance, timing jitter, sync across devices, block service workers, rotation reload scope, salt guard check, clear site data on rotation, notifications, debug logging, hook health, live self-test with a page-world check, shortcuts, configuration backup |
 | About | Version, repository, license |
 
 ### When a site stops working
@@ -178,6 +179,14 @@ site settings (`ss_site_settings`) to a JSON file, and import them back later.
 The persistent salt (`ss_salt`) is deliberately excluded from config export so
 an exported profile cannot clone this machine's identity on another browser.
 
+An older profile is read through the same normaliser: the retired per-surface
+switches (`enableCanvasNoise`, `enableWebGLMasking`, `enableAudioNoise`) are
+folded into their `enableCanvasProtection` / `enableWebGlProtection` /
+`enableAudioProtection` masters and removed, so a legacy `false` cannot disable a
+surface that the control room has no switch left to turn back on. A legacy value
+that disagreed with a stored master is migrated in the master's favour and named
+in Diagnostics; an agreeing one is migrated silently.
+
 ## How it works
 
 ShapeShift runs in two worlds:
@@ -222,10 +231,10 @@ Because the same inputs always produce the same outputs, a site sees a stable de
 | `ssConfig` | flat config object, including `syncConfig` (boolean, default `false`) | options page |
 | `ss_salt` | hex string (install-wide, or `ss_salt:<origin>` per site) | `core/salts.ts` |
 | `ss_stats` | counters such as `totalCanvasReads`, plus `sitesProtectedArray` (the origins that reported reads, capped at the most recent 500) | stats tracker / service worker |
-| `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: { geolocation?: { noiseLevel: number } } } }` | `background/service-worker.ts` (sole writer, `SS_UPDATE_SITE_SETTING`); popup + options send a delta |
-| `ss_rotation_info` | `{ lastRotation, rotationCount }` | service worker |
+| `ss_site_settings` | `{ "<origin>": { enabled: boolean, reason?: string, pausedUntil?: ISO, persona?: string, rotationHours?: number, lastRotation?: ISO, noiseOverrides?: { geolocation?: { noiseLevel: number }, timingJitter?: number } } }` | `background/service-worker.ts` (sole writer, `SS_UPDATE_SITE_SETTING`); popup + options send a delta |
+| `ss_rotation_info` | `{ lastRotation, rotationCount, perOriginRotationCount, lastOriginRotation }` | service worker |
 | `ss_rotation_history` | retired: nothing writes it, and the service worker removes the key on startup so an old log is dropped | service worker (removal only) |
-| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, configReadFailed?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, corruptRotationInfo?, corruptRotationAt?, bootstrapFailureReason?, bootstrapFailureAt? }` | `background/service-worker.ts` (sole writer; `core/config.ts` and `core/salts.ts` only send `SS_DIAGNOSTIC`) (session) |
+| `ss_diagnostics` | `{ failedInstallers, totalInstallers, installedSurfaces, installedSurfaceCount, failedSurfaces, failedSurfaceCount, lastFailureAt, lastFailureOrigin, lastWorkerError, lastWorkerErrorAt, invalidConfigKeys?, invalidConfigAt?, configReadFailed?, corruptPauseUntil?, corruptPauseAt?, corruptSalt?, corruptSaltAt?, corruptSiteSettings?, corruptSiteSettingsAt?, corruptSiteEntry?, corruptSiteEntryAt?, corruptRotationInfo?, corruptRotationAt?, bootstrapFailureReason?, bootstrapFailureAt? }` | `background/service-worker.ts` (sole writer; `core/config.ts` and `core/salts.ts` only send `SS_DIAGNOSTIC`) (session) |
 | `ssConfigResetAt` | ISO timestamp of the last deliberate "Reset all", cleared by the next save | options page |
 | `ss_salt_generation` | integer generation counter (local) | service worker (bfcache guard) |
 | `ss_tab_gen_<tabId>` | integer generation stamp (session) | service worker (bfcache guard) |
