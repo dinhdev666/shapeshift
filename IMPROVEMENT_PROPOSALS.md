@@ -2,6 +2,13 @@
 
 Status legend: `open` · `in progress` · `done`.
 
+**Round 7 is closed.** All thirty-six numbered items below are `done`. The section
+at the end records what was deliberately left to a later round, the proposals
+whose stated premise turned out to be wrong when the fix was written, and the
+work the round needed that this file did not anticipate. The file is deleted once
+the whole gate - unit suites, structural gate, typecheck, ESLint, Prettier, the
+hot-path benchmark and the Playwright/axe suite - is green on the merged tree.
+
 This file is a work list, not a release note. Every item below was found by a
 read of the shipped sources and is expected to be closed before the file is
 deleted: the tree only sheds it once `pnpm test`, `pnpm run verify`,
@@ -25,42 +32,42 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 
 | ID | Class | Owner | One line | Status |
 |---|---|---|---|---|
-| BUG-01 | Bug | A | ISOLATED `copyToChannel` writes natively, so a write reads back noised | open |
-| BUG-02 | Bug | A | ISOLATED canvas noise is a permutation of the MAIN world's | open |
-| BUG-03 | Bug | A | Persona locale disagrees between `core/persona.ts` and the MAIN copy on 14 zones | open |
-| BUG-04 | Bug | A | `hooks_screen.ts` bypasses `ssHookTrack` | open |
-| BUG-05 | Bug | A | ISOLATED `performance.memory` reads are not counted; plugin reads are counted as sensor reads | open |
-| BUG-06 | Bug | B | `navigator.gpu` `adapter.info` returns a fresh object on every read | open |
-| BUG-07 | Bug | B | The worker shim's replaced accessors stringify as `get [k]()` | open |
-| BUG-08 | Bug | B | `uaSurfaceOn` is true on a default install, so worker realms get JS shims around real values | open |
-| BUG-09 | Bug | B | `navigator.language` is gated on UA protection but `Intl` is not | open |
-| BUG-10 | Bug | B | `getHighEntropyValues` still answers the host's architecture/model | open |
-| BUG-11 | Bug | B | The battery proxy's bound methods are named `bound addEventListener` | open |
-| BUG-12 | Bug | B | `window.devicePixelRatio` is `[Replaceable]`, not read-only | open |
-| BUG-13 | Bug | B | `KeyboardLayoutMap` proxy binds (and renames) methods it does not hoist | open |
-| BUG-14 | Bug | B | Every worker bootstrap leaks a blob URL that is never revoked | open |
-| BUG-15 | Bug | B | The audio view proxy has no `defineProperty` trap, so a legal write is noised | open |
-| BUG-16 | Bug | B | `readPixels` ignores `Uint16Array`/`Uint32Array` destinations | open |
-| BUG-17 | Bug | B | The `createImageBitmap` fallback can return an ImageBitmap it already consumed | open |
-| BUG-18 | Bug | C | A `RESET_STATS` can be undone by a flush captured before it | open |
-| BUG-19 | Bug | C | `SS_GET_SALT` still waits behind the rotation queue and a 2 s timeout mints a page-local salt | open |
-| BUG-20 | Bug | C | A `file://` content-script sender is treated as an extension page | open |
-| BUG-21 | Bug | C | `rotationCount` is concatenated, not incremented, when the stored value is a string | open |
-| BUG-22 | Bug | C | A non-object `ss_site_settings` entry is spread into junk index keys | open |
-| BUG-23 | Bug | C | A paused origin with `rotationHours` keeps rotating on the alarm | open |
-| BUG-24 | Bug | C | `SS_TAB_READY` from a subframe answers its channel zero times | open |
-| BUG-25 | Bug | C | `SS_BOOTSTRAP_FAILED` stores an unbounded tab-supplied string | open |
-| BUG-26 | Bug | D | The diagnostics export ships the *stored* config, not the effective one | open |
-| BUG-27 | Bug | D | The Sites pause/resume button branches on its render-time state | open |
-| BUG-28 | Bug | D | A legacy per-surface flag can disable a surface that no control can re-enable | open |
-| IMP-01 | Improvement | B | The audio view proxy allocates five closures on every read | open |
-| IMP-02 | Improvement | B | Every hook report rewrites `ss_diagnostics` and calls the badge API even when nothing changed | open |
-| IMP-03 | Improvement | C | A dead `context.siteSettings` and two open-coded copies of the site-settings write-back | open |
-| IMP-04 | Improvement | D | A dead `aria-valuetext` write, a duplicated `webrtcMode` alias, four row builders | open |
-| IMP-05 | Improvement | D | `.input--small` / `.persona-select` are applied but have no stylesheet rule | open |
-| FEAT-01 | Feature | D | Per-origin `noiseOverrides.timingJitter` is honoured by the engine but no UI can set it | open |
-| FEAT-02 | Feature | C | Per-origin rotations are never recorded, so the rotation counters under-report | open |
-| FEAT-03 | Feature | B | The self-test samples the ISOLATED world, so it cannot see a MAIN-world failure | open |
+| BUG-01 | Bug | A | ISOLATED `copyToChannel` writes natively, so a write reads back noised | done |
+| BUG-02 | Bug | A | ISOLATED canvas noise is a permutation of the MAIN world's | done |
+| BUG-03 | Bug | A | Persona locale disagrees between `core/persona.ts` and the MAIN copy on 14 zones | done |
+| BUG-04 | Bug | A | `hooks_screen.ts` bypasses `ssHookTrack` | done |
+| BUG-05 | Bug | A | ISOLATED `performance.memory` reads are not counted; plugin reads are counted as sensor reads | done |
+| BUG-06 | Bug | B | `navigator.gpu` `adapter.info` returns a fresh object on every read | done |
+| BUG-07 | Bug | B | The worker shim's replaced accessors stringify as `get [k]()` | done |
+| BUG-08 | Bug | B | `uaSurfaceOn` is true on a default install, so worker realms get JS shims around real values | done |
+| BUG-09 | Bug | B | `navigator.language` is gated on UA protection but `Intl` is not | done |
+| BUG-10 | Bug | B | `getHighEntropyValues` still answers the host's architecture/model | done |
+| BUG-11 | Bug | B | The battery proxy's bound methods are named `bound addEventListener` | done |
+| BUG-12 | Bug | B | `window.devicePixelRatio` is `[Replaceable]`, not read-only | done |
+| BUG-13 | Bug | B | `KeyboardLayoutMap` proxy binds (and renames) methods it does not hoist | done |
+| BUG-14 | Bug | B | Every worker bootstrap leaks a blob URL that is never revoked | done |
+| BUG-15 | Bug | B | The audio view proxy has no `defineProperty` trap, so a legal write is noised | done |
+| BUG-16 | Bug | B | `readPixels` ignores `Uint16Array`/`Uint32Array` destinations | done |
+| BUG-17 | Bug | B | The `createImageBitmap` fallback can return an ImageBitmap it already consumed | done |
+| BUG-18 | Bug | C | A `RESET_STATS` can be undone by a flush captured before it | done |
+| BUG-19 | Bug | C | `SS_GET_SALT` still waits behind the rotation queue and a 2 s timeout mints a page-local salt | done |
+| BUG-20 | Bug | C | A `file://` content-script sender is treated as an extension page | done |
+| BUG-21 | Bug | C | `rotationCount` is concatenated, not incremented, when the stored value is a string | done |
+| BUG-22 | Bug | C | A non-object `ss_site_settings` entry is spread into junk index keys | done |
+| BUG-23 | Bug | C | A paused origin with `rotationHours` keeps rotating on the alarm | done |
+| BUG-24 | Bug | C | `SS_TAB_READY` from a subframe answers its channel zero times | done |
+| BUG-25 | Bug | C | `SS_BOOTSTRAP_FAILED` stores an unbounded tab-supplied string | done |
+| BUG-26 | Bug | D | The diagnostics export ships the *stored* config, not the effective one | done |
+| BUG-27 | Bug | D | The Sites pause/resume button branches on its render-time state | done |
+| BUG-28 | Bug | D | A legacy per-surface flag can disable a surface that no control can re-enable | done |
+| IMP-01 | Improvement | B | The audio view proxy allocates five closures on every read | done |
+| IMP-02 | Improvement | B | Every hook report rewrites `ss_diagnostics` and calls the badge API even when nothing changed | done |
+| IMP-03 | Improvement | C | A dead `context.siteSettings` and two open-coded copies of the site-settings write-back | done |
+| IMP-04 | Improvement | D | A dead `aria-valuetext` write, a duplicated `webrtcMode` alias, four row builders | done |
+| IMP-05 | Improvement | D | `.input--small` / `.persona-select` are applied but have no stylesheet rule | done |
+| FEAT-01 | Feature | D | Per-origin `noiseOverrides.timingJitter` is honoured by the engine but no UI can set it | done |
+| FEAT-02 | Feature | C | Per-origin rotations are never recorded, so the rotation counters under-report | done |
+| FEAT-03 | Feature | B | The self-test samples the ISOLATED world, so it cannot see a MAIN-world failure | done |
 
 ---
 
@@ -85,7 +92,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/audio.ts` — after `copyToChannel([0.5], 0)`, assert
   `getChannelData(0)[0] === 0.5`, assert the `buffer` snapshot path agrees, and
   assert an untouched neighbour is still noised.
-- **Status:** open
+- **Status:** done
 
 ### BUG-02 — ISOLATED canvas noise is a permutation of the MAIN world's
 
@@ -107,7 +114,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   seed and strength, the ISOLATED `pixelNoise(i)` equals the MAIN
   `canvasPixelNoise(i)` for `i = 0 … 255` and for a handful of larger offsets.
   Update the existing golden vector in the same commit and say so in the body.
-- **Status:** open
+- **Status:** done
 
 ### BUG-03 — Persona locale disagrees between `core/persona.ts` and the MAIN copy on 14 zones
 
@@ -126,7 +133,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   consulted.
 - **Proof:** `scripts/tests/persona.ts` — sweep the multi-locale zones × several
   seeds and assert `MAIN.persona.locale === core persona locale`.
-- **Status:** open
+- **Status:** done
 
 ### BUG-04 — `hooks_screen.ts` bypasses `ssHookTrack`
 
@@ -141,7 +148,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/selftest.ts` or `hooks-shapes.ts` — install the screen
   hook in a realm whose `ssStatsTracker` is `{}` and assert `screen.width` still
   answers.
-- **Status:** open
+- **Status:** done
 
 ### BUG-05 — ISOLATED `performance.memory` reads are not counted; plugin reads are counted as sensor reads
 
@@ -157,7 +164,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   `plugins`/`mimeTypes` under `navigatorReads` so the label matches the surface.
 - **Proof:** `scripts/tests/sensors.ts` — a `performance.memory` read increments
   `sensorReads`; a `navigator.plugins` read does not.
-- **Status:** open
+- **Status:** done
 
 ### BUG-06 — `navigator.gpu` `adapter.info` returns a fresh object on every read
 
@@ -174,7 +181,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` (IMP-17 block) — two reads of
   `adapter.info` are `===`, keep an empty own-property list, and still answer the
   persona strings.
-- **Status:** open
+- **Status:** done
 
 ### BUG-07 — The worker shim's replaced accessors stringify as `get [k]()`
 
@@ -193,7 +200,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` (PROP-05 block, which already runs the
   shim in a fake `WorkerNavigator` realm) — assert the exact
   `function get userAgent() { [native code] }` source for all seven keys.
-- **Status:** open
+- **Status:** done
 
 ### BUG-08 — `uaSurfaceOn` is true on a default install, so worker realms get JS shims around real values
 
@@ -210,7 +217,12 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` — build the worker persona from a config
   with `enableUserAgentProtection: false` and assert it carries no
   `userAgent`/`appVersion`/`platform`/`userAgentData` overrides.
-- **Status:** open
+- **Status:** done as hardening - **the stated premise did not reproduce.** The
+  handshake refuses a payload that omits any `CONFIG_BOOLEAN_KEYS` entry, so a
+  reachable payload always carries this key as a boolean and `!== false` already
+  answered `false` on the shipped default. The predicate was aligned with the
+  install gate anyway and the test is a regression pin, not a pre-fix failure.
+  Kept in this record so the next auditor knows why it did not reproduce.
 
 ### BUG-09 — `navigator.language` is gated on UA protection but `Intl` is not
 
@@ -233,7 +245,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   `shuffleLanguages: true`, `navigator.language` equals
   `Intl.DateTimeFormat().resolvedOptions().locale`, and the worker persona language
   matches.
-- **Status:** open
+- **Status:** done
 
 ### BUG-10 — `getHighEntropyValues` still answers the host's architecture/model
 
@@ -250,7 +262,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   `model` for a persona that cannot answer it.
 - **Proof:** `scripts/tests/mainworld.ts` — the resolved high-entropy dictionary's
   `architecture` matches the persona family in page and worker realms.
-- **Status:** open
+- **Status:** done
 
 ### BUG-11 — The battery proxy's bound methods are named `bound addEventListener`
 
@@ -267,7 +279,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   the map already keeps it stable per name.
 - **Proof:** `scripts/tests/mainworld.ts` (IMP-03 block) — `.name === 'addEventListener'`
   and the exact native-shaped source string.
-- **Status:** open
+- **Status:** done
 
 ### BUG-12 — `window.devicePixelRatio` is `[Replaceable]`, not read-only
 
@@ -285,7 +297,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` (GAP-48 block) — assign, read back the
   own value, and assert `Object.getOwnPropertyDescriptor(window,'devicePixelRatio')`
   has the native flags.
-- **Status:** open
+- **Status:** done
 
 ### BUG-13 — `KeyboardLayoutMap` proxy binds (and renames) methods it does not hoist
 
@@ -299,7 +311,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   the sibling proxies (`:4206-4209`, `:5686-5689`, `:6936-6940`) already do.
 - **Proof:** `scripts/tests/mainworld.ts` (PROP-06 block) — `forEach` identity is
   stable, its name is `forEach`, and `size`/`constructor` keep native shape.
-- **Status:** open
+- **Status:** done
 
 ### BUG-14 — Every worker bootstrap leaks a blob URL that is never revoked
 
@@ -318,7 +330,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` — the fake `URL` records created and
   revoked URLs; assert every created bootstrap URL is revoked exactly once and a
   repeated construction does not grow the live set.
-- **Status:** open
+- **Status:** done
 
 ### BUG-15 — The audio view proxy has no `defineProperty` trap, so a legal write is noised
 
@@ -335,7 +347,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` (BUG-08 block) — after a
   `defineProperty` write, the index reads back exactly and untouched neighbours
   are still noised; after `delete`, the index reads native.
-- **Status:** open
+- **Status:** done
 
 ### BUG-16 — `readPixels` ignores `Uint16Array`/`Uint32Array` destinations
 
@@ -354,7 +366,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` (IMP-36 block) — a `Uint16Array`
   destination differs between two seeds, is stable between two reads, and stays
   inside the element range.
-- **Status:** open
+- **Status:** done
 
 ### BUG-17 — The `createImageBitmap` fallback can return an ImageBitmap it already consumed
 
@@ -370,7 +382,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` — a fake `OffscreenCanvas` whose
   `getImageData` throws after `transferFromImageBitmap`; the resolved bitmap must
   still be drawable (or be a fresh native result), not the consumed one.
-- **Status:** open
+- **Status:** done
 
 ### BUG-18 — A `RESET_STATS` can be undone by a flush captured before it
 
@@ -387,7 +399,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   saw, and `applyStatistics` drops a stale tag. A reset's zeroing then always wins.
 - **Proof:** `scripts/tests/worker-state.ts` (CORE-09) — `RESET_STATS` and
   `GET_STATS` in one tick: the reply and the stored record are both zero.
-- **Status:** open
+- **Status:** done
 
 ### BUG-19 — `SS_GET_SALT` still waits behind the rotation queue and a 2 s timeout mints a page-local salt
 
@@ -406,7 +418,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/worker-state.ts` (IMP-65) — with a valid `ss_salt`,
   hold `chrome.tabs.reload` unresolved, start a rotation and assert `SS_GET_SALT`
   answers the stored salt inside the budget.
-- **Status:** open
+- **Status:** done
 
 ### BUG-20 — A `file://` content-script sender is treated as an extension page
 
@@ -425,7 +437,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/worker-state.ts` (IMP-08) — a `file://` tab sender gets
   `extension-page-only` for `ROTATE_NOW`/`RESET_STATS` and `origin-mismatch` for a
   cross-origin `SS_UPDATE_SITE_SETTING`; the popup/Options senders keep working.
-- **Status:** open
+- **Status:** done
 
 ### BUG-21 — `rotationCount` is concatenated, not incremented, when the stored value is a string
 
@@ -439,7 +451,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   in `getRotationStatus`.
 - **Proof:** `scripts/tests/worker-state.ts` — seed `rotationCount: '5'`, rotate,
   assert `rotationCount === 6` and `typeof === 'number'`.
-- **Status:** open
+- **Status:** done
 
 ### BUG-22 — A non-object `ss_site_settings` entry is spread into junk index keys
 
@@ -456,7 +468,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   mutator; report the replaced entry like GAP-86 does.
 - **Proof:** `scripts/tests/worker-state.ts` (GAP-86) — a string entry plus a pause
   patch leaves exactly `['enabled']` on the entry.
-- **Status:** open
+- **Status:** done
 
 ### BUG-23 — A paused origin with `rotationHours` keeps rotating on the alarm
 
@@ -473,7 +485,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/worker-state.ts` — a paused entry with a lapsed
   `rotationHours`/`lastRotation` leaves no `ss_salt:<origin>`, does not move
   `ss_salt_generation`, and does not arm the alarm.
-- **Status:** open
+- **Status:** done
 
 ### BUG-24 — `SS_TAB_READY` from a subframe answers its channel zero times
 
@@ -489,7 +501,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   `sendResponse({ success: true, stamped: false }); return false;`.
 - **Proof:** `scripts/tests/rotation.ts` (IP-46) — a `frameId: 3` report gets exactly
   one reply with `success: true`, and the top frame still stamps.
-- **Status:** open
+- **Status:** done
 
 ### BUG-25 — `SS_BOOTSTRAP_FAILED` stores an unbounded tab-supplied string
 
@@ -506,7 +518,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   extension page.
 - **Proof:** `scripts/tests/worker-state.ts` (IMP-12) — a 50 KB reason from a tab
   sender is stored at ≤ 80 characters (or a digested label).
-- **Status:** open
+- **Status:** done
 
 ### BUG-26 — The diagnostics export ships the *stored* config, not the effective one
 
@@ -524,7 +536,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/options.ts` (PROP-25) — the exported payload has one key
   per schema default and a never-stored key (e.g. `enableCanvasProtection`) is
   present and valid.
-- **Status:** open
+- **Status:** done
 
 ### BUG-27 — The Sites pause/resume button branches on its render-time state
 
@@ -542,7 +554,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/options.ts` — drive the click body with a chrome stub
   whose `ss_site_settings` disagrees with the render snapshot and assert the write
   is a resume (`enabled: true`/entry removed), not a re-pause.
-- **Status:** open
+- **Status:** done
 
 ### BUG-28 — A legacy per-surface flag can disable a surface that no control can re-enable
 
@@ -566,7 +578,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   leaves no key that changes the canvas decision while `GROUPS` renders no
   control, and names the rewritten key; `scripts/verify.ts`'s coverage gate keeps
   its exemption only while the key is still in the schema.
-- **Status:** open
+- **Status:** done
 
 ---
 
@@ -590,7 +602,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
   `buffer`/write-back behaviour unchanged (the existing assertions become the
   regression pin); `scripts/bench.ts` gains an audio-view line so the allocation
   drop is measured, not asserted by a surrogate.
-- **Status:** open
+- **Status:** done
 
 ### IMP-02 — Every hook report rewrites `ss_diagnostics` and calls the badge API even when nothing changed
 
@@ -608,7 +620,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/worker-state.ts` (GAP-25/PROP-10) — two identical
   reports produce one `session.set` and one badge call; a changed report still
   writes and re-badges.
-- **Status:** open
+- **Status:** done
 
 ### IMP-03 — A dead `context.siteSettings` and two open-coded copies of the site-settings write-back
 
@@ -625,7 +637,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/worker-state.ts` — the BUG-10/PROP-16/R3-12 assertions
   stay green, and a source-shape assertion pins one `readSiteSettingsMap()`-then-set
   site.
-- **Status:** open
+- **Status:** done
 
 ### IMP-04 — A dead `aria-valuetext` write, a duplicated `webrtcMode` alias, four row builders
 
@@ -647,7 +659,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/options.ts` — exactly one `aria-valuetext` write in the
   slider builder, no `flat.webrtcMode = flat.mode` in `options.js`, and every
   rendered row's text node carries `row-text`.
-- **Status:** open
+- **Status:** done
 
 ### IMP-05 — `.input--small` / `.persona-select` are applied but have no stylesheet rule
 
@@ -664,7 +676,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/ui-contract.ts` — every class name applied in
   `options.ts`/`options.html` resolves to a rule in `options.css` (the inverse of
   the existing unused-variable check).
-- **Status:** open
+- **Status:** done
 
 ---
 
@@ -686,7 +698,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/options.ts` — a `sanitizeSiteSettings({…noiseOverrides:{timingJitter:5}})`
   round trip keeps the value, the override handler clamps it against the bounds,
   and the export/import envelope preserves it.
-- **Status:** open
+- **Status:** done
 
 ### FEAT-02 — Per-origin rotations are never recorded, so the rotation counters under-report
 
@@ -704,7 +716,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/worker-state.ts` (CORE-06) — `ROTATE_ORIGIN` moves the
   recorded count exactly once, `ROTATE_ORIGIN` + `ROTATE_NOW` in one tick lose no
   increment, and the status reply carries the new field.
-- **Status:** open
+- **Status:** done
 
 ### FEAT-03 — The self-test samples the ISOLATED world, so it cannot see a MAIN-world failure
 
@@ -724,7 +736,7 @@ Owners are workstream labels, not people: **A** `content/hooks_*.ts` +
 - **Proof:** `scripts/tests/mainworld.ts` — drive the handshake, answer the sample,
   and assert a deliberately diverged surface is marked `mismatch` in the report;
   `scripts/tests/ui-contract.ts` — the card renders every `mainWorldOnly` id.
-- **Status:** open
+- **Status:** done
 
 ---
 
@@ -777,3 +789,70 @@ so the next audit starts from them instead of rediscovering them.
 - **`performance.now()`/`Date.now()`-adjacent review is clean** — no nondeterminism
   was found in any seed-derivation path this round; recorded here so the next
   audit does not repeat the sweep.
+## Closure notes
+
+Work the round needed that this file did not anticipate:
+
+- **BUG-28's first landing was itself a page-breaking bug, and only the browser
+  suite caught it.** Removing the three retired flags from the schema left them
+  in the MAIN world's `CONFIG_BOOLEAN_KEYS`, and the handshake refuses a payload
+  missing ANY key in that list - so every real payload was refused and the page
+  world installed nothing at all (36 of 49 Playwright specs failed on
+  `window.__ssHooksReady`). All 2283 unit checks stayed green, because
+  `scripts/lib/handshake-fixture.ts` synthesises every key the injector lists
+  instead of asking where the key comes from. The fix drops the retired names
+  from that list and makes the hooks and the injector read the
+  `enable<X>Protection` master alone; the gate that would have caught it on the
+  spot is new: `scripts/verify.ts` now proves every boolean the MAIN world
+  REQUIRES is a schema boolean (the check that already existed went the other
+  way only), and `scripts/tests/config.ts` pins the same two lists against each
+  other. A fixture that manufactures its own input cannot detect input drift.
+
+- **The two new port messages were renamed to the `ss` prefix.** They landed as
+  `MAIN_SAMPLE` / `MAIN_SAMPLE_RESULT`, which AGENTS.md §3 rule 1 forbids for a
+  new message type ("new globals, storage keys, and message types must use the
+  `ss` prefix"). They are `SS_MAIN_SAMPLE` / `SS_MAIN_SAMPLE_RESULT`, and the
+  AGENTS.md message list carries them.
+- **`scripts/bench.ts` had to be retargeted for BUG-02.** It extracted
+  `pixelNoise` from the shipped hook and required the literal
+  `fnvUpdate(prefixState, index)`, which the table-based selection deletes. It now
+  extracts the 256-entry table and `lowbias32` too, and gates what the shipped
+  source can prove on its own: stable per offset, never silent, and really taking
+  the table branch rather than falling through to the retired per-sample hash.
+  Cross-world agreement of the selection rule stays pinned in
+  `scripts/tests/hooks-shapes.ts`, where both worlds' code is evaluated.
+- **`content/hook_support.ts` needed the guard BUG-04 claimed.** `ssHookTrack`
+  was `if (t) t.increment(...)`, so a realm publishing a partial tracker threw
+  from inside a patched getter; it now checks `typeof t.increment === 'function'`.
+- **Two source-shape gates had to accept the new shapes** rather than one
+  implementation of them: the ISOLATED screen-reads gate now accepts
+  `ssHookTrack('screenReads')`, and the config-coverage gate no longer exempts
+  the three retired surface flags (they left the schema entirely).
+
+Proposals whose stated fix direction needed correcting while being implemented:
+
+- **IMP-03:** the two scheduled write-backs ask different questions (anchor "only
+  if no usable timestamp" vs stamp "the rotation just happened"), so one shared
+  mutator silently stopped recording the timestamp. The fix is one
+  `mutateSiteSetting` call site per write-back, with two named mutators.
+- **FEAT-02:** bumping the shared `rotationCount` would have moved the global
+  schedule for a per-origin rotation, because `lastRotation` drives the
+  countdown. The record carries a separate `perOriginRotationCount` /
+  `lastOriginRotation` pair instead.
+- **BUG-20:** reading the extension id literally refused the test harness's own
+  control-room sender; the predicate reads the live `chrome.runtime.id` and
+  treats a chrome-extension-scheme URL as an extension page only when the id is
+  unavailable. The `file://` refusal and the foreign-id case are asserted
+  separately.
+- **IMP-02:** a plain structural comparison can never be equal while every
+  mutator stamps a `*At` field first, so the comparison ignores the record's own
+  timestamps - otherwise two identical reports would always write.
+- **BUG-13:** memoising and registering `forEach` was not enough; the generic
+  fallback binds to the `Map.prototype` shadow, which has no `[[MapData]]`, so
+  the hoisted `forEach` runs on the real `Map` the layout map reads from.
+- **BUG-15:** a typed-array element cannot be deleted, so the mirror problem only
+  exists if a `deleteProperty` trap marks the index anyway; the trap marks only
+  what the engine really deleted.
+- **BUG-26:** the re-import half of the symptom only holds for the empty-config
+  case; the real property is that a fresh install now exports the effective
+  config.
