@@ -68,12 +68,19 @@
    * The tracker may not be installed yet (content/stats_tracker.js runs after
    * this file, and an early bootstrap return or a stripped test realm leaves it
    * absent), so the guard lives here once instead of in eighteen hook copies.
+   * BUG-04: the guard covers a tracker that exists without `increment` too. The
+   * hand-written copy this helper replaced was
+   * `if (globalThis.ssStatsTracker) globalThis.ssStatsTracker.increment(...)`,
+   * which throws a TypeError from inside a patched getter when the realm
+   * publishes a partial tracker - a page-triggerable break on a surface the
+   * hook exists to keep invisible. A counter that cannot be counted is not
+   * worth a thrown exception.
    * @param {string} counter - Counter name, e.g. 'canvasReads'.
    * @returns {void}
    */
   function hookTrack (counter: string): void {
     const t = globalThis.ssStatsTracker;
-    if (t) t.increment(counter);
+    if (t && typeof t.increment === 'function') t.increment(counter);
   }
   globalThis.ssHookTrack = hookTrack;
 })();

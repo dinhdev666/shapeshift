@@ -207,17 +207,29 @@
       // natively, not an own property of `performance`. Defining it on the
       // instance left `Object.getOwnPropertyNames(performance)` naming this
       // extension and kept the native getter readable.
+      // BUG-05: the MAIN copy counts a `performance.memory` READ as
+      // `sensorReads` - `bumpStat('sensorReads')` sits on the PATTERN
+      // `memory` accessor in page_world_injector.js, one bump per read of the
+      // object, not one per field of the triple. This world returned the same
+      // shaped values without counting anything, so the two halves of one
+      // README-listed surface disagreed about whether it had been read. Count on
+      // the accessor itself, through the shared guard, so the category matches
+      // MAIN and the count matches the number of reads the page made.
+      const readMemory = () => {
+        globalThis.ssHookTrack('sensorReads');
+        return noisedMemory;
+      };
       try {
         const perfProto = Object.getPrototypeOf(performance) || performance;
         try {
           Object.defineProperty(perfProto, 'memory', {
-            get: () => noisedMemory,
+            get: readMemory,
             enumerable: true,
             configurable: true
           });
         } catch (e) {
           Object.defineProperty(performance, 'memory', {
-            get: () => noisedMemory,
+            get: readMemory,
             enumerable: false,
             configurable: true
           });
@@ -640,14 +652,19 @@
         // of proxies. Guard on the object that is actually patched - the
         // installed `plugins` view - and mark it, so the second run is a no-op.
         if (globalThis.ssStealth && globalThis.ssStealth.isPatched(navTarget.plugins)) return;
+        // BUG-05 (label): both are NAVIGATOR-surface reads, so they are counted
+        // under `navigatorReads` - the label the surface actually has - and not
+        // under `sensorReads`, which inflated the sensor number. The MAIN copy
+        // counts them the same way now, so the two worlds agree on the category
+        // as well as the value.
         Object.defineProperty(navTarget, 'plugins', {
-          get: () => emptyPlugins,
+          get: () => { globalThis.ssHookTrack('navigatorReads'); return emptyPlugins; },
           enumerable: nativePlugins ? nativePlugins.enumerable : false,
           configurable: true
         });
         if (globalThis.ssStealth) globalThis.ssStealth.markPatched(emptyPlugins);
         Object.defineProperty(navTarget, 'mimeTypes', {
-          get: () => emptyMimeTypes,
+          get: () => { globalThis.ssHookTrack('navigatorReads'); return emptyMimeTypes; },
           enumerable: nativeMimeTypes ? nativeMimeTypes.enumerable : false,
           configurable: true
         });

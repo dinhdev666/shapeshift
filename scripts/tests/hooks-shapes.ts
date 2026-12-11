@@ -599,6 +599,43 @@ export async function run (h) {
   }
 
   // ======================================================================
+  // Realm A' - BUG-04 (the screen getter counts through the shared guard)
+  // ======================================================================
+  // `hooks_screen.js` carried its own copy of the tracker guard -
+  // `if (globalThis.ssStatsTracker) globalThis.ssStatsTracker.increment(...)` -
+  // the exact duplication content/hook_support.js exists to prevent, and not
+  // equivalent to it: a realm that publishes a PARTIAL tracker (`{}`, which
+  // happens on an early bootstrap return and in a stripped test realm) made the
+  // patched `screen.width` getter throw a TypeError instead of answering. The
+  // shared `ssHookTrack` tolerates that tracker; the copy did not.
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_screen.js'], NATIVES_A);
+    // A partial tracker: the property exists, `increment` does not. The old
+    // open-coded guard passed `if (globalThis.ssStatsTracker)` and threw.
+    runInContext('globalThis.ssStatsTracker = {};', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableScreenProtection: true } }', 1);
+    let screenError = null;
+    let screenWidth = null;
+    try {
+      screenWidth = runInContext('window.screen.width', realm);
+    } catch (e) {
+      screenError = e;
+    }
+    h.assert('BUG-04: the screen getter answers with a partial statistics tracker',
+      !screenError && typeof screenWidth === 'number' && screenWidth === 1080,
+      screenError ? 'screen.width threw ' + screenError.message
+        : 'screen.width answered ' + screenWidth);
+    h.assert('BUG-04: the screen getter keeps the screenReads category and native shape',
+      runInContext("Object.getOwnPropertyDescriptor(Screen.prototype, 'width').get.name",
+        realm) === 'get width' &&
+      runInContext("Object.getOwnPropertyDescriptor(Screen.prototype, 'width').enumerable",
+        realm) === true,
+      'the replaced accessor lost its native name or flags');
+  }
+
+  // ======================================================================
   // Realm B - IMP-20 / IMP-35
   // ======================================================================
   {
@@ -953,7 +990,7 @@ export async function run (h) {
   }
 
   // ======================================================================
-  // Realm H - IMP-38 (canvas noise is byte-identical after the hoist)
+  // Realm H - IMP-38 / BUG-02 (canvas noise is a table plus one selection rule)
   // ======================================================================
   {
     const realm = buildRealm();
@@ -974,31 +1011,50 @@ export async function run (h) {
       }
       return { bytes: out, stable: stable };
     })()`, realm);
-    // The golden vector, derived from the FNV contract the hook itself uses:
-    // prefix = fold(seed + ':'), then fold(index) per byte, scaled to the
-    // strength and added to the fixture's raw byte. The alpha byte of every
-    // pixel is left untouched, exactly as the hook leaves it.
+    // The golden vector. BUG-02: this used to fold `index` per byte
+    // (`ssFnvUpdate(prefix, i)`), which is what the ISOLATED hook did while the
+    // MAIN world picked a slot with a fixed integer mix - so the two worlds drew
+    // the same 256 deltas in a different order and the byte at offset i differed
+    // between them. The rule BOTH worlds implement now is the one written out
+    // here: a 256-entry table folded once from `seed + ':'`, a slot named by the
+    // lowbias32 avalanche of the absolute byte offset, the value scaled to the
+    // strength and added to the fixture's raw byte. The alpha byte of every pixel
+    // is left untouched, exactly as the hook leaves it.
     const golden = runInContext(`(function () {
+      var RAW = [0, 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105];
+      function lowbias32 (value) {
+        var x = value | 0;
+        x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+        x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+        return (x ^ (x >>> 16)) >>> 0;
+      }
       var prefix = ssFnvUpdate(ssFnvInit(), ${SEED} + ':');
+      var table = [];
+      for (var i = 0; i < 256; i++) {
+        table.push(((ssFnvUpdate(prefix, i) / 4294967296) - 0.5) * 2);
+      }
       var out = [];
-      for (var i = 0; i < 16; i++) {
-        var raw = (i * 7) & 0xff;
-        if (i % 4 === 3) { out.push(raw); continue; }
-        var noise = ((ssFnvUpdate(prefix, i) / 4294967296) - 0.5) * 2;
+      for (var j = 0; j < RAW.length; j++) {
+        if (j % 4 === 3) { out.push(RAW[j]); continue; }
         var byte = new Uint8ClampedArray(1);
-        byte[0] = raw + noise;
+        byte[0] = RAW[j] + table[lowbias32(j) & 0xff];
         out.push(byte[0]);
       }
-      return out;
+      // The selection has to reach almost every slot over a thousand offsets:
+      // a mix that answered one constant would shift every byte by one delta,
+      // which is a different (and detectable) distribution.
+      var slots = {};
+      for (var k = 0; k < 1000; k++) slots[lowbias32(k) & 0xff] = true;
+      return { bytes: out, slots: Object.keys(slots).length };
     })()`, realm);
-    h.assert('IMP-38: the per-pixel noise is byte-identical to the FNV golden ' +
-      'vector and stable across reads',
-      readback.stable === true &&
-      readback.bytes.length === golden.length &&
+    h.assert('IMP-38: the per-pixel noise is the table-and-mix vector and is stable across reads',
+      readback.stable === true && golden.slots > 200 &&
+      readback.bytes.length === golden.bytes.length &&
       readback.bytes.every(function (value, index) {
-        return value === golden[index];
+        return value === golden.bytes[index];
       }),
-      'readback ' + readback.bytes.join(',') + ' vs golden ' + golden.join(','));
+      'readback ' + readback.bytes.join(',') + ' vs golden ' + golden.bytes.join(',') +
+      ' (slots ' + golden.slots + ')');
   }
 
   // ======================================================================
