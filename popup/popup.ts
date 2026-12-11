@@ -11,9 +11,13 @@ const DEFAULTS = globalThis.ssFlatDefaults || {};
 // declared 18 `enable*Protection` surfaces, so the hero percentage, the
 // "N of M modules" line and #moduleCounter all under-reported coverage and five
 // surfaces (media devices, touch, user agent, media codecs, detection
-// resistance) could not be reached from the popup at all. Every chip key must be
-// a schema key: scripts/tests/ui-contract.ts fails if the two lists drift.
-const MODULES = [
+// resistance) could not be reached from the popup at all. The chips' ORDER and
+// membership now come from the one ordered surface list the schema publishes
+// (ssConfigSchema.surfaceKeys, core/config-schema.ts) - popup.html loads that
+// file before this controller - so a key added to one page cannot be missing
+// from the other. This table only names the label and icon for each key;
+// scripts/tests/options.ts asserts it covers the schema list.
+const MODULE_CHIPS = [
   { key: 'enableCanvasProtection', label: 'Canvas', icon: 'M3 3h18v18H3zM3 9h18M9 21V9' },
   { key: 'enableWebGlProtection', label: 'WebGL', icon: 'M12 2 3 7v10l9 5 9-5V7l-9-5Z' },
   { key: 'enableWebGPUProtection', label: 'WebGPU', icon: 'M4 7h16v10H4zM9 12h6M12 9v6' },
@@ -33,6 +37,15 @@ const MODULES = [
   { key: 'enableUserAgentProtection', label: 'User agent', icon: 'M12 3a9 9 0 0 0-9 9h4a5 5 0 0 1 5-5V3ZM21 12a9 9 0 0 0-9-9v4a5 5 0 0 1 5 5h4ZM12 21a9 9 0 0 0 9-9h-4a5 5 0 0 1-5 5v4ZM3 12a9 9 0 0 0 9 9v-4a5 5 0 0 1-5-5H3Z' },
   { key: 'enableDetectionResistance', label: 'Detection', icon: 'M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3ZM9 12l2 2 4-4' }
 ];
+const MODULE_ORDER: string[] = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.surfaceKeys) || [];
+const MODULES = MODULE_ORDER.map(function (key) {
+  // A key with no chip is a test failure (scripts/tests/options.ts asserts this
+  // table covers the schema list); render a blank chip rather than take the
+  // whole popup down for it.
+  const chip = MODULE_CHIPS.filter(function (entry) { return entry.key === key; })[0] ||
+    { key: key, label: '', icon: '' };
+  return { key: key, label: chip.label, icon: chip.icon };
+});
 
 interface PopupElement extends HTMLElement {
   checked: boolean;
@@ -42,11 +55,10 @@ interface PopupElement extends HTMLElement {
 
 type StorageData = Record<string, any>;
 
-interface SiteSettingDelta {
-  clear?: boolean;
-  patch?: Record<string, unknown>;
-  unset?: string[];
-}
+// CORE-02: `SsSiteSettingDelta` - one origin's change as the smallest delta the
+// worker's merge understands - is declared once, beside the helpers that build
+// it (ui/site-settings.ts) and published to these pages through
+// ui/ui-globals.d.ts. This controller keeps no copy of the shape.
 
 type Protectable = boolean | 'unavailable';
 
@@ -130,24 +142,12 @@ function storageErrorMessage (): string {
 // the worker had edited in the meantime. AGENTS.md §6 is explicit: outside the
 // worker nobody writes the whole key, a page-local write is the last resort and
 // it must be narrowed to the origins in `origins`. Re-read the key and apply the
-// same deltas the message would have carried.
-async function applySiteSettingDeltas (origins: Record<string, SiteSettingDelta>): Promise<boolean> {
+// same deltas the message would have carried, through the shared merge in
+// ui/site-settings.js.
+async function writeSiteSettingsLocally (origins: Record<string, SsSiteSettingDelta>): Promise<boolean> {
   const data = await storageGet(['ss_site_settings']);
   if (lastStorageError) return false;
-  const store = Object.assign({}, data.ss_site_settings || {});
-  Object.keys(origins).forEach(function (origin) {
-    const delta = origins[origin];
-    if (delta.clear) { delete store[origin]; return; }
-    const entry = Object.assign({}, store[origin] || {}, delta.patch || {});
-    (delta.unset || []).forEach(function (key) { delete entry[key]; });
-    // Absence means protected, so an entry holding nothing but enabled:true is
-    // not state and must not be written back as one.
-    const carriesState = Object.keys(entry).some(function (key) {
-      return key !== 'enabled' || entry[key] === false;
-    });
-    if (carriesState) store[origin] = entry;
-    else delete store[origin];
-  });
+  const store = applySiteSettingDeltas(data.ss_site_settings || null, origins);
   const saved = await storageSet({ ss_site_settings: store });
   if (!saved) return false;
   return true;
@@ -195,7 +195,7 @@ async function writeSiteSettings (next: Record<string, any>, previous: Record<st
     return false;
   }
   // GAP-14: only this page's delta lands, never the whole map.
-  return await applySiteSettingDeltas(origins);
+  return await writeSiteSettingsLocally(origins);
 }
 
 // BUG-13: the hero used to read `entry.enabled !== false` and ignore
@@ -231,7 +231,7 @@ async function reloadRotationTabs (config: Record<string, any>): Promise<number>
     tabs = config.rotationReloadScope === 'all'
       ? await chrome.tabs.query({})
       : await chrome.tabs.query({ active: true });
-  } catch (e) {
+  } catch (_) {
     return 0;
   }
   let reloaded = 0;
@@ -274,7 +274,7 @@ async function runFallbackRotation (config: Record<string, any>): Promise<{ reco
   try {
     const saltKeys = await rotationSaltKeys();
     if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
-  } catch (e) {
+  } catch (_) {
     // The salt wipe is best effort; the reload below still happens.
     recorded = false;
   }
@@ -294,7 +294,7 @@ async function activeTab (): Promise<chrome.tabs.Tab | null> {
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     return tabs && tabs[0] ? tabs[0] : null;
-  } catch (e) { return null; }
+  } catch (_) { return null; }
 }
 
 // --- protectable origin (GAP-33) begin ---
@@ -312,12 +312,12 @@ function originOf (tab: chrome.tabs.Tab | null): string | null {
     const url = new URL(tab.url);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     return url.origin;
-  } catch (e) { return null; }
+  } catch (_) { return null; }
 }
 
 function hostOf (tab: chrome.tabs.Tab | null): string {
   if (!tab || !tab.url) return 'this page';
-  try { return new URL(tab.url).hostname || 'this page'; } catch (e) { return 'this page'; }
+  try { return new URL(tab.url).hostname || 'this page'; } catch (_) { return 'this page'; }
 }
 
 // The per-site controls act on `ss_site_settings[origin]`, so on a page with no
@@ -519,7 +519,7 @@ async function loadDiagnostics (): Promise<void> {
         $('failedHooksSection').hidden = failed === 0;
       }
     }
-  } catch (e) {
+  } catch (_) {
     // diagnostics optional; never break the popup
   }
 }
@@ -594,7 +594,7 @@ async function loadRotation (): Promise<void> {
         if (rotationTimer !== null) clearInterval(rotationTimer);
       });
     }
-  } catch (e) {
+  } catch (_) {
     unavailable();
   }
 }
@@ -610,7 +610,7 @@ async function main (): Promise<void> {
 
   const bv = document.getElementById('brandVersion');
   if (bv && chrome && chrome.runtime && chrome.runtime.getManifest) {
-    try { bv.textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) { /* ignore */ }
+    try { bv.textContent = 'v' + chrome.runtime.getManifest().version; } catch (_) { /* ignore */ }
   }
   const tab = await activeTab();
   const origin = originOf(tab);
@@ -739,7 +739,7 @@ async function main (): Promise<void> {
       try {
         const res = await chrome.runtime.sendMessage({ type: 'ROTATE_NOW' });
         rotated = !!(res && res.success);
-      } catch (e) { /* fall through to the local path */ }
+      } catch (_) { /* fall through to the local path */ }
       if (!rotated) {
         // SHAPE-18 / IMP-116: one helper performs the scope-aware reload and the
         // local salt wipe, so the fallback can no longer differ from what the
@@ -799,7 +799,7 @@ async function main (): Promise<void> {
       // looked broken. Report it the way every other failure here is reported.
       try {
         await chrome.runtime.openOptionsPage();
-      } catch (e) {
+      } catch (_) {
         toast('Could not open the settings page');
       }
     });
@@ -836,7 +836,7 @@ async function main (): Promise<void> {
         const reloaded = await reloadTab(tab && tab.id);
         toast('Identity reset for ' + host + (reloaded ? ' - tab reloaded' : ' - reload the page'));
         setTimeout(function () { window.close(); }, 900);
-      } catch (e) {
+      } catch (_) {
         toast(rotationRefusalMessage('', host));
         rotateOrigin.disabled = false;
       }

@@ -47,7 +47,7 @@
         return { challenge: false, reason: 'no-module' };
       }
       return antiBot.detect(window, document);
-    } catch (e) {
+    } catch (_) {
       return { challenge: false, reason: 'error' };
     }
   }
@@ -60,7 +60,7 @@
   function resolveScope () {
     try {
       if (isRealOrigin(location.origin)) return location.origin;
-    } catch (e) {
+    } catch (_) {
       // No readable location (detached frame); keep going.
     }
 
@@ -77,18 +77,18 @@
           if (isRealOrigin(inherited[i])) return inherited[i];
         }
       }
-    } catch (e) {
+    } catch (_) {
       // Not supported (older Chrome) or blocked: fall through to the walk.
     }
 
     const ancestors = [];
-    try { if (window.parent && window.parent !== window) ancestors.push(window.parent); } catch (e) { }
-    try { if (window.top && window.top !== window && window.top !== window.parent) ancestors.push(window.top); } catch (e) { }
+    try { if (window.parent && window.parent !== window) ancestors.push(window.parent); } catch (_) { }
+    try { if (window.top && window.top !== window && window.top !== window.parent) ancestors.push(window.top); } catch (_) { }
     for (let i = 0; i < ancestors.length; i++) {
       try {
         const ancestorOrigin = ancestors[i].location.origin;
         if (isRealOrigin(ancestorOrigin)) return ancestorOrigin;
-      } catch (e) {
+      } catch (_) {
         // Cross-origin ancestor: unreadable, try the next one.
       }
     }
@@ -102,7 +102,7 @@
         const parsed = new URL(document.referrer);
         if (isRealOrigin(parsed.origin)) return parsed.origin;
       }
-    } catch (e) {
+    } catch (_) {
       // Unparseable referrer: no scope.
     }
 
@@ -165,7 +165,7 @@
         });
         if (sent && typeof sent.catch === 'function') sent.catch(function () { });
       }
-    } catch (e) {
+    } catch (_) {
       // Diagnostics are optional; fail-closed is the contract.
     }
     return reason;
@@ -182,7 +182,7 @@
         const sent = chrome.runtime.sendMessage({ type: 'SS_TAB_READY', generation: generation });
         if (sent && typeof sent.catch === 'function') sent.catch(function () { });
       }
-    } catch (e) {
+    } catch (_) {
       // The service worker falls back to stamping at `complete`.
     }
   }
@@ -208,7 +208,7 @@
           const value = result ? result.ss_salt_generation : undefined;
           resolve(typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
         });
-      } catch (e) {
+      } catch (_) {
         resolve(null);
       }
     });
@@ -265,7 +265,7 @@
       // so stop before deriving - and write NO diagnostic, because a clean
       // badge is the honest signal for a surface that never ran.
       let docOrigin = null;
-      try { docOrigin = typeof location !== 'undefined' ? location.origin : null; } catch (e) { docOrigin = null; }
+      try { docOrigin = typeof location !== 'undefined' ? location.origin : null; } catch (_) { docOrigin = null; }
       if (docOrigin && docOrigin !== 'null' && !/^https?:\/\//.test(docOrigin)) {
         if (config.debug) console.log('[shapeshift][bootstrap] Non-http(s) document; skipping derivation');
         return null;
@@ -522,10 +522,10 @@
       if (liveConfig && typeof liveConfig === 'object' && !Array.isArray(liveConfig) && liveConfig !== config) {
         for (const liveKey in liveConfig) {
           if (Object.prototype.hasOwnProperty.call(config, liveKey)) continue;
-          try { delete liveConfig[liveKey]; } catch (e) { /* frozen in a test sandbox */ }
+          try { delete liveConfig[liveKey]; } catch (_) { /* frozen in a test sandbox */ }
         }
         for (const configKey in config) {
-          try { liveConfig[configKey] = config[configKey]; } catch (e) { /* frozen */ }
+          try { liveConfig[configKey] = config[configKey]; } catch (_) { /* frozen */ }
         }
       } else if (!liveConfig) {
         globalThis.ssConfig = config;
@@ -599,16 +599,25 @@
       // the ambient declaration for `ssStatsTracker` lives in
       // core/global-types.d.ts, which this change does not own. The property is
       // published by content/stats_tracker.js next to `increment` and `flush`.
+      //
+      // `SS_CONFIG` is a contract (AGENTS.md section 3): the type, the protocol
+      // version and the two fields the injector hard-requires, and nothing else.
+      // Both send sites below - the first attempt and the opaque-origin retry -
+      // hand `openMainBridge` this one shape, so a change to it cannot update one
+      // path and leave the other answering an older payload. It is a builder, not
+      // a shared object: each call still produces a fresh message, exactly as the
+      // two inline literals did.
+      const buildConfigMessage = () => ({
+        type: 'SS_CONFIG',
+        protocol: 1,
+        config: config,
+        seed: seed
+      });
       const tracker = globalThis.ssStatsTracker;
       const mainPort = typeof MessageChannel === 'undefined' || !tracker ||
         typeof tracker.openMainBridge !== 'function'
         ? null
-        : tracker.openMainBridge({
-          type: 'SS_CONFIG',
-          protocol: 1,
-          config: config,
-          seed: seed
-        });
+        : tracker.openMainBridge(buildConfigMessage());
       const initMessage = {
         type: 'SS_INIT_PAGE_HOOKS',
         protocol: 1
@@ -639,7 +648,7 @@
           chrome.runtime.sendMessage({ type: 'SS_INJECT_MAIN' }, function () {
             if (chrome.runtime.lastError) { /* worker gone; the posts below still run */ }
           });
-        } catch (e) { /* no runtime (unit harness): retries below still run */ }
+        } catch (_) { /* no runtime (unit harness): retries below still run */ }
         const RETRY_DELAYS = [0, 120, 350, 800, 1500];
         RETRY_DELAYS.forEach(function (delay) {
           setTimeout(function () {
@@ -649,14 +658,9 @@
               // MAIN world a dead end and the handshake would be lost for good.
               const retry = !tracker || typeof tracker.openMainBridge !== 'function'
                 ? null
-                : tracker.openMainBridge({
-                  type: 'SS_CONFIG',
-                  protocol: 1,
-                  config: config,
-                  seed: seed
-                });
+                : tracker.openMainBridge(buildConfigMessage());
               window.postMessage(initMessage, postTarget, retry ? [retry] : []);
-            } catch (e) { /* detached */ }
+            } catch (_) { /* detached */ }
           }, delay);
         });
       }

@@ -1037,7 +1037,8 @@ export async function run (h) {
   const popupStorageBlock = sliceFrom(popupJs, 'let lastStorageError = null;', '// BUG-13: the hero');
   h.assert('GAP-14 the popup storage and delta helpers are a marked, executable block',
     popupStorageBlock.indexOf('async function writeSiteSettings (') !== -1 &&
-    popupStorageBlock.indexOf('applySiteSettingDeltas') !== -1,
+    popupStorageBlock.indexOf('async function writeSiteSettingsLocally (') !== -1 &&
+    popupStorageBlock.indexOf('applySiteSettingDeltas(data.ss_site_settings') !== -1,
     'a marker moved, so the fallback assertions below would test nothing');
   const popupWriteFactory = new Function('chrome', 'toast', sharedDeltaBlock + '\n' + popupStorageBlock
     + '\nreturn { writeSiteSettings: writeSiteSettings };');
@@ -1061,7 +1062,8 @@ export async function run (h) {
     gap14Store['https://a.example'].reason === 'Paused in popup',
     JSON.stringify(gap14Store['https://a.example']));
   h.assert('GAP-14 the fallback writes the narrowed delta, not the whole snapshot',
-    popupJs.indexOf('applySiteSettingDeltas(origins)') !== -1 &&
+    popupJs.indexOf('writeSiteSettingsLocally(origins)') !== -1 &&
+    popupJs.indexOf('function applySiteSettingDeltas (') === -1 &&
     popupJs.indexOf('Object.assign({}, next || {})') === -1,
     'the dead-channel path still writes the map it read at click time');
 

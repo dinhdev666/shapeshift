@@ -54,23 +54,10 @@
     // `Object.keys(navigator.mediaDevices)` away from naming the extension.
     // Define on the prototype, copy the replaced flags, and fall back to the
     // instance only when the prototype is locked (the IMP-20 shape
-    // hooks_media.js uses for `decodingInfo`).
-    function defineInterfaceMethod (holder, prop, wrapper) {
-      const proto = Object.getPrototypeOf(holder) || holder;
-      const desc = Object.getOwnPropertyDescriptor(proto, prop);
-      const flags = {
-        value: wrapper,
-        writable: desc ? desc.writable : true,
-        enumerable: desc ? desc.enumerable : false,
-        configurable: true
-      };
-      try {
-        Object.defineProperty(proto, prop, flags);
-      } catch (e) {
-        Object.defineProperty(holder, prop, flags);
-      }
-      return wrapper;
-    }
+    // hooks_media.js uses for `decodingInfo`). The definer itself is shared
+    // with the other hook files through content/hook_support.js
+    // (ssDefineInterfaceMethod), so the descriptor written here is literally the
+    // same code.
 
     // P1 2.2/2.3: SDP fingerprint bytes, ICE credential suffixes and device
     // labels used to be drawn from the streaming PRNG inside each call, so two
@@ -134,9 +121,7 @@
         // wrapper - the GAP-85 shape hooks_sensors.js already uses.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.createOffer)) {
           pc.createOffer = function (options) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             // Force relay candidates if configured. Same rule as the
             // constructor: pass a copy, never mutate the page's options object.
@@ -155,9 +140,7 @@
         // R3-03: mark the installed wrapper, not the shared prototype native.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.createAnswer)) {
           pc.createAnswer = function (_options) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             log('[shapeshift][webrtc] createAnswer called');
             return origCreateAnswer.apply(this, arguments);
@@ -170,9 +153,7 @@
         // R3-03: mark the installed wrapper, not the shared prototype native.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.setLocalDescription)) {
           pc.setLocalDescription = function (description) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             if (description && description.sdp) {
               let modifiedSdp = description.sdp;
@@ -221,7 +202,7 @@
               let modifiedDesc;
               try {
                 modifiedDesc = new RTCSessionDescription({ type: description.type, sdp: modifiedSdp });
-              } catch (e) {
+              } catch (_) {
                 modifiedDesc = { type: description.type, sdp: modifiedSdp };
               }
 
@@ -238,9 +219,7 @@
         // R3-03: mark the installed wrapper, not the shared prototype native.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.setRemoteDescription)) {
           pc.setRemoteDescription = function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             log('[shapeshift][webrtc] setRemoteDescription called');
             return origSetRemoteDescription.apply(this, arguments);
@@ -253,9 +232,7 @@
         // R3-03: mark the installed wrapper, not the shared prototype native.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.addIceCandidate)) {
           pc.addIceCandidate = function (candidate) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             // P1: the blocked path returned a bare Promise, so the caller could
             // not tell whether the candidate had actually been added and any
@@ -275,7 +252,7 @@
               // even that throws.
               try {
                 return origAddIceCandidate.call(this);
-              } catch (e) {
+              } catch (_) {
                 return Promise.resolve();
               }
             }
@@ -310,12 +287,10 @@
         // second ISOLATED install returns here instead of stacking a second
         // wrapper, and the realm owns no key its native does not.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(navigator.mediaDevices.getUserMedia)) {
-          const installedGetUserMedia = defineInterfaceMethod(
+          const installedGetUserMedia = globalThis.ssDefineInterfaceMethod(
             navigator.mediaDevices, 'getUserMedia',
             function getUserMedia () {
-              if (globalThis.ssTimingUtils) {
-                globalThis.ssTimingUtils.randomDelaySync();
-              }
+              globalThis.ssJitter();
               log('[shapeshift][webrtc] getUserMedia called');
               return origGetUserMedia.apply(this, arguments);
             });
@@ -335,9 +310,7 @@
         // stacking a second layer, and the realm owns no key its native does not.
         if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(navigator.mediaDevices.enumerateDevices)) {
           const installedEnumerateDevices = async function enumerateDevices () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             const devices = await origEnumerateDevices.call(this);
             const randomizeIds = config.mediaDevices?.randomizeDeviceIds !== false;
@@ -470,7 +443,7 @@
             log(`[shapeshift][media] enumerateDevices: ${devices.length} devices, IDs randomized: ${randomizeIds}, labels spoofed: ${spoofLabels}`);
             return modifiedDevices;
           };
-          defineInterfaceMethod(navigator.mediaDevices, 'enumerateDevices', installedEnumerateDevices);
+          globalThis.ssDefineInterfaceMethod(navigator.mediaDevices, 'enumerateDevices', installedEnumerateDevices);
           if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedEnumerateDevices);
 
           log('[shapeshift][media] enumerateDevices hooked successfully');

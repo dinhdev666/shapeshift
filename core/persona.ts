@@ -395,7 +395,7 @@
   function canonicalName (zone: string): string | null {
     try {
       return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
-    } catch (e) {
+    } catch (_) {
       return null;
     }
   }
@@ -471,7 +471,7 @@
       }
       const asUTC = Date.UTC(+m.year, +m.month - 1, +m.day, +m.hour, +m.minute, +m.second);
       return Math.round((asUTC - ms) / 60000);
-    } catch (e) {
+    } catch (_) {
       return null;
     }
   }
@@ -701,7 +701,7 @@
     let zone = null;
     try {
       zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-    } catch (e) {
+    } catch (_) {
       zone = null;
     }
     hostHints = {
@@ -786,7 +786,7 @@
       Object.freeze(record.zones);
       if (record.languages) Object.freeze(record.languages);
       return Object.freeze(record);
-    } catch (e) {
+    } catch (_) {
       return record;
     }
   }

@@ -11,6 +11,8 @@ import { test, expect } from './fixtures.js';
 import {
   canvasFingerprint,
   openOrigin,
+  optionsUrl,
+  readRotationInfo,
   serviceWorker,
   surfaceSnapshot,
   waitForHooks,
@@ -39,20 +41,11 @@ test.describe('rotation', () => {
     const beforeSnapshot = await surfaceSnapshot(page);
 
     const worker = await serviceWorker(context);
-    const startInfo = await worker.evaluate(async () => {
-      const stored =
-        await chrome.storage.local.get<RotationStorage>('ss_rotation_info');
-      return {
-        count: (stored.ss_rotation_info || {}).rotationCount || 0,
-        lastRotation: (stored.ss_rotation_info || {}).lastRotation || null,
-      };
-    });
+    const startInfo = await readRotationInfo(worker);
 
     // The real control: Settings -> Identity -> "Rotate now".
     const options = await context.newPage();
-    await options.goto(
-      `chrome-extension://${extensionId}/options/options.html`
-    );
+    await options.goto(optionsUrl(extensionId));
     await options.click('[data-panel="identity"]');
     await options.waitForSelector('#panel-identity.active', {
       state: 'visible',
@@ -81,14 +74,7 @@ test.describe('rotation', () => {
       )
       .toBeGreaterThan(startInfo.count);
 
-    const afterInfo = await worker.evaluate(async () => {
-      const stored =
-        await chrome.storage.local.get<RotationStorage>('ss_rotation_info');
-      return {
-        count: (stored.ss_rotation_info || {}).rotationCount || 0,
-        lastRotation: (stored.ss_rotation_info || {}).lastRotation || null,
-      };
-    });
+    const afterInfo = await readRotationInfo(worker);
     expect(afterInfo.lastRotation).not.toBe(startInfo.lastRotation);
     // The retired log must stay gone: a rotation is not allowed to bring the
     // per-rotation timeline back, whatever else it writes.

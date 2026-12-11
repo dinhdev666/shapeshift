@@ -19,7 +19,9 @@
 //     file text with comments stripped, which is the repo convention, so the
 //     prose explaining a removal cannot satisfy its own assertion.
 import { createContext, runInContext } from 'node:vm';
-import { completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS } from '../lib/handshake-fixture.ts';
+import {
+  completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS, makePortPair
+} from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
 import { loadInjectorRealm } from '../lib/injector-realm.ts';
 import { defineNav } from '../lib/vm-realm.ts';
@@ -130,6 +132,29 @@ function canvasDigest (realm) {
   let digest = 0;
   for (let i = 0; i < data.length; i++) digest = (digest * 33 + data[i]) >>> 0;
   return digest;
+}
+
+/**
+ * BUG-05 / IMP-17 / IMP-18 / IMP-81 / PROP-06: `String(fn)` has to be answered
+ * by the realm that owns `fn`, because that is the realm whose toString guard
+ * the injector installed. The probe is defined NON-enumerably, so measuring the
+ * source text cannot disturb the key lists the same block asserts on, and it is
+ * deleted in a `finally` even when the read throws.
+ *
+ * One definition, because five blocks used to carry their own copy of it (with
+ * the realm spelled `w`, `gw` or `realm`) and a fix to one copy - the
+ * non-enumerable flag, the `finally` - silently missed the other four.
+ * @param {object} realm - Contextified realm whose guard should answer.
+ * @param {Function} fn - The function to stringify.
+ * @returns {string} `String(fn)` as that realm's own guard renders it.
+ */
+function sourceInRealm (realm, fn) {
+  Object.defineProperty(realm, '__probeFn', {
+    value: fn, writable: true, enumerable: false, configurable: true
+  });
+  try { return runInContext('String(__probeFn)', realm); } finally {
+    delete realm.__probeFn;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -950,21 +975,13 @@ function buildRealm (origin) {
  * from the page's point of view - there is no name for either one.
  *
  * Exported because scripts/tests/persona.ts drives the same handshake and must
- * not keep a second spelling of the bridge.
+ * not keep a second spelling of the bridge. The one implementation lives in
+ * scripts/lib/handshake-fixture.ts, beside the config fixture the same
+ * handshakes are driven with, and is re-exported here so persona.ts and
+ * hooks-detection.ts keep importing it from this suite.
  * @returns {{local: object, remote: object}} This world's end and the MAIN end.
  */
-export function makePortPair () {
-  const make = () => ({
-    onmessage: null,
-    postMessage: null,
-    close () { this.onmessage = null; }
-  });
-  const local = make();
-  const remote = make();
-  local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
-  remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
-  return { local, remote };
-}
+export { makePortPair };
 
 /**
  * Run the injector inside a fresh fake realm and drive the real handshake.
@@ -1600,12 +1617,7 @@ export async function run (h) {
   // `String(b.addEventListener)` printed `function () { [native code] }` with no
   // name where native answers `function addEventListener() { [native code] }`.
   // The member is registered now, so both the label and `.name` are its own.
-  const batteryMemberSource = (() => {
-    Object.defineProperty(w, '__probeFn', {
-      value: battery.addEventListener, writable: true, enumerable: false, configurable: true
-    });
-    try { return runInContext('String(__probeFn)', w); } finally { delete w.__probeFn; }
-  })();
+  const batteryMemberSource = sourceInRealm(w, battery.addEventListener);
   h.assert('BUG-11: the battery proxy’s bound members keep their own name and source',
     battery.addEventListener.name === 'addEventListener' &&
     battery.removeEventListener.name === 'removeEventListener' &&
@@ -2961,18 +2973,12 @@ export async function run (h) {
   // `.name` was '' and `String(x.m)` printed the shim - three probes for one
   // expression, on surfaces a page reaches without any product knowledge.
   {
-    const probeInRealm = (fn) => {
-      Object.defineProperty(w, '__probeFn', {
-        value: fn, writable: true, enumerable: false, configurable: true
-      });
-      try { return runInContext('String(__probeFn)', w); } finally { delete w.__probeFn; }
-    };
     const memberChecks = (label, obj, keys, arities) => {
       const bad = [];
       keys.forEach((key) => {
         const first = obj[key];
         const second = obj[key];
-        const source = probeInRealm(first);
+        const source = sourceInRealm(w, first);
         if (first !== second) bad.push(label + '.' + key + ' is a fresh function per read');
         else if (typeof first !== 'function') bad.push(label + '.' + key + ' is not callable');
         else if (first.name !== key) bad.push(label + '.' + key + '.name=' + JSON.stringify(first.name));
@@ -3036,8 +3042,8 @@ export async function run (h) {
       layoutMap[Symbol.iterator] === layoutMap.entries &&
       layoutMap.get('KeyQ') === 'q' && layoutMap.has('KeyW') === true &&
       Array.from(layoutMap.keys()).length === layoutMap.size,
-      'iterator=' + probeInRealm(layoutMap[Symbol.iterator]) +
-        ' entries=' + probeInRealm(layoutMap.entries));
+      'iterator=' + sourceInRealm(w, layoutMap[Symbol.iterator]) +
+        ' entries=' + sourceInRealm(w, layoutMap.entries));
     // BUG-13: the non-method members keep the native shape beside the memoised
     // ones - `size` is a number, `constructor` is the interface, and the fresh
     // `forEach` still iterates the masked pairs.
@@ -3123,14 +3129,6 @@ export async function run (h) {
     const adapter = await gw.navigator.gpu.requestAdapter();
     const info = adapter.info;
     const infoProto = Object.getPrototypeOf(info);
-    const sourceInRealm = (fn) => {
-      Object.defineProperty(gw, '__probeFn', {
-        value: fn, writable: true, enumerable: false, configurable: true
-      });
-      try { return runInContext('String(__probeFn)', gw); } finally {
-        delete gw.__probeFn;
-      }
-    };
     h.assert('IMP-17: the masked adapter info keeps GPUAdapterInfo.prototype',
       infoProto === gw.GPUAdapterInfo.prototype &&
       info instanceof gw.GPUAdapterInfo,
@@ -3153,10 +3151,10 @@ export async function run (h) {
     h.assert('IMP-17: the masked readings are enumerable prototype getters',
       !!vendorDesc && typeof vendorDesc.get === 'function' &&
       vendorDesc.enumerable === true &&
-      sourceInRealm(vendorDesc.get) === 'function get vendor() { [native code] }',
+      sourceInRealm(gw, vendorDesc.get) === 'function get vendor() { [native code] }',
       'descriptor=' + JSON.stringify({
         enumerable: vendorDesc && vendorDesc.enumerable,
-        source: vendorDesc && sourceInRealm(vendorDesc.get)
+        source: vendorDesc && sourceInRealm(gw, vendorDesc.get)
       }));
     // BUG-06: WebGPU declares `[SameObject] readonly attribute GPUAdapterInfo
     // info`, so `a.info === a.info` is true in a clean Chrome. Every read used to
@@ -3188,14 +3186,6 @@ export async function run (h) {
   // IMP-18 - proxy members must be stable, registered functions.
   // =========================================================================
   {
-    const sourceInRealm = (realm, fn) => {
-      Object.defineProperty(realm, '__probeFn', {
-        value: fn, writable: true, enumerable: false, configurable: true
-      });
-      try { return runInContext('String(__probeFn)', realm); } finally {
-        delete realm.__probeFn;
-      }
-    };
     const stable = (realm, label, obj, keys, arities) => {
       const bad = [];
       keys.forEach((key) => {
@@ -3486,14 +3476,6 @@ export async function run (h) {
     const onContainer = onRealm.sandbox.navigator.serviceWorker;
     // `String(fn)` inside the realm, so the toString guard the injector installs
     // is the one that answers.
-    const sourceInRealm = (realm, fn) => {
-      Object.defineProperty(realm, '__probeFn', {
-        value: fn, writable: true, enumerable: false, configurable: true
-      });
-      try { return runInContext('String(__probeFn)', realm); } finally {
-        delete realm.__probeFn;
-      }
-    };
     const proto = Object.getPrototypeOf(onContainer);
     const desc = Object.getOwnPropertyDescriptor(proto, 'register');
     h.assert('IMP-81: the blocked register keeps the native descriptor flags',
@@ -4203,6 +4185,68 @@ export async function run (h) {
     !injectorCode.includes('Date.now(') &&
     !injectorCode.includes('performance.now('),
     'a nondeterministic source reached a page-observable derivation');
+
+  // =========================================================================
+  // DUPLICATION - one helper per repeated patch shape.
+  //
+  // A patch shape that exists twice drifts: one copy gets the descriptor flag,
+  // the memoised cache or the `finally` and the other does not, and the surface
+  // that kept the old copy is the tell. Each item below therefore asserts ONE
+  // definition and the exact number of call sites. The counts run on the
+  // compiled injector with comments stripped, so a comment naming a helper
+  // cannot satisfy its own assertion.
+  // =========================================================================
+  {
+    const count = (text, needle) => text.split(needle).length - 1;
+    // IMP-18 / BUG-11 / BUG-13 / IP-24 / GAP-62: the memoised bound-member
+    // fallback was six inline copies (stats report, BatteryManager, MediaQueryList,
+    // userAgentData, KeyboardLayoutMap, PermissionStatus). The helper takes the
+    // ALREADY-READ value, so each trap still reads with the receiver it used
+    // before; six call sites plus the one definition is what this counts.
+    h.assert('the bound-member fallback is one helper with six proxy call sites',
+      count(injectorCode, 'stableBoundMember') === 7 &&
+      count(injectorCode, 'value.bind(target)') === 1,
+      'stableBoundMember=' + count(injectorCode, 'stableBoundMember') +
+        ' bind=' + count(injectorCode, 'value.bind(target)'));
+    // B2: the absolute-offset pixel-noise loop was two verbatim copies
+    // (HTMLCanvasElement and OffscreenCanvas). One definition, two call sites,
+    // and the offset arithmetic exists once.
+    h.assert('the absolute-offset pixel noise is one helper with two canvas call sites',
+      count(injectorCode, 'noiseAbsolutePixels') === 3 &&
+      count(injectorCode, 'col >= rowBytes') === 1,
+      'noiseAbsolutePixels=' + count(injectorCode, 'noiseAbsolutePixels') +
+        ' rowLoop=' + count(injectorCode, 'col >= rowBytes'));
+    // P2 7.3 / IMP-1: the accessor-neutralising loop was copied for
+    // ScreenOrientation and VisualViewport. One helper, two calls, and the
+    // descriptor flags are written in one place.
+    h.assert('the accessor-neutralising loop is one helper with two prototypes',
+      count(injectorCode, 'neutralizeAccessors') === 3 &&
+      count(injectorCode, 'desc.get.call(this)') === 1,
+      'neutralizeAccessors=' + count(injectorCode, 'neutralizeAccessors') +
+        ' getterCall=' + count(injectorCode, 'desc.get.call(this)'));
+    // IMP-16 / CORE-13: `SS_CONFIG` is a contract (AGENTS.md section 3), and the
+    // payload shape used to be written out at both send sites - the first
+    // attempt and the opaque-origin retry. One builder, two calls, and the
+    // guards stay where they are: the first also short-circuits on a missing
+    // MessageChannel, the retry does not.
+    const bootstrapCode = stripJsComments(h.read('content/bootstrap.js'));
+    h.assert('the SS_CONFIG payload is built once and sent by both bridge sites',
+      count(bootstrapCode, "type: 'SS_CONFIG'") === 1 &&
+      count(bootstrapCode, 'openMainBridge(buildConfigMessage())') === 2 &&
+      count(bootstrapCode, 'typeof MessageChannel') === 1,
+      'configLiteral=' + count(bootstrapCode, "type: 'SS_CONFIG'") +
+        ' bridgeCalls=' + count(bootstrapCode, 'openMainBridge(buildConfigMessage())'));
+    // This suite: the realm toString probe (define non-enumerably, read inside
+    // the realm, delete in a `finally`) used to exist as five copies - three
+    // named helpers and two inline blocks - spelled with `w`, `gw` or `realm`.
+    const suiteSource = h.read('scripts/tests/mainworld.ts');
+    h.assert('the realm toString probe is defined once in this suite',
+      (suiteSource.match(/Object\.defineProperty\(\w+, '__probeFn', \{/g) || []).length === 1 &&
+      (suiteSource.match(/runInContext\('String\(__probeFn\)'/g) || []).length === 1 &&
+      (suiteSource.match(/^function sourceInRealm/gm) || []).length === 1,
+      'probe definitions: ' +
+        (suiteSource.match(/Object\.defineProperty\(\w+, '__probeFn', \{/g) || []).length);
+  }
 }
 
 /**

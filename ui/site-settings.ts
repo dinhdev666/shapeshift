@@ -74,4 +74,37 @@ function siteSettingDeltas (next: Record<string, any> | null, previous: Record<s
   }
   return origins;
 }
+
+/**
+ * Apply deltas to a settings map and return the new map.
+ *
+ * The popup and the Options page each carried this merge, byte for byte, in
+ * their dead-channel fallback (GAP-14): re-read the key the worker owns, apply
+ * only this page's deltas and write it back - never the snapshot the click
+ * started from, which would revert every origin another context touched
+ * meanwhile. The rule it enforces is the storage contract's: absence of an
+ * origin means protection is ON, so an entry holding nothing but `enabled:true`
+ * is not state and must not be written back as one.
+ *
+ * The caller keeps its own read and write: this is pure, so the two pages keep
+ * their different error and latency semantics around it.
+ * @param {Record<string, any>|null} store - The map as it was read.
+ * @param {Record<string, SiteSettingDelta>} origins - The deltas to apply.
+ * @returns {Record<string, any>} A new map; the input is not mutated.
+ */
+function applySiteSettingDeltas (store: Record<string, any> | null, origins: Record<string, SiteSettingDelta>): Record<string, any> {
+  const next = Object.assign({}, store || {});
+  Object.keys(origins).forEach(function (origin) {
+    const delta = origins[origin];
+    if (delta.clear) { delete next[origin]; return; }
+    const entry = Object.assign({}, next[origin] || {}, delta.patch || {});
+    (delta.unset || []).forEach(function (key) { delete entry[key]; });
+    const carriesState = Object.keys(entry).some(function (key) {
+      return key !== 'enabled' || entry[key] === false;
+    });
+    if (carriesState) next[origin] = entry;
+    else delete next[origin];
+  });
+  return next;
+}
 // --- site-settings delta (CORE-02) end ---

@@ -40,6 +40,19 @@ declare global {
   // content/hook_support.js: count one intercepted read, tolerating a tracker
   // that is not installed yet (the hooks run before content/stats_tracker.js).
   var ssHookTrack: (counter: string) => void;
+  // content/hook_support.js: the three timing-jitter guards the hooks call
+  // instead of open-coding `if (globalThis.ssTimingUtils) ...`. ssJitter is the
+  // delay-only shape, ssJitterFull adds executionJitter and ssJitterExecution is
+  // the execution-only shape; they stay separate so no site gains work it did
+  // not do before.
+  var ssJitter: () => void;
+  var ssJitterFull: () => void;
+  var ssJitterExecution: () => void;
+  // content/hook_support.js: define one interface method on the prototype that
+  // natively owns it, copying the flags off the descriptor being replaced
+  // (AGENTS.md §3 rule 5) and falling back to the instance when the prototype
+  // is locked. Returns the wrapper so the caller can mark it patched.
+  var ssDefineInterfaceMethod: (holder: any, prop: string, wrapper: any) => any;
 
   // The DOM members the hooks patch that lib.dom.d.ts does not declare:
   // Chromium's non-standard navigator aliases and the prefixed constructors.
