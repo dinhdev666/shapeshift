@@ -225,6 +225,36 @@
     }
   };
 
+  // IMPROVEMENTS-B6 / BUG-02: the ordered surface list both write surfaces
+  // render - the Overview score and the popup chips must agree, in this order.
+  // Each page used to carry its own copy: the Options list stopped at 13 keys
+  // while the popup's chips covered 18, so the score under-reported coverage and
+  // a key added to one page could be missing from the other with nothing to
+  // notice. The list is published once, as a property of `ssConfigSchema`
+  // (below), so neither page owns an order and neither can drift. Options
+  // renders the Surfaces pane's rows from GROUPS; every key here is one of those
+  // rows, and scripts/tests/options.ts holds both pages to this list.
+  const surfaceKeys = [
+    'enableCanvasProtection',
+    'enableWebGlProtection',
+    'enableWebGPUProtection',
+    'enableAudioProtection',
+    'enableScreenProtection',
+    'enableFontProtection',
+    'enableTimezoneProtection',
+    'enableNavigatorFuzz',
+    'enableWebRTCProtection',
+    'enableGeolocationProtection',
+    'enableSensorProtection',
+    'enableMediaDeviceProtection',
+    'enableMediaProtection',
+    'enableTouchProtection',
+    'enableKeyboardProtection',
+    'enableVisualViewportProtection',
+    'enableUserAgentProtection',
+    'enableDetectionResistance'
+  ];
+
   // Legacy flat option keys -> nested config groups. The Options page still
   // writes these flat names, so ssNormalizeConfig() folds them into the groups
   // the hooks actually read.
@@ -342,6 +372,9 @@
     // through the schema object rather than as a new top-level ss* global so it
     // needs no extra entry in the core/stealth.js concealment list.
     stringEnums: stringEnums,
+    // IMPROVEMENTS-B6: the ordered surface list both write surfaces render, so
+    // the Overview score and the popup chips cannot disagree (see surfaceKeys).
+    surfaceKeys: surfaceKeys,
     flattenConfig: globalThis.ssFlattenConfig
   };
 

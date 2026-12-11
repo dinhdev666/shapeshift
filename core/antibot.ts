@@ -93,7 +93,7 @@
     try {
       const parsed = new URL(raw.indexOf('://') === -1 ? 'https://' + raw : raw);
       return lower(parsed.hostname);
-    } catch (e) {
+    } catch (_) {
       return '';
     }
   }
@@ -133,15 +133,15 @@
     for (let i = 0; i < DOC_SELECTORS.length; i++) {
       try {
         if (doc.querySelector(DOC_SELECTORS[i])) return DOC_SELECTORS[i];
-      } catch (e) { /* invalid selector in an exotic document: keep looking */ }
+      } catch (_) { /* invalid selector in an exotic document: keep looking */ }
     }
     try {
       if (doc.querySelector(ORCHESTRATE_SCRIPT_SELECTOR)) return 'orchestrate-script';
-    } catch (e) { /* ignore */ }
+    } catch (_) { /* ignore */ }
     for (let i = 0; i < WIDGET_MARKUP_SELECTORS.length; i++) {
       try {
         if (doc.querySelector(WIDGET_MARKUP_SELECTORS[i])) return 'widget-markup';
-      } catch (e) { /* invalid selector in an exotic document: keep looking */ }
+      } catch (_) { /* invalid selector in an exotic document: keep looking */ }
     }
     return '';
   }
@@ -212,18 +212,18 @@
       try {
         host = lower(location && location.hostname);
         path = lower(location && location.pathname);
-      } catch (e) { /* opaque location: fall through to the widget check below */ }
+      } catch (_) { /* opaque location: fall through to the widget check below */ }
       try {
         const inherited = location && location.ancestorOrigins;
         for (let i = 0; inherited && i < inherited.length; i++) ancestors.push(String(inherited[i]));
-      } catch (e) { /* no ancestorOrigins: no ancestor evidence either way */ }
+      } catch (_) { /* no ancestorOrigins: no ancestor evidence either way */ }
       return classify({
         host: host,
         path: path,
         ancestors: ancestors,
         markup: hasChallengeMarkup(doc)
       });
-    } catch (e) {
+    } catch (_) {
       return { challenge: false, reason: 'error' };
     }
   }

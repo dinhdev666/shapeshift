@@ -79,13 +79,13 @@
       }
       try {
         if (holder) delete holder.ontouchstart;
-      } catch (e) { /* non-configurable: shadow below */ }
+      } catch (_) { /* non-configurable: shadow below */ }
       if ('ontouchstart' in target) {
         try {
           Object.defineProperty(target, 'ontouchstart', {
             get: () => undefined, configurable: true, enumerable: false
           });
-        } catch (e2) { /* best effort */ }
+        } catch (_) { /* best effort */ }
       }
     }
 
@@ -112,9 +112,7 @@
             // Track statistics
             globalThis.ssHookTrack('touchReads');
 
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return spoofedMaxTouchPoints;
           },
           enumerable: nativeMaxTouchPoints ? nativeMaxTouchPoints.enumerable : false,
@@ -138,7 +136,7 @@
             window.ontouchstart = null;
             document.ontouchstart = null;
             log('[shapeshift][touch] Added ontouchstart support');
-          } catch (e) {
+          } catch (_) {
             // May fail on some browsers
           }
         }
@@ -182,9 +180,7 @@
         const lowerQuery = String(query).toLowerCase();
 
         if (lowerQuery.includes('pointer') || lowerQuery.includes('hover')) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
 
           // Create a proxy for the MediaQueryList
           const shouldHaveTouch = spoofedMaxTouchPoints > 0;
@@ -241,7 +237,7 @@
                     return typeof v === 'function' ? v.bind(t) : v;
                   }
                 });
-              } catch (err) { seen = event; }
+              } catch (_) { seen = event; }
               return listener.call(proxy, seen);
             };
             listenerMap.set(listener, wrapped);

@@ -69,7 +69,7 @@
           configurable: true
         });
         if (proto[name] === fn) return fn;
-      } catch (e) { /* leave the native in place */ }
+      } catch (_) { /* leave the native in place */ }
       return null;
     }
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'sensors');
@@ -89,9 +89,7 @@
         // Track statistics
         globalThis.ssHookTrack('sensorReads');
 
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-        }
+        globalThis.ssJitter();
 
         const battery = await origGetBattery.call(this);
 
@@ -178,21 +176,15 @@
       const noisedMemory = new Proxy(origMemory, {
         get (target, prop) {
           if (prop === 'jsHeapSizeLimit') {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return Math.floor(baseLimit + fieldNoise('ml', baseLimit * 0.05));
           }
           if (prop === 'totalJSHeapSize') {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return Math.floor(baseUsed * 1.5 + fieldNoise('mt', baseUsed * 0.1));
           }
           if (prop === 'usedJSHeapSize') {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return Math.floor(baseUsed + fieldNoise('mu', baseUsed * 0.1));
           }
           const value = Reflect.get(target, prop, target);
@@ -227,7 +219,7 @@
             enumerable: true,
             configurable: true
           });
-        } catch (e) {
+        } catch (_) {
           Object.defineProperty(performance, 'memory', {
             get: readMemory,
             enumerable: false,
@@ -235,7 +227,7 @@
           });
         }
         log('[shapeshift][sensors] performance.memory hooked');
-      } catch (e) {
+      } catch (_) {
         // May fail in some browsers
       }
     });
@@ -256,9 +248,7 @@
       const memBytesNoise = Math.floor(baseBytes * 0.1);
 
       const spoofedMeasureMem = function () {
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-        }
+        globalThis.ssJitter();
         // PROP-18: this was an unguarded `ssStatsTracker.increment()` inside a
         // function the page calls on demand, so with the tracker absent (an
         // early bootstrap return, a stripped test realm) the patched API threw
@@ -300,7 +290,7 @@
       try {
         Object.defineProperty(perfTarget, 'measureUserAgentSpecificMemory', installedDesc);
         installedMeasure = perfTarget.measureUserAgentSpecificMemory === spoofedMeasureMem;
-      } catch (e) { installedMeasure = false; }
+      } catch (_) { installedMeasure = false; }
       if (!installedMeasure) {
         Object.defineProperty(performance, 'measureUserAgentSpecificMemory', {
           value: spoofedMeasureMem, writable: true, enumerable: false, configurable: true
@@ -391,37 +381,31 @@
             get: getter, enumerable: true, configurable: true
           });
           if (connection[key] !== undefined) return;
-        } catch (e) { /* fall through to the instance */ }
+        } catch (_) { /* fall through to the instance */ }
         Object.defineProperty(connection, key, {
           get: getter, enumerable: false, configurable: true
         });
       };
       try {
         defineConnGetter('effectiveType', () => {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
           return spoofedType;
         });
 
         defineConnGetter('downlink', () => {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
           return spoofedDownlink;
         });
 
         // ORACLE-15: rtt was left real, so a spoofed `4g` shipped beside the
         // HOST's round-trip time. Same record as the other two.
         defineConnGetter('rtt', () => {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
           return spoofedRtt;
         });
 
         log(`[shapeshift][sensors] Connection API hooked, type: ${spoofedType}`);
-      } catch (e) {
+      } catch (_) {
         // May fail in some browsers
       }
     });
@@ -452,9 +436,7 @@
       // entries. A hard-coded 4 was wrong on any build with a different slot
       // count, and `[]` was wrong on every build.
       const spoofedGetGamepads = function () {
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-        }
+        globalThis.ssJitter();
 
         const gamepads = origGetGamepads.call(this);
         if (config.sensors?.hideGamepads === false) return gamepads;
@@ -670,7 +652,7 @@
         });
 
         log('[shapeshift][sensors] Plugins/mimeTypes hidden');
-      } catch (e) {
+      } catch (_) {
         // May fail if already defined
       }
     });

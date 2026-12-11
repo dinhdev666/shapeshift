@@ -2930,6 +2930,37 @@ export async function run (h) {
     assert('IMP-18: with nothing armed the status says so',
       nowhereStatus.status.enabled === false && nowhereStatus.status.nextRotation === null,
       JSON.stringify(nowhereStatus.status));
+
+    // The window that renders this reply walks it field by field, so the FIELD
+    // SET and its ORDER are part of the message contract. The global and
+    // per-origin schedules used to carry two separate object literals that had
+    // to be edited together; they share one builder now, and this pins that the
+    // result did not move - and that the two interval-less states did not grow
+    // an `intervalHours` for a date they do not have.
+    const datedStatusKeys = ['enabled', 'source', 'intervalHours', 'nextRotation',
+      'lastRotation', 'rotationCount', 'perOriginRotationCount', 'lastOriginRotation',
+      'rotateOnStartup'];
+    [
+      ['global', globalStatus.status],
+      ['per-origin', perOriginStatus.status]
+    ].forEach(function (pair) {
+      assert('IMP-18: the ' + pair[0] + ' status returns the shared field set in order',
+        JSON.stringify(Object.keys(pair[1])) === JSON.stringify(datedStatusKeys),
+        JSON.stringify(Object.keys(pair[1])));
+    });
+    assert('IMP-18: the startup and idle statuses keep their own field sets',
+      JSON.stringify(Object.keys(startupStatus.status)) ===
+        JSON.stringify(['enabled', 'source', 'nextRotation', 'lastRotation', 'rotationCount',
+          'perOriginRotationCount', 'lastOriginRotation', 'rotateOnStartup']) &&
+      JSON.stringify(Object.keys(nowhereStatus.status)) ===
+        JSON.stringify(['enabled', 'nextRotation', 'lastRotation', 'rotationCount',
+          'perOriginRotationCount', 'lastOriginRotation']),
+      JSON.stringify({ startup: Object.keys(startupStatus.status), idle: Object.keys(nowhereStatus.status) }));
+    const workerStatusSource = h.read('background/service-worker.js');
+    assert('IMP-18: both dated schedules share ONE status builder',
+      (workerStatusSource.match(/function rotationStatus \(/g) || []).length === 1 &&
+      (workerStatusSource.match(/return rotationStatus\(/g) || []).length === 2,
+      'a status path carries its own object literal again');
   }
 
   // =====================================================================

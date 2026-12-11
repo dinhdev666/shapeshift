@@ -137,12 +137,10 @@ interface OptionsElement extends HTMLElement {
 
 type StorageData = Record<string, any>;
 
-interface SiteSettingDelta {
-  clear?: boolean;
-  patch?: Record<string, unknown>;
-  unset?: string[];
-}
-
+// CORE-02: `SsSiteSettingDelta` - one origin's change as the smallest delta the
+// worker's merge understands - is declared once, beside the helpers that build
+// it (ui/site-settings.ts) and published to these pages through
+// ui/ui-globals.d.ts. This controller keeps no copy of the shape.
 type FlatConfig = Record<string, any>;
 
 function $(id: string): OptionsElement | null { return document.getElementById(id) as OptionsElement | null; }
@@ -163,7 +161,7 @@ let lastReadError: string = '';
 function storageErrorMessage(): string {
   try {
     return (chrome.runtime && chrome.runtime.lastError && chrome.runtime.lastError.message) || '';
-  } catch (e) {
+  } catch (_) {
     return '';
   }
 }
@@ -188,32 +186,31 @@ function get(keys: string | string[] | Record<string, unknown> | null): Promise<
     }
   });
 }
+// IMP-08: the three write paths (set, remove, the reset's area clear) each
+// carried this try/catch and callback verbatim, differing only in the one
+// chrome.storage call, so a fix to one could miss the others. `write` performs
+// that call with the callback it is handed; lastError is read inside the
+// callback, before anything else, and the message decides the answer.
+function runStorageWrite(write: (done: () => void) => void, resolve: (value: boolean) => void): void {
+  try {
+    write(function () {
+      const message = storageErrorMessage();
+      lastStorageError = message;
+      resolve(message === '');
+    });
+  } catch (e) {
+    lastStorageError = (e && e.message) || String(e);
+    resolve(false);
+  }
+}
 function set(items: Record<string, unknown>): Promise<boolean> {
   return new Promise<boolean>(function (resolve) {
-    try {
-      chrome.storage.local.set(items, function () {
-        const message = storageErrorMessage();
-        lastStorageError = message;
-        resolve(message === '');
-      });
-    } catch (e) {
-      lastStorageError = (e && e.message) || String(e);
-      resolve(false);
-    }
+    runStorageWrite(function (done) { chrome.storage.local.set(items, done); }, resolve);
   });
 }
 function remove(keys: string | string[]): Promise<boolean> {
   return new Promise<boolean>(function (resolve) {
-    try {
-      chrome.storage.local.remove(keys, function () {
-        const message = storageErrorMessage();
-        lastStorageError = message;
-        resolve(message === '');
-      });
-    } catch (e) {
-      lastStorageError = (e && e.message) || String(e);
-      resolve(false);
-    }
+    runStorageWrite(function (done) { chrome.storage.local.remove(keys, done); }, resolve);
   });
 }
 // One place that turns a failed write into a readable toast, so no caller has to
@@ -253,7 +250,7 @@ async function notifyRotationConfigChanged(): Promise<boolean> {
   try {
     await chrome.runtime.sendMessage({ type: 'UPDATE_ROTATION_CONFIG' });
     return true;
-  } catch (e) {
+  } catch (_) {
     // The service worker may be asleep or have no listener yet. Chrome wakes it
     // for storage writes, and the alarm re-arms on the next startup - a missing
     // listener must not surface as an error to the user.
@@ -263,7 +260,7 @@ async function notifyRotationConfigChanged(): Promise<boolean> {
 // Resolves the worker's reply, or null when the channel itself is gone (an
 // invalidated extension context, a sleeping worker). A reply with an explicit
 // success:false is NOT a dead channel and is never retried locally.
-function requestSiteSettingUpdate(updates: Record<string, SiteSettingDelta>): Promise<any> {
+function requestSiteSettingUpdate(updates: Record<string, SsSiteSettingDelta>): Promise<any> {
   return new Promise<any>(function (resolve) {
     try {
       if (!chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') { resolve(null); return; }
@@ -271,30 +268,19 @@ function requestSiteSettingUpdate(updates: Record<string, SiteSettingDelta>): Pr
         if (storageErrorMessage()) { resolve(null); return; }
         resolve(reply || null);
       });
-    } catch (e) {
+    } catch (_) {
       resolve(null);
     }
   });
 }
-// The page-local merge, used only when the worker did not answer. It applies the
-// same delta rules against a fresh read; it is correct for this page but is not
-// serialised against the popup, which is exactly what the worker message adds.
-async function applySiteSettingDeltas(origins: Record<string, SiteSettingDelta>): Promise<boolean> {
+// The page-local write, used only when the worker did not answer. It re-reads the
+// key the worker owns and applies only this page's deltas (the shared merge in
+// ui/site-settings.js), so it is correct for this page but is not serialised
+// against the popup - which is exactly what the worker message adds.
+async function writeSiteSettingsLocally(origins: Record<string, SsSiteSettingDelta>): Promise<boolean> {
   const data = await get(['ss_site_settings']);
   if (lastReadError) return false;
-  const store = Object.assign({}, data.ss_site_settings || {});
-  Object.keys(origins).forEach(function (origin) {
-    const delta = origins[origin];
-    if (delta.clear) { delete store[origin]; return; }
-    const entry = Object.assign({}, store[origin] || {}, delta.patch || {});
-    (delta.unset || []).forEach(function (key) { delete entry[key]; });
-    // Absence means protected: an entry that only says enabled:true is not state.
-    const carriesState = Object.keys(entry).some(function (key) {
-      return key !== 'enabled' || entry[key] === false;
-    });
-    if (carriesState) store[origin] = entry;
-    else delete store[origin];
-  });
+  const store = applySiteSettingDeltas(data.ss_site_settings || null, origins);
   return await set({ ss_site_settings: store });
 }
 // Every ss_site_settings write in this file goes through this one function, so
@@ -326,7 +312,7 @@ async function writeSiteSettings(next: Record<string, any>, previous?: Record<st
     storageFailureToast('Saving site settings');
     return false;
   }
-  const written = await applySiteSettingDeltas(origins);
+  const written = await writeSiteSettingsLocally(origins);
   if (!written) {
     storageFailureToast('Saving site settings');
     return false;
@@ -565,7 +551,7 @@ async function reloadTabsForOrigin(origin: string): Promise<number> {
     tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
       chrome.tabs.query({ url: origin + '/*' }, function (list) { resolve(list || []); });
     });
-  } catch (e) {
+  } catch (_) {
     return 0;
   }
   let reloaded = 0;
@@ -592,7 +578,7 @@ async function reloadRotationTabs(): Promise<number> {
       if (merged.rotationReloadScope === 'all') chrome.tabs.query({}, function (list) { resolve(list || []); });
       else chrome.tabs.query({ active: true }, function (list) { resolve(list || []); });
     });
-  } catch (e) {
+  } catch (_) {
     return 0;
   }
   let reloaded = 0;
@@ -635,18 +621,11 @@ function reloadSummary(count: number): string {
 // ssConfigResetAt marker records that the reset was deliberate.
 function clearConfigArea(area: string): Promise<boolean> {
   return new Promise<boolean>(function (resolve) {
-    try {
+    runStorageWrite(function (done) {
       const target = chrome.storage[area];
       if (!target || typeof target.remove !== 'function') { resolve(false); return; }
-      target.remove(['ssConfig'], function () {
-        const message = storageErrorMessage();
-        lastStorageError = message;
-        resolve(message === '');
-      });
-    } catch (e) {
-      lastStorageError = (e && e.message) || String(e);
-      resolve(false);
-    }
+      target.remove(['ssConfig'], done);
+    }, resolve);
   });
 }
 
@@ -683,7 +662,7 @@ async function clearAllSiteSettings(): Promise<boolean> {
   const store = data.ss_site_settings && typeof data.ss_site_settings === 'object' ? data.ss_site_settings : {};
   const origins = Object.keys(store);
   if (!origins.length) return true;
-  const updates: Record<string, SiteSettingDelta> = {};
+  const updates: Record<string, SsSiteSettingDelta> = {};
   origins.forEach(function (origin) { updates[origin] = { clear: true }; });
   const response = await requestSiteSettingUpdate(updates);
   if (response && response.success === true) return true;
@@ -1069,39 +1048,22 @@ function collect(): Record<string, any> {
   return config;
 }
 
-// The canonical set of protection surfaces, shared with popup/popup.js `MODULES`
-// (the other consumer of this list - scripts/tests/options.ts asserts the two
-// are identical, in order).
+// The canonical set of protection surfaces. The ordered list is published once
+// by the schema (ssConfigSchema.surfaceKeys, core/config-schema.ts), which
+// options.html loads before this controller, and the popup derives its chips
+// from the same property - so neither page owns an order and a key added to one
+// cannot be missing from the other.
 // BUG-02: this list used to score the *legacy* enableCanvasNoise /
 // enableWebGLMasking / enableAudioNoise keys. The Surfaces pane writes
 // enableCanvasProtection / enableWebGlProtection / enableAudioProtection, and the
 // legacy keys are true in ssFlatDefaults and rendered nowhere, so switching
 // Canvas off never moved the Overview score while the popup - which scored the
-// new names - dropped. Every key below is one the Surfaces pane actually renders.
-// IMPROVEMENTS-B6: the list stopped at 13 keys while core/config-schema.ts
-// declared 18 `enable*Protection` surfaces, so the Overview score ignored five
-// surfaces the Surfaces pane renders. It must stay identical to popup/popup.ts
-// MODULES, in order - scripts/tests/options.ts asserts exactly that.
-const MODULE_KEYS = [
-  'enableCanvasProtection',
-  'enableWebGlProtection',
-  'enableWebGPUProtection',
-  'enableAudioProtection',
-  'enableScreenProtection',
-  'enableFontProtection',
-  'enableTimezoneProtection',
-  'enableNavigatorFuzz',
-  'enableWebRTCProtection',
-  'enableGeolocationProtection',
-  'enableSensorProtection',
-  'enableMediaDeviceProtection',
-  'enableMediaProtection',
-  'enableTouchProtection',
-  'enableKeyboardProtection',
-  'enableVisualViewportProtection',
-  'enableUserAgentProtection',
-  'enableDetectionResistance'
-];
+// new names - dropped. Every key in the schema list is one the Surfaces pane
+// actually renders, and scripts/tests/options.ts asserts that.
+// IMPROVEMENTS-B6: the list stopped at 13 of the schema's 18 surfaces, so the
+// Overview score ignored five surfaces the Surfaces pane renders. The list is
+// not copied here any more; it is read from the schema.
+const MODULE_KEYS: string[] = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.surfaceKeys) || [];
 
 // IMP-95: `switchKeys()` was a pass-through for MODULE_KEYS with one caller. The
 // list is the one definition; call it directly.
@@ -1219,7 +1181,7 @@ async function renderDiagnostics() {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'GET_DIAGNOSTICS' });
     if (res && res.success) diagnostics = res.diagnostics;
-  } catch (e) { /* service worker may be restarting */ }
+  } catch (_) { /* service worker may be restarting */ }
   // IMP-66: the newest render for this host owns it; an older one that was still
   // waiting on the worker must not append a second copy of every row.
   if (!isPaneRenderCurrent('diagnosticsBody', renderToken)) return;
@@ -1403,7 +1365,7 @@ async function queryHttpTabs(): Promise<chrome.tabs.Tab[]> {
     return await new Promise<chrome.tabs.Tab[]>(function (resolve) {
       chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] }, function (list) { resolve(list || []); });
     });
-  } catch (e) {
+  } catch (_) {
     return [];
   }
 }
@@ -1502,12 +1464,12 @@ async function renderSelfTest(): Promise<void> {
       target: { tabId: tab.id },
       files: ['content/test_fingerprint.js']
     });
-  } catch (e) { /* the tab refuses injection - the status below says so */ }
+  } catch (_) { /* the tab refuses injection - the status below says so */ }
 
   let response = null;
   try {
     response = await chrome.tabs.sendMessage(tab.id, { type: 'SS_RUN_SELF_TEST' });
-  } catch (e) { /* no content script answered */ }
+  } catch (_) { /* no content script answered */ }
 
   host.textContent = '';
   if (!response || !response.success) {
@@ -1525,7 +1487,7 @@ async function renderSelfTest(): Promise<void> {
     const origin = new URL(tab.url).origin;
     const store = (await get(['ss_site_settings'])).ss_site_settings || {};
     tabPaused = !globalThis.ssOriginEnabled(store[origin]);
-  } catch (e) { /* unparseable url - treat as protected */ }
+  } catch (_) { /* unparseable url - treat as protected */ }
 
   const report = response.report || {};
   const parts = report.parts || {};
@@ -1589,7 +1551,7 @@ async function renderSelfTest(): Promise<void> {
         }
         copyBtn.textContent = 'Copied!';
         setTimeout(function () { copyBtn.textContent = 'Copy hash'; }, 2000);
-      } catch (e) {
+      } catch (_) {
         copyBtn.textContent = 'Denied';
         setTimeout(function () { copyBtn.textContent = 'Copy hash'; }, 2000);
       }
@@ -1678,9 +1640,12 @@ async function exportConfigToFile(): Promise<{ ok: boolean; error?: string; payl
 // IP-44: an imported origin was kept as the literal string the file carried, so
 // `https://example.com:443` became a SECOND row beside `https://example.com` -
 // the same site with two entries, and a pause written against one spelling never
-// matched the origin the page reports. One rule, the one the worker's
-// normalizeOrigin() and core/config.js apply: parse, http(s) only, bare origin
-// (which is also where a default port is dropped).
+// matched the origin the page reports. Stored keys follow the rule
+// `normalizeOrigin()` in background/service-worker.js applies before it accepts
+// a delta (SS_UPDATE_SITE_SETTING): parse, http(s) only, bare origin (which is
+// also where a default port is dropped). The two fields the user types an origin
+// into (below) lower-case and accept a bare host, so they are a deliberately
+// more forgiving front door, not a copy of this rule.
 function normalizeOriginKey (value: unknown): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -1689,7 +1654,7 @@ function normalizeOriginKey (value: unknown): string {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
     return parsed.origin;
-  } catch (e) {
+  } catch (_) {
     return '';
   }
 }
@@ -1846,7 +1811,7 @@ async function importConfigFromFile(file: File) {
   let parsed;
   try {
     parsed = JSON.parse(text);
-  } catch (e) {
+  } catch (_) {
     throw new Error('not valid JSON');
   }
   const envelope = parseImportEnvelope(parsed);
@@ -2128,7 +2093,7 @@ async function readDiagnosticsForClipboard() {
   const diagnostics = session.diagnostics;
   const error = session.error;
   let version = 'unknown';
-  try { version = chrome.runtime.getManifest().version; } catch (e) { /* no manifest */ }
+  try { version = chrome.runtime.getManifest().version; } catch (_) { /* no manifest */ }
   const payload = buildDiagnosticsPayload({
     diagnostics: diagnostics,
     version: version,
@@ -2151,9 +2116,9 @@ async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope
     // `protected: true` about no page at all.
     const tab = preferredHttpTab(await queryHttpTabs());
     if (tab && tab.url) {
-      try { scope.origin = new URL(tab.url).origin; } catch (e) { scope.origin = null; }
+      try { scope.origin = new URL(tab.url).origin; } catch (_) { scope.origin = null; }
     }
-  } catch (e) { /* no tabs permission result */ }
+  } catch (_) { /* no tabs permission result */ }
   const store = (await get(['ss_site_settings'])).ss_site_settings || {};
   if (scope.origin) {
     scope.protected = globalThis.ssOriginEnabled(store[scope.origin]);
@@ -2790,7 +2755,7 @@ async function pullConfigFromSync(): Promise<boolean> {
       toast('Pulled settings, dropped: ' + validated.dropped.join(', '));
     }
     return true;
-  } catch (e) {
+  } catch (_) {
     return false;
   }
 }
@@ -2926,7 +2891,7 @@ async function readCommandBindings() {
         shortcut: match && typeof match.shortcut === 'string' ? match.shortcut : item.shortcut
       };
     });
-  } catch (e) {
+  } catch (_) {
     return fallback;
   }
 }
@@ -2952,7 +2917,7 @@ async function copyShortcutsUrl() {
       toast('Shortcut URL copied - paste it in the address bar');
       return;
     }
-  } catch (e) { /* fall through to the manual selection */ }
+  } catch (_) { /* fall through to the manual selection */ }
   toast('Open ' + SHORTCUTS_URL + ' in the address bar');
 }
 
@@ -2960,7 +2925,7 @@ function openShortcutsPage() {
   try {
     const attempt = chrome.tabs.create({ url: SHORTCUTS_URL });
     if (attempt && typeof attempt.catch === 'function') attempt.catch(function () { copyShortcutsUrl(); });
-  } catch (e) {
+  } catch (_) {
     copyShortcutsUrl();
   }
 }
@@ -2980,7 +2945,7 @@ function sampleRealWebGLRenderer() {
       ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
       : gl.getParameter(gl.RENDERER);
     return String(renderer || 'not reported');
-  } catch (e) {
+  } catch (_) {
     return 'not available in this browser';
   }
 }
@@ -2998,7 +2963,7 @@ function sampleRealValues() {
   push('Languages', languages || 'unknown');
   push('Screen', window.screen.width + 'x' + window.screen.height + ' at ' + (window.devicePixelRatio || 1) + 'x');
   let zone = 'unknown';
-  try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown'; } catch (e) { /* keep unknown */ }
+  try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown'; } catch (_) { /* keep unknown */ }
   push('Timezone', zone);
   push('Max touch points', navigator.maxTouchPoints != null ? navigator.maxTouchPoints : 'not reported');
   push('WebGL renderer', sampleRealWebGLRenderer());
@@ -3178,7 +3143,7 @@ async function main() {
   // showed placeholder text until the user interacted with it.
   renderDiagnostics();
   if ($('aboutVersion')) {
-    try { $('aboutVersion').textContent = chrome.runtime.getManifest().version; } catch (e) { }
+    try { $('aboutVersion').textContent = chrome.runtime.getManifest().version; } catch (_) { }
   }
   updateDirtyStatus();
 
@@ -3246,7 +3211,7 @@ async function main() {
       const panelHeading = activePanel ? activePanel.querySelector('h2') : null;
       if (panelHeading) {
         if (!panelHeading.hasAttribute('tabindex')) panelHeading.setAttribute('tabindex', '-1');
-        try { panelHeading.focus(); } catch (e) { /* focus is best effort */ }
+        try { panelHeading.focus(); } catch (_) { /* focus is best effort */ }
       }
       if (target === 'sites') renderSites();
       if (target === 'advanced') renderDiagnostics();
@@ -3527,7 +3492,7 @@ async function main() {
       try {
         const res = await chrome.runtime.sendMessage({ type: 'ROTATE_NOW' });
         rotated = !!(res && res.success);
-      } catch (e) { /* fall through to the local path */ }
+      } catch (_) { /* fall through to the local path */ }
       if (!rotated) {
         // Per-origin salts live under "ss_salt:<origin>", so removing the single
         // legacy key would no longer rotate anything.
@@ -3535,7 +3500,7 @@ async function main() {
           const allSalts = await chrome.storage.local.get(null);
           const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
           if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
-        } catch (e) { /* best effort */ }
+        } catch (_) { /* best effort */ }
         // IP-49: no counter or generation write happens here - both keys belong
         // to the worker (AGENTS.md §6). The salts are already gone, so the only
         // remaining work is the reload.
@@ -3571,7 +3536,7 @@ async function main() {
       if (!raw) { toast('Enter a domain such as example.com'); return; }
       let origin;
       try { origin = new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
-      catch (e) { toast('Enter a valid domain'); return; }
+      catch (_) { toast('Enter a valid domain'); return; }
       const store = (await get(['ss_site_settings'])).ss_site_settings || {};
       const before = JSON.parse(JSON.stringify(store));
       // IMP-73: a new entry used to be seeded with `{ enabled: true }`, which the
@@ -3659,7 +3624,7 @@ async function main() {
       if (!raw) { toast('Enter a domain such as example.com'); return; }
       let origin;
       try { origin = new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
-      catch (e) { toast('Enter a valid domain'); return; }
+      catch (_) { toast('Enter a valid domain'); return; }
       const store = (await get(['ss_site_settings'])).ss_site_settings || {};
       const before = JSON.parse(JSON.stringify(store));
       // Round 6 (O): a wholesale assignment dropped any persona /
@@ -3690,7 +3655,7 @@ function reportInitFailure (error: unknown): void {
   console.error('[ShapeShift] options init failed:', error);
   try {
     toast('Settings could not be loaded');
-  } catch (e) { /* the toast itself failed; the console line stands */ }
+  } catch (_) { /* the toast itself failed; the console line stands */ }
 }
 
 if (document.readyState === 'loading') {

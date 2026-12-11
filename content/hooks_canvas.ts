@@ -137,10 +137,7 @@
         globalThis.ssHookTrack('canvasReads');
 
         // Add timing resistance
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-          globalThis.ssTimingUtils.executionJitter();
-        }
+        globalThis.ssJitterFull();
 
         const imgData = origGetImageData.call(ctx, x, y, w, h);
         const data = imgData.data;
@@ -166,9 +163,7 @@
         }
 
         // Add exit jitter
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.executionJitter();
-        }
+        globalThis.ssJitterExecution();
 
         return imgData;
       }
@@ -203,10 +198,7 @@
           const origOffscreenGetImageData = offscreenProto.getImageData;
           offscreenProto.getImageData = function (x, y, w, h) {
             globalThis.ssHookTrack('canvasReads');
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-              globalThis.ssTimingUtils.executionJitter();
-            }
+            globalThis.ssJitterFull();
             const imgData = origOffscreenGetImageData.call(this, x, y, w, h);
             const data = imgData.data;
             // B2: absolute-offset keying, same as the HTML canvas path above.
@@ -223,9 +215,7 @@
               col += 4;
               if (col >= rowBytes) { col = 0; rowStart += rowStride; }
             }
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.executionJitter();
-            }
+            globalThis.ssJitterExecution();
             return imgData;
           };
           if (debug) console.log('[shapeshift][canvas] OffscreenCanvasRenderingContext2D.getImageData hooked');
@@ -266,7 +256,7 @@
           let snapshot = null;
           function restore () {
             if (ctx && snapshot) {
-              try { ctx.putImageData(snapshot, 0, 0); } catch (e) { /* ignore */ }
+              try { ctx.putImageData(snapshot, 0, 0); } catch (_) { /* ignore */ }
             }
             ctx = null;
             snapshot = null;
@@ -279,7 +269,7 @@
               snapshot = noised.original;
               ctx.putImageData(noised.noised, 0, 0);
             }
-          } catch (e) { /* ignore */ }
+          } catch (_) { /* ignore */ }
           let pending;
           try {
             pending = origOffscreenConvertToBlob.apply(this, args);
@@ -335,12 +325,12 @@
             snapshot = noisedCopyOf(ctx, this.width, this.height);
             ctx.putImageData(snapshot.noised, 0, 0);
           }
-        } catch (e) { /* ignore */ }
+        } catch (_) { /* ignore */ }
         try {
           return origToDataURL.apply(this, arguments);
         } finally {
           if (ctx && snapshot) {
-            try { ctx.putImageData(snapshot.original, 0, 0); } catch (e) { /* ignore */ }
+            try { ctx.putImageData(snapshot.original, 0, 0); } catch (_) { /* ignore */ }
           }
         }
       };
@@ -367,7 +357,7 @@
         let pendingSnapshot = null;
         function restore () {
           if (pendingCtx && pendingSnapshot) {
-            try { pendingCtx.putImageData(pendingSnapshot, 0, 0); } catch (e) { /* ignore */ }
+            try { pendingCtx.putImageData(pendingSnapshot, 0, 0); } catch (_) { /* ignore */ }
           }
           pendingCtx = null;
           pendingSnapshot = null;
@@ -381,7 +371,7 @@
             pendingSnapshot = snapshot.original;
             ctx.putImageData(snapshot.noised, 0, 0);
           }
-        } catch (e) { /* ignore */ }
+        } catch (_) { /* ignore */ }
         // toBlob is asynchronous: the backing store must stay noised until the
         // encoder has read it, then be restored in the callback.
         const wrappedCallback = typeof args[0] === 'function'

@@ -37,10 +37,7 @@
           // Track statistics
           globalThis.ssHookTrack('navigatorReads');
 
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-            globalThis.ssTimingUtils.executionJitter();
-          }
+          globalThis.ssJitterFull();
           return getter.call(this);
         };
 
@@ -95,7 +92,7 @@
               console.log('[shapeshift][navigator] patched', prop, 'on instance fallback');
             }
             return;
-          } catch (e2) {
+          } catch (_) {
             // leave unpatched; reported below
           }
         }

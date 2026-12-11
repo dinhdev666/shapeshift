@@ -36,24 +36,9 @@
     // never owns - `Object.keys()` answered ['decodingInfo'] where the native
     // answer is []. Define on the prototype, copy the flags off the descriptor
     // being replaced (AGENTS.md §3 rule 5), and fall back to the instance only
-    // when the prototype is locked.
-    function defineInterfaceMethod (holder, prop, wrapper) {
-      const proto = Object.getPrototypeOf(holder) || holder;
-      const desc = Object.getOwnPropertyDescriptor(proto, prop);
-      const flags = {
-        value: wrapper,
-        writable: desc ? desc.writable : true,
-        enumerable: desc ? desc.enumerable : false,
-        configurable: true
-      };
-      try {
-        Object.defineProperty(proto, prop, flags);
-      } catch (e) {
-        // A frozen prototype must not make the protection vanish silently.
-        Object.defineProperty(holder, prop, flags);
-      }
-      return wrapper;
-    }
+    // when the prototype is locked. The definer itself is shared with the other
+    // hook files through content/hook_support.js (ssDefineInterfaceMethod), so
+    // the descriptor written here is literally the same code.
 
     // ORACLE-18 (codec coherence), ISOLATED mirror: canPlayType() and
     // MediaSource.isTypeSupported() rolled independent keys (':canplay:' vs
@@ -99,10 +84,7 @@
           // Track statistics
           globalThis.ssHookTrack('mediaCodecReads');
 
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-            globalThis.ssTimingUtils.executionJitter();
-          }
+          globalThis.ssJitterFull();
 
           const result = origCanPlayType.call(this, type);
 
@@ -133,10 +115,7 @@
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(MediaSource.isTypeSupported)) {
         MediaSource.isTypeSupported = function(type) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-            globalThis.ssTimingUtils.executionJitter();
-          }
+          globalThis.ssJitterFull();
 
           const result = origIsTypeSupported.call(this, type);
 
@@ -173,11 +152,9 @@
       const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.mediaCapabilities.decodingInfo)) {
-        const installedDecodingInfo = defineInterfaceMethod(
+        const installedDecodingInfo = globalThis.ssDefineInterfaceMethod(
           navigator.mediaCapabilities, 'decodingInfo', async function (configuration) {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             const info = await origDecodingInfo.call(this, configuration);
 
@@ -214,15 +191,13 @@
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.requestMediaKeySystemAccess)) {
         // R3-08: assignment left an own enumerable `requestMediaKeySystemAccess`
         // on `navigator`, where the native method lives on `Navigator.prototype`.
-        const installedRequestMediaKeySystemAccess = defineInterfaceMethod(
+        const installedRequestMediaKeySystemAccess = globalThis.ssDefineInterfaceMethod(
           navigator, 'requestMediaKeySystemAccess',
           function requestMediaKeySystemAccess (keySystem, supportedConfigurations) {
             // Track statistics
             globalThis.ssHookTrack('drmReads');
 
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             log(`[shapeshift][media] requestMediaKeySystemAccess called for ${keySystem}`);
 
@@ -264,9 +239,7 @@
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(MediaRecorder.isTypeSupported)) {
         MediaRecorder.isTypeSupported = function(type) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
 
           // P0: `type` is caller-controlled and may be a Symbol or an object with
           // a throwing toString; calling .includes() on it threw TypeError where
@@ -301,9 +274,7 @@
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(RTCRtpSender.getCapabilities)) {
         RTCRtpSender.getCapabilities = function(kind) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
 
           const capabilities = origGetCapabilities.call(this, kind);
 
@@ -341,9 +312,7 @@
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(RTCRtpReceiver.getCapabilities)) {
         RTCRtpReceiver.getCapabilities = function(kind) {
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
 
           const capabilities = origGetCapabilities.call(this, kind);
 

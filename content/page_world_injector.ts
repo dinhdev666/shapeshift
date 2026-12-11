@@ -256,7 +256,7 @@
         const inherited = location.ancestorOrigins;
         if (inherited && inherited.length > 0) list.push(inherited[0]);
       }
-    } catch (e) { /* no ancestorOrigins: keep the strict comparison */ }
+    } catch (_) { /* no ancestorOrigins: keep the strict comparison */ }
     return list;
   })();
 
@@ -404,7 +404,7 @@
         if (typeof sampler !== 'function') continue;
         try {
           samples[id] = sampler();
-        } catch (e) {
+        } catch (_) {
           // The same `<id>-error` sentinel the ISOLATED sampler answers with, so
           // a surface that throws on BOTH sides compares equal rather than
           // reporting a divergence that is really one shared failure.
@@ -413,7 +413,7 @@
       }
       try {
         ssPort.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, samples: samples });
-      } catch (e) { /* a closed port: the report times out and says unavailable */ }
+      } catch (_) { /* a closed port: the report times out and says unavailable */ }
     }
 
     ssPort.onmessage = function(portEvent) {
@@ -551,7 +551,28 @@
         if (obj && typeof fnOverride !== 'function') {
           nativeShapedTargets.push({ obj: obj, key: key, ctor: isConstructor === true });
         }
-      } catch (e) { /* ignore */ }
+      } catch (_) { /* ignore */ }
+    };
+    // IMP-18 / BUG-11 / BUG-13 / IP-24 / GAP-62: a proxy member that is not one
+    // of the named shims is answered by the target's own operation, bound to the
+    // target and MEMOISED per name. A fresh `.bind(target)` per read made
+    // `x.m === x.m` false and named the result `bound …`, where a native object
+    // inherits one stable operation per name; registering the binding is what
+    // makes `.name` and `String(fn)` the member's own instead of `bound …`.
+    //
+    // The caller reads `value` with the receiver its own trap already used,
+    // because `target[prop]` and `Reflect.get(target, prop, target)` are not
+    // interchangeable for an inherited accessor: the read has to happen exactly
+    // the way it did before this helper existed, including how many times.
+    const stableBoundMember = (target, prop, value, cache) => {
+      if (typeof value !== 'function') return value;
+      let bound = cache.get(prop);
+      if (!bound) {
+        bound = value.bind(target);
+        cache.set(prop, bound);
+        registerNative(null, prop, bound);
+      }
+      return bound;
     };
     // Register every patched accessor on a prototype, preserving the `get `/`set `
     // prefix and the real property name so toString() matches native output.
@@ -588,7 +609,7 @@
             });
             nativeShapedTargets.push({ obj: obj, key: key });
           }
-        } catch (e) { /* ignore */ }
+        } catch (_) { /* ignore */ }
       }
     };
 
@@ -648,7 +669,7 @@
         // reads were counted by every hook and reported by none - the popup then
         // showed a canvas surface with zero reads.
         statBuffer.clear();
-      } catch (e) {
+      } catch (_) {
         // IP-27: keep the batch and try again on the next tick. A permanently
         // dead port costs one timer per 500 ms until the document goes away,
         // which is strictly better than silently losing every count.
@@ -705,7 +726,7 @@
           surfaces: surfaceFailures.slice(),
           failedSurfaces: surfaceFailures.slice()
         });
-      } catch (e) { /* never break a hook over a diagnostic */ }
+      } catch (_) { /* never break a hook over a diagnostic */ }
     }
 
     // Round 6 (D): every patch below used to be an assignment on the *instance*
@@ -733,7 +754,7 @@
       try {
         const desc = Object.getOwnPropertyDescriptor(obj, key);
         return desc ? desc.enumerable : false;
-      } catch (e) {
+      } catch (_) {
         return false;
       }
     }
@@ -749,9 +770,9 @@
     function serviceWorkerPolicyError () {
       try {
         return new globalThis.DOMException(SERVICE_WORKER_DENIED, 'SecurityError');
-      } catch (e) {
+      } catch (_) {
         const error = new Error(SERVICE_WORKER_DENIED);
-        try { error.name = 'SecurityError'; } catch (e2) { /* frozen: the message still names it */ }
+        try { error.name = 'SecurityError'; } catch (_) { /* frozen: the message still names it */ }
         return error;
       }
     }
@@ -770,6 +791,25 @@
       'width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale'
     ];
     const SCREEN_ORIENTATION_FIELDS = ['type', 'angle'];
+
+    // P2 7.3 / IMP-1: re-assert a native accessor so the member prints the shape
+    // a clean realm prints (a named getter with the native source text) while
+    // every value it answers stays the REAL one - rewriting the value breaks
+    // every layout-driven app that reads it. `enumerable` is read off the very
+    // descriptor being replaced and `configurable` is true, so the flags a page
+    // can count do not move. A member whose descriptor carries no getter, or that
+    // the prototype does not have at all, is left exactly as the engine has it.
+    function neutralizeAccessors (ctor, fields) {
+      for (const prop of fields) {
+        const desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
+        if (!desc || typeof desc.get !== 'function') continue;
+        Object.defineProperty(ctor.prototype, prop, {
+          get: function () { return desc.get.call(this); },
+          enumerable: desc.enumerable,
+          configurable: true
+        });
+      }
+    }
 
     // SHAPE-04: the masked fields of a copied prototype object are answered by
     // accessors installed on the REAL prototype, so the copies carry no own
@@ -802,7 +842,7 @@
             configurable: true
           });
           installed[key] = true;
-        } catch (e) { /* leave the native getter in place */ }
+        } catch (_) { /* leave the native getter in place */ }
       }
       return installed;
     }
@@ -819,7 +859,7 @@
             get: () => shadowed[key],
             enumerable: nativeEnumerable(target, key), configurable: true
           });
-        } catch (e) { /* ignore */ }
+        } catch (_) { /* ignore */ }
       }
     }
 
@@ -842,7 +882,7 @@
           value: ctor, writable: true, enumerable: false, configurable: true
         });
         return true;
-      } catch (e) {
+      } catch (_) {
         return false;
       }
     }
@@ -862,7 +902,7 @@
           value: proto, writable: false, enumerable: false, configurable: false
         });
         return true;
-      } catch (e) {
+      } catch (_) {
         return false;
       }
     }
@@ -891,7 +931,7 @@
         });
         mainWorldPatches.add(shaped);
         return true;
-      } catch (e) {
+      } catch (_) {
         return false;
       }
     }
@@ -937,18 +977,18 @@
       let label = '';
       try {
         label = typeof key === 'string' ? key : (typeof impl.name === 'string' ? impl.name : '');
-      } catch (e) { label = ''; }
+      } catch (_) { label = ''; }
       try {
         Object.defineProperty(fn, 'name', {
           value: (isAccessor ? kind + ' ' : '') + label, configurable: true
         });
-      } catch (e) { /* frozen function object: the shape is the fix that matters */ }
+      } catch (_) { /* frozen function object: the shape is the fix that matters */ }
       if (!isAccessor) {
         try {
           Object.defineProperty(fn, 'length', {
             value: typeof impl.length === 'number' ? impl.length : 0, configurable: true
           });
-        } catch (e) { /* ignore */ }
+        } catch (_) { /* ignore */ }
       }
       return fn;
     }
@@ -956,7 +996,7 @@
     function hasOwnPrototype(fn) {
       try {
         return typeof fn === 'function' && Object.prototype.hasOwnProperty.call(fn, 'prototype');
-      } catch (e) {
+      } catch (_) {
         return false;
       }
     }
@@ -997,7 +1037,7 @@
     function isDeliberateConstructor(_fn, key) {
       try {
         return CONSTRUCTOR_NAMES.indexOf(key) !== -1;
-      } catch (e) {
+      } catch (_) {
         return true;
       }
     }
@@ -1029,7 +1069,7 @@
       const isEngineNative = (fn) => {
         try {
           return /\[native code\]/.test(rawToString.call(fn));
-        } catch (e) {
+        } catch (_) {
           return true;
         }
       };
@@ -1080,7 +1120,7 @@
             // Already shaped, or a member this pass cannot repair.
             if (hasOwnPrototype(desc.value) || hasOwnPrototype(desc.get)) remaining++;
           }
-        } catch (e) {
+        } catch (_) {
           remaining++;
         }
       }
@@ -1279,7 +1319,7 @@
     function personaCanonicalName(zone) {
       try {
         return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
-      } catch (e) {
+      } catch (_) {
         return null;
       }
     }
@@ -1335,7 +1375,7 @@
           if (parts[i].type !== 'literal') f[parts[i].type] = parts[i].value;
         }
         return Math.round((Date.UTC(+f.year, +f.month - 1, +f.day, +f.hour, +f.minute, +f.second) - ms) / 60000);
-      } catch (e) {
+      } catch (_) {
         return null;
       }
     }
@@ -1530,7 +1570,7 @@
       const cores = (realNavBase && realNavBase.cores) || nav.hardwareConcurrency || 4;
       if (!realNavBase) realNavBase = { cores: cores, memory: nav.deviceMemory || 8 };
       let zone = null;
-      try { zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) { zone = null; }
+      try { zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (_) { zone = null; }
       return {
         cores: Math.max(1, Math.round(Number(cores) || 4)),
         dpr: Number(window.devicePixelRatio) || 1,
@@ -1869,6 +1909,33 @@
           x = (x ^ (x >>> 16)) >>> 0;
           return CANVAS_NOISE_TABLE[x & 0xff];
         }
+        // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not
+        // on the index inside the returned window. Index-keyed noise gave the
+        // same physical pixel different values depending on the crop it was
+        // read through, so `getImageData(0,0,W,H)` and `getImageData(10,10,W,H)`
+        // disagreed about the same pixel and an exported PNG disagreed with a
+        // cropped read of the very same canvas - a two-line oracle, because a
+        // real canvas returns identical pixels however they are read.
+        //
+        // A full-canvas read (x = y = 0, w = canvas.width) keeps its old values:
+        // the absolute offset equals the array index there, so existing
+        // identities do not shift. Both canvas paths (HTMLCanvasElement and
+        // OffscreenCanvas) resolve their own width first and pass it in, because
+        // the receiver that answers `canvas.width` differs between the two.
+        function noiseAbsolutePixels(data, x, y, w, canvasWidth) {
+          const rowBytes = w * 4;
+          const rowStride = canvasWidth * 4;
+          let rowStart = (y * canvasWidth + x) * 4;
+          let col = 0;
+          for (let index = 0; index < data.length; index += 4) {
+            const abs = rowStart + col;
+            data[index] += canvasPixelNoise(abs);
+            data[index + 1] += canvasPixelNoise(abs + 1);
+            data[index + 2] += canvasPixelNoise(abs + 2);
+            col += 4;
+            if (col >= rowBytes) { col = 0; rowStart += rowStride; }
+          }
+        }
         const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
         const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
         const origToBlob = HTMLCanvasElement.prototype.toBlob;
@@ -1883,30 +1950,8 @@
           const w = args[2];
           const imgData = origGetImageData.apply(ctx, args);
           const data = imgData.data;
-          // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not
-          // on the index inside the returned window. Index-keyed noise gave the
-          // same physical pixel different values depending on the crop it was
-          // read through, so `getImageData(0,0,W,H)` and `getImageData(10,10,W,H)`
-          // disagreed about the same pixel and an exported PNG disagreed with a
-          // cropped read of the very same canvas - a two-line oracle, because a
-          // real canvas returns identical pixels however they are read.
-          //
-          // A full-canvas read (x = y = 0, w = canvas.width) keeps its old values:
-          // the absolute offset equals the array index there, so existing
-          // identities do not shift.
           const canvasWidth = (ctx && ctx.canvas && ctx.canvas.width) || w;
-          const rowBytes = w * 4;
-          const rowStride = canvasWidth * 4;
-          let rowStart = (y * canvasWidth + x) * 4;
-          let col = 0;
-          for (let index = 0; index < data.length; index += 4) {
-            const abs = rowStart + col;
-            data[index] += canvasPixelNoise(abs);
-            data[index + 1] += canvasPixelNoise(abs + 1);
-            data[index + 2] += canvasPixelNoise(abs + 2);
-            col += 4;
-            if (col >= rowBytes) { col = 0; rowStart += rowStride; }
-          }
+          noiseAbsolutePixels(data, x, y, w, canvasWidth);
           return imgData;
         }
 
@@ -1990,10 +2035,10 @@
           // The scratch is created per call and never stored on the page's
           // element, so nothing is left behind on an object the page can walk.
           let ctx = null;
-          try { ctx = scratch.getContext('2d'); } catch (e) { ctx = null; }
+          try { ctx = scratch.getContext('2d'); } catch (_) { ctx = null; }
           if (!ctx || typeof ctx.putImageData !== 'function') return null;
           let liveCtx = null;
-          try { liveCtx = source.getContext('2d'); } catch (e) { liveCtx = null; }
+          try { liveCtx = source.getContext('2d'); } catch (_) { liveCtx = null; }
           if (liveCtx) {
             // A 2d source is copied pixel for pixel: read the raw pixels, noise
             // the copy, and put the noised copy on the scratch.
@@ -2026,7 +2071,7 @@
             // 2d context already exists with other attributes.
             const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
             if (scratch) target = scratch;
-          } catch (e) { /* the native encode of the page's own canvas */ }
+          } catch (_) { /* the native encode of the page's own canvas */ }
           return origToDataURL.apply(target, arguments);
         };
 
@@ -2044,7 +2089,7 @@
           try {
             const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
             if (scratch) target = scratch;
-          } catch (e) { /* the native encode of the page's own canvas */ }
+          } catch (_) { /* the native encode of the page's own canvas */ }
           // GAP-30: forward every argument, not the first two. The old call
           // passed `args[1]` and dropped `args[2]` (quality), so every
           // JPEG/WebP a page wrote was silently re-encoded at Chrome's default
@@ -2083,18 +2128,7 @@
             const data = imgData.data;
             // B2: same absolute-offset keying as the HTML canvas path above.
             const canvasWidth = (this && this.canvas && this.canvas.width) || w;
-            const rowBytes = w * 4;
-            const rowStride = canvasWidth * 4;
-            let rowStart = (y * canvasWidth + x) * 4;
-            let col = 0;
-            for (let index = 0; index < data.length; index += 4) {
-              const abs = rowStart + col;
-              data[index] += canvasPixelNoise(abs);
-              data[index + 1] += canvasPixelNoise(abs + 1);
-              data[index + 2] += canvasPixelNoise(abs + 2);
-              col += 4;
-              if (col >= rowBytes) { col = 0; rowStart += rowStride; }
-            }
+            noiseAbsolutePixels(data, x, y, w, canvasWidth);
             return imgData;
           };
         }
@@ -2132,7 +2166,7 @@
             try {
               const scratch = noisedScratch(this, offscreenScratchFor, origOffscreenGetImageData);
               if (scratch) target = scratch;
-            } catch (e) { /* the native encode of the page's own canvas */ }
+            } catch (_) { /* the native encode of the page's own canvas */ }
             return origConvertToBlob.apply(target, arguments);
           };
         }
@@ -2161,7 +2195,7 @@
                 (typeof OffscreenCanvas === 'function' && source instanceof OffscreenCanvas) ||
                 (typeof window.ImageData === 'function' && source instanceof window.ImageData) ||
                 (typeof window.ImageBitmap === 'function' && source instanceof window.ImageBitmap);
-            } catch (e) {
+            } catch (_) {
               return false;
             }
           };
@@ -2209,7 +2243,7 @@
                     octx.transferFromImageBitmap(bitmap);
                     return octx.transferToImageBitmap();
                   }
-                } catch (e) {
+                } catch (_) {
                   // Offscreen creation may fail in some contexts; return a
                   // USABLE bitmap rather than the one the failed attempt may
                   // already have consumed. `origCreateImageBitmap` produces a
@@ -2224,7 +2258,7 @@
                       });
                     }
                     if (fresh) return fresh;
-                  } catch (e2) { /* fall through to the original */ }
+                  } catch (_) { /* fall through to the original */ }
                 }
               }
               return bitmap;
@@ -2368,7 +2402,7 @@
             Object.defineProperty(this, 'devicePixelRatio', {
               value: value, writable: true, enumerable: true, configurable: true
             });
-          } catch (e) { /* an engine that refuses leaves the spoof in place */ }
+          } catch (_) { /* an engine that refuses leaves the spoof in place */ }
         };
         defineGetter(window, 'devicePixelRatio', () => spoofedPixelRatio, replacedByPage);
         // P2: availLeft/availTop are separate high-entropy values that the
@@ -2390,15 +2424,7 @@
         const orientation = window.screen && window.screen.orientation;
         const OrientationCtor = window.ScreenOrientation;
         if (orientation && OrientationCtor && OrientationCtor.prototype) {
-          for (const prop of SCREEN_ORIENTATION_FIELDS) {
-            const desc = Object.getOwnPropertyDescriptor(OrientationCtor.prototype, prop);
-            if (!desc || typeof desc.get !== 'function') continue;
-            Object.defineProperty(OrientationCtor.prototype, prop, {
-              get: function () { return desc.get.call(this); },
-              enumerable: desc.enumerable,
-              configurable: true
-            });
-          }
+          neutralizeAccessors(OrientationCtor, SCREEN_ORIENTATION_FIELDS);
         }
 
         log('[shapeshift][page][screen] Hooks installed');
@@ -2587,7 +2613,7 @@
                     break;
                   }
                 }
-              } catch (e) { label = ''; }
+              } catch (_) { label = ''; }
               // P2 (label quality): a build whose ICU has no long name for the
               // chosen zone answers with the bare offset - `vi-VN` +
               // `Asia/Ho_Chi_Minh` is `GMT+08:00` on this machine's ICU while
@@ -2602,7 +2628,7 @@
               if (/^GMT[+-]/.test(label)) label = '';
               zoneLabelCache[key] = label;
               return label;
-            } catch (e) {
+            } catch (_) {
               return '';
             }
           };
@@ -2632,7 +2658,7 @@
               if (label) labels[String(sample.getTimezoneOffset())] = label;
             }
             ssDateZoneLabels = labels;
-          } catch (e) { ssDateZoneLabel = ''; ssDateZoneLabels = {}; }
+          } catch (_) { ssDateZoneLabel = ''; ssDateZoneLabels = {}; }
           const zoneLabelled = (orig, self) => {
             const text = orig.call(self);
             if (typeof text !== 'string') return text;
@@ -2743,7 +2769,7 @@
         let canonicalLocale = spoofedLocale;
         try {
           canonicalLocale = Intl.getCanonicalLocales(spoofedLocale)[0] || spoofedLocale;
-        } catch (e) { /* keep the table value */ }
+        } catch (_) { /* keep the table value */ }
         // IMP-05: the host default, read before any wrapper is installed. A
         // resolved locale equal to it is a request that named no locale.
         const hostLocale = new Intl.NumberFormat().resolvedOptions().locale;
@@ -2827,7 +2853,7 @@
                 enumerable: false,
                 configurable: true
               });
-            } catch (e) { /* keep the wrapper without the static */ }
+            } catch (_) { /* keep the wrapper without the static */ }
             // GAP-60: the shared prototype must name the wrapper as its owner.
             pointConstructorAt(wrapped.prototype, wrapped);
             Object.defineProperty(wrapped, 'name', { value: ctorName, configurable: true });
@@ -2835,7 +2861,7 @@
             Object.defineProperty(Intl, ctorName, {
               value: wrapped, writable: true, enumerable: false, configurable: true
             });
-          } catch (e) { /* leave the native constructor in place */ }
+          } catch (_) { /* leave the native constructor in place */ }
         }
         // IMP-12: wrapping the Intl constructors closed the formatting half of
         // SHAPE-09, but the locale-sensitive BUILT-INS one prototype over were
@@ -3320,7 +3346,7 @@
                 value: proto.readPixels, configurable: true, writable: true,
                 enumerable: nativeEnumerable(proto, 'readPixels')
               });
-            } catch (e) { /* ignore - already non-enumerable */ }
+            } catch (_) { /* ignore - already non-enumerable */ }
           }
 
           // Extension shuffling lives here (P1 2.23 / Security 3). It used to be
@@ -3408,7 +3434,7 @@
                 enumerable: desc.enumerable,
                 configurable: true
               });
-            } catch (e) { /* a locked prototype leaves the value real */ }
+            } catch (_) { /* a locked prototype leaves the value real */ }
           }
         }
         for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
@@ -3529,7 +3555,7 @@
                   enumerable: infoDesc.enumerable,
                   configurable: true
                 });
-              } catch (e) { /* a locked prototype leaves the value real */ }
+              } catch (_) { /* a locked prototype leaves the value real */ }
             }
           }
           const adapterPersona = new WeakMap();
@@ -3572,7 +3598,7 @@
                     description: persona.description
                   });
                 }
-                try { adapterInfoCache.set(this, out); } catch (e) { /* a frozen adapter: identity cannot be cached */ }
+                try { adapterInfoCache.set(this, out); } catch (_) { /* a frozen adapter: identity cannot be cached */ }
                 return out;
               },
               enumerable: nativeEnumerable(GPUAdapterCtor.prototype, 'info'),
@@ -3583,7 +3609,7 @@
           const origRequestAdapter = gpu.requestAdapter;
           const tagAdapter = function (adapter) {
             if (adapter && typeof adapter === 'object') {
-              try { adapterPersona.set(adapter, webgpuPersona); } catch (e) { /* ignore */ }
+              try { adapterPersona.set(adapter, webgpuPersona); } catch (_) { /* ignore */ }
             }
             return adapter;
           };
@@ -4202,10 +4228,10 @@
               try {
                 this.font = parsed.prefix + ' monospace';
                 return origMeasureText.call(this, text);
-              } catch (e) {
+              } catch (_) {
                 /* fall through to the native measurement */
               } finally {
-                try { this.font = original; } catch (e) { /* ignore */ }
+                try { this.font = original; } catch (_) { /* ignore */ }
               }
             }
             return origMeasureText.call(this, text);
@@ -4278,7 +4304,7 @@
                 // instead of reporting an Array Iterator.
                 try {
                   Object.setPrototypeOf(iterator, Object.getPrototypeOf(origFontsIterator.call(this)));
-                } catch (e) { /* keep the array iterator */ }
+                } catch (_) { /* keep the array iterator */ }
                 return iterator;
               },
               writable: true,
@@ -4364,7 +4390,7 @@
                 sdpMLineIndex: candidate.sdpMLineIndex,
                 usernameFragment: candidate.usernameFragment
               });
-            } catch (e) {
+            } catch (_) {
               return candidate;
             }
           }
@@ -4402,7 +4428,7 @@
             if (masked === event.candidate) return event;
             try {
               maskedIceCandidates.set(event, masked);
-            } catch (e) { /* non-extensible event; the original stays */ }
+            } catch (_) { /* non-extensible event; the original stays */ }
             return event;
           }
 
@@ -4475,21 +4501,11 @@
                   if (prop === 'values') return statsValues;
                   if (prop === 'entries' || prop === Symbol.iterator) return statsEntries;
                   const value = target[prop];
-                  if (typeof value !== 'function') return value;
-                  let bound = boundMembers.get(prop);
-                  if (!bound) {
-                    bound = value.bind(target);
-                    boundMembers.set(prop, bound);
-                    // Registered like every other patched native, so the member
-                    // prints as the native it stands in for instead of
-                    // 'bound …'.
-                    registerNative(null, prop, bound);
-                  }
-                  return bound;
+                  return stableBoundMember(target, prop, value, boundMembers);
                 }
               });
               return statsProxy;
-            } catch (e) {
+            } catch (_) {
               return report;
             }
           }
@@ -4515,7 +4531,7 @@
                   let desc;
                   try {
                     desc = new RTCSessionDescription({ type: description.type, sdp: modifiedSdp });
-                  } catch (e) {
+                  } catch (_) {
                     desc = { type: description.type, sdp: modifiedSdp };
                   }
                   return origSetLocalDescription.call(this, desc);
@@ -4546,7 +4562,7 @@
                   // if even that throws.
                   try {
                     return origAddIceCandidate.call(this);
-                  } catch (e) {
+                  } catch (_) {
                     return Promise.resolve();
                   }
                 }
@@ -4599,7 +4615,7 @@
           const isConnection = (self) => {
             try {
               return self instanceof OrigRTCPeerConnection;
-            } catch (e) {
+            } catch (_) {
               return false;
             }
           };
@@ -4740,7 +4756,7 @@
               enumerable: nativeEnumerable(OrigRTCPeerConnection, 'generateCertificate'),
               configurable: true
             });
-          } catch (e) { /* keep the wrapper without the static */ }
+          } catch (_) { /* keep the wrapper without the static */ }
           // GAP-60: `new RTCPeerConnection().constructor` has to answer this
           // wrapper, not the native it replaced.
           pointConstructorAt(window.RTCPeerConnection.prototype, window.RTCPeerConnection);
@@ -4883,7 +4899,7 @@
               };
               try {
                 deviceShadows.set(out, shadowed);
-              } catch (e) { /* ignore */ }
+              } catch (_) { /* ignore */ }
               applyOwnFallback(out, shadowed, deviceFieldsInstalled, MEDIA_DEVICE_FIELDS);
               return out;
             });
@@ -4970,24 +4986,16 @@
                          isFinite(realDischargingTime) && realDischargingTime > 0
                         ? realDischargingTime : Infinity);
                   }
+                  // BUG-11: `.bind()` names the result `"bound addEventListener"`,
+                  // and the realm's toString guard only rewrites REGISTERED
+                  // functions - so `String(b.addEventListener)` printed
+                  // `function () { [native code] }` with no name where native
+                  // answers `function addEventListener() { [native code] }`.
+                  // This file calls a `bound …` name a tell (GAP-62); the battery
+                  // proxy missed it. stableBoundMember registers the hoisted
+                  // binding so both the label and `.name` are the member's own.
                   const value = Reflect.get(target, prop, target);
-                  if (typeof value !== 'function') return value;
-                  let bound = boundMembers.get(prop);
-                  if (!bound) {
-                    bound = value.bind(target);
-                    boundMembers.set(prop, bound);
-                    // BUG-11: `.bind()` names the result `"bound addEventListener"`,
-                    // and the realm's toString guard only rewrites REGISTERED
-                    // functions - so `String(b.addEventListener)` printed
-                    // `function () { [native code] }` with no name where native
-                    // answers `function addEventListener() { [native code] }`.
-                    // This file calls a `bound …` name a tell (GAP-62) and fixed
-                    // it for the stats report and client-hint proxies; the battery
-                    // proxy was missed. Register the hoisted binding so both the
-                    // label and `.name` are the member's own.
-                    registerNative(null, prop, bound);
-                  }
-                  return bound;
+                  return stableBoundMember(target, prop, value, boundMembers);
                 }
               });
             });
@@ -5045,7 +5053,7 @@
                   configurable: true
                 });
                 memoryPatched++;
-              } catch (e) { /* leave the native getter in place */ }
+              } catch (_) { /* leave the native getter in place */ }
             }
           }
           // If the engine refused every getter there is nothing on the prototype
@@ -5081,7 +5089,7 @@
                     get: memoryValues[key], enumerable: false, configurable: true
                   });
                 }
-              } catch (e) { fallback = null; }
+              } catch (_) { fallback = null; }
             }
             returnedMemory = fallback || {
               get jsHeapSizeLimit () { return memoryValues.jsHeapSizeLimit(); },
@@ -5547,7 +5555,7 @@
                 return typeof v === 'function' ? v.bind(t) : v;
               }
             });
-          } catch (err) { seen = event; }
+          } catch (_) { seen = event; }
           return listener.call(proxy, seen);
         };
         listenerMap.set(listener, wrapped);
@@ -5602,14 +5610,7 @@
           if (prop === 'addListener') return addListener;
           if (prop === 'removeListener') return removeListener;
           const v = target[prop];
-          if (typeof v !== 'function') return v;
-          let bound = boundMembers.get(prop);
-          if (!bound) {
-            bound = v.bind(target);
-            boundMembers.set(prop, bound);
-            registerNative(null, prop, bound);
-          }
-          return bound;
+          return stableBoundMember(target, prop, v, boundMembers);
         }
       };
 
@@ -5661,7 +5662,7 @@
         if (shouldHaveTouch) {
           restoreTouchHandlers();
           if (!('ontouchstart' in window)) {
-            try { window.ontouchstart = null; } catch (e) { /* ignore */ }
+            try { window.ontouchstart = null; } catch (_) { /* ignore */ }
           }
         } else {
           // BUG-09: `ontouchstart` is an accessor on the WindowEventHandlers
@@ -5705,7 +5706,7 @@
           if (!holder || !desc) return;
           try {
             delete holder.ontouchstart;
-          } catch (e) { /* non-configurable: the native member stays */ }
+          } catch (_) { /* non-configurable: the native member stays */ }
           // Only a removal has to be undone. A refused delete left the realm
           // exactly as it was, and recording it would re-define a member the
           // engine had just refused to touch.
@@ -5721,7 +5722,7 @@
             const saved = hiddenTouchHandlers[i];
             try {
               Object.defineProperty(saved.holder, saved.key, saved.desc);
-            } catch (e) { /* a holder frozen since the delete: nothing to do */ }
+            } catch (_) { /* a holder frozen since the delete: nothing to do */ }
           }
           hiddenTouchHandlers.length = 0;
         }
@@ -5989,14 +5990,7 @@
               if (prop === 'platform') return uadPlatform;
               if (prop === 'getHighEntropyValues') return highEntropyValues;
               const v = Reflect.get(target, prop, target);
-              if (typeof v !== 'function') return v;
-              let bound = uadBoundMembers.get(prop);
-              if (!bound) {
-                bound = v.bind(target);
-                uadBoundMembers.set(prop, bound);
-                registerNative(null, prop, bound);
-              }
-              return bound;
+              return stableBoundMember(target, prop, v, uadBoundMembers);
             }
           });
           Object.defineProperty(navProto, 'userAgentData', {
@@ -6228,7 +6222,7 @@
                 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM'];
               const flat = rows.join('');
               let realSet = null;
-              try { realSet = new Set(realMap.values()); } catch (e) { /* ignore */ }
+              try { realSet = new Set(realMap.values()); } catch (_) { /* ignore */ }
               const shadow = Object.create(Object.getPrototypeOf(realMap));
               const pairs = new Map();
               for (let i = 0; i < codes.length && i < flat.length; i++) {
@@ -6274,21 +6268,14 @@
                   if (prop === 'forEach') return forEach;
                   if (prop === Symbol.iterator) return entries;
                   const v = Reflect.get(target, prop, target);
-                  if (typeof v !== 'function') return v;
-                  let bound = boundMembers.get(prop);
-                  if (!bound) {
-                    bound = v.bind(target);
-                    boundMembers.set(prop, bound);
-                    registerNative(null, prop, bound);
-                  }
-                  return bound;
+                  return stableBoundMember(target, prop, v, boundMembers);
                 }
               });
               // The hoisted members resolve the pairs from here, keyed on the
               // proxy the page holds.
               layoutPairs.set(proxy, pairs);
               // Preserve the native prototype chain for instanceof checks.
-              try { Object.setPrototypeOf(proxy, Object.getPrototypeOf(realMap)); } catch (e) { /* ignore */ }
+              try { Object.setPrototypeOf(proxy, Object.getPrototypeOf(realMap)); } catch (_) { /* ignore */ }
               return proxy;
             });
           })) {
@@ -6312,15 +6299,7 @@
         const viewport = window.visualViewport;
         const VisualViewportCtor = window.VisualViewport;
         if (viewport && VisualViewportCtor && VisualViewportCtor.prototype) {
-          for (const prop of VISUAL_VIEWPORT_FIELDS) {
-            const desc = Object.getOwnPropertyDescriptor(VisualViewportCtor.prototype, prop);
-            if (!desc || typeof desc.get !== 'function') continue;
-            Object.defineProperty(VisualViewportCtor.prototype, prop, {
-              get: function () { return desc.get.call(this); },
-              enumerable: desc.enumerable,
-              configurable: true
-            });
-          }
+          neutralizeAccessors(VisualViewportCtor, VISUAL_VIEWPORT_FIELDS);
         }
         log('[shapeshift][page][viewport] Hooks installed');
       } catch (e) {
@@ -6480,7 +6459,7 @@
                 platformVersion: ssUadPlatformVersion,
                 fullVersionList: ssUadFullVersionList
               };
-            } catch (e) { return null; }
+            } catch (_) { return null; }
           })()
         };
         // P4: the worker shim template now lives in content/worker_shim.js,
@@ -6500,7 +6479,7 @@
         const WORKER_SHIM = typeof globalThis.ssBuildWorkerShim === 'function'
           ? globalThis.ssBuildWorkerShim(workerPersona)
           : '';
-        try { delete globalThis.ssBuildWorkerShim; } catch (e) { /* non-configurable: nothing else to do */ }
+        try { delete globalThis.ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
         // GAP-02: the module branch imports the shim as its own module so it is
         // evaluated before the page's module.
         // BUG-14: every `new Worker(...)`/`new SharedWorker(...)` allocated a
@@ -6535,10 +6514,10 @@
               blobRevokeTimer = null;
               const urls = pendingBlobUrls.splice(0, pendingBlobUrls.length);
               for (let i = 0; i < urls.length; i++) {
-                try { URL.revokeObjectURL(urls[i]); } catch (e) { /* nothing left to revoke */ }
+                try { URL.revokeObjectURL(urls[i]); } catch (_) { /* nothing left to revoke */ }
               }
             }, BLOB_REVOKE_DELAY_MS);
-          } catch (e) {
+          } catch (_) {
             // A realm with no timer cannot bound the lifetime without risking the
             // worker's own fetch, so the URLs are left to the document.
             pendingBlobUrls.length = 0;
@@ -6550,7 +6529,7 @@
           // verbatim made importScripts fail and the worker never ran its script.
           // Resolve against the document first.
           let absolute = String(url);
-          try { absolute = new URL(absolute, document.baseURI).href; } catch (e) { /* keep as-is */ }
+          try { absolute = new URL(absolute, document.baseURI).href; } catch (_) { /* keep as-is */ }
           // GAP-02: the module branch imports the shim as its own module so it is
           // evaluated before the page's module. Built per module worker, because
           // a memoized URL could not be revoked while a later worker might still
@@ -6614,7 +6593,7 @@
             const moduleOptions = Object.assign({}, options || {}, { type: 'module' });
             try {
               return new Orig(blobUrlFor(url, isModule), isModule ? moduleOptions : options);
-            } catch (e) {
+            } catch (_) {
               // B5: a strict CSP (`worker-src 'self'` / `script-src 'self'`)
               // rejects a blob: worker, so this constructor used to throw a
               // SecurityError into page code on a call the native path accepted.
@@ -6639,12 +6618,12 @@
             // and the member lookup honest; `constructor` on it has to name the
             // wrapper, exactly as it names the native on a clean realm.
             pointConstructorAt(Wrapped.prototype, Wrapped);
-          } catch (e) { /* keep the plain wrapper */ }
+          } catch (_) { /* keep the plain wrapper */ }
           try {
             Object.defineProperty(window, name, {
               value: Wrapped, enumerable: false, configurable: true, writable: true
             });
-          } catch (e) { /* leave the native constructor in place */ }
+          } catch (_) { /* leave the native constructor in place */ }
         }
         // P1 (worklet clock): this block used to redefine
         // AudioWorkletGlobalScope.prototype.currentTime as `this.__ssTime || 0`.
@@ -7175,7 +7154,7 @@
               enumerable: nativeDesc ? nativeDesc.enumerable : false,
               configurable: true
             });
-          } catch (e) { /* a frozen prototype keeps the inherited method */ }
+          } catch (_) { /* a frozen prototype keeps the inherited method */ }
         }
         const coordsInstalled = installShadowedGetters(window.GeolocationCoordinates &&
           window.GeolocationCoordinates.prototype, COORDS_FIELDS, coordsShadows);
@@ -7348,14 +7327,7 @@
                       return notifPermission === 'default' ? 'prompt' : notifPermission;
                     }
                     const v = Reflect.get(t, prop, t);
-                    if (typeof v !== 'function') return v;
-                    let bound = statusBoundMembers.get(prop);
-                    if (!bound) {
-                      bound = v.bind(t);
-                      statusBoundMembers.set(prop, bound);
-                      registerNative(null, prop, bound);
-                    }
-                    return bound;
+                    return stableBoundMember(t, prop, v, statusBoundMembers);
                   }
                 });
               }
@@ -7796,7 +7768,7 @@
         Object.defineProperty(Function.prototype, 'toString', {
           value: nativeToString, enumerable: false, configurable: true, writable: true
         });
-      } catch (e) { /* ignore */ }
+      } catch (_) { /* ignore */ }
 
       log('[shapeshift][page][stealth] toString guard installed');
     } catch (e) {
@@ -7819,7 +7791,7 @@
           value: true, writable: false, enumerable: false, configurable: true
         });
         window.dispatchEvent(new CustomEvent('ss:hooks-ready'));
-      } catch (e) { /* ignore */ }
+      } catch (_) { /* ignore */ }
     }
     } catch (installError) {
       // IMP-06: the latches used to be CLEARED here, on the theory that a

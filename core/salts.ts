@@ -30,7 +30,7 @@
       if (globalThis.ssConfig && globalThis.ssConfig.debug) {
         console.log("[shapeshift][salt]", ...args);
       }
-    } catch (e) {
+    } catch (_) {
       // ignore logging errors
     }
   }
@@ -69,7 +69,7 @@
 
   function reportCorruptSalt (value: unknown): void {
     let label = '';
-    try { label = String(value).slice(0, 80); } catch (e) { label = '(unstringifiable)'; }
+    try { label = String(value).slice(0, 80); } catch (_) { label = '(unstringifiable)'; }
     if (label === corruptSaltReported) return;
     corruptSaltReported = label;
     // Route through the same diagnostic path the config module uses: message
@@ -91,7 +91,7 @@
           }).catch(function () { });
         }
       }
-    } catch (e) {
+    } catch (_) {
       // Best effort; fail-closed is the contract.
     }
   }
@@ -273,7 +273,7 @@
         adopted = confirmed;
         logDebug("another tab won the salt race; adopting stored salt");
       }
-    } catch (e) {
+    } catch (_) {
       // Keep the value we just wrote.
     }
     cachedSalts.set(key, adopted);

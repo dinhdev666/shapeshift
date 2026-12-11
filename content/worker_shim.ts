@@ -486,9 +486,9 @@
       for (var i = 0; i < CHALLENGE_SELECTORS.length; i++) {
         try {
           if (document.querySelector(CHALLENGE_SELECTORS[i])) return true;
-        } catch (e) { /* invalid selector in an exotic document: keep looking */ }
+        } catch (_) { /* invalid selector in an exotic document: keep looking */ }
       }
-    } catch (e) { /* a guarded document is never "positively" a challenge */ }
+    } catch (_) { /* a guarded document is never "positively" a challenge */ }
     return false;
   }
 
@@ -502,10 +502,10 @@
     var check = function () {
       if (typeof globalThis.ssBuildWorkerShim !== 'function') return;
       if (!isChallengeDocument()) return;
-      try { delete globalThis.ssBuildWorkerShim; } catch (e) { /* non-configurable: nothing else to do */ }
+      try { delete globalThis.ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
     };
-    try { setTimeout(check, 0); } catch (e) { /* no timer in this realm */ }
-    try { setTimeout(check, 300); } catch (e) { /* no timer in this realm */ }
+    try { setTimeout(check, 0); } catch (_) { /* no timer in this realm */ }
+    try { setTimeout(check, 300); } catch (_) { /* no timer in this realm */ }
   }
   scheduleChallengeFrameCleanup();
 

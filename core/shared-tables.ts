@@ -153,7 +153,7 @@
       enumerable: false,
       configurable: true
     });
-  } catch (e) {
+  } catch (_) {
     // Ignore if the property cannot be redefined.
   }
 })();

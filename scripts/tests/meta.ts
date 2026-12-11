@@ -20,6 +20,7 @@ import { join, parse, resolve } from 'node:path';
 import { validateMessage } from '../commit-msg.ts';
 import { zipBuffer } from '../lib/zip.ts';
 import { RUNTIME_DIRS } from '../lib/emit.ts';
+import { forEachAliasPair } from '../lib/source-scan.ts';
 
 export const name = 'project gates (WS-E)';
 
@@ -1359,18 +1360,21 @@ export function run (h) {
       'the console-claim gate is gone');
   }
   // IP-67: `'^.*$'` matches every name, so the pattern beside `caughtErrors`
-  // used to switch the rule off instead of narrowing it.
+  // used to switch the rule off instead of narrowing it. The tooling block was
+  // narrowed first; the runtime block kept the no-op until the runtime sources
+  // stopped holding unused bindings, and it is narrowed too now. Both blocks are
+  // therefore held to the same rule: a deliberate swallow is `catch (_)`.
   {
     const cfg = readText('eslint.config.ts');
     const caught = cfg.match(/caughtErrorsIgnorePattern:\s*'([^']*)'/g) || [];
     const narrowed = caught.filter((pattern) => pattern.indexOf("'^_'") !== -1);
     const noop = caught.filter((pattern) => pattern.indexOf("'^.*$'") !== -1);
-    h.assert('IP-67 the tooling block narrows the ignore pattern to ^_',
-      caught.length === 2 && narrowed.length === 1,
+    h.assert('IP-67 both blocks narrow the ignore pattern to ^_',
+      caught.length === 2 && narrowed.length === 2,
       'patterns: ' + caught.join(' | '));
-    h.assert('IP-67 the runtime block keeps the old no-op pattern on purpose',
-      noop.length === 1,
-      'the build/ block was tightened outside this round');
+    h.assert('IP-67 no block switches the rule off with a catch-all pattern',
+      noop.length === 0,
+      'still no-op: ' + noop.join(' | '));
     // A binding that is never read inside its own block is the swallowed error
     // the rule exists for; `catch (_)` is the spelled-out deliberate swallow.
     const owned = ['scripts/verify.ts', 'scripts/test.ts', 'scripts/bench.ts',
@@ -1384,6 +1388,37 @@ export function run (h) {
     }
     h.assert('IP-67 the tooling files carry no unused catch binding',
       unused.length === 0, 'still named: ' + unused.join('; '));
+  }
+
+  // The alias traversal the gate's prototype/descriptor folds run was two inlined
+  // copies of the same four-pass loop inside scripts/verify.ts. It lives once in
+  // scripts/lib/source-scan.ts now and the gate imports it, so the relation is
+  // exercised here on seeded input instead of only through the gate.
+  {
+    const gateSrc = readText('scripts/verify.ts');
+    const aliasCode = [
+      'function define (obj, member, value) { Object.defineProperty(obj, member, value) }',
+      'function hide (target) { define(target, "webdriver", true) }',
+      'const navTarget = Object.getPrototypeOf(navigator)',
+      'const alias = navTarget',
+      'hide(alias)',
+    ].join(EOL);
+    const visited = new Set();
+    forEachAliasPair(aliasCode, (source: string, target: string) => { visited.add(source + '->' + target); });
+    h.assert('the alias traversal visits a helper-parameter pair in both directions',
+      visited.has('obj->target') && visited.has('target->obj'), JSON.stringify(Array.from(visited)));
+    h.assert('the alias traversal visits an identifier alias from the right-hand side only',
+      visited.has('navTarget->alias') && !visited.has('alias->navTarget'), JSON.stringify(Array.from(visited)));
+    const folded = new Set();
+    folded.add('navTarget');
+    forEachAliasPair(aliasCode, (source: string, target: string) => { if (folded.has(source)) folded.add(target); });
+    h.assert('the alias fold settles through a second helper',
+      Array.from(folded).sort().join() === 'alias,navTarget,obj,target', Array.from(folded).sort().join());
+    h.assert('the gate has one alias traversal, imported from source-scan',
+      gateSrc.indexOf("import { callArgs, forEachAliasPair } from './lib/source-scan.ts'") !== -1 &&
+      (gateSrc.match(/forEachAliasPair\(code,/g) || []).length === 2 &&
+      !/for \(let pass = 0; pass < 4; pass\+\+\)/.test(gateSrc),
+      'an inline traversal copy is back in scripts/verify.ts');
   }
 
   // IP-68 / IP-69 / IP-70 / IP-71: gate coverage that used to be a partial walk

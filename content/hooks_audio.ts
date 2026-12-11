@@ -264,10 +264,7 @@
         globalThis.ssHookTrack('audioCalls');
 
         // Add timing resistance
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-          globalThis.ssTimingUtils.executionJitter();
-        }
+        globalThis.ssJitterFull();
 
         if (arguments.length === 0) return origGetChannelData.call(this);
 
@@ -277,9 +274,7 @@
         const view = channelViewFor(origGetChannelData, this, channel || 0);
 
         // Add exit jitter
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.executionJitter();
-        }
+        globalThis.ssJitterExecution();
 
         return view;
       };
