@@ -63,7 +63,7 @@ export function run (h) {
 
   runInContext(
     'globalThis.ssHookInstallers[0]({ seed: ' + SEED + ', config: {' +
-    ' debug: false, enableAudioNoise: true, audioNoiseStrength: 1e-7 },' +
+    ' debug: false, enableAudioProtection: true, audioNoiseStrength: 1e-7 },' +
     ' noise: function () { return 0; } })',
     sandbox
   );
@@ -119,6 +119,45 @@ export function run (h) {
   h.assert('GAP-08: copyToChannel still writes through to the live buffer',
     Math.abs(buffer.__data[1][2] - 0.9) < 1e-6 && Math.abs(buffer.__data[1][3] + 0.9) < 1e-6,
     'the live buffer holds ' + buffer.__data[1][2] + ',' + buffer.__data[1][3]);
+
+  // --- BUG-01: a written sample reads back EXACTLY what was written --------
+  // The accepted `copyToChannel` call used to be a bare pass-through to the
+  // native, so the per-index `written` bookkeeping the read path consults was
+  // never touched: `buf.copyToChannel([0.5], 0); buf.getChannelData(0)[0]`
+  // answered `0.5 + noise`. No real browser fails write-then-read - it is a
+  // one-line extension detector - and the two worlds disagreed about the same
+  // buffer, because the MAIN copy routes the write through its tracked view.
+  {
+    const writeBuffer = makeBuffer();
+    const liveWrite = writeBuffer.__data[0];
+    const rawNeighbour = liveWrite[1];
+    writeBuffer.copyToChannel(new RealmFloat32([0.5]), 0);
+    h.assert('BUG-01: copyToChannel still writes through to the live buffer',
+      liveWrite[0] === 0.5,
+      'the live buffer holds ' + liveWrite[0] + ' instead of 0.5');
+    h.assert('BUG-01: a copied sample reads back exactly what was copied',
+      writeBuffer.getChannelData(0)[0] === 0.5,
+      'getChannelData(0)[0] answered ' + writeBuffer.getChannelData(0)[0]);
+    h.assert('BUG-01: the buffer snapshot agrees with the element read',
+      new RealmFloat32(writeBuffer.getChannelData(0).buffer)[0] === 0.5,
+      '.buffer[0] answered ' + new RealmFloat32(writeBuffer.getChannelData(0).buffer)[0]);
+    h.assert('BUG-01: an index outside the copied range is still noised',
+      writeBuffer.getChannelData(0)[1] !== liveWrite[1],
+      'index 1 was written too: ' + writeBuffer.getChannelData(0)[1] + ' === ' + liveWrite[1]);
+    h.assert('BUG-01: the untouched neighbour is noised, not zeroed',
+      Math.abs(writeBuffer.getChannelData(0)[1] - rawNeighbour) < 1e-5,
+      'getChannelData(0)[1]=' + writeBuffer.getChannelData(0)[1] + ' raw=' + rawNeighbour);
+    // The optional start offset has to travel through the same tracked write.
+    const offsetBuffer = makeBuffer();
+    offsetBuffer.copyToChannel(new RealmFloat32([0.25, -0.25]), 0, 3);
+    h.assert('BUG-01: the optional offset still routes through the tracked write',
+      offsetBuffer.__data[0][3] === 0.25 && offsetBuffer.getChannelData(0)[3] === 0.25 &&
+      offsetBuffer.getChannelData(0)[4] === -0.25 &&
+      Math.abs(offsetBuffer.getChannelData(0)[2] - offsetBuffer.__data[0][2]) > 0,
+      'view[3..4]=' + offsetBuffer.getChannelData(0)[3] + ',' +
+      offsetBuffer.getChannelData(0)[4] + ' live[3..4]=' +
+      offsetBuffer.__data[0][3] + ',' + offsetBuffer.__data[0][4]);
+  }
 
   // --- PROP-17: getChannelData hands back the LIVE array --------------------
   // The wrapper used to build a fresh Float32Array and return that, so the

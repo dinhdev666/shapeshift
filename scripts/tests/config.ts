@@ -999,4 +999,108 @@ export async function run (h) {
       threw === null && answer !== null && answer.every((v) => v === false),
       threw ? 'threw: ' + String(threw) : JSON.stringify(answer));
   }
+
+  // -------------------------------------------------------------------------
+  // BUG-28: a legacy per-surface flag must not be able to disable a surface
+  // that no control can re-enable.
+  //
+  // enableCanvasNoise / enableWebGLMasking / enableAudioNoise used to be schema
+  // keys with a default, written by the preset tables and honoured by each hook
+  // through its own `=== false` early return - while no GROUPS entry rendered a
+  // control for them. A stored or imported `enableCanvasNoise: false` therefore
+  // turned canvas spoofing off on every origin with no way back from the UI, and
+  // the Surfaces master read "on" while the hook had already returned.
+  //
+  // The fix is a read-time fold in core/config.ts (LEGACY_FLAG_MAP): an explicit
+  // legacy value is copied into its enable<X>Protection master, the legacy name
+  // is deleted, and only a value that DISAGREED with a stored master is
+  // reported. These assertions execute the real normaliser.
+  // -------------------------------------------------------------------------
+  const legacyCanvasOnly = sandbox.ssNormalizeConfig({ enableCanvasNoise: false });
+  h.assert('BUG-28: a legacy canvas flag is folded into its master',
+    legacyCanvasOnly.enableCanvasProtection === false &&
+    legacyCanvasOnly.enableCanvasNoise === undefined,
+    JSON.stringify(legacyCanvasOnly));
+
+  const legacyAll = sandbox.ssNormalizeConfig({
+    enableCanvasNoise: false, enableWebGLMasking: false, enableAudioNoise: false });
+  h.assert('BUG-28: every legacy surface flag folds and leaves one key per surface',
+    legacyAll.enableCanvasProtection === false &&
+    legacyAll.enableWebGlProtection === false &&
+    legacyAll.enableAudioProtection === false &&
+    !('enableCanvasNoise' in legacyAll) && !('enableWebGLMasking' in legacyAll) &&
+    !('enableAudioNoise' in legacyAll),
+    JSON.stringify(legacyAll));
+
+  const legacyValidated = sandbox.ssValidateConfig(legacyAll);
+  h.assert('BUG-28: the folded config validates clean, so a save cannot toast a dropped key',
+    legacyValidated.dropped.length === 0 &&
+    legacyValidated.valid.enableCanvasProtection === false,
+    'dropped: ' + JSON.stringify(legacyValidated.dropped));
+
+  const legacyBeatenByMaster = sandbox.ssValidateConfig(
+    sandbox.ssNormalizeConfig({ enableCanvasNoise: false, enableCanvasProtection: true }));
+  h.assert('BUG-28: a stored master wins over the legacy alias and the clash is reported',
+    legacyBeatenByMaster.valid.enableCanvasProtection === true &&
+    legacyBeatenByMaster.valid.enableCanvasNoise === undefined &&
+    legacyBeatenByMaster.dropped.indexOf('enableCanvasNoise') !== -1,
+    JSON.stringify(legacyBeatenByMaster));
+
+  const legacyAgreeing = sandbox.ssValidateConfig(
+    sandbox.ssNormalizeConfig({ enableCanvasNoise: true, enableCanvasProtection: true }));
+  h.assert('BUG-28: a legacy flag that repeats its master is migrated without a report',
+    legacyAgreeing.dropped.length === 0 && legacyAgreeing.valid.enableCanvasProtection === true,
+    'an ordinary save would toast "Dropped invalid keys": ' + JSON.stringify(legacyAgreeing.dropped));
+
+  h.assert('BUG-28: the legacy names are no longer schema keys',
+    !Object.prototype.hasOwnProperty.call(sandbox.ssFlatDefaults, 'enableCanvasNoise') &&
+    !Object.prototype.hasOwnProperty.call(sandbox.ssFlatDefaults, 'enableWebGLMasking') &&
+    !Object.prototype.hasOwnProperty.call(sandbox.ssFlatDefaults, 'enableAudioNoise'),
+    'a schema default no control renders is a default the engine can read behind the UI');
+
+  h.assert('BUG-28: no preset reintroduces a legacy key',
+    ['light', 'balanced', 'maximum'].every((preset) =>
+      !Object.keys(sandbox.ssConfigSchema.presets[preset] || {}).some((key) =>
+        key === 'enableCanvasNoise' || key === 'enableWebGLMasking' || key === 'enableAudioNoise')),
+    'a preset key the schema does not declare is dropped on the save that applied it');
+
+  // BUG-28: the hooks read the master and NOTHING else. The fold runs on the one
+  // path that builds a config (ssLoadConfig), so a hook that also honoured the
+  // legacy key would be exactly the invisible override this item exists to
+  // close - and the MAIN-world completeness check would refuse every real
+  // payload, because the schema no longer produces the legacy names.
+  const legacySurfaceKeys = ['enableCanvasNoise', 'enableWebGLMasking', 'enableAudioNoise'];
+  const hookReads = ['content/hooks_canvas.js', 'content/hooks_webgl.js', 'content/hooks_audio.js']
+    .map((rel) => ({ rel: rel, src: h.read(rel) }));
+  const hookOffenders = hookReads
+    .filter((entry) => legacySurfaceKeys.some((key) => entry.src.indexOf('config?.' + key) !== -1 ||
+      entry.src.indexOf('config.' + key) !== -1))
+    .map((entry) => entry.rel);
+  h.assert('BUG-28: no hook gates a surface on a folded-away legacy flag',
+    hookOffenders.length === 0, 'still reading a legacy key: ' + hookOffenders.join(', '));
+  h.assert('BUG-28: the hooks gate on the enable<X>Protection masters',
+    hookReads.every((entry) => entry.src.indexOf('enable') !== -1) &&
+    hookReads[0].src.indexOf('enableCanvasProtection') !== -1 &&
+    hookReads[1].src.indexOf('enableWebGlProtection') !== -1 &&
+    hookReads[2].src.indexOf('enableAudioProtection') !== -1,
+    'a hook lost its master gate');
+
+  // The MAIN world refuses a payload missing any of its own boolean list, so a
+  // key the schema stopped producing is a key that kills the whole page world -
+  // which is exactly what happened when the retired flags left the schema while
+  // the injector still required them. Pin the two lists against each other.
+  // The injector source is read through the suite's own `read`, which resolves
+  // runtime paths inside build/ - the text Chrome actually loads.
+  const injectorBooleanSrc = h.read('content/page_world_injector.js');
+  const listStart = injectorBooleanSrc.indexOf('const CONFIG_BOOLEAN_KEYS');
+  const listEnd = injectorBooleanSrc.indexOf('];', listStart);
+  const injectorBooleanKeys = listStart === -1 || listEnd === -1 ? [] : Array.from(
+    injectorBooleanSrc.slice(listStart, listEnd).matchAll(/'([A-Za-z][A-Za-z0-9]*)'/g), (m) => m[1]);
+  const flat = sandbox.ssFlatDefaults;
+  const unknownInjectorKeys = injectorBooleanKeys.filter((key) =>
+    !Object.prototype.hasOwnProperty.call(flat, key) &&
+    typeof sandbox.ssValidateConfig({ [key]: true }).valid[key] !== 'boolean');
+  h.assert('BUG-28: every boolean the page world REQUIRES is a schema key',
+    injectorBooleanKeys.length >= 20 && unknownInjectorKeys.length === 0,
+    'the completeness check would refuse every payload over: ' + unknownInjectorKeys.join(', '));
 }

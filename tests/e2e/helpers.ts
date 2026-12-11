@@ -56,6 +56,39 @@ export async function openOrigin(page: Page, origin: string): Promise<void> {
 }
 
 /**
+ * Wait until a frame whose URL starts with `urlPrefix` is attached.
+ *
+ * A reload replaces every child frame with a fresh document, and `page.frames()`
+ * can be asked before the new child exists - the previous frame object belongs
+ * to a destroyed document, so `frame.waitForFunction` on it can never settle.
+ * Polling the live frame list is the only way to get a handle the readiness wait
+ * below can run in.
+ * @param page - Target page.
+ * @param urlPrefix - Frame URL prefix, e.g. https://frame.test.
+ * @param timeout - Milliseconds before giving up.
+ * @returns The matching frame.
+ */
+export async function waitForFrame(
+  page: Page,
+  urlPrefix: string,
+  timeout = 15000
+): Promise<Frame> {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const frame = page
+      .frames()
+      .find((candidate) => candidate.url().startsWith(urlPrefix));
+    if (frame) return frame;
+    if (Date.now() > deadline) {
+      throw new Error(
+        'no frame starting with ' + urlPrefix + ' after ' + timeout + ' ms'
+      );
+    }
+    await page.waitForTimeout(50);
+  }
+}
+
+/**
  * Serve a parent page plus its `/frame.html` child on each of `origins`.
  *
  * The frame specs need the same split - the parent document is the markup the

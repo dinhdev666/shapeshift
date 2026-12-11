@@ -448,9 +448,22 @@ function loadPopup (seed, tabs) {
   assert('BUG-10: the fields the rotation does not own are untouched',
     !!rotatedEntry && rotatedEntry.rotationHours === 0.5 && rotatedEntry.enabled === true,
     JSON.stringify(rotatedEntry));
+  // IMP-03: both scheduled write-backs used to be open-coded
+  // `readSiteSettingsMap()` → merge one field → `set(whole map)` blocks inside
+  // this loop. They now run through the canonical `mutateSiteSetting()` mutator,
+  // and the post-rotation one always writes a fresh timestamp from the entry the
+  // mutator reads INSIDE the settings queue - which is what keeps the concurrent
+  // edit above. The assertion pins that shape, because the guarantee moves with
+  // it: an open-coded block could reintroduce the pre-rotation snapshot.
+  const loopBody = workerSrc.slice(
+    workerSrc.indexOf('async function checkAndRotateFingerprint()'),
+    workerSrc.indexOf('async function setupRotationAlarm()')
+  );
   assert('BUG-10: the loop rebuilds from the freshly-read entry',
-    workerSrc.indexOf('const latestEntry = latestSettings[origin];') !== -1 &&
-    workerSrc.indexOf('Object.assign({}, latestEntry, { lastRotation:') !== -1,
+    workerSrc.indexOf('function stampLastRotation (entry)') !== -1 &&
+    /return Object\.assign\(\{\}, entry, \{ lastRotation: new Date\(\)\.toISOString\(\) \}\);/.test(workerSrc) &&
+    (loopBody.match(/mutateSiteSetting\(origin, /g) || []).length === 2 &&
+    workerSrc.indexOf('const latestEntry = latestSettings[origin];') === -1,
     'the loop still merges the pre-rotation snapshot');
 
   // Three concurrent global rotations: the queue must not lose an increment.
@@ -1121,6 +1134,41 @@ function loadPopup (seed, tabs) {
       keepOpen === true && answered === true && !!reply && reply.success === true &&
       w.session.store['ss_tab_gen_7'] !== undefined,
       JSON.stringify({ keepOpen: keepOpen, answered: answered, reply: reply, session: w.session.store }));
+
+    // BUG-24: a SUBFRAME report used to `return false` without ever calling
+    // sendResponse, so its channel was closed with zero answers - which violates
+    // "each message type answers exactly once" and surfaces to a caller that
+    // awaits the reply as `lastError: port closed`. content/bootstrap.js fires
+    // it fire-and-forget today, which is why nothing hung; the contract was
+    // still broken for the next caller that awaits it. A subframe must not stamp
+    // (only the top frame describes the tab's own document), so the answer says
+    // exactly that.
+    const sub = loadServiceWorker({ local: { ssConfig: {}, ss_salt: LEGACY_SALT }, session: {} });
+    let subAnswered = false as boolean;
+    let subReply: any;
+    const subKeepOpen: boolean = sub.listeners.message[0](
+      { type: 'SS_TAB_READY', generation: 4 },
+      { tab: { id: 8 }, frameId: 3 },
+      function (value) { subAnswered = true; subReply = value; });
+    await settle();
+    assert('BUG-24: a subframe report answers its channel exactly once',
+      subAnswered === true && !!subReply && subReply.success === true &&
+      subReply.stamped === false,
+      JSON.stringify({ answered: subAnswered, reply: subReply }));
+    assert('BUG-24: a subframe answer still writes no stamp',
+      sub.session.store.ss_tab_gen_8 === undefined && subKeepOpen === false,
+      JSON.stringify({ keepOpen: subKeepOpen, session: sub.session.store }));
+
+    // The top frame's own answer says it stamped, so the two are distinguishable.
+    const top = loadServiceWorker({ local: { ssConfig: {}, ss_salt: LEGACY_SALT }, session: {} });
+    let topReply: any;
+    top.listeners.message[0]({ type: 'SS_TAB_READY', generation: 4 },
+      { tab: { id: 9 }, frameId: 0 }, function (value) { topReply = value; });
+    await settle();
+    assert('BUG-24: the top frame still stamps and says so',
+      !!topReply && topReply.success === true && topReply.stamped === true &&
+      top.session.store['ss_tab_gen_9'] === 4,
+      JSON.stringify({ reply: topReply, session: top.session.store }));
   }
 
   h.section('IP-47: an unknown message type is answered, not dropped');

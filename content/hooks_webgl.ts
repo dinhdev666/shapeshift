@@ -10,15 +10,12 @@
     // when an early return below skips the patch.
     const SURFACE = 'webgl';
     installWebGLHooks.surface = SURFACE;
-    // FEAT-1: check the consistent enable*Protection flag first, fall back to
-    // the legacy enableWebGLMasking flag for backward compatibility.
+    // BUG-28: the master is the only key that decides this surface. The
+    // retired enableWebGLMasking flag is folded into it by core/config.js when the
+    // config is read, and removed there, so a stored legacy `false` cannot
+    // sit invisibly on top of the switch the control room renders.
     if (!env) return;
-    // Round 6 (P): the legacy enableWebGLMasking flag sits beside the master in the UI, so
-    // it must be able to switch the surface off. Read master-first, but
-    // treat an explicit `false` on either key as off (old configs only
-    // carry the legacy key).
-    if (env.config?.enableWebGlProtection === false || env.config?.enableWebGLMasking === false) return;
-    if (!(env.config?.enableWebGlProtection ?? env.config?.enableWebGLMasking)) return;
+    if (!env.config?.enableWebGlProtection) return;
     const { config, seed } = env;
 
     // P1 2.1: every read must be stable. Two getParameter(VENDOR) calls used to

@@ -10,15 +10,12 @@
     // when an early return below skips the patch.
     const SURFACE = 'canvas';
     installCanvasHooks.surface = SURFACE;
-    // FEAT-1: check the consistent enable*Protection flag first, fall back to
-    // the legacy enableCanvasNoise flag for backward compatibility.
+    // BUG-28: the master is the only key that decides this surface. The
+    // retired enableCanvasNoise flag is folded into it by core/config.js when the
+    // config is read, and removed there, so a stored legacy `false` cannot
+    // sit invisibly on top of the switch the control room renders.
     if (!env) return;
-    // Round 6 (P): the legacy enableCanvasNoise flag sits beside the master in the UI, so
-    // it must be able to switch the surface off. Read master-first, but
-    // treat an explicit `false` on either key as off (old configs only
-    // carry the legacy key).
-    if (env.config?.enableCanvasProtection === false || env.config?.enableCanvasNoise === false) return;
-    if (!(env.config?.enableCanvasProtection ?? env.config?.enableCanvasNoise)) return;
+    if (!env.config?.enableCanvasProtection) return;
 
     // Default must match core/config.js (canvasNoiseStrength: 2) and the MAIN
     // world injector; a divergent literal here meant the same page received two
@@ -45,15 +42,14 @@
     // "<seed>:" prefix for every single byte - a 1920x1080 read meant ~8.3
     // million concatenations and ~90 million character folds on the main thread.
     // FNV-1a is a pure sequential fold, so the state after the constant prefix
-    // is computed once and only the index digits are folded per byte. The
-    // output is byte-identical to the old formula, so existing identities do
-    // not shift.
+    // is computed once and only the index digits are folded per byte. The fold
+    // itself is preserved; which folded value a byte READS is BUG-02's change
+    // (see below), so the per-byte stream is deliberately not the old one.
     // IMP-38: the ssFnvUpdate global used to be resolved inside pixelNoise(),
     // i.e. three times per pixel - ~8.3 million property reads on one
     // 1920x1080 readback, in the page's thread. FNV-1a is a pure sequential
-    // fold, so the resolver is read once per install and the per-byte
-    // arithmetic is unchanged: the same (prefixState, index) pair feeds the
-    // same call, so every derived value is byte-identical.
+    // fold, so the resolver is read once per install and the table derivation
+    // below is one fold per slot, not one property read per byte.
     const fnvUpdate = globalThis.ssFnvUpdate;
     const prefixState = (function () {
       const init = globalThis.ssFnvInit;
@@ -61,18 +57,48 @@
       return fnvUpdate(init(), seed + ':');
     })();
 
+    // BUG-02: this world and the MAIN world derive the same 256 deltas from the
+    // same `<seed>:` FNV prefix, but they SELECTED a slot differently - MAIN
+    // through a fixed integer mix (`lowbias32(index) & 0xff`, the GAP-87
+    // optimisation in page_world_injector.js) and this file by `index` directly
+    // (`fnvUpdate(prefixState, index)`, the older per-byte fold). The two worlds
+    // therefore drew the same set of deltas in a different order, so the byte at
+    // offset i was noised differently in each - and content/test_fingerprint.js,
+    // which runs in THIS realm, printed a digest that is not the stream the page
+    // sees.
+    //
+    // One selection rule now, MAIN's: a 256-entry table derived once per install
+    // and a slot picked by the same avalanche mix. The values stay uniform on
+    // [-s/2, s/2), the per-byte cost stays one multiply and one table read, and
+    // no string or closure is allocated on the hot path.
+    const canvasNoiseTable = new Float64Array(256);
+    if (fnvUpdate && prefixState !== null) {
+      for (let i = 0; i < 256; i++) {
+        canvasNoiseTable[i] = ((fnvUpdate(prefixState, i + '') / 4294967296) - 0.5) * noiseStrength;
+      }
+    }
+
+    function lowbias32 (value) {
+      // The "lowbias32" avalanche constants, identical to the MAIN copy. Written
+      // as a named helper so the test can pin the rule instead of re-deriving it.
+      let x = value | 0;
+      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+      return (x ^ (x >>> 16)) >>> 0;
+    }
+
     function pixelNoise (index) {
       if (!fnvUpdate || prefixState === null) {
         const hash = globalThis.ssHashString;
         if (!hash) return noise(noiseStrength);
         return (((hash(seed + ':' + index)) / 4294967296) - 0.5) * noiseStrength;
       }
-      const h = fnvUpdate(prefixState, index);
-      return ((h / 4294967296) - 0.5) * noiseStrength;
+      return canvasNoiseTable[lowbias32(index) & 0xff];
     }
 
     // (JS merged) Keep same canvasPrefixState pattern in MAIN: prefix folded
-    // once, per-byte fold from constant state — two reads stable, both worlds equal.
+    // once, table derived once, slot picked by the same lowbias32 mix - two
+    // reads stable, both worlds equal.
 
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug);
 

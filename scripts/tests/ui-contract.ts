@@ -446,6 +446,107 @@ export async function run (h) {
     'the input falls back to the browser default or is unlabelled');
 
   // -------------------------------------------------------------------------
+  // IMP-05: a class the page applies must exist in the stylesheet that paints it.
+  //
+  // `.input--small` and `.persona-select` were applied by the per-origin override
+  // controls and the site-row persona select while no rule defined either one, so
+  // the compact sizing they were written for was lost in a refactor and they fell
+  // back to the base `input[type="number"] { width: 118px }` inside a flex row.
+  // This is the inverse of IMP-96's unused-variable check: every class the page
+  // applies resolves to a rule, and every rule is still applied by someone.
+  // -------------------------------------------------------------------------
+  const appliedClasses = new Set<string>();
+  const classAttrRe = /class="([^"]+)"/g;
+  let classAttr = classAttrRe.exec(optionsHtml);
+  while (classAttr) {
+    classAttr[1].split(/\s+/).forEach(function (name) { if (name) appliedClasses.add(name); });
+    classAttr = classAttrRe.exec(optionsHtml);
+  }
+  const classJsRe = /className = '([^']+)'/g;
+  let classJs = classJsRe.exec(optionsJs);
+  while (classJs) {
+    classJs[1].split(/\s+/).forEach(function (name) { if (name) appliedClasses.add(name); });
+    classJs = classJsRe.exec(optionsJs);
+  }
+  const classListJsRe = /classList\.add\('([^']+)'\)/g;
+  let classListJs = classListJsRe.exec(optionsJs);
+  while (classListJs) {
+    appliedClasses.add(classListJs[1]);
+    classListJs = classListJsRe.exec(optionsJs);
+  }
+  // The class selectors a stylesheet actually defines. Comments are blanked
+  // first (a comment above a rule used to be read as part of its selector), then
+  // each `{` is walked back to the nearest `}`/`{`/`;` - the `;` guard drops the
+  // declaration blocks so only real selector preludes are read.
+  function styleClasses (source) {
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, ' ');
+    const out = new Set<string>();
+    let at = code.indexOf('{');
+    while (at !== -1) {
+      let from = at - 1;
+      let boundary = -1;
+      while (from >= 0) {
+        const ch = code[from];
+        if (ch === '{') break;
+        if (ch === '}' || ch === ';') { boundary = from; break; }
+        from--;
+      }
+      const selector = code.slice(boundary + 1, at).replace(/\s+/g, ' ').trim();
+      if (selector && selector.indexOf('@') === -1 && selector.indexOf(':') !== 0) {
+        const classRe = /\.(-?[A-Za-z_][A-Za-z0-9_-]*)/g;
+        let selectorClass = classRe.exec(selector);
+        while (selectorClass) {
+          out.add(selectorClass[1]);
+          selectorClass = classRe.exec(selector);
+        }
+      }
+      at = code.indexOf('{', at + 1);
+    }
+    return out;
+  }
+  const definedClasses = styleClasses(optionsCss);
+  const missingRules = Array.from(appliedClasses).filter(function (name) {
+    return !definedClasses.has(name);
+  }).sort();
+  h.assert('IMP-05 every class the options page applies has a stylesheet rule',
+    appliedClasses.size >= 10 && missingRules.length === 0,
+    'applied but never styled: ' + missingRules.join(', '));
+  // The inverse: a rule no control carries is the same lie in the other
+  // direction, and it is what let `.input--small` rot unnoticed.
+  const orphanRules = Array.from(definedClasses).filter(function (name) {
+    return !appliedClasses.has(name) &&
+      optionsHtml.indexOf('id="' + name + '"') === -1 &&
+      // The quoted name catches a class only ever applied through a string
+      // (classList.add / toggle), which the className scan above cannot see. The
+      // Options document also loads ui/dom.js, which toggles the toast's `show`.
+      optionsJs.indexOf("'" + name + "'") === -1 &&
+      sharedDomSrc.indexOf("'" + name + "'") === -1;
+  }).sort();
+  h.assert('IMP-05 no options stylesheet rule is left with no control that applies it',
+    orphanRules.length === 0,
+    'defined but never applied: ' + orphanRules.join(', '));
+  h.assert('IMP-05 the two orphaned control classes are still used and now defined',
+    appliedClasses.has('input--small') && appliedClasses.has('persona-select') &&
+    definedClasses.has('input--small') && definedClasses.has('persona-select'),
+    JSON.stringify({
+      applied: Array.from(appliedClasses).filter(function (name) { return name.indexOf('input--') === 0 || name.indexOf('persona') === 0; }),
+      defined: Array.from(definedClasses).filter(function (name) { return name.indexOf('input--') === 0 || name.indexOf('persona') === 0; })
+    }));
+  // The rule has to actually size the control: a class that resolves to an empty
+  // rule is the same lie in a different place.
+  const smallRule = /\.input--small\s*,\s*\.persona-select\s*\{([^}]*)\}/.exec(optionsCss);
+  h.assert('IMP-05 the restored rule sizes the compact controls',
+    !!smallRule && /max-width:/.test(smallRule[1]) &&
+    /font-size:/.test(smallRule[1]) && /padding:/.test(smallRule[1]),
+    smallRule ? smallRule[1].trim() : 'no rule matched');
+  h.assert('IMP-05 the compact controls keep hover, active and focus-visible states',
+    optionsCss.indexOf('.input--small:hover') !== -1 &&
+    optionsCss.indexOf('.input--small:active') !== -1 &&
+    optionsCss.indexOf('.persona-select:hover') !== -1 &&
+    /input\[type="number"\]:focus-visible[^{]*\{[^}]*var\(--accent\)/.test(optionsCss),
+    'AGENTS section 5 asks for all three states on anything interactive');
+
+  // -------------------------------------------------------------------------
   // UI-13: the two halves of one product print the same number the same way.
   // -------------------------------------------------------------------------
   h.assert('UI-13 formatCount matches the popup for thousands',
@@ -1325,4 +1426,163 @@ export async function run (h) {
     optionsJs.indexOf("setProperty('--ring-circumference', String(globalThis.ssRingCircumference))") !== -1 &&
     popupCss.indexOf('--ring-circumference: 251.3;') !== -1,
     'the stylesheet still owns the dash length the engine draws against');
+
+  // -------------------------------------------------------------------------
+  // FEAT-03: the self-test card prints the page-vs-self-test verdict.
+  //
+  // Every digest the card showed came from the ISOLATED world, so a MAIN world
+  // that never installed looked identical to a healthy one: the composite was
+  // fine because the ISOLATED samplers all answered. The report now carries
+  // `mainWorld` (per-surface match/mismatch/unavailable) and `mainWorldOnly`, and
+  // this card has to render both - a mismatch that reads as a success, or a
+  // MAIN-only id that is silently dropped, is the bug this item exists to close.
+  // -------------------------------------------------------------------------
+  const selfTestCheckBlock = sliceFrom(optionsJs,
+    '// --- self-test page check (FEAT-03) begin ---', '// --- self-test page check (FEAT-03) end ---');
+  h.assert('FEAT-03 the page-check renderer is a marked, executable block',
+    selfTestCheckBlock.length > 0 &&
+    selfTestCheckBlock.indexOf('function mainWorldVerdictRows') !== -1 &&
+    selfTestCheckBlock.indexOf('MAIN_WORLD_VERDICT_COPY') !== -1,
+    'a marker moved, so the verdict assertions below would test nothing');
+  // The card must actually call it, or the helper is dead code the suite passes.
+  h.assert('FEAT-03 the self-test card renders the page check it computes',
+    optionsJs.indexOf('const verdictRows = mainWorldVerdictRows(report);') !== -1 &&
+    optionsJs.indexOf("host.appendChild(diagnosticRow('Page check'") !== -1 &&
+    optionsJs.indexOf("diagnosticRow('Page check summary'") !== -1,
+    'the verdict rows are built and never appended');
+
+  /**
+   * The smallest DOM the page-check renderer needs: nodes with a class list and
+   * text, plus a document that records every element it creates.
+   * @returns {object} The render API bound to that document, plus the elements.
+   */
+  function makePageCheckApi () {
+    const created = [];
+    function makeNode () {
+      const node: any = {
+        className: '',
+        children: [],
+        appendChild: function (child) { node.children.push(child); return child; }
+      };
+      Object.defineProperty(node, 'textContent', {
+        get: function () {
+          if (node.children.length) return node.children.map(function (c) { return c.textContent; }).join(' ');
+          return node._text || '';
+        },
+        set: function (value) { node._text = value; }
+      });
+      created.push(node);
+      return node;
+    }
+    const documentStub = { createElement: function () { return makeNode(); } };
+    // The block is sliced on its own, so the two row builders it sits next to in
+    // options.js are rebound here rather than sliced in.
+    const diagnosticRowStub = function (label, value) {
+      const row = makeNode();
+      row.className = 'row';
+      row.appendChild(rowTextNodeStub(label, value));
+      return row;
+    };
+    const rowTextNodeStub = function (name, desc) {
+      const text = makeNode();
+      text.className = 'row-text';
+      const strong = makeNode();
+      strong.textContent = name;
+      const span = makeNode();
+      span.textContent = desc;
+      text.appendChild(strong);
+      text.appendChild(span);
+      return text;
+    };
+    let api = null;
+    try {
+      api = new Function('document', 'diagnosticRow', selfTestCheckBlock
+        + '\nreturn { mainWorldVerdictRows: mainWorldVerdictRows };')(documentStub, diagnosticRowStub);
+    } catch (_) {
+      api = { mainWorldVerdictRows: function () { return []; } };
+    }
+    api.text = function (report) {
+      return api.mainWorldVerdictRows(report).map(function (row) { return row.textContent; });
+    };
+    api.lineFor = function (report, id) {
+      const lines = api.text(report);
+      return lines.filter(function (line) { return line.indexOf(id) !== -1; })[0] || '';
+    };
+    api.created = created;
+    return api;
+  }
+
+  const pageCheck = makePageCheckApi();
+  // The ids the MAIN world samples, with the label each one renders under - the
+  // report keys on the id and the row names the surface.
+  const sampledSurfaces = [
+    ['canvas', 'Canvas'], ['webgl', 'WebGL'], ['screen', 'Screen'],
+    ['timezone', 'Timezone'], ['useragent', 'User agent']
+  ];
+  const mismatchReport = {
+    mainWorldOnly: ['webgpu', 'keyboard', 'viewport'],
+    mainWorld: { canvas: 'match', webgl: 'mismatch', screen: 'unavailable', timezone: 'match', useragent: 'match' }
+  };
+  const mismatchLines = pageCheck.text(mismatchReport);
+  const mismatchText = mismatchLines.join(' | ');
+  h.assert('FEAT-03 every MAIN-sampled surface gets its own verdict line',
+    sampledSurfaces.every(function (pair) {
+      return mismatchLines.some(function (line) { return line.indexOf(pair[1]) !== -1; });
+    }) &&
+    mismatchLines.length === sampledSurfaces.length + 1,
+    JSON.stringify(mismatchLines));
+  // (b) a mismatch is a non-success: it says so in words, and none of the
+  // success vocabulary ("matches the self-test", "equal", "unchanged", "passed")
+  // appears anywhere on the line.
+  const mismatchLine = pageCheck.lineFor(mismatchReport, 'WebGL');
+  h.assert('FEAT-03 a mismatch is named and never reads as a success',
+    /MISMATCH/.test(mismatchLine) &&
+    mismatchLine.indexOf('matches the self-test') === -1 &&
+    !/\b(equal|unchanged|passed|success|agreed|ok)\b/i.test(mismatchLine),
+    mismatchLine);
+  const unavailableLine = pageCheck.lineFor(mismatchReport, 'Screen');
+  h.assert('FEAT-03 an unavailable verdict does not imply the surface agreed',
+    /unavailable/.test(unavailableLine) &&
+    /unchecked|did not answer/.test(unavailableLine) &&
+    unavailableLine.indexOf('matches the self-test') === -1,
+    unavailableLine);
+  h.assert('FEAT-03 a match is sold as a match',
+    /matches the self-test/.test(pageCheck.lineFor(mismatchReport, 'Canvas')),
+    pageCheck.lineFor(mismatchReport, 'Canvas'));
+  // (a) every id the report lists as MAIN-world only is mentioned somewhere.
+  const droppedIds = mismatchReport.mainWorldOnly.filter(function (id) {
+    return mismatchText.indexOf(id) === -1;
+  });
+  h.assert('FEAT-03 every MAIN-world-only id is rendered, not dropped',
+    droppedIds.length === 0 && /Main-world only/.test(mismatchText),
+    'missing from the card: ' + droppedIds.join(', ') + ' | ' + mismatchText);
+  h.assert('FEAT-03 the page check is built with textContent, never markup',
+    pageCheck.created.every(function (node) { return String(node.className).indexOf('inner' + 'HTML') === -1; }) &&
+    selfTestCheckBlock.indexOf('inner' + 'HTML') === -1 &&
+    pageCheck.created.every(function (node) { return typeof node.appendChild === 'function'; }),
+    'a report value is injected as markup');
+  // (c) an older payload (or a MAIN world that never answered) has no `mainWorld`
+  // at all and must still render, including the MAIN-only list it does carry.
+  const legacyLines = pageCheck.text({ mainWorldOnly: ['webgpu'] });
+  h.assert('FEAT-03 a report with no mainWorld field still renders',
+    legacyLines.length === 1 && legacyLines[0].indexOf('webgpu') !== -1 &&
+    /Main-world only/.test(legacyLines[0]),
+    JSON.stringify(legacyLines));
+  const emptyLines = pageCheck.text({});
+  h.assert('FEAT-03 an empty report renders no verdict rows instead of throwing',
+    emptyLines.length === 0, JSON.stringify(emptyLines));
+  h.assert('FEAT-03 the renderer never throws on a malformed report',
+    (function () {
+      try {
+        pageCheck.mainWorldVerdictRows({ mainWorld: 'garbage', mainWorldOnly: 'nope' });
+        pageCheck.mainWorldVerdictRows(null);
+        return true;
+      } catch (_e) { return false; }
+    })(),
+    'a corrupt report takes the pane down instead of naming itself');
+  h.assert('FEAT-03 the page-check copy is sentence case with no trailing period',
+    mismatchLines.every(function (line) {
+      return /\S/.test(line) && !/\.$/.test(line.trim());
+    }),
+    JSON.stringify(mismatchLines));
 }

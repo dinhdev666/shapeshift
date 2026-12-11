@@ -30,9 +30,14 @@
 //
 // What is asserted:
 //   1. build/ is not older than any source file it is compiled from,
-//   2. each shipped fast path returns bit-identical values to the shipped
-//      fallback path (a rewrite that changes the numbers is not an
-//      optimisation), and
+//   2. each shipped fast path is a pure function of its index - stable across
+//      reads and never zero - and the retired per-sample fallback still answers.
+//      BUG-02 made the canvas path select from a 256-entry table through the
+//      same `lowbias32` mix the MAIN world uses (and IMP-37 did the equivalent
+//      for audio), so the fast path is deliberately NOT the per-sample hash the
+//      fallback still runs; the cross-world equality of that selection rule is
+//      pinned in scripts/tests/hooks-shapes.ts, where both worlds' code is
+//      evaluated, not here, and
 //   3. each shipped fast path stays under a per-unit ceiling. A ceiling, not a
 //      speedup ratio: `carried <= naive` passes on a loaded CI runner where both
 //      loops are equally slow, which is exactly when a regression would land.
@@ -167,18 +172,27 @@ function extractPrefixState (src) {
   return /^\)\s*\(\s*\)/.test(tail) ? block + ')();' : null;
 }
 const prefixStateBlock = extractPrefixState(canvasSrc);
+// BUG-02: the shipped fast path is a 256-entry table (derived once per install
+// from the same `<seed>:` prefix) plus the `lowbias32` slot selection MAIN uses,
+// so the constructed function needs both blocks or it is not the shipped code.
+const canvasNoiseTableBlock = extractBalancedBlock(canvasSrc, 'const canvasNoiseTable = new Float64Array(256);');
+const lowbias32Block = extractBalancedBlock(canvasSrc, 'function lowbias32 (value) {');
 
-if (!pixelNoiseBlock || !prefixStateBlock) {
+if (!pixelNoiseBlock || !prefixStateBlock || !canvasNoiseTableBlock || !lowbias32Block) {
   console.error('FAIL - cannot extract the shipped canvas noise hot path from content/hooks_canvas.js');
-  console.error('       expected `const prefixState = (function () {` and `function pixelNoise (index) {`');
+  console.error('       expected `const prefixState = (function () {`,');
+  console.error('       `const canvasNoiseTable = new Float64Array(256);`,');
+  console.error('       `function lowbias32 (value) {` and `function pixelNoise (index) {`');
   process.exit(1);
 }
 // The extraction has to be the real function, not an unrelated block that
 // happened to match: the shipped fast path folds a carried state through the
 // per-install `fnvUpdate` (IMP-38 resolved the global once) and the shipped
 // fallback still rebuilds the string per sample. Both markers must be present.
-if (pixelNoiseBlock.indexOf('fnvUpdate(prefixState, index)') === -1 ||
-  pixelNoiseBlock.indexOf("seed + ':'") === -1) {
+if (pixelNoiseBlock.indexOf('canvasNoiseTable[lowbias32(index) & 0xff]') === -1 ||
+  pixelNoiseBlock.indexOf("seed + ':'") === -1 ||
+  canvasNoiseTableBlock.indexOf('fnvUpdate(prefixState, i') === -1 ||
+  lowbias32Block.indexOf('Math.imul') === -1) {
   console.error('FAIL - the extracted pixelNoise() is not the shipped implementation');
   console.error(pixelNoiseBlock.slice(0, 200));
   process.exit(1);
@@ -253,6 +267,8 @@ function shippedPixelNoise (globals) {
     // function reads that binding, so it has to exist here too.
     'const fnvUpdate = globalThis.ssFnvUpdate;',
     prefixStateBlock,
+    canvasNoiseTableBlock,
+    lowbias32Block,
     pixelNoiseBlock,
     'return pixelNoise;'
   ].join('\n');
@@ -367,19 +383,34 @@ const PER_SAMPLE_CEILING_NS = 150;
 // extra derivation per call, not a scheduling hiccup.
 const SURFACE_SEED_CEILING_NS = 60000;
 
-// Equivalence first: the carried state must hash the same value the per-sample
-// string build would have produced. Grid-compared, because that is the check
-// that fails when the prefix fold changes the seed derivation.
-const mismatches = [];
+// BUG-02: the fast path is the table + `lowbias32` selection, so it is NOT the
+// per-sample hash the no-helper fallback still runs. What the harness can prove
+// from the shipped source alone is that the extracted fast path is a pure
+// function of the offset - stable across reads and never silent - that it really
+// takes the table branch rather than falling through to the hash, and that the
+// fallback still answers. The table's agreement with the MAIN world's copy of
+// the rule is a cross-world assertion and lives in scripts/tests/hooks-shapes.ts.
+const canvasUnstable = [];
+const canvasSilent = [];
+const canvasFallthrough = [];
 for (let i = 0; i < SAMPLES; i += 997) {
-  const fast = fastPath(i);
-  const slow = fallbackPath(i);
-  if (fast !== slow) mismatches.push(i + ': ' + fast + ' !== ' + slow);
+  const first = fastPath(i);
+  if (first !== fastPath(i)) canvasUnstable.push(String(i));
+  if (!(Math.abs(first) > 0)) canvasSilent.push(String(i));
+  if (first === fallbackPath(i)) canvasFallthrough.push(String(i));
+  if (!(Math.abs(fallbackPath(i)) > 0)) canvasSilent.push('fallback ' + i);
 }
-mismatches.length === 0
-  ? ok('the shipped pixel noise matches the fallback bit for bit (' +
+canvasUnstable.length === 0 && canvasSilent.length === 0
+  ? ok('the shipped pixel noise is stable per offset and non-zero (' +
     Math.ceil(SAMPLES / 997) + ' samples)')
-  : fail('the shipped pixel noise disagrees with the fallback: ' + mismatches.slice(0, 3).join(', '));
+  : fail('the shipped pixel noise is unstable or silent: ' +
+    canvasUnstable.slice(0, 3).concat(canvasSilent.slice(0, 3)).join(', '));
+// The extraction could silently have produced the fallback instead of the table
+// path; over a grid this sparse the two only coincide by chance, so a grid that
+// coincides everywhere means the wrong branch was built.
+canvasFallthrough.length < Math.ceil(SAMPLES / 997)
+  ? ok('the shipped pixel noise takes the table branch, not the fallback hash')
+  : fail('the shipped pixel noise never left the fallback hash - the extracted fast path is not the shipped one');
 
 const audioMismatches = [];
 for (let ch = 0; ch < AUDIO_CHANNELS; ch++) {

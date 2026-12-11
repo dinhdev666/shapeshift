@@ -260,6 +260,28 @@
     return null;
   }
 
+  // FEAT-03: the surfaces content/page_world_injector.js can sample in the MAIN
+  // world. They are the cheap page-visible ones; the rest of the table (audio,
+  // fonts, webrtc, sensors, ...) has no MAIN equivalent to compare against, so a
+  // verdict for it would only ever be `unavailable`.
+  const MAIN_SAMPLE_IDS = ['canvas', 'webgl', 'screen', 'timezone', 'useragent'];
+
+  // FEAT-03: the MAIN-world sampler, bound by content/content_main.js, which is
+  // the only ISOLATED file that can reach the private MAIN bridge
+  // (ssStatsTracker.postToMain / onMainMessage). `null` in a realm that never
+  // bound one, in which case every verdict is `unavailable` - never a silent
+  // "match" for a world that was never asked.
+  let mainSampler: ((ids: string[]) => Promise<Record<string, unknown> | null>) | null = null;
+  /**
+   * Bind the MAIN-world sampler the report uses.
+   * @param {Function|null} fn - `(ids) => Promise<samples|null>`.
+   * @returns {boolean} Whether a sampler was bound.
+   */
+  function bindMainSampler (fn) {
+    mainSampler = typeof fn === 'function' ? fn : null;
+    return mainSampler !== null;
+  }
+
   // Structured form used by the Options self-test: the composite digest plus the
   // per-surface digests and the list of surfaces the sampler could not reach.
   // IP-36: the report takes an optional per-surface sample override. The
@@ -305,11 +327,45 @@
       navigator: collected.navigator
     });
 
+    // FEAT-03: ask the MAIN world for the page-visible value of the surfaces it
+    // can sample, and compare each one's digest with THIS world's digest of the
+    // same surface. A `mismatch` is the case the old report could not see: the
+    // composite looks healthy because the ISOLATED samplers all answered, while
+    // the world the page actually reads was never patched (or was patched
+    // differently). The request travels on the private MAIN bridge; a realm with
+    // no bridge, or a MAIN world that does not answer, yields `unavailable`.
+    let mainSamples: Record<string, unknown> | null = null;
+    if (typeof mainSampler === 'function') {
+      try {
+        mainSamples = await mainSampler(MAIN_SAMPLE_IDS.slice());
+      } catch (e) {
+        mainSamples = null;
+      }
+    }
+    const mainWorld: Record<string, string> = {};
+    for (let i = 0; i < MAIN_SAMPLE_IDS.length; i++) {
+      const id = MAIN_SAMPLE_IDS[i];
+      const pageSample = mainSamples && Object.prototype.hasOwnProperty.call(mainSamples, id)
+        ? mainSamples[id]
+        : undefined;
+      if (pageSample === undefined) {
+        mainWorld[id] = 'unavailable';
+        continue;
+      }
+      const surface = SURFACES.filter(function (entry) { return entry.id === id; })[0];
+      const pageDigest = toHex(hash(surface && surface.raw
+        ? String(pageSample) : JSON.stringify(pageSample)));
+      mainWorld[id] = pageDigest === parts[id] ? 'match' : 'mismatch';
+    }
+
     return {
       composite: composite,
       parts: parts,
       warnings: warnings,
-      mainWorldOnly: mainWorldOnly
+      mainWorldOnly: mainWorldOnly,
+      // FEAT-03: per-surface "page == self-test" verdict for every surface the
+      // MAIN world can sample: 'match' | 'mismatch' | 'unavailable'.
+      mainWorld: mainWorld
     };
   }
 
@@ -323,4 +379,9 @@
 
   globalThis.ssTestFingerprint = testFingerprint;
   globalThis.ssTestFingerprintReport = testFingerprintReport;
+  // FEAT-03: published as a separate global because content/content_main.js is
+  // the file that owns the private MAIN bridge. It is a function the ISOLATED
+  // world consumes and never a value the page can reach: this file runs in the
+  // ISOLATED realm only, and core/stealth.js sweeps the names it publishes.
+  (globalThis as unknown as { ssBindMainSampler?: unknown }).ssBindMainSampler = bindMainSampler;
 })();

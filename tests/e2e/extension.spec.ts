@@ -15,6 +15,7 @@ import {
   serveFramePage,
   setSiteEnabled,
   updateConfig,
+  waitForFrame,
   waitForHooks,
 } from './helpers.js';
 
@@ -121,11 +122,15 @@ test.describe('ShapeShift extension behavior', () => {
   // takes the paused baseline and requires the patched page to report a
   // DIFFERENT canvas value: that is the half only the hook can produce.
   //
-  // The baseline has to be read while the origin is PAUSED. Absence of an origin
-  // in `ss_site_settings` means protection is ON, so a read taken before
-  // `setSiteEnabled(..., false)` is a PATCHED value - comparing it against the
-  // paused read below could only ever differ, which is the failure this order
-  // fixes. `real` is the unpatched baseline, as its label says.
+  // Order matters here. Absence of an origin in `ss_site_settings` means
+  // protection is ON, so the first read is the PATCHED value and the paused read
+  // is the baseline. Both steps are proved rather than assumed: the paused read
+  // must differ from the patched one (otherwise the pause never reached the
+  // document and the comparison below would run the hook against itself), it
+  // must be stable across two samples, and re-enabling must bring back exactly
+  // the value this profile produced before - the noise is deterministic per
+  // (salt, origin), so a hook that ran but derived a different stream passes the
+  // inequality and fails the equality.
   test('patched methods keep a native toString shape and change the value', async ({
     page,
     context,
@@ -133,35 +138,39 @@ test.describe('ShapeShift extension behavior', () => {
     const origin = 'https://to-string.test';
     await openOrigin(page, origin);
 
-    await setSiteEnabled(context, origin, false);
-    await reloadUnprotected(page);
-
-    const real = await canvasFingerprint(page);
-    const realShape = await page.evaluate(() =>
+    const patched = await canvasFingerprint(page);
+    const patchedShape = await page.evaluate(() =>
       (HTMLCanvasElement.prototype.toDataURL.toString() || '').includes(
         '[native code]'
       )
     );
-    expect(realShape, 'the unpatched baseline must already be native').toBe(
-      true
-    );
+    expect(
+      patchedShape,
+      'a patched toDataURL must keep the native source shape'
+    ).toBe(true);
 
-    await reloadUnprotected(page);
-    const unprotected = await canvasFingerprint(page);
+    // The paused read is the baseline, and it has to PROVE it is the paused
+    // read. The canvas noise is deterministic per (salt, origin), so a document
+    // that read the pre-pause config answers the same value as `patched`; the
+    // poll reports that instead of silently comparing the hook with itself,
+    // which is how this test used to fail for a reason that said nothing about
+    // the hook.
+    await setSiteEnabled(context, origin, false);
+    await page.reload();
+    await page.waitForLoadState('load');
+    const unprotected = await canvasFingerprintChanged(page, patched, 10000);
     expect(
       unprotected,
-      'a paused origin must report the same canvas value twice - if this ' +
-        'differs from the first read, the baseline is not stable'
-    ).toBe(real);
+      'the pause never reached the document: the paused read still equals the ' +
+        'patched value, so the baseline is not a baseline'
+    ).not.toBe(patched);
+    // A paused origin must report the same value twice: the baseline is the
+    // real device, not a drifting sample.
+    expect(await canvasFingerprint(page)).toBe(unprotected);
 
     await setSiteEnabled(context, origin, true);
     await page.reload();
     await waitForHooks(page, 10000);
-    const toStringResult = await page.evaluate(() => {
-      const current = HTMLCanvasElement.prototype.toDataURL;
-      return (current.toString() || '').includes('[native code]');
-    });
-    expect(toStringResult).toBe(true);
     // The read is a bounded poll, not a single sample: the frame can evaluate its
     // first `toDataURL` before the enabled state is observable to it, and
     // `__ssHooksReady` only proves the MAIN hooks ran - not that the config they
@@ -172,6 +181,10 @@ test.describe('ShapeShift extension behavior', () => {
       'an enabled canvas surface must change the value - if this equals the ' +
         'unprotected read, the hook did not run'
     ).not.toBe(unprotected);
+    // Same salt, same origin, same drawing: the enabled value is the one this
+    // profile produced before the pause. A hook that ran but derived a different
+    // stream passes the inequality above and fails here.
+    expect(await canvasFingerprint(page)).toBe(patched);
   });
 
   // P2 (native shape): a native WebIDL operation or accessor is NOT a
@@ -626,8 +639,17 @@ test.describe('ShapeShift extension behavior', () => {
         JSON.stringify({ before: parentBefore, after: parentAfter })
     ).toBe(false);
 
+    // The reload replaced the child frame with a fresh document whose hooks
+    // install asynchronously. Waiting for the new frame and then for ITS
+    // readiness is what makes the comparison below a statement about protection
+    // rather than about how fast the runner booted the iframe: a child that is
+    // still booting reports the real device and `hooksReady: false`, which is
+    // indistinguishable from a child that lost its protection.
+    const refreshedChild = await waitForFrame(page, childOrigin);
+    await waitForHooks(refreshedChild);
+
     // The cross-origin frame is a separate entry and must be untouched.
-    const childAfter = await childFrame().evaluate(installState);
+    const childAfter = await refreshedChild.evaluate(installState);
     expect(
       childAfter,
       'pausing the parent origin changed the cross-origin frame'

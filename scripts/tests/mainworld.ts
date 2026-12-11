@@ -144,7 +144,14 @@ function canvasDigest (realm) {
 function buildRealm (origin) {
   const captured = {
     workers: [], blobs: [], matchMediaCalls: [], toBlobCalls: [],
-    offscreenExports: [], dataUrlCalls: [], mediaLists: [], swRegistrations: []
+    offscreenExports: [], dataUrlCalls: [], mediaLists: [], swRegistrations: [],
+    // BUG-14: every object URL this realm handed out, every revocation, and
+    // every attempt to construct a worker from an already-revoked URL - a
+    // revoked blob URL cannot be fetched again, so the last list has to stay
+    // empty.
+    urls: [], urlRevocations: [], revokedUrls: [], revokedFetches: [],
+    // BUG-17: the bitmaps this realm produced and the ones a transfer consumed.
+    imageBitmaps: [], transferredBitmaps: [], failTransferToBitmap: false
   };
 
   // --- Navigator -----------------------------------------------------------
@@ -453,9 +460,11 @@ function buildRealm (origin) {
   Object.defineProperty(GPUAdapter.prototype, 'info', {
     get: () => adapterInfo, enumerable: true, configurable: true
   });
-  const gpuAdapter = new GPUAdapter();
   function GPU () {}
-  GPU.prototype.requestAdapter = function () { return Promise.resolve(gpuAdapter); };
+  // BUG-06: a fresh adapter per call, exactly like the native method - the
+  // `[SameObject]` contract is about `info` per ADAPTER, so a stub that reused
+  // one adapter object could not tell a per-adapter cache from a global one.
+  GPU.prototype.requestAdapter = function () { return Promise.resolve(new GPUAdapter()); };
   const gpu = new GPU();
   defineNav(Navigator.prototype, 'gpu', () => gpu);
 
@@ -668,6 +677,25 @@ function buildRealm (origin) {
   OffscreenCanvasRenderingContext2D.prototype.putImageData = function (image) {
     this.canvas.__pixels.set(image.data.subarray(0, this.canvas.__pixels.length));
   };
+  // BUG-17: `transferFromImageBitmap` CONSUMES its argument - a second use
+  // throws InvalidStateError - which is the whole point of the bug: the old
+  // fallback returned the bitmap it had just consumed. `transferToImageBitmap`
+  // is the fallible step AFTER the commit, so the test can make it fail and see
+  // whether the caller got a usable bitmap back.
+  OffscreenCanvasRenderingContext2D.prototype.transferFromImageBitmap = function (bitmap) {
+    if (!bitmap || bitmap.__consumed) {
+      throw new Error('InvalidStateError: the ImageBitmap is closed');
+    }
+    bitmap.__consumed = true;
+    captured.transferredBitmaps.push(bitmap);
+  };
+  OffscreenCanvasRenderingContext2D.prototype.transferToImageBitmap = function () {
+    if (captured.failTransferToBitmap) throw new Error('the commit failed');
+    const out = new ImageBitmap('committed');
+    out.__pixels = new Uint8ClampedArray(this.canvas.__pixels);
+    captured.imageBitmaps.push(out);
+    return out;
+  };
   function OffscreenCanvas (width, height) {
     this.width = width;
     this.height = height;
@@ -699,6 +727,28 @@ function buildRealm (origin) {
       __bytes: Array.prototype.slice.call(this.__pixels)
     });
   };
+  // BUG-17: a canvas-originated `createImageBitmap` is the one source the canvas
+  // hook re-encodes, and the fallback has to produce a bitmap the page can still
+  // draw. The stub carries the two facts the bug turns on: a transfer consumes
+  // the bitmap, and `createImageBitmap` can always produce a fresh one.
+  function ImageBitmap (tag) {
+    this.width = 32;
+    this.height = 32;
+    this.__tag = tag;
+    this.__consumed = false;
+    this.__pixels = new Uint8ClampedArray(0);
+  }
+  ImageBitmap.prototype.close = function () { this.__consumed = true; };
+  function createImageBitmap (source) {
+    // BUG-17: a closed bitmap is not a valid source - a fallback that re-decoded
+    // the bitmap it just consumed must reject here, exactly as the browser does.
+    if (source && source.__consumed === true) {
+      return Promise.reject(new Error('InvalidStateError: the ImageBitmap is closed'));
+    }
+    const bitmap = new ImageBitmap('bitmap-' + (captured.imageBitmaps.length + 1));
+    captured.imageBitmaps.push(bitmap);
+    return Promise.resolve(bitmap);
+  }
   function HTMLMediaElement () {}
   HTMLMediaElement.prototype.canPlayType = function () { return 'probably'; };
   function MediaSource () {}
@@ -714,7 +764,16 @@ function buildRealm (origin) {
   function URLStub () {}
   URLStub.createObjectURL = function (blob) {
     captured.blobs.push(blob);
-    return 'blob:https://ws-a.test/' + (captured.blobs.length - 1);
+    const url = 'blob:https://ws-a.test/' + (captured.blobs.length - 1);
+    captured.urls.push(url);
+    return url;
+  };
+  // BUG-14: revocation is modelled, not just recorded - a URL that has been
+  // revoked is a URL the browser will no longer fetch, so the Worker stubs below
+  // report a fetch against one.
+  URLStub.revokeObjectURL = function (url) {
+    captured.urlRevocations.push(String(url));
+    captured.revokedUrls.push(String(url));
   };
   // `new URL(x, base)` is used to absolutise a relative worker URL; keep the
   // native WHATWG parser so that path is exercised as written. It must be a real
@@ -726,12 +785,17 @@ function buildRealm (origin) {
     this.href = resolved.href;
   }
   URLWithBase.createObjectURL = URLStub.createObjectURL;
+  // BUG-14: the injector revokes on the same `URL` global it creates with, so the
+  // revocation has to be the same function.
+  URLWithBase.revokeObjectURL = URLStub.revokeObjectURL;
   function Worker (url, options) {
+    if (captured.revokedUrls.indexOf(String(url)) !== -1) captured.revokedFetches.push(String(url));
     captured.workers.push({ url: url, options: options });
     this.url = url;
     this.options = options;
   }
   function SharedWorker (url, options) {
+    if (captured.revokedUrls.indexOf(String(url)) !== -1) captured.revokedFetches.push(String(url));
     captured.workers.push({ url: url, options: options, shared: true });
   }
 
@@ -834,6 +898,7 @@ function buildRealm (origin) {
     WebGLRenderingContext,
     OffscreenCanvas, OffscreenCanvasRenderingContext2D, HTMLMediaElement,
     MediaSource, MediaRecorder, Worker, SharedWorker, Blob, URL: URLWithBase,
+    ImageBitmap, createImageBitmap,
     ServiceWorkerContainer, DOMException: DOMExceptionStub,
     navigator, document, performance, speechSynthesis, Screen, screen,
     matchMedia, MediaQueryList,
@@ -964,6 +1029,119 @@ function installInjector (root, config?, origin?, tweaks?) {
 }
 
 /**
+ * BUG-08: the worker persona, read back out of the bootstrap the shim builds.
+ *
+ * The classic bootstrap is `WORKER_SHIM + "\n" + importScripts(...)`, and the
+ * shim's first statement is `var P=<persona JSON>;`, so the persona is the only
+ * thing the assertion needs from the blob. The JSON is brace-balanced rather
+ * than regex-matched: a persona carries nested objects (`userAgentData.brands`),
+ * and cropping at the first `}` would silently compare a truncated record.
+ * @param {string} text - Bootstrap source.
+ * @returns {object|null} The persona, or null when the shim was not built.
+ */
+function personaFromBootstrap (text) {
+  const at = String(text).indexOf('var P=');
+  if (at === -1) return null;
+  const start = String(text).indexOf('{', at);
+  if (start === -1) return null;
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === '{') depth++;
+    else if (text[i] === '}') {
+      depth--;
+      if (depth === 0) {
+        try { return JSON.parse(text.slice(start, i + 1)); } catch { return null; }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * BUG-10 (worker half): run the real worker shim in a fresh WorkerNavigator
+ * realm whose HOST client hints answer `hostValues`.
+ *
+ * The suite's own `uadSandbox` carries a host dictionary shaped for the
+ * persona-shadow assertions; this one exists so the high-entropy answer can be
+ * compared against a host that disagrees with the persona (an Apple-silicon
+ * machine behind a Windows profile, which is the contradiction BUG-10 is about).
+ * @param {{read: Function}} h - Host harness.
+ * @param {object} hostValues - The dictionary the realm's real hints resolve to.
+ * @param {object} persona - Persona handed to `ssBuildWorkerShim`.
+ * @returns {object} The contextified worker realm.
+ */
+function buildWorkerRealm (h, hostValues, persona) {
+  const sandbox: Record<string, any> = { console: { log: () => {} } };
+  sandbox.__host = hostValues;
+  sandbox.__persona = persona;
+  createContext(sandbox);
+  runInContext(
+    'function WorkerNavigator () {}\n' +
+    'var UAD = { brands: [{ brand: "HostBrand", version: "1" }], mobile: false,\n' +
+    '  platform: __host.platform,\n' +
+    '  getHighEntropyValues: function () { return Promise.resolve(__host); },\n' +
+    '  toJSON: function () { return __host; } };\n' +
+    'var NAV = ["hardwareConcurrency", "deviceMemory", "platform", "userAgent",\n' +
+    '  "appVersion", "language", "languages"];\n' +
+    'for (var i = 0; i < NAV.length; i++) {\n' +
+    '  (function (key) {\n' +
+    '    Object.defineProperty(WorkerNavigator.prototype, key, {\n' +
+    '      get: function () { return key === "languages" ? ["en-US"] : "host"; },\n' +
+    '      enumerable: true, configurable: true });\n' +
+    '  })(NAV[i]);\n' +
+    '}\n' +
+    'Object.defineProperty(WorkerNavigator.prototype, "userAgentData", {\n' +
+    '  get: function () { return UAD; }, enumerable: true, configurable: true });\n' +
+    'globalThis.navigator = Object.create(WorkerNavigator.prototype);',
+    sandbox);
+  runInContext(h.read('content/worker_shim.js'), sandbox, { filename: 'worker_shim.js' });
+  runInContext(runInContext('ssBuildWorkerShim(__persona)', sandbox), sandbox,
+    { filename: 'worker-persona.js' });
+  return sandbox;
+}
+
+/**
+ * FEAT-03: a stand-in for the ISOLATED world, running the REAL self-test file.
+ *
+ * The self-test report is only interesting against a world that did NOT get the
+ * MAIN-world patches: that is what makes "the page's value" and "the self-test's
+ * value" two different readings, which is the whole point of the comparison. The
+ * sandbox answers deterministic samples and returns `null` for the surfaces it
+ * cannot reach, exactly like a stripped realm.
+ * @param {{read: Function}} h - Host harness.
+ * @returns {object} The contextified realm, with the report on its global.
+ */
+function buildSelfTestRealm (h) {
+  const sandbox: Record<string, any> = {
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    navigator: {
+      hardwareConcurrency: 2, deviceMemory: 4, languages: ['en-US'], platform: 'StubOS',
+      userAgent: 'stub-user-agent', appVersion: 'stub-app-version', maxTouchPoints: 0,
+      onLine: true
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.document = {
+    hidden: false,
+    visibilityState: 'visible',
+    fonts: null,
+    createElement: function () {
+      return {
+        width: 0,
+        height: 0,
+        getContext: function (kind) { return kind === '2d' ? { fillStyle: '' } : null; },
+        toDataURL: function () { return 'data:image/png;base64,isolated-stub'; }
+      };
+    }
+  };
+  sandbox.Intl = Intl;
+  sandbox.Date = Date;
+  createContext(sandbox);
+  runInContext(h.read('content/test_fingerprint.js'), sandbox, { filename: 'test_fingerprint.js' });
+  return sandbox;
+}
+
+/**
  * Run the WS-A assertions.
  * @param {{assert: Function, section: Function, read: Function}} h - Host harness.
  * @returns {void}
@@ -1014,7 +1192,7 @@ export async function run (h) {
       !!afterUa && typeof afterUa.get === 'function' && afterUa.get.name === 'get userAgent',
       'the empty payload burned the latch, so the real config was ignored');
     const partial = installInjector(h.ROOT);
-    partial.dispatch({ enableCanvasNoise: true });
+    partial.dispatch({ enableCanvasProtection: true });
     const partialNav = Object.getPrototypeOf(partial.sandbox.navigator);
     const partialUa = Object.getOwnPropertyDescriptor(partialNav, 'userAgent');
     h.assert('GAP-01: a one-key payload is refused without latching',
@@ -1417,6 +1595,23 @@ export async function run (h) {
     'addEventListener stable=' +
     (typeof battery.addEventListener === 'function' &&
       battery.addEventListener === battery.addEventListener));
+  // BUG-11: `value.bind(target)` names the result `"bound addEventListener"`, and
+  // the realm's toString guard only rewrites REGISTERED functions - so
+  // `String(b.addEventListener)` printed `function () { [native code] }` with no
+  // name where native answers `function addEventListener() { [native code] }`.
+  // The member is registered now, so both the label and `.name` are its own.
+  const batteryMemberSource = (() => {
+    Object.defineProperty(w, '__probeFn', {
+      value: battery.addEventListener, writable: true, enumerable: false, configurable: true
+    });
+    try { return runInContext('String(__probeFn)', w); } finally { delete w.__probeFn; }
+  })();
+  h.assert('BUG-11: the battery proxy’s bound members keep their own name and source',
+    battery.addEventListener.name === 'addEventListener' &&
+    battery.removeEventListener.name === 'removeEventListener' &&
+    batteryMemberSource === 'function addEventListener() { [native code] }',
+    'name=' + JSON.stringify(battery.addEventListener.name) +
+    ' source=' + JSON.stringify(batteryMemberSource));
   const batteryLevel = battery.level;
   const secondBattery = await w.navigator.getBattery();
   h.assert('IMP-03: the spoofed battery level is in range and stable across reads',
@@ -1520,6 +1715,44 @@ export async function run (h) {
     view.length === live.length &&
     view instanceof Float32Array,
     'the view lost identity, length or its typed-array surface');
+
+  // BUG-15: only `get`/`getOwnPropertyDescriptor`/`set` were trapped, so a write
+  // through the DEFAULT [[DefineOwnProperty]] trap reached the Float32Array
+  // without setting `writtenFlags` and `view[7]` read `value + noise` - the
+  // proxy's own "a written index reads back exactly what was written" contract,
+  // broken by a two-line probe.
+  const defineIndex = 5;
+  Object.defineProperty(view, defineIndex, {
+    value: 0.375, writable: true, enumerable: true, configurable: true
+  });
+  h.assert('BUG-15: a defineProperty write reads back exactly',
+    view[defineIndex] === 0.375 && live[defineIndex] === 0.375 &&
+    view[3] === indexReads[3],
+    'view[5]=' + view[defineIndex] + ' live[5]=' + live[defineIndex] +
+    ' untouched view[3]=' + view[3] + ' (was ' + indexReads[3] + ')');
+  // The delete half: a typed-array element is NOT deletable
+  // (`Reflect.deleteProperty` answers false), so a trap that marks the index
+  // anyway hands the page the RAW sample for an element nothing removed. The
+  // probe buffer answers what that index reads while it is still unwritten, so
+  // the assertion cannot pass on a noise value that happens to be zero.
+  const noiseProbe = new w.AudioBuffer([Float32Array.from(live)]).getChannelData(0);
+  const deleteIndex = [0, 3].filter((i) => noiseProbe[i] !== live[i])[0];
+  // `delete proxy[i]` throws in strict mode when the trap answers falsish, which
+  // is exactly what the native typed array does too (`delete ta[i]` is false), so
+  // the probe records the refusal instead of letting it escape the suite.
+  let deleteResult = null;
+  try {
+    deleteResult = delete view[deleteIndex];
+  } catch {
+    deleteResult = false;
+  }
+  h.assert('BUG-15: a refused delete never marks the sample written',
+    deleteIndex !== undefined && deleteResult === false &&
+    view[deleteIndex] === noiseProbe[deleteIndex] &&
+    noiseProbe[deleteIndex] !== live[deleteIndex],
+    'delete=' + deleteResult + ' index=' + deleteIndex +
+    ' view=' + view[deleteIndex] + ' probe=' + noiseProbe[deleteIndex] +
+    ' raw=' + live[deleteIndex]);
 
   // ORACLE-06: `view.buffer` used to BE the live ArrayBuffer, so
   // `new Float32Array(view.buffer)[i]` and `copyFromChannel()` read the real
@@ -2152,6 +2385,22 @@ export async function run (h) {
     h.assert('GAP-48: the patched arities match the ones Chromium reports',
       wrongArities.length === 0,
       wrongArities.join(', '));
+    // BUG-12: `[Replaceable] readonly attribute double devicePixelRatio` is NOT
+    // read-only. Natively `window.devicePixelRatio = 3` replaces the accessor
+    // with an own data property and every later read answers 3; the shim's no-op
+    // setter left the spoof in place, so a one-line probe separated the patched
+    // window from a clean one and page code that stubs the value was broken.
+    const beforeReplace = w.devicePixelRatio;
+    w.devicePixelRatio = 3;
+    const replacedDescriptor = Object.getOwnPropertyDescriptor(w, 'devicePixelRatio');
+    h.assert('BUG-12: assigning devicePixelRatio replaces the accessor, as [Replaceable] does',
+      w.devicePixelRatio === 3 && beforeReplace !== 3 &&
+      !!replacedDescriptor && replacedDescriptor.value === 3 &&
+      replacedDescriptor.writable === true && replacedDescriptor.enumerable === true &&
+      replacedDescriptor.configurable === true,
+      'value=' + JSON.stringify(w.devicePixelRatio) +
+      ' descriptor=' + JSON.stringify(replacedDescriptor));
+    delete w.devicePixelRatio;
     h.assert('GAP-48: the narrowed signatures still answer every call shape',
       typeof w.CSS.supports('color-gamut', 'p3') === 'boolean' &&
       typeof w.CSS.supports('(prefers-reduced-data: reduce)') === 'boolean' &&
@@ -2598,7 +2847,12 @@ export async function run (h) {
       { filename: 'worker_shim.js' });
     uadSandbox.__persona = {
       hardwareConcurrency: 8, deviceMemory: 8, platform: 'PersonaOS',
-      userAgent: 'persona-ua', appVersion: 'persona-app', locale: 'en-GB',
+      // BUG-07: `language` is the persona field the shim's `navigator.language`
+      // accessor reads (`workerPersona.language` in page_world_injector.js). It
+      // was missing from this fixture, which left that one accessor unshadowed
+      // and made the seven-key source assertion impossible to state.
+      userAgent: 'persona-ua', appVersion: 'persona-app', language: 'en-GB',
+      locale: 'en-GB',
       timeZone: 'Europe/London', zoneLabel: 'British Summer Time (London)',
       zoneLabels: {}, languages: ['en-GB'],
       userAgentData: {
@@ -2628,6 +2882,26 @@ export async function run (h) {
       runInContext('Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator),' +
         ' "userAgentData").enumerable', uadSandbox) === true,
       runInContext(uadGetter, uadSandbox));
+    // BUG-07: the realm's toString guard only knew the functions passed to
+    // `labs.set`, and the seven accessors `shadow` installed were never among
+    // them - so `String(Object.getOwnPropertyDescriptor(WorkerNavigator.prototype,
+    // 'userAgent').get)` answered `get [k](){return read();}` where native
+    // answers `function get userAgent() { [native code] }`. The probe is the
+    // exact one a worker can run, and it goes through the realm's own patched
+    // Function.prototype.toString.
+    const workerAccessorKeys = ['platform', 'userAgent', 'appVersion', 'language',
+      'languages', 'hardwareConcurrency', 'deviceMemory'];
+    const workerAccessorSources = runInContext(
+      '[' + workerAccessorKeys.map((k) => JSON.stringify(k)).join(',') + ']' +
+      '.map(function (k) {' +
+      '  var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), k);' +
+      '  return d && typeof d.get === "function" ? String(d.get) : "missing:" + k;' +
+      '})', uadSandbox);
+    const badAccessorSources = workerAccessorSources
+      .filter((source, i) => source !== 'function get ' + workerAccessorKeys[i] + '() { [native code] }');
+    h.assert('BUG-07: every replaced worker accessor prints as a native accessor',
+      badAccessorSources.length === 0,
+      JSON.stringify(workerAccessorSources));
     // R3-07: the plain object literal this replaced was not a NavigatorUAData.
     // Measured in a clean worker: `instanceof` false, prototype identity false,
     // `Object.keys()` answered five own members where the native object owns
@@ -2747,9 +3021,14 @@ export async function run (h) {
         JSON.stringify(realList.__listeners.map((pair) => pair[0])));
 
     const layoutMap = await w.navigator.keyboard.getLayoutMap();
-    const layoutKeys = ['get', 'has', 'keys', 'values', 'entries'];
+    // BUG-13: the proxy's fallback was `v.bind(target)`, so any member the trap
+    // does not hoist - the `maplike` `forEach`, for one - came back as a FRESH
+    // binding per read with the name `bound forEach`. It is memoised and
+    // registered now, so it is covered by the same shape check as the five
+    // hoisted members.
+    const layoutKeys = ['get', 'has', 'keys', 'values', 'entries', 'forEach'];
     const layoutProblems = memberChecks('KeyboardLayoutMap', layoutMap, layoutKeys,
-      { get: 1, has: 1, keys: 0, values: 0, entries: 0 });
+      { get: 1, has: 1, keys: 0, values: 0, entries: 0, forEach: 1 });
     h.assert('PROP-06: the KeyboardLayoutMap members are stable and native-shaped',
       layoutProblems.length === 0,
       layoutProblems.join(' | '));
@@ -2759,6 +3038,28 @@ export async function run (h) {
       Array.from(layoutMap.keys()).length === layoutMap.size,
       'iterator=' + probeInRealm(layoutMap[Symbol.iterator]) +
         ' entries=' + probeInRealm(layoutMap.entries));
+    // BUG-13: the non-method members keep the native shape beside the memoised
+    // ones - `size` is a number, `constructor` is the interface, and the fresh
+    // `forEach` still iterates the masked pairs.
+    const layoutSeen = [];
+    let layoutForEachError = null;
+    try {
+      layoutMap.forEach((value, code) => { layoutSeen.push(code + '=' + value); });
+    } catch (e) {
+      // The generic fallback bound `forEach` to the shim's shadow object, which
+      // is not a real Map, so the call throws. Recording it keeps the assertion
+      // reporting instead of aborting the whole suite at this line.
+      layoutForEachError = String((e && e.message) || e);
+    }
+    h.assert('BUG-13: the layout map keeps size, constructor and a working forEach',
+      layoutForEachError === null &&
+      typeof layoutMap.size === 'number' && layoutMap.size > 0 &&
+      typeof layoutMap.constructor === 'function' &&
+      layoutSeen.length === layoutMap.size &&
+      layoutSeen.indexOf('KeyQ=q') !== -1,
+      'size=' + layoutMap.size + ' constructor=' + typeof layoutMap.constructor +
+      ' error=' + JSON.stringify(layoutForEachError) +
+      ' seen=' + JSON.stringify(layoutSeen.slice(0, 4)));
   }
 
   // =========================================================================
@@ -2857,6 +3158,30 @@ export async function run (h) {
         enumerable: vendorDesc && vendorDesc.enumerable,
         source: vendorDesc && sourceInRealm(vendorDesc.get)
       }));
+    // BUG-06: WebGPU declares `[SameObject] readonly attribute GPUAdapterInfo
+    // info`, so `a.info === a.info` is true in a clean Chrome. Every read used to
+    // build a fresh `Object.create(GPUAdapterInfo.prototype)`, which made the
+    // identity false - a one-expression detector on the surface this block
+    // exists to hide. The masked object is cached per adapter now, and it still
+    // has to be the persona on every read.
+    const adapter2 = await gw.navigator.gpu.requestAdapter();
+    const infoFirst = adapter.info;
+    const infoSecond = adapter.info;
+    const infoOtherAdapter = adapter2.info;
+    h.assert('BUG-06: adapter.info is one [SameObject] instance per adapter',
+      infoFirst === infoSecond && infoFirst !== infoOtherAdapter &&
+      infoOtherAdapter === adapter2.info,
+      'same-adapter identity=' + (infoFirst === infoSecond) +
+      ' cross-adapter identity=' + (infoFirst === infoOtherAdapter));
+    h.assert('BUG-06: the cached reading is still the persona and owns nothing',
+      Object.getOwnPropertyNames(infoFirst).length === 0 &&
+      infoFirst.vendor === info.vendor &&
+      infoFirst.architecture === info.architecture &&
+      infoFirst.device === info.device &&
+      infoFirst.description === info.description &&
+      infoFirst.vendor !== 'real-vendor',
+      'own names: ' + JSON.stringify(Object.getOwnPropertyNames(infoFirst)) +
+      ' vendor=' + JSON.stringify(infoFirst.vendor));
   }
 
   // =========================================================================
@@ -3287,6 +3612,34 @@ export async function run (h) {
       bytePixels[0] === 127 && bytePixels[1] === 128 && bytePixels[2] === 127 &&
       bytePixels[3] === 127,
       'got ' + JSON.stringify(Array.from(bytePixels)));
+    // BUG-16: WebGL2 legal readback types also include Uint16Array (HALF_FLOAT,
+    // UNSIGNED_SHORT, RGBA16UI, ...) and Uint32Array, and neither destination was
+    // perturbed - so `readPixels(..., gl.HALF_FLOAT, dst16)` recovered the exact
+    // stable GPU bytes the block exists to hide. The stub fills every element
+    // with 0x80, so "noised" is "not every element is 128".
+    // Typed arrays are built INSIDE the realm so the injector's `instanceof`
+    // checks run against the realm's own intrinsics, and cast here so the
+    // element type is a number rather than the loader's `unknown`.
+    const u16 = (n) => runInContext('new Uint16Array(' + n + ')', gw) as Uint16Array;
+    const u32 = (n) => runInContext('new Uint32Array(' + n + ')', gw) as Uint32Array;
+    const halfPixels = u16(4);
+    gl.readPixels(0, 0, 1, 1, 0x1908, 0x140B, halfPixels);
+    const halfAgain = u16(4);
+    gl.readPixels(0, 0, 1, 1, 0x1908, 0x140B, halfAgain);
+    h.assert('BUG-16: a Uint16Array destination is noised and stays in range',
+      Array.from(halfPixels).some((v) => v !== 128) &&
+      Array.from(halfPixels).every((v) => Number.isInteger(v) && v >= 0 && v <= 0xffff),
+      'got ' + JSON.stringify(Array.from(halfPixels)));
+    h.assert('BUG-16: two Uint16 reads of the same rectangle agree',
+      halfPixels.every((v, i) => v === halfAgain[i]),
+      'a Uint16 read is not a pure function of (seed, index)');
+    const wordPixels = u32(4);
+    gl.readPixels(0, 0, 1, 1, 0x1401, 0x1405, wordPixels);
+    h.assert('BUG-16: a Uint32Array destination is noised and stays in range',
+      Array.from(wordPixels).some((v) => v !== 128) &&
+      Array.from(wordPixels).every(
+        (v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff),
+      'got ' + JSON.stringify(Array.from(wordPixels)));
     h.assert('IMP-36: the table is built once and the per-byte hash is gone',
       injectorCode.includes('READPIXELS_NOISE_TABLE') &&
       injectorCode.includes('readPixelsByteNoise') &&
@@ -3454,6 +3807,361 @@ export async function run (h) {
     h.assert('IMP-54: a borrowed call derives from the receiver, not navigator',
       borrowed.length === 2,
       'a borrowed call answered ' + borrowed.length + ' slots');
+  }
+
+  // =========================================================================
+  // BUG-08 - the worker persona mirrors what the PAGE spoofs.
+  //
+  // The predicate was `enableUserAgentProtection !== false` while the install
+  // gate is `=== true`. The reachable config always carries that key as a
+  // BOOLEAN (the payload completeness check refuses a payload that omits it),
+  // so the two spellings answer the same thing on every payload that installs -
+  // which is why the assertion below is a regression PIN for the shipped
+  // default rather than a reproduction of a live divergence. It still has to
+  // hold: with the toggle off, the worker must not redeclare seven native
+  // accessors with shims that only re-answer the host's own values.
+  // =========================================================================
+  {
+    const hostUad = () => ({
+      brands: [{ brand: 'HostBrand', version: '1' }], mobile: false, platform: 'HostOS',
+      getHighEntropyValues: () => Promise.resolve({ architecture: 'arm', bitness: '64' })
+    });
+    const withUad = (sandbox) => {
+      defineNav(sandbox.Navigator.prototype, 'userAgentData', () => hostUad());
+    };
+    const personaOf = (cfg, tweak) => {
+      const realm = installInjector(h.ROOT, cfg, undefined, tweak);
+      realm.dispatch();
+      new realm.sandbox.Worker('./classic-worker.js');
+      const blob = realm.captured.blobs[realm.captured.blobs.length - 1];
+      return { realm, persona: personaFromBootstrap(blob ? blob.__parts.join('') : '') };
+    };
+    const uaOff = personaOf(Object.assign({}, CONFIG, { enableUserAgentProtection: false }), withUad);
+    const uaOn = personaOf(Object.assign({}, CONFIG, { enableUserAgentProtection: true }), withUad);
+    // The positive control: the same observation path, on a realm that DOES
+    // spoof the UA. Without it, an empty persona would read as a pass.
+    h.assert('BUG-08: the worker persona repeats the UA surfaces when the page spoofs them',
+      !!uaOn.persona && typeof uaOn.persona.userAgent === 'string' &&
+      typeof uaOn.persona.platform === 'string' &&
+      typeof uaOn.persona.appVersion === 'string' &&
+      !!uaOn.persona.userAgentData,
+      'persona keys: ' + JSON.stringify(uaOn.persona ? Object.keys(uaOn.persona) : null));
+    h.assert('BUG-08: a default install carries no UA override into the worker realm',
+      !!uaOff.persona &&
+      !('userAgent' in uaOff.persona) && !('appVersion' in uaOff.persona) &&
+      !('platform' in uaOff.persona) && !('userAgentData' in uaOff.persona) &&
+      // The realm still gets the surfaces the page DOES spoof.
+      typeof uaOff.persona.hardwareConcurrency === 'number' &&
+      typeof uaOff.persona.deviceMemory === 'number',
+      'persona keys: ' + JSON.stringify(uaOff.persona ? Object.keys(uaOff.persona) : null));
+  }
+
+  // =========================================================================
+  // BUG-09 - `navigator.language` and `Intl` follow the SAME gate.
+  //
+  // The accessor block used to sit inside the user-agent gate, so the legal
+  // config `{shuffleLanguages: true, enableUserAgentProtection: false}` made
+  // `Intl.DateTimeFormat().resolvedOptions().locale`, the Date `toLocale*`
+  // default and the worker realm report the persona locale while
+  // `navigator.language`/`languages` stayed the host's: one read, two machines.
+  // The realm's host language is deliberately NOT the persona's, so a pass here
+  // cannot be the host answering itself.
+  // =========================================================================
+  {
+    const langRealm = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableUserAgentProtection: false
+    }), undefined, (sandbox) => {
+      // A host language no persona table names, so the two readings can only
+      // agree if the accessor is actually spoofed.
+      Object.defineProperty(sandbox.Navigator.prototype, 'language', {
+        get: () => 'zz-ZZ', enumerable: true, configurable: true
+      });
+      Object.defineProperty(sandbox.Navigator.prototype, 'languages', {
+        get: () => ['zz-ZZ'], enumerable: true, configurable: true
+      });
+    });
+    langRealm.dispatch();
+    const langSandbox = langRealm.sandbox;
+    const navigatorLanguage = runInContext('navigator.language', langSandbox);
+    const navigatorLanguages = runInContext('navigator.languages', langSandbox);
+    const intlLocale = runInContext(
+      'Intl.DateTimeFormat().resolvedOptions().locale', langSandbox);
+    new langSandbox.Worker('./classic-worker.js');
+    const langBlob = langRealm.captured.blobs[langRealm.captured.blobs.length - 1];
+    const langPersona = personaFromBootstrap(langBlob ? langBlob.__parts.join('') : '');
+    h.assert('BUG-09: navigator.language follows the Intl locale, not the UA gate',
+      navigatorLanguage !== 'zz-ZZ' && navigatorLanguage === intlLocale &&
+      navigatorLanguages.length > 0 && navigatorLanguages[0] === navigatorLanguage,
+      'language=' + JSON.stringify(navigatorLanguage) +
+      ' intl=' + JSON.stringify(intlLocale) +
+      ' languages=' + JSON.stringify(navigatorLanguages));
+    h.assert('BUG-09: the worker persona repeats that same locale',
+      !!langPersona && langPersona.language === navigatorLanguage,
+      'worker language=' + JSON.stringify(langPersona && langPersona.language));
+  }
+
+  // =========================================================================
+  // BUG-10 - `getHighEntropyValues` answers the PERSONA's machine.
+  //
+  // Both copies rebuilt the dictionary by copying the host's and overriding five
+  // fields, so `['architecture','bitness','wow64','model']` returned the host's
+  // answers - an Apple-silicon machine behind a Windows persona reported
+  // `platform: 'Windows', architecture: 'arm'`, which no real browser produces.
+  // =========================================================================
+  {
+    const hostValues = {
+      brands: [{ brand: 'HostBrand', version: '1' }], mobile: false, platform: 'HostOS',
+      platformVersion: '14.5.0', fullVersionList: [{ brand: 'HostBrand', version: '1' }],
+      architecture: 'arm', bitness: '64', wow64: false, model: 'MacBookPro18,3',
+      uaFullVersion: '126.0.6478.127'
+    };
+    const hostUad = () => ({
+      brands: hostValues.brands, mobile: false, platform: hostValues.platform,
+      getHighEntropyValues: () => Promise.resolve(Object.assign({}, hostValues))
+    });
+    const highEntropy = installInjector(h.ROOT, Object.assign({}, CONFIG, {
+      enableUserAgentProtection: true, persona: 'windows'
+    }), undefined, (sandbox) => {
+      defineNav(sandbox.Navigator.prototype, 'userAgentData', hostUad);
+    });
+    highEntropy.dispatch();
+    const values = await runInContext(
+      'navigator.userAgentData.getHighEntropyValues(' +
+      '["architecture","bitness","wow64","model","platform"])', highEntropy.sandbox);
+    h.assert('BUG-10: the page high-entropy dictionary describes the persona OS',
+      values.architecture === 'x86' && values.bitness === '64' &&
+      values.wow64 === false && values.platform === 'Windows' &&
+      !Object.prototype.hasOwnProperty.call(values, 'model'),
+      JSON.stringify(values));
+    // The worker half, against the same Apple-silicon host dictionary.
+    const workerSandbox = buildWorkerRealm(h, hostValues, {
+      platform: 'Win32', userAgent: 'persona-ua', appVersion: 'persona-app',
+      language: 'en-US', languages: ['en-US'],
+      userAgentData: {
+        brands: [{ brand: 'Chromium', version: '156' }], mobile: false, platform: 'Windows'
+      }
+    });
+    const workerValues = await runInContext(
+      'navigator.userAgentData.getHighEntropyValues(' +
+      '["architecture","bitness","wow64","model","platform"])', workerSandbox);
+    h.assert('BUG-10: the worker high-entropy dictionary describes the same persona',
+      workerValues.architecture === 'x86' && workerValues.bitness === '64' &&
+      workerValues.wow64 === false && workerValues.platform === 'Windows' &&
+      !Object.prototype.hasOwnProperty.call(workerValues, 'model'),
+      JSON.stringify(workerValues));
+  }
+
+  // =========================================================================
+  // BUG-14 - every worker bootstrap blob URL is revoked.
+  //
+  // Each `new Worker(...)` allocated a fresh blob and object URL and nothing
+  // ever revoked one, so a page that creates workers in a loop grew MAIN-world
+  // memory without bound. The fake URL now records every created and every
+  // revoked URL, and a Worker constructed from an already-revoked URL is
+  // reported: a revoked URL cannot be fetched again.
+  // =========================================================================
+  {
+    const workerRealm = installInjector(h.ROOT, CONFIG);
+    workerRealm.dispatch();
+    const wr = workerRealm.sandbox;
+    const urlsBefore = wr.captured.urls.length;
+    new wr.Worker('./one.js');
+    new wr.Worker('./two.js');
+    new wr.Worker('./three.js', { type: 'module' });
+    const created = wr.captured.urls.slice(urlsBefore);
+    // The module worker needs TWO URLs (its own shim module plus the bootstrap),
+    // the classic ones one each.
+    h.assert('BUG-14: each construction allocates its own bootstrap URL(s)',
+      created.length === 4 && created.every((url) => /^blob:/.test(url)),
+      'created ' + JSON.stringify(created));
+    h.assert('BUG-14: a worker is never constructed from a URL revoked too early',
+      wr.captured.revokedFetches.length === 0,
+      JSON.stringify(wr.captured.revokedFetches));
+    // The revocation is on a bounded timer that has to outlast the worker's own
+    // script fetch, so the assertion waits for it rather than reading a flag.
+    await new Promise((resolve) => setTimeout(resolve, 2400));
+    const revocations = wr.captured.urlRevocations;
+    const live = created.filter((url) => revocations.indexOf(url) === -1);
+    const doubleRevoked = created.filter(
+      (url) => revocations.filter((seen) => seen === url).length > 1);
+    h.assert('BUG-14: every bootstrap blob URL is revoked exactly once',
+      live.length === 0 && doubleRevoked.length === 0,
+      'still live: ' + JSON.stringify(live) + ' revoked twice: ' + JSON.stringify(doubleRevoked));
+  }
+
+  // =========================================================================
+  // BUG-17 - the `createImageBitmap` fallback never hands back a consumed
+  // ImageBitmap.
+  //
+  // The old order consumed the bitmap first (`transferFromImageBitmap`) and read
+  // the pixels afterwards, so any throw in between fell through to
+  // `return bitmap` - a CLOSED bitmap, whose `drawImage` throws
+  // InvalidStateError where the native result works. The realm models both
+  // facts: a transfer consumes, and a commit can fail.
+  // =========================================================================
+  {
+    const bitmapRealm = installInjector(h.ROOT, CONFIG);
+    bitmapRealm.dispatch();
+    const bw = bitmapRealm.sandbox;
+    const source = new bw.HTMLCanvasElement();
+    const good = await bw.createImageBitmap(source);
+    h.assert('BUG-17: a canvas source still resolves to a usable bitmap',
+      !!good && good.__consumed === false && bw.captured.transferredBitmaps.indexOf(good) === -1,
+      'consumed=' + (good && good.__consumed));
+    const consumedBefore = bw.captured.transferredBitmaps.length;
+    bw.captured.failTransferToBitmap = true;
+    // A fallback that re-decoded the bitmap it had just consumed would REJECT
+    // here (a closed ImageBitmap is not a valid source), so the failure is
+    // recorded and reported instead of aborting the suite at this line.
+    let failed = null;
+    let failedError = null;
+    try {
+      failed = await bw.createImageBitmap(source);
+    } catch (e) {
+      failedError = String((e && e.message) || e);
+    }
+    const consumedByFailedCall = bw.captured.transferredBitmaps.slice(consumedBefore);
+    bw.captured.failTransferToBitmap = false;
+    h.assert('BUG-17: the failed call did consume a bitmap (the failure is real)',
+      consumedByFailedCall.length === 1 && consumedByFailedCall[0].__consumed === true,
+      'transfers ' + consumedByFailedCall.length);
+    h.assert('BUG-17: the fallback returns a fresh bitmap, never the consumed one',
+      failedError === null && !!failed && failed.__consumed === false &&
+      failed !== consumedByFailedCall[0] &&
+      bw.captured.transferredBitmaps.indexOf(failed) === -1,
+      'error=' + JSON.stringify(failedError) +
+      ' returned the consumed bitmap=' + (failed === consumedByFailedCall[0]) +
+      ' consumed=' + (failed && failed.__consumed));
+  }
+
+  // =========================================================================
+  // IMP-01 - the audio view proxy allocates nothing per property read.
+  //
+  // `readIndex`, `readSnapshot`, `markRange`, `markWritten` and `iteratorFor`
+  // were declared INSIDE the `get` trap, so every read of `view[i]`, `view.length`
+  // or `view.forEach` re-created five closures - per sample of a 1024..32768
+  // element baseline pass. The observable consequence (beyond the allocation) is
+  // identity: a native typed array hands out ONE `forEach`/`at`/`slice`, and the
+  // old proxy handed out a fresh closure per read.
+  // =========================================================================
+  {
+    const hoisted = ['const readIndex = function (idx) {',
+      'const readSnapshot = function () {',
+      'const markRange = function (start, end) {',
+      'const markWritten = function (prop, args) {',
+      'const iteratorFor = function (entries) {'];
+    const handlerAt = injectorCode.indexOf('const makeChannelHandler = function');
+    const getTrapAt = injectorCode.indexOf('get: function (target, prop) {', handlerAt);
+    const misplaced = hoisted.filter((decl) => {
+      const at = injectorCode.indexOf(decl, handlerAt);
+      return at === -1 || at > getTrapAt;
+    });
+    h.assert('IMP-01: the channel-view helpers are hoisted out of the get trap',
+      handlerAt !== -1 && getTrapAt !== -1 && misplaced.length === 0,
+      'still inside the trap: ' + JSON.stringify(misplaced) +
+      ' (handler@' + handlerAt + ' trap@' + getTrapAt + ')');
+    const live = new Float32Array(8);
+    live[1] = 0.5;
+    const impBuffer = new w.AudioBuffer([live]);
+    const impView = impBuffer.getChannelData(0);
+    const unstable = ['forEach', 'at', 'slice', 'subarray', 'keys', 'entries', 'values']
+      .filter((key) => impView[key] !== impView[key]);
+    h.assert('IMP-01: the view hands out one stable member per name, as a typed array does',
+      unstable.length === 0 && impView[Symbol.iterator] === impView[Symbol.iterator],
+      'fresh closure per read: ' + JSON.stringify(unstable));
+  }
+
+  // =========================================================================
+  // FEAT-03 - the self-test compares the ISOLATED sample with the value the
+  // PAGE reads.
+  //
+  // Every digest the report printed was sampled in the ISOLATED realm, so a MAIN
+  // world that never installed - or that was patched differently - looked exactly
+  // like a healthy one. The report now asks the MAIN world, over the private
+  // port, for its value of the cheap surfaces and prints a per-surface verdict.
+  // The stand-in ISOLATED realm below is deliberately NOT the patched one, so a
+  // "mismatch" is what a divergence looks like on the wire.
+  // =========================================================================
+  {
+    const mainRealm = installInjector(h.ROOT, CONFIG);
+    mainRealm.dispatch();
+    const mainSandbox = mainRealm.sandbox;
+    const selfTest = buildSelfTestRealm(h);
+    // The ISOLATED end of the private bridge, exactly as content_main.js holds
+    // it: `postToMain` on the port and a listener for the reply.
+    let replyHandler = null;
+    const received = [];
+    mainSandbox.__port.onmessage = (event) => {
+      received.push(event.data);
+      if (replyHandler) replyHandler(event.data);
+    };
+    const requestMainSample = (ids) => new Promise((resolve) => {
+      // The production caller (content_main.js) gives up after a bounded wait so
+      // the Options request cannot hang on a MAIN world that never installed;
+      // the stand-in does the same, or a broken transport would hang the suite
+      // instead of failing it.
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        replyHandler = null;
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), 1200);
+      const unsubscribe = () => { clearTimeout(timer); replyHandler = null; };
+      replyHandler = (data) => {
+        if (!data || data.type !== 'SS_MAIN_SAMPLE_RESULT' || data.protocol !== 1) return false;
+        clearTimeout(timer);
+        finish(data.samples && typeof data.samples === 'object' ? data.samples : null);
+        return true;
+      };
+      try {
+        mainSandbox.__port.postMessage({ type: 'SS_MAIN_SAMPLE', protocol: 1, surfaces: ids });
+      } catch {
+        // A detached port (the opaque-frame retry replaced the bridge) throws.
+        unsubscribe();
+        finish(null);
+      }
+    });
+    const bindSampler = runInContext('globalThis.ssBindMainSampler', selfTest);
+    const reportFn = runInContext('globalThis.ssTestFingerprintReport', selfTest);
+    h.assert('FEAT-03: the report exposes a binding for the MAIN-world sampler',
+      typeof bindSampler === 'function' && bindSampler(requestMainSample) === true,
+      'typeof ssBindMainSampler=' + typeof bindSampler);
+
+    const divergent = await reportFn();
+    const divergentVerdicts = Object.keys(divergent.mainWorld || {})
+      .map((id) => id + '=' + divergent.mainWorld[id]).sort();
+    h.assert('FEAT-03: a MAIN world that disagrees with the self-test reads as mismatch',
+      Object.keys(divergent.mainWorld || {}).length === 5 &&
+      Object.keys(divergent.mainWorld).every((id) => divergent.mainWorld[id] === 'mismatch') &&
+      Array.isArray(divergent.mainWorldOnly) && divergent.mainWorldOnly.length > 0,
+      JSON.stringify(divergentVerdicts));
+    h.assert('FEAT-03: the sample travelled on the private port, not on the window',
+      received.some((data) => data && data.type === 'SS_MAIN_SAMPLE_RESULT') &&
+      mainRealm.posted.every((entry) => !/MAIN_SAMPLE/.test(JSON.stringify(entry.data || {}))),
+      'window posts: ' + JSON.stringify(mainRealm.posted.map((entry) => entry.data)));
+
+    // The other direction: pinned to the samples the page actually answered, the
+    // same comparison has to read as a MATCH - a verdict that is always
+    // "mismatch" would prove nothing.
+    const pageSamples = await requestMainSample(
+      ['canvas', 'webgl', 'screen', 'timezone', 'useragent']);
+    const agreeing = await reportFn(pageSamples || {});
+    h.assert('FEAT-03: an identical page sample reads as match',
+      !!pageSamples &&
+      Object.keys(agreeing.mainWorld).length === 5 &&
+      Object.keys(agreeing.mainWorld).every((id) => agreeing.mainWorld[id] === 'match'),
+      JSON.stringify(agreeing.mainWorld));
+
+    // And a realm that never bound a sampler says so instead of claiming a match.
+    const unbound = buildSelfTestRealm(h);
+    const unboundReport = await runInContext('globalThis.ssTestFingerprintReport()', unbound);
+    h.assert('FEAT-03: no bound sampler reads as unavailable, never as match',
+      Object.keys(unboundReport.mainWorld).length === 5 &&
+      Object.keys(unboundReport.mainWorld).every(
+        (id) => unboundReport.mainWorld[id] === 'unavailable'),
+      JSON.stringify(unboundReport.mainWorld));
   }
 
   // =========================================================================

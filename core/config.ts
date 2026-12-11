@@ -331,15 +331,34 @@
     // old flag and not the new one, copy the value to the new key so both
     // worlds (which check the new key) see the same state. This runs AFTER
     // the preset so a legacy override beats a preset default.
+    //
+    // BUG-28: the legacy key is then DELETED (it is no longer a schema key, so
+    // leaving it in the object would make ssValidateConfig drop it and toast
+    // "Dropped invalid keys" on an ordinary save), and the delete goes through
+    // `refuse()` only when the fold actually changed something - a stored legacy
+    // value that agreed with its master is migrated silently, one that disagreed
+    // is named. The old flags used to gate the hooks with their own `=== false`
+    // early return while no control rendered them, so a stored
+    // `enableCanvasNoise: false` disabled the surface with no way back from the
+    // UI. Folding it into the master and dropping the legacy name means the
+    // stored config that leaves this function has exactly one key per surface,
+    // and that key is the one Options renders.
     const LEGACY_FLAG_MAP = {
       enableCanvasNoise: 'enableCanvasProtection',
       enableWebGLMasking: 'enableWebGlProtection',
       enableAudioNoise: 'enableAudioProtection',
     };
     for (const oldKey in LEGACY_FLAG_MAP) {
-      if (Object.prototype.hasOwnProperty.call(out, oldKey) && !Object.prototype.hasOwnProperty.call(out, LEGACY_FLAG_MAP[oldKey])) {
-        out[LEGACY_FLAG_MAP[oldKey]] = out[oldKey];
+      if (!Object.prototype.hasOwnProperty.call(out, oldKey)) continue;
+      const masterKey = LEGACY_FLAG_MAP[oldKey];
+      // A stored master always wins over the legacy alias, the same rule
+      // PROP-07 applies to a flat alias over its nested group.
+      if (!Object.prototype.hasOwnProperty.call(out, masterKey)) {
+        out[masterKey] = out[oldKey];
+      } else if (out[oldKey] !== out[masterKey]) {
+        refuse(oldKey);
       }
+      delete out[oldKey];
     }
 
     // PROP-21: `timingJitter` is a 0-20 ms magnitude, and core/timing.js has

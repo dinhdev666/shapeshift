@@ -7,20 +7,10 @@ export type {};
 // ssFlatDefaults expands the nested groups into the flat keys rendered here.
 //
 // GAP-66: the schema flattens `webrtc.mode` to a top-level `mode`, while the
-// WebRTC policy control renders `webrtcMode`. ssFlattenConfig() adds that alias
-// to a STORED config, but the defaults carried only `mode`, so on a fresh
-// profile the select had no matching option, collect() read back its first
-// option and changedKeys() counted a pending edit nobody made ("Unsaved changes
-// (2)" on an untouched page, one of them this row). The alias is added here until
-// the schema's own flat view carries it.
-const DEFAULTS = (function () {
-  const flat = Object.assign({}, globalThis.ssFlatDefaults || {});
-  if (flat.mode !== undefined && flat.webrtcMode === undefined) flat.webrtcMode = flat.mode;
-  // IMP-95: the reverse alias (`webrtcMode` -> `mode`) is gone. ssFlatDefaults
-  // always carries `mode`, because the schema declares webrtc.mode, so the
-  // condition could never be true.
-  return flat;
-})();
+// WebRTC policy control renders `webrtcMode`. ssFlatDefaults already carries
+// BOTH spellings (core/config-schema.js sets `flatDefaults.webrtcMode` beside the
+// expanded `mode`), so this page renders the schema's own flat view verbatim.
+const DEFAULTS = Object.assign({}, globalThis.ssFlatDefaults || {});
 
 // The flat config the panes were rendered from. Module-level because a per-group
 // restore (FEAT-03) rewrites one group and then re-renders every pane from it, and
@@ -471,6 +461,50 @@ function setSitePersona(store: Record<string, any>, origin: string, mode: unknow
 }
 // --- site persona end ---
 
+// --- per-origin timing jitter (FEAT-01) begin ---
+// FEAT-01: ss_site_settings[origin].noiseOverrides.timingJitter is part of the
+// documented shape and the engine reads it - core/config.js ssMergeOriginOverrides
+// merges the object over the effective config and content/bootstrap.js hands that
+// config to core/timing.js, so the override really drives the jitter magnitude.
+// Nothing could write it: the overrides row only offered geolocation.noiseLevel and
+// the import sanitizer dropped every other key, so the feature was unreachable.
+//
+// The override is a top-level `noiseOverrides.timingJitter` number, exactly the
+// shape `ssMergeOriginOverrides` expects (a key of `ssConfig`), NOT a nested group
+// - so the bounds lookup is the flat `timingJitter` key. Value 0 means "no jitter
+// here", which is also the schema default, so writing it deletes the key rather
+// than storing a no-op override.
+function siteTimingJitterValue(entry: Record<string, any> | null): number {
+  const raw = entry && entry.noiseOverrides ? entry.noiseOverrides.timingJitter : undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function setSiteTimingJitter(store: Record<string, any>, origin: string, raw: unknown): Record<string, any> {
+  const next = Object.assign({}, store || {});
+  const entry = Object.assign({}, next[origin] || {});
+  const boundsKey = boundsKeyFor('timingJitter');
+  const bounds = boundsKey ? globalThis.ssConfigNumericBounds[boundsKey] : null;
+  const value = clampNumber('timingJitter', raw);
+  if (!Array.isArray(bounds) || !Number.isFinite(value) || value <= 0) {
+    // No usable bounds, or the field was cleared / left at 0: drop the override.
+    if (entry.noiseOverrides) {
+      delete entry.noiseOverrides.timingJitter;
+      if (Object.keys(entry.noiseOverrides).length === 0) delete entry.noiseOverrides;
+    }
+  } else {
+    entry.noiseOverrides = entry.noiseOverrides || {};
+    entry.noiseOverrides.timingJitter = value;
+  }
+  // Same shape rule as the persona select: an entry holding nothing but the
+  // protected default is absence, not state.
+  const keys = Object.keys(entry);
+  if (keys.length === 0 || (keys.length === 1 && keys[0] === 'enabled' && entry.enabled !== false)) delete next[origin];
+  else next[origin] = entry;
+  return next;
+}
+// --- per-origin timing jitter (FEAT-01) end ---
+
 // --- diagnostics payload (FEAT-03) begin ---
 // A bug report needs three things to be actionable: what the hooks reported, which
 // build produced it, and the scope the answers were resolved under. Pure, so the
@@ -698,12 +732,7 @@ async function persistConfig(merged: Record<string, unknown>) {
 // replaced from globalThis.ssFlatDefaults, so resetting Surfaces cannot touch
 // Network. Pure: it reads the GROUPS table and the shared defaults, nothing else.
 function groupDefault(item: any, defaults: Record<string, any>): any {
-  if (Object.prototype.hasOwnProperty.call(defaults, item.key)) return defaults[item.key];
-  // The WebRTC policy select renders `webrtcMode`, while the flat defaults carry
-  // the same value as `mode` (expanded from webrtc.mode). Without this alias the
-  // one group whose control is an enum alias would keep its old value on reset.
-  if (item.key === 'webrtcMode' && Object.prototype.hasOwnProperty.call(defaults, 'mode')) return defaults.mode;
-  return undefined;
+  return Object.prototype.hasOwnProperty.call(defaults, item.key) ? defaults[item.key] : undefined;
 }
 
 function restoreGroupKeys(groupId: string, flat: Record<string, any> | null): Record<string, any> {
@@ -732,22 +761,35 @@ function isControl(item: any): boolean { return !!(item.range || item.select || 
 // pane inputs, the filter box, the icon buttons).
 function controlId(key) { return 'ss-setting-' + key; }
 
+// IMP-04: one <strong> + <span> text block, built the four settings rows used to
+// build for themselves. `makeRow` and `diagnosticRow` both carried a private copy
+// and the two Sites panes a third and fourth - without the `row-text` class the
+// stylesheet targets, so a site row's text was laid out by `.site-item span`
+// alone. The class is now applied at the one place that builds the block.
+function rowTextNode(name: string, desc: string): HTMLElement {
+  const text = document.createElement('div');
+  // AGENTS.md §5: textContent only, never markup injection - a row's desc is
+  // product copy today and must stay safe if it ever carries a stored value.
+  text.className = 'row-text';
+  const strong = document.createElement('strong');
+  strong.textContent = name;
+  const span = document.createElement('span');
+  span.textContent = desc;
+  text.appendChild(strong);
+  text.appendChild(span);
+  return text;
+}
+
 function makeRow(item: any): HTMLElement {
   const row = document.createElement('div');
   row.className = 'row';
   // The visible text block is a <label> bound to the row's control: previously it
   // was a plain <div> with <strong>, so no control was programmatically labelled
   // by the words sitting next to it.
-  const text = document.createElement('label');
-  text.className = 'row-text';
-  text.htmlFor = controlId(item.key);
-  const strong = document.createElement('strong');
-  strong.textContent = item.name;
-  const span = document.createElement('span');
-  span.textContent = item.desc;
-  text.appendChild(strong);
-  text.appendChild(span);
-  row.appendChild(text);
+  const label = document.createElement('label');
+  label.htmlFor = controlId(item.key);
+  label.appendChild(rowTextNode(item.name, item.desc));
+  row.appendChild(label);
   return row;
 }
 
@@ -806,9 +848,10 @@ function controlRow(item, config) {
     input.id = controlId(item.key);
     input.dataset.key = item.key;
     input.dataset.kind = 'number';
-    // The value chip is the only place the current slider value is readable, so
-    // announce it while dragging instead of leaving the number sight-only.
-    input.setAttribute('aria-valuetext', String(value));
+    // IMP-04: this used to set aria-valuetext from the raw stored value and then
+    // overwrite it eleven lines later from the value the control really holds, so
+    // the first write was dead and read as a second accessible-name writer. The
+    // one write below is the naming mechanism; the chip is the visual echo.
     const formatValue = function (v: unknown): string {
       const n = Number(v);
       if (!Number.isFinite(n)) return String(v);
@@ -1138,15 +1181,7 @@ async function refreshStats(): Promise<void> {
 function diagnosticRow(label: string, value: string): HTMLElement {
   const row = document.createElement('div');
   row.className = 'row';
-  const text = document.createElement('div');
-  text.className = 'row-text';
-  const strong = document.createElement('strong');
-  strong.textContent = label;
-  const span = document.createElement('span');
-  span.textContent = value;
-  text.appendChild(strong);
-  text.appendChild(span);
-  row.appendChild(text);
+  row.appendChild(rowTextNode(label, value));
   return row;
 }
 
@@ -1383,6 +1418,62 @@ function preferredHttpTab(tabs: chrome.tabs.Tab[]): chrome.tabs.Tab | null {
   return candidates[0] || null;
 }
 
+// --- self-test page check (FEAT-03) begin ---
+// FEAT-03: every digest the self-test card printed came from the ISOLATED world,
+// so a MAIN world that never installed - the world the page actually reads - was
+// indistinguishable from a healthy one: the composite looked fine because the
+// ISOLATED samplers all answered. content/test_fingerprint.js now samples a few
+// cheap surfaces in the MAIN world over the private IMP-16 port and reports, per
+// surface, whether the page-visible value equals the self-test's own digest
+// (`report.mainWorld`), plus the ids whose installer is MAIN-world only
+// (`report.mainWorldOnly`). This card is the readable half of that record.
+//
+// Copy is deliberately explicit rather than colour-coded: a `mismatch` must not
+// read as a success anywhere it is quoted, so the verdict word itself carries the
+// meaning and `unavailable` says the world was never asked instead of implying it
+// agreed.
+const SELF_TEST_SURFACE_LABELS: Record<string, string> = {
+  canvas: 'Canvas', webgl: 'WebGL', audio: 'Audio', navigator: 'Navigator',
+  screen: 'Screen', timezone: 'Timezone', fonts: 'Fonts', webrtc: 'WebRTC',
+  sensors: 'Sensors', touch: 'Touch', useragent: 'User agent', media: 'Media',
+  geolocation: 'Geolocation', detection: 'Detection', webgpu: 'WebGPU',
+  keyboard: 'Keyboard', viewport: 'Viewport'
+};
+
+const MAIN_WORLD_VERDICT_COPY: Record<string, string> = {
+  match: 'Page check: matches the self-test',
+  mismatch: 'Page check: MISMATCH - the page reads a value the self-test does not produce',
+  unavailable: 'Page check: unavailable - the page world did not answer, so this surface is unchecked'
+};
+
+// One id per element so the suite can prove every id is rendered, not merely
+// present in a joined string. `textContent` only (AGENTS.md section 5): an id or
+// verdict from a report is data, never markup.
+function mainWorldVerdictRows(report: Record<string, any> | null): HTMLElement[] {
+  const source = report || {};
+  const verdicts = source.mainWorld && typeof source.mainWorld === 'object' && !Array.isArray(source.mainWorld)
+    ? source.mainWorld
+    : {};
+  const ids = Object.keys(verdicts);
+  const rows: HTMLElement[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const verdict = String(verdicts[id] || 'unavailable');
+    rows.push(diagnosticRow(SELF_TEST_SURFACE_LABELS[id] || id, MAIN_WORLD_VERDICT_COPY[verdict] || MAIN_WORLD_VERDICT_COPY.unavailable));
+  }
+  // IMP-85 / FEAT-03: the ids whose installer is MAIN-world only. They were
+  // collected by the report and then dropped by this card, so the reader could
+  // not tell which surfaces the page sees at all.
+  const mainWorldOnly = Array.isArray(source.mainWorldOnly) ? source.mainWorldOnly : [];
+  const unsampled = mainWorldOnly.filter(function (id) { return !Object.prototype.hasOwnProperty.call(verdicts, id); });
+  if (unsampled.length > 0) {
+    rows.push(diagnosticRow('Main-world only', unsampled.join(', ')
+      + ' - sampled only in the page world, so this list is the digest half of those surfaces'));
+  }
+  return rows;
+}
+// --- self-test page check (FEAT-03) end ---
+
 async function renderSelfTest(): Promise<void> {
   const host = $('selfTestBody');
   if (!host) return;
@@ -1438,18 +1529,37 @@ async function renderSelfTest(): Promise<void> {
 
   const report = response.report || {};
   const parts = report.parts || {};
-  const labels = {
-    canvas: 'Canvas', webgl: 'WebGL', audio: 'Audio', navigator: 'Navigator',
-    screen: 'Screen', timezone: 'Timezone', fonts: 'Fonts', webrtc: 'WebRTC',
-    sensors: 'Sensors', touch: 'Touch', useragent: 'User agent', media: 'Media',
-    geolocation: 'Geolocation', detection: 'Detection', webgpu: 'WebGPU',
-    keyboard: 'Keyboard', viewport: 'Viewport'
-  };
+  const labels = SELF_TEST_SURFACE_LABELS;
   Object.keys(labels).forEach(function (key) {
     if (parts[key]) host.appendChild(diagnosticRow(labels[key], parts[key]));
   });
   const compositeRow = diagnosticRow('Composite', report.composite || 'unavailable');
   host.appendChild(compositeRow);
+  // FEAT-03: the page-visible verdict, above the target/paused notes so a
+  // mismatch is read as part of "what this page sees" rather than as an aside.
+  // A report from an older payload - or one whose MAIN world never answered -
+  // has no `mainWorld`, which says so instead of rendering nothing.
+  const verdicts = report.mainWorld && typeof report.mainWorld === 'object' && !Array.isArray(report.mainWorld)
+    ? report.mainWorld
+    : null;
+  const verdictRows = mainWorldVerdictRows(report);
+  if (!verdicts || Object.keys(verdicts).length === 0) {
+    host.appendChild(diagnosticRow('Page check', 'Unavailable - the page world did not answer, so these digests are the self-test only'));
+    // An older payload has no `mainWorld` at all; the MAIN-only list is still
+    // worth showing, so it is emitted on this branch too rather than dropped.
+    verdictRows.forEach(function (row) { host.appendChild(row); });
+  } else {
+    let matched = 0;
+    let mismatched = 0;
+    let unavailable = 0;
+    Object.keys(verdicts).forEach(function (id) {
+      if (verdicts[id] === 'match') matched++;
+      else if (verdicts[id] === 'mismatch') mismatched++;
+      else unavailable++;
+    });
+    host.appendChild(diagnosticRow('Page check summary', matched + ' match, ' + mismatched + ' mismatch, ' + unavailable + ' unavailable'));
+    verdictRows.forEach(function (row) { host.appendChild(row); });
+  }
   host.appendChild(diagnosticRow('Target', tab.url || 'unknown'));
   if (tabPaused) {
     host.appendChild(diagnosticRow('Note', 'Protection is paused on this tab, so these digests are the real ones. Resume it in Sites to see the difference.'));
@@ -1509,13 +1619,27 @@ async function renderSelfTest(): Promise<void> {
 // EFFECTIVE one: the schema defaults merged under the stored values, i.e. what
 // the hooks actually run with. buildExportPayload() is pure so the round trip can
 // be proved outside the browser.
-function buildExportPayload(stored: any, version: unknown, now?: string) {
-  const source = stored && typeof stored === 'object' ? stored : {};
-  const raw = source.ssConfig && typeof source.ssConfig === 'object' ? source.ssConfig : {};
+//
+// BUG-26: the same rule now owns the diagnostics export too. It used to set
+// `config: validated.valid`, and ssValidateConfig only ever returns the keys that
+// were present in the stored object - so a diagnostics file from a fresh or
+// partial install shipped `config:{}` (or one key) under a comment claiming the
+// opposite, and re-importing it was rejected as "no settings to import". One
+// helper builds the effective config for both exports, so the two files cannot
+// describe two different machines.
+function effectiveStoredConfig(storedRaw: unknown): Record<string, any> {
+  const raw: Record<string, any> =
+    storedRaw && typeof storedRaw === 'object' && !Array.isArray(storedRaw) ? storedRaw : {};
   const flatStored = typeof globalThis.ssFlattenConfig === 'function'
     ? globalThis.ssFlattenConfig(raw)
     : raw;
-  const config = Object.assign({}, DEFAULTS, flatStored);
+  // The schema defaults under the stored values: what the hooks actually run with.
+  return Object.assign({}, DEFAULTS, flatStored);
+}
+
+function buildExportPayload(stored: any, version: unknown, now?: string) {
+  const source = stored && typeof stored === 'object' ? stored : {};
+  const config = effectiveStoredConfig(source.ssConfig);
   const siteSettings = source.ss_site_settings && typeof source.ss_site_settings === 'object'
     ? source.ss_site_settings
     : {};
@@ -1576,6 +1700,15 @@ function normalizeOriginKey (value: unknown): string {
 const SITE_PERSONA_MODES = ['auto', 'windows', 'mac', 'linux'];
 const SITE_ROTATION_HOURS = [0.5, 8760];
 const SITE_NOISE_LEVEL = [0, 1];
+// FEAT-01: the timing-jitter bounds belong to the engine (core/config.js
+// CONFIG_NUMERIC_BOUNDS, published as globalThis.ssConfigNumericBounds), so they
+// are read from there rather than copied - a second literal here is exactly the
+// drift the shared table exists to stop. An engine that never loaded falls back
+// to the schema's range for the key.
+function siteTimingJitterBounds (): number[] {
+  const bounds = (globalThis.ssConfigNumericBounds || {}).timingJitter;
+  return Array.isArray(bounds) && bounds.length >= 2 ? bounds : [0, 20];
+}
 function sanitizeSiteSettings(raw: any): Record<string, any> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, any> = {};
@@ -1626,7 +1759,22 @@ function sanitizeSiteSettings(raw: any): Record<string, any> {
           geo.noiseLevel = Math.min(SITE_NOISE_LEVEL[1], Math.max(SITE_NOISE_LEVEL[0], n.noiseLevel));
         }
       }
-      if (Object.keys(geo).length > 0) cleaned.noiseOverrides = { geolocation: geo };
+      const overrides: Record<string, any> = {};
+      if (Object.keys(geo).length > 0) overrides.geolocation = geo;
+      // FEAT-01: `noiseOverrides.timingJitter` is a documented key the engine
+      // reads (core/config.js merges it into the effective config; core/timing.js
+      // clamps it to 0-20 again), so a backup has to be able to carry it. It was
+      // dropped here while the exporter copied it verbatim - so a restored profile
+      // silently lost the one override the UI could not re-enter. Zero is the
+      // schema default and means "no jitter", so it is not carried: an override
+      // that changes nothing is exactly the inert entry the rest of this sanitizer
+      // refuses to install.
+      const jitter = entry.noiseOverrides.timingJitter;
+      if (typeof jitter === 'number' && Number.isFinite(jitter) && jitter > 0) {
+        const bounds = siteTimingJitterBounds();
+        overrides.timingJitter = Math.min(bounds[1], Math.max(bounds[0], jitter));
+      }
+      if (Object.keys(overrides).length > 0) cleaned.noiseOverrides = overrides;
     }
     out[origin] = cleaned;
     count++;
@@ -1938,10 +2086,16 @@ async function exportDiagnosticsToFile() {
   }
   const storedConfig = await get(['ssConfig']);
   if (lastReadError) return { ok: false, error: lastReadError };
-  const storedRaw = storedConfig.ssConfig || {};
+  // BUG-26: the stored object, not `validated.valid`. ssValidateConfig only
+  // returns the keys the caller handed it, so a fresh install produced
+  // `config:{}` and a partial store one key - the opposite of the "effective
+  // config" this field is documented as carrying. Effective means the schema
+  // defaults merged under the stored values, exactly what buildExportPayload
+  // writes into a config backup.
+  const effective = effectiveStoredConfig(storedConfig.ssConfig);
   const normalized = typeof globalThis.ssNormalizeConfig === 'function'
-    ? globalThis.ssNormalizeConfig(storedRaw)
-    : storedRaw;
+    ? globalThis.ssNormalizeConfig(effective)
+    : effective;
   const validated = typeof globalThis.ssValidateConfig === 'function'
     ? globalThis.ssValidateConfig(normalized)
     : { valid: normalized, dropped: [] };
@@ -2111,6 +2265,63 @@ function isPaneRenderCurrent (hostId: string, token: number): boolean {
 }
 // --- pane render tokens (IMP-66) end ---
 
+// BUG-27: the Sites pause/resume action, split out of the row builder so the
+// decision it makes can be executed and asserted outside the browser.
+//
+// The button's label and accessible name come from the render snapshot (`paused`,
+// which is what the row on screen says), but the ACTION must come from the map as
+// it is at click time. Another context can have moved the origin since the row was
+// painted - the Ctrl+Shift+Y shortcut, the popup, a second Options tab, or a timed
+// pause that lapsed while the row sat there - and branching on the snapshot made
+// the button do the opposite of its label: a row still reading "Pause" wrote
+// another pause instead of resuming, and toasted a change that never happened.
+//
+// The snapshot parameter is kept (`_paused`) so the call site still hands over what
+// the row showed and the contract stays visible; this body must never read it.
+async function siteToggleHandler(origin: string, _paused: boolean): Promise<void> {
+  const current = (await get(['ss_site_settings'])).ss_site_settings || {};
+  // CORE-02: keep the map exactly as storage handed it over, so the delta
+  // this handler sends names the pause fields it really meant to change.
+  const before = JSON.parse(JSON.stringify(current));
+  // The freshly read map owns the branch. `paused` is only the label.
+  const wasPaused = !globalThis.ssOriginEnabled(current[origin]);
+  if (!current[origin]) current[origin] = {};
+  if (wasPaused) {
+    current[origin].enabled = true;
+    // Clear both pause markers: `reason` is pause-only prose, so leaving it
+    // behind makes a resumed origin still read as paused anywhere it is shown.
+    delete current[origin].pausedUntil;
+    delete current[origin].reason;
+    // Drop the entry entirely when no overrides remain, so the default
+    // (protection on) is represented by absence.
+    const keys = Object.keys(current[origin]);
+    if (keys.length === 1 && keys[0] === 'enabled') delete current[origin];
+    const written = await writeSiteSettings(current, before);
+    if (!written) return;
+    // Reload affected tabs so the resumed identity takes effect. The count is
+    // what the toast describes, because a closed tab or a chrome:// page makes
+    // the promise reject and "affected tabs reloaded" would be a claim.
+    const reloaded = await reloadTabsForOrigin(origin);
+    toast('Protection resumed on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+  } else {
+    // BUG-13: go through pauseEntry, which drops any pausedUntil left by an
+    // earlier timed pause - otherwise this indefinite pause silently expired
+    // when that old timestamp lapsed.
+    current[origin] = pauseEntry(current[origin], { enabled: false, reason: 'Paused in options' });
+    const written = await writeSiteSettings(current, before);
+    if (!written) return;
+    // IMP-6: reload the affected tabs here too. Pausing used to write the
+    // entry and stop, so the hooks already installed in the open tab kept
+    // running while the toast claimed protection was paused - and resuming
+    // silently reloaded, which made the two directions behave differently
+    // with nothing in the UI saying so.
+    const reloaded = await reloadTabsForOrigin(origin);
+    toast('Protection paused on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+  }
+  renderSites();
+  refreshStats();
+}
+
 async function renderSites() {
   const host = $('siteList');
   if (!host) return;
@@ -2156,10 +2367,11 @@ async function renderSites() {
     const paused = !globalThis.ssOriginEnabled(entry);
     const item = document.createElement('div');
     item.className = 'site-item';
-    const text = document.createElement('div');
-    const strong = document.createElement('strong');
-    strong.textContent = origin;
-    const span = document.createElement('span');
+    // IMP-04: one place builds the row's <strong> + <span>, so this pane carries
+    // the same `row-text` class the stylesheet targets as the other three rows.
+    // The second child is the <span> the status line is written into.
+    const text = rowTextNode(origin, '');
+    const span = text.lastElementChild as HTMLElement;
     if (paused) {
       // FEAT-1: say when a timed pause ends instead of implying it is permanent.
       const pausedUntilMs = entry.pausedUntil ? Date.parse(entry.pausedUntil) : NaN;
@@ -2167,10 +2379,10 @@ async function renderSites() {
         ? 'Protection paused until ' + new Date(pausedUntilMs).toLocaleString()
         : 'Protection paused';
     }
-    else if (entry.rotationHours != null || (entry.persona && entry.persona !== 'auto') || (entry.noiseOverrides && Object.keys(entry.noiseOverrides).length > 0)) span.textContent = 'Protection on (overrides active)';
+    else if (entry.rotationHours != null || (entry.persona && entry.persona !== 'auto') ||
+      (entry.noiseOverrides && Object.keys(entry.noiseOverrides).length > 0) ||
+      siteTimingJitterValue(entry) > 0) span.textContent = 'Protection on (overrides active)';
     else span.textContent = 'Protection on';
-    text.appendChild(strong);
-    text.appendChild(span);
     const btn = document.createElement('button');
     btn.className = 'btn ghost';
     btn.type = 'button';
@@ -2183,47 +2395,9 @@ async function renderSites() {
     // PROP-27: this handler rebuilds the list it was clicked from. The key names
     // the control, not its position, so the rebuild can hand focus back to it.
     btn.dataset.focusKey = 'sites:' + origin + ':toggle';
-    btn.addEventListener('click', async function () {
-      const current = (await get(['ss_site_settings'])).ss_site_settings || {};
-      // CORE-02: keep the map exactly as storage handed it over, so the delta
-      // this handler sends names the pause fields it really meant to change.
-      const before = JSON.parse(JSON.stringify(current));
-      if (!current[origin]) current[origin] = {};
-      if (paused) {
-        current[origin].enabled = true;
-        // Clear both pause markers: `reason` is pause-only prose, so leaving it
-        // behind makes a resumed origin still read as paused anywhere it is shown.
-        delete current[origin].pausedUntil;
-        delete current[origin].reason;
-        // Drop the entry entirely when no overrides remain, so the default
-        // (protection on) is represented by absence.
-        const keys = Object.keys(current[origin]);
-        if (keys.length === 1 && keys[0] === 'enabled') delete current[origin];
-        const written = await writeSiteSettings(current, before);
-        if (!written) return;
-        // Reload affected tabs so the resumed identity takes effect. The count is
-        // what the toast describes, because a closed tab or a chrome:// page makes
-        // the promise reject and "affected tabs reloaded" would be a claim.
-        const reloaded = await reloadTabsForOrigin(origin);
-        toast('Protection resumed on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
-      } else {
-        // BUG-13: go through pauseEntry, which drops any pausedUntil left by an
-        // earlier timed pause - otherwise this indefinite pause silently expired
-        // when that old timestamp lapsed.
-        current[origin] = pauseEntry(current[origin], { enabled: false, reason: 'Paused in options' });
-        const written = await writeSiteSettings(current, before);
-        if (!written) return;
-        // IMP-6: reload the affected tabs here too. Pausing used to write the
-        // entry and stop, so the hooks already installed in the open tab kept
-        // running while the toast claimed protection was paused - and resuming
-        // silently reloaded, which made the two directions behave differently
-        // with nothing in the UI saying so.
-        const reloaded = await reloadTabsForOrigin(origin);
-        toast('Protection paused on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
-      }
-      renderSites();
-      refreshStats();
-    });
+    // BUG-27: the action itself lives in siteToggleHandler, which reads the map
+    // again and branches on THAT (`paused` stays the label/aria source above).
+    btn.addEventListener('click', function () { return siteToggleHandler(origin, paused); });
     const rotBtn = document.createElement('button');
     rotBtn.className = 'btn ghost';
     rotBtn.type = 'button';
@@ -2417,10 +2591,6 @@ async function renderOverrides() {
   overrides.forEach(function (origin) {
     const item = document.createElement('div');
     item.className = 'site-item';
-    const text = document.createElement('div');
-    const strong = document.createElement('strong');
-    strong.textContent = origin;
-    const span = document.createElement('span');
     const parts = [];
     const e = store[origin];
     // UI-13: "rotate every 0.5h" and "persona: mac" were storage values printed
@@ -2431,9 +2601,11 @@ async function renderOverrides() {
     if (e.noiseOverrides && e.noiseOverrides.geolocation && e.noiseOverrides.geolocation.noiseLevel != null) {
       parts.push('geolocation offset ' + e.noiseOverrides.geolocation.noiseLevel);
     }
-    span.textContent = parts.join(', ');
-    text.appendChild(strong);
-    text.appendChild(span);
+    if (e.noiseOverrides && e.noiseOverrides.timingJitter != null) {
+      parts.push('timing jitter ' + e.noiseOverrides.timingJitter + ' ms');
+    }
+    // IMP-04: same shared builder as the Sites pane and the generated rows.
+    const text = rowTextNode(origin, parts.join(', '));
     const btn = document.createElement('button');
     btn.className = 'btn ghost';
     btn.type = 'button';
@@ -3407,10 +3579,11 @@ async function main() {
       // map carried a key whose only content was the default. Copy the existing
       // entry (never mutate the snapshot `before` is compared against) and add no
       // `enabled` of its own.
-      const entry = Object.assign({}, store[origin] || {});
+      let entry = Object.assign({}, store[origin] || {});
       const rotHours = $('overrideRotationHours').value;
       const personaVal = $('overridePersona').value;
       const noiseLevel = $('overrideNoiseLevel').value;
+      const timingJitterRaw = $('overrideTimingJitter').value;
       if (rotHours) {
         const n = clampNumber('rotationIntervalHours', rotHours);
         if (!Number.isFinite(n)) { toast('Rotation hours out of range'); return; }
@@ -3436,6 +3609,16 @@ async function main() {
         delete entry.noiseOverrides.geolocation;
         if (Object.keys(entry.noiseOverrides).length === 0) delete entry.noiseOverrides;
       }
+      // FEAT-01: the same row writes the per-origin timing jitter through the
+      // shared helper, so the "zero (or cleared) means the key is absent" rule has
+      // one definition. `enabled` is deliberately not carried through the wrapper:
+      // the pause-preserving block below rewrites it from the stored entry.
+      if (timingJitterRaw) {
+        const n = clampNumber('timingJitter', timingJitterRaw);
+        if (!Number.isFinite(n)) { toast('Timing jitter out of range'); return; }
+        const jitterNext = setSiteTimingJitter({ [origin]: entry }, origin, n);
+        entry = jitterNext[origin] || {};
+      }
       // Preserve the user's paused state instead of silently un-pausing. IMP-73:
       // only an explicit pause is carried; a brand-new origin gets no `enabled`
       // key at all.
@@ -3443,7 +3626,7 @@ async function main() {
       else delete entry.enabled;
       // Nothing was entered and there was no entry: there is no override to save.
       if (!Object.keys(entry).length) {
-        toast('Enter an interval, a persona or a noise level');
+        toast('Enter an interval, a persona, a noise level or a jitter value');
         return;
       }
       store[origin] = entry;
@@ -3453,6 +3636,7 @@ async function main() {
       $('overrideRotationHours').value = '';
       $('overridePersona').value = '';
       $('overrideNoiseLevel').value = '';
+      $('overrideTimingJitter').value = '';
       renderOverrides();
       // UI-06: an override only reaches a page that reloads. The popup's row
       // button already reloaded; this path wrote the entry and stopped.

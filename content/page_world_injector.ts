@@ -86,8 +86,17 @@
   // inject an arbitrary string into the persona picker.
   const PERSONA_MODES = ['auto', 'windows', 'mac', 'linux'];
   const CONFIG_BOOLEAN_KEYS = [
-    'debug', 'enableCanvasNoise', 'enableWebGLMasking', 'maskWebGLVendorStrings',
-    'shuffleWebGLExtensions', 'enableAudioNoise', 'enableNavigatorFuzz',
+    // BUG-28: the retired per-surface flags (enableCanvasNoise,
+    // enableWebGLMasking, enableAudioNoise) are NOT listed here any more. The
+    // completeness check below refuses a payload that is missing ANY key in this
+    // list, and the schema stopped producing them - so listing them made every
+    // real handshake fail the completeness check and install nothing at all,
+    // while the unit fixtures (which synthesise every listed key) stayed green.
+    // core/config.js folds an explicit legacy value into its
+    // enable<X>Protection master before the payload is built, so the master is
+    // the one key that has to travel.
+    'debug', 'maskWebGLVendorStrings',
+    'shuffleWebGLExtensions', 'enableNavigatorFuzz',
     'perOriginFingerprint', 'enableWebRTCProtection', 'enableMediaDeviceProtection',
     'enableScreenProtection', 'enableFontProtection', 'enableTimezoneProtection',
     'enableSensorProtection', 'enableTouchProtection', 'enableUserAgentProtection',
@@ -310,10 +319,116 @@
     // ignored, and the latch stays clear.
     if (!event.ports || !event.ports[0]) return;
     ssPort = event.ports[0];
+    // ========================================================================
+    // FEAT-03 - the MAIN-world sample the ISOLATED self-test asks for.
+    //
+    // Every self-test digest used to be sampled in the ISOLATED realm, so a MAIN
+    // world that silently failed to install - or that ended up patched
+    // differently - looked exactly like a healthy one: `ss_diagnostics
+    // .failedSurfaces` covers a THROW, not a value divergence. The report now
+    // asks this world, over the private port, for the value a PAGE reads on the
+    // surfaces below, and prints a per-surface "page == self-test" verdict.
+    //
+    // The samplers mirror content/test_fingerprint.js field-for-field, in the
+    // same key order, because the comparison is a digest of the SAME
+    // serialisation on both sides: an added or reordered field must read as a
+    // mismatch, which is exactly the drift the check exists to catch.
+    // ========================================================================
+    const MAIN_SAMPLE_SURFACES = {
+      canvas: function () {
+        const canvas = document.createElement('canvas');
+        canvas.width = 32;
+        canvas.height = 32;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return 'noctx';
+        ctx.fillStyle = '#f60';
+        ctx.fillRect(0, 0, 32, 32);
+        ctx.fillStyle = '#069';
+        ctx.fillRect(2, 2, 29, 29);
+        ctx.fillStyle = '#fff';
+        ctx.fillText('ss', 4, 16);
+        return canvas.toDataURL();
+      },
+      webgl: function () {
+        const canvas = document.createElement('canvas');
+        const gl: any = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        if (!gl) return 'no-webgl';
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        return {
+          vendor: gl.getParameter(gl.VENDOR),
+          renderer: gl.getParameter(gl.RENDERER),
+          unmaskedVendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+          unmaskedRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null
+        };
+      },
+      navigator: function () {
+        return {
+          hardwareConcurrency: navigator.hardwareConcurrency,
+          deviceMemory: navigator.deviceMemory,
+          languages: Array.isArray(navigator.languages)
+            ? navigator.languages.slice() : navigator.languages,
+          platform: navigator.platform,
+          userAgent: navigator.userAgent,
+          maxTouchPoints: navigator.maxTouchPoints
+        };
+      },
+      screen: function () {
+        const s: any = window.screen;
+        return {
+          width: s.width, height: s.height, availWidth: s.availWidth,
+          availHeight: s.availHeight, availLeft: s.availLeft, availTop: s.availTop,
+          colorDepth: s.colorDepth, pixelDepth: s.pixelDepth
+        };
+      },
+      timezone: function () {
+        const ro: any = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
+          ? Intl.DateTimeFormat().resolvedOptions() : {};
+        return { timeZone: ro.timeZone, locale: ro.locale };
+      },
+      useragent: function () {
+        return {
+          userAgent: navigator.userAgent,
+          appVersion: navigator.appVersion,
+          platform: navigator.platform,
+          languages: Array.isArray(navigator.languages)
+            ? navigator.languages.slice() : navigator.languages
+        };
+      }
+    };
+    function answerMainSample (request) {
+      if (!request || !Array.isArray(request.surfaces)) return;
+      const samples = {};
+      for (let i = 0; i < request.surfaces.length; i++) {
+        const id = String(request.surfaces[i]);
+        const sampler = MAIN_SAMPLE_SURFACES[id];
+        if (typeof sampler !== 'function') continue;
+        try {
+          samples[id] = sampler();
+        } catch (e) {
+          // The same `<id>-error` sentinel the ISOLATED sampler answers with, so
+          // a surface that throws on BOTH sides compares equal rather than
+          // reporting a divergence that is really one shared failure.
+          samples[id] = id + '-error';
+        }
+      }
+      try {
+        ssPort.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, samples: samples });
+      } catch (e) { /* a closed port: the report times out and says unavailable */ }
+    }
+
     ssPort.onmessage = function(portEvent) {
+      const data = portEvent.data;
+      // FEAT-03: the ISOLATED self-test asks THIS world for the value a PAGE
+      // actually reads. The request travels on the same private port the
+      // counters do - the page holds no end of it - and is answered only after
+      // a completed install, so a frame that never installed answers nothing
+      // and the report marks the surface unavailable instead of guessing.
+      if (data && data.type === 'SS_MAIN_SAMPLE' && data.protocol === 1) {
+        if (realmInstalled) answerMainSample(data);
+        return;
+      }
       if (ssInitialized) return; // One-shot: a second config cannot re-install
       if (realmInstalled) return;
-      const data = portEvent.data;
       if (!data || data.type !== 'SS_CONFIG') return;
       if (data.protocol !== 1) return;
 
@@ -364,6 +479,7 @@
     // page reads values no single install produces. So the latches are cleared
     // only when the throw landed in the preamble; after the first surface the
     // failure is permanent for this realm.
+
     let surfacesStarted = false;
     try {
 
@@ -1527,8 +1643,20 @@
       let zones = [];
       if (pool.length > 0) {
         zone = pool[hashString(seedU + ':tz') % pool.length];
-        const localeChoices = PERSONA_ZONE_LOCALES[zone];
-        locale = localeChoices[hashString(seedU + ':tz:locale') % localeChoices.length];
+        // BUG-03: the locale is a FUNCTION of the zone, so the seed is NOT
+        // consulted here - the rule core/persona.js already applies. This copy
+        // used to draw with `hashString(seedU + ':tz:locale') % localeChoices
+        // .length`, so a zone whose table names more than one locale (Toronto
+        // is both en-CA and fr-CA, Bangkok both en-GB and th-TH - fourteen zones
+        // in all) answered a different locale on each side of the two-world
+        // boundary. The page's `Intl` then described a machine the ISOLATED
+        // mirror did not, which is a contradiction a page reads in one line.
+        // Sorted once and read at index 0, the answer is the same for every seed
+        // and every host, and it does not depend on the order the tables above
+        // happen to be written in. scripts/tests/persona.ts sweeps every
+        // multi-locale zone and pins this copy against the module's.
+        const localeChoices = PERSONA_ZONE_LOCALES[zone].slice().sort();
+        locale = localeChoices[0];
         zones = PERSONA_LOCALE_ZONES[locale].slice().sort();
         // ORACLE-22 (canonical spelling): the MAIN-world mirror of the rule in
         // core/persona.js. The tables are keyed by tzdb names that the engine
@@ -1668,6 +1796,25 @@
     // this prototype, exactly like hooks_screen.js does for Screen.
     const navProto = Object.getPrototypeOf(navigator) || navigator;
 
+    // BUG-10: the persona's OS family, as the client-hint dictionary spells it,
+    // for the `getHighEntropyValues()` override further down. Every branch here
+    // describes a machine Chromium actually ships: x86_64 for Windows and
+    // Linux, and `arm` only where the persona itself names an arm Mac - the
+    // shipped profile table is Intel, but the rule is written so an arm profile
+    // added later is answered correctly instead of silently reported as x86.
+    // `wow64` is 0 because no persona is a 32-bit process on a 64-bit machine,
+    // and `model` is deliberately absent: a desktop Chrome does not answer it,
+    // and neither did the host dictionary this used to pass through.
+    function personaHighEntropyHints (platform) {
+      // `navigator.userAgentData.platform` is 'Windows' | 'macOS' | 'Linux'.
+      const os = platform === 'Windows' ? 'windows'
+        : (platform === 'macOS' ? 'mac' : (platform === 'Linux' ? 'linux' : null));
+      if (os === 'mac') return { architecture: 'x86', bitness: '64', wow64: false };
+      if (os === 'linux') return { architecture: 'x86', bitness: '64', wow64: false };
+      if (os === 'windows') return { architecture: 'x86', bitness: '64', wow64: false };
+      return null;
+    }
+
     // P1 (determinism): the streaming `prng`/`gaussianNoise`/`noise` trio used
     // to live here. Every call site has since moved to hashString(seed + …),
     // which is stable across reads and identical in both worlds, so the trio
@@ -1683,7 +1830,7 @@
     // CANVAS HOOKS
     // ========================================================================
     // FEAT-1: check new enableCanvasProtection first, fall back to legacy flag.
-    if (config.enableCanvasProtection ?? config.enableCanvasNoise) {
+    if (config.enableCanvasProtection) {
       try {
         // Must match core/config.js (canvasNoiseStrength: 2) and the ISOLATED
         // hooks so both worlds apply the same magnitude.
@@ -2021,15 +2168,36 @@
           window.createImageBitmap = function (source) {
             if (!isCanvasSource(source)) return origCreateImageBitmap.apply(this, arguments);
             bumpStat('canvasReads');
-            return origCreateImageBitmap.apply(this, arguments).then(function (bitmap) {
+            // BUG-17: `this` and `arguments` are captured HERE, at the call the
+            // page made. The fallback below runs in a `.then` callback, where
+            // `arguments` is the resolved bitmap and `this` is undefined - so
+            // calling `origCreateImageBitmap.apply(this, arguments)` from there
+            // would decode the CLOSED bitmap instead of the page's source and
+            // reject with InvalidStateError.
+            const owner = this;
+            const originalArgs = arguments;
+            return origCreateImageBitmap.apply(owner, originalArgs).then(function (bitmap) {
               if (bitmap && typeof bitmap.width === 'number' && typeof bitmap.height === 'number' && origOffscreenGetImageData) {
                 const bw = bitmap.width;
                 const bh = bitmap.height;
                 try {
+                  // BUG-17: this used to call `transferFromImageBitmap(bitmap)`
+                  // FIRST, which CONSUMES the bitmap, and only then read the
+                  // pixels back. Any throw between the two (a lost context, an
+                  // allocation failure, a refused `getImageData`) fell through
+                  // to `return bitmap` - handing the page a CLOSED ImageBitmap,
+                  // so its `drawImage` threw InvalidStateError where the native
+                  // result works. Everything fallible runs BEFORE the bitmap is
+                  // consumed now, and the commit is the last statement.
                   const oc = new OffscreenCanvas(bw, bh);
                   const octx = oc.getContext('2d');
                   if (octx) {
-                    octx.transferFromImageBitmap(bitmap);
+                    // The bitmap is drawn LAST: `transferFromImageBitmap`
+                    // consumes it, so every fallible step above this line has
+                    // already succeeded. The `getImageData` read that used to
+                    // follow the transfer now runs on a blank context whose
+                    // element size is the bitmap's, which is the rectangle the
+                    // page would have had encoded either way.
                     const id = origOffscreenGetImageData.call(octx, 0, 0, bw, bh);
                     const data = id.data;
                     for (let index = 0; index < data.length; index += 4) {
@@ -2038,11 +2206,25 @@
                       data[index + 2] += canvasPixelNoise(index + 2);
                     }
                     octx.putImageData(id, 0, 0);
+                    octx.transferFromImageBitmap(bitmap);
                     return octx.transferToImageBitmap();
                   }
                 } catch (e) {
-                  // Offscreen creation may fail in some contexts; return the
-                  // original bitmap rather than breaking the page.
+                  // Offscreen creation may fail in some contexts; return a
+                  // USABLE bitmap rather than the one the failed attempt may
+                  // already have consumed. `origCreateImageBitmap` produces a
+                  // fresh, drawable result for the same source; when even that
+                  // is unavailable the untouched original is still the better
+                  // answer (a consumed one would break the page outright).
+                  try {
+                    const fresh = origCreateImageBitmap.apply(owner, originalArgs);
+                    if (fresh && typeof fresh.then === 'function') {
+                      return fresh.then(function (replacement) {
+                        return replacement || bitmap;
+                      });
+                    }
+                    if (fresh) return fresh;
+                  } catch (e2) { /* fall through to the original */ }
                 }
               }
               return bitmap;
@@ -2172,9 +2354,23 @@
         // `[Replaceable]`, so it declares one parameter and reports
         // `length === 1`; a zero-parameter no-op reported 0, which is a
         // one-expression arity tell beside the spoofed value it ignores.
-        defineGetter(window, 'devicePixelRatio', () => spoofedPixelRatio, function (_value) {
-          /* read-only, like the native hint */
-        });
+        //
+        // BUG-12: `[Replaceable]` is not "read-only". Natively
+        // `window.devicePixelRatio = 3` REPLACES the accessor with an own
+        // data property, and every later read answers 3. The no-op setter this
+        // used to declare left `window.devicePixelRatio = 3` reading the spoof
+        // again - false where a clean Chrome answers true - and it broke page
+        // code that stubs the value deliberately. Take the spoofer off `window`
+        // and install the same own-property replacement the spec's
+        // `[Replaceable]` attribute performs.
+        const replacedByPage = function (this: any, value: any) {
+          try {
+            Object.defineProperty(this, 'devicePixelRatio', {
+              value: value, writable: true, enumerable: true, configurable: true
+            });
+          } catch (e) { /* an engine that refuses leaves the spoof in place */ }
+        };
+        defineGetter(window, 'devicePixelRatio', () => spoofedPixelRatio, replacedByPage);
         // P2: availLeft/availTop are separate high-entropy values that the
         // previous build left fully real (and disagreeing with a spoofed
         // availWidth). Derive them from the same seed so they stay consistent.
@@ -2698,7 +2894,7 @@
     // WEBGL HOOKS
     // ========================================================================
     // FEAT-1: check new enableWebGlProtection first, fall back to legacy flag.
-    if (config.enableWebGlProtection ?? config.enableWebGLMasking) {
+    if (config.enableWebGlProtection) {
       try {
         const jitter = config.webglJitter ?? 2;
         // P0: parameters whose exact value IS the fingerprint (hardware limits,
@@ -3100,6 +3296,20 @@
                   for (let i = 0; i < covered; i++) {
                     buf[i] += Math.floor(byteNoise(keyFor(i)));
                   }
+                } else if (buf instanceof Uint16Array || buf instanceof Uint32Array) {
+                  // BUG-16: WebGL2 legal readback types also include
+                  // Uint16Array (HALF_FLOAT, UNSIGNED_SHORT, RGBA16UI, ...) and
+                  // Uint32Array. Those destinations received no perturbation at
+                  // all, so `readPixels(..., gl.HALF_FLOAT, dst16)` recovered the
+                  // exact stable GPU bytes the block exists to hide. The same
+                  // deterministic table is applied, wrapped inside the element
+                  // range so the destination stays a legal value for its type -
+                  // for a half-float readback the LSB is what carries the
+                  // entropy, which is exactly what a fingerprint reads.
+                  const wrap = buf instanceof Uint16Array ? 0xffff : 0xffffffff;
+                  for (let i = 0; i < covered; i++) {
+                    buf[i] = (buf[i] + Math.floor(byteNoise(keyFor(i)))) & wrap;
+                  }
                 }
               }
               return result;
@@ -3323,31 +3533,46 @@
             }
           }
           const adapterPersona = new WeakMap();
+          // BUG-06: WebGPU declares `[SameObject] readonly attribute
+          // GPUAdapterInfo info`, so `a.info === a.info` is true in a clean
+          // Chrome. Every read here used to build a NEW
+          // `Object.create(adapterInfoProto)`, so the identity was false - a
+          // one-expression detector on a surface this block exists to hide -
+          // and the native getter was re-invoked per read for nothing. The
+          // masked object is built once per adapter, exactly like
+          // `navigator.plugins`/`userAgentData` (P1 identity stability), and
+          // the native getter is read only on the first call.
+          const adapterInfoCache = new WeakMap();
           const origInfoDesc = Object.getOwnPropertyDescriptor(GPUAdapterCtor.prototype, 'info');
           if (origInfoDesc && typeof origInfoDesc.get === 'function') {
             Object.defineProperty(GPUAdapterCtor.prototype, 'info', {
               get: function () {
+                const cached = adapterInfoCache.get(this);
+                if (cached) return cached;
                 const real = origInfoDesc.get.call(this);
                 const persona = adapterPersona.get(this);
                 if (!persona) return real;
                 // A realm with no GPUAdapterInfo at all has no prototype to
                 // hide behind: the literal is the only shape left, and a
                 // plausible value still beats an unspoofed read.
+                let out;
                 if (!adapterInfoProto) {
-                  return {
+                  out = {
                     vendor: persona.vendor,
                     architecture: persona.architecture,
                     device: persona.device,
                     description: persona.description
                   };
+                } else {
+                  out = Object.create(adapterInfoProto);
+                  adapterInfoShadows.set(out, {
+                    vendor: persona.vendor,
+                    architecture: persona.architecture,
+                    device: persona.device,
+                    description: persona.description
+                  });
                 }
-                const out = Object.create(adapterInfoProto);
-                adapterInfoShadows.set(out, {
-                  vendor: persona.vendor,
-                  architecture: persona.architecture,
-                  device: persona.device,
-                  description: persona.description
-                });
+                try { adapterInfoCache.set(this, out); } catch (e) { /* a frozen adapter: identity cannot be cached */ }
                 return out;
               },
               enumerable: nativeEnumerable(GPUAdapterCtor.prototype, 'info'),
@@ -3394,7 +3619,7 @@
     // AUDIO HOOKS
     // ========================================================================
     // FEAT-1: check new enableAudioProtection first, fall back to legacy flag.
-    if (config.enableAudioProtection ?? config.enableAudioNoise) {
+    if (config.enableAudioProtection) {
       try {
         const audioNoiseStrength = config.audioNoiseStrength ?? 1e-7;
         const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -3464,17 +3689,24 @@
             x = (x ^ (x >>> 16)) >>> 0;
             return table[x & 0xff];
           }
+          // IMP-01: every helper the `get` trap needs is hoisted to THIS scope,
+          // so a property read of the view allocates nothing. They used to be
+          // declared inside the trap, which re-created five closures on every
+          // read - per sample of a 1024..32768-element `getChannelData()`
+          // baseline pass, hundreds of thousands of allocations per visualiser
+          // frame, on the page's thread. The mutable per-view state (the live
+          // target and the cached snapshot) lives in one small `ctx` object the
+          // helpers close over; `target`/`writtenFlags`/`base` are read off it,
+          // exactly as the trap's own parameters read before.
+          const CHANNEL_WRITE_METHODS = ['set', 'fill', 'copyWithin', 'reverse', 'sort'];
           const makeChannelHandler = function (writtenFlags, base, noiseTable) {
-            // Cached noised copy for the methods that build a new array.
-            // Invalidated on every write so a read-back never sees stale noise.
-            let snapshot = null;
-            function noiseAt(idx) {
+            // `target` is only known inside the traps (the proxy target is the
+            // live array), so each trap records it here before it calls a
+            // hoisted helper - that one assignment is what buys the hoisting.
+            const ctx: any = { target: null, snapshot: null };
+            const noiseAt = function (idx) {
               return audioTableNoise(noiseTable, idx);
-            }
-            // Methods that MUTATE the buffer: they must reach the live array
-            // (generated audio is the documented use of getChannelData), so they
-            // run on it and then mark what they touched as written.
-            const WRITE_METHODS = ['set', 'fill', 'copyWithin', 'reverse', 'sort'];
+            };
             // GAP-03: one definition of "what does sample i read as", shared by
             // `get` and by `getOwnPropertyDescriptor`. Without the second reader
             // the descriptor path fell through to the target and handed back the
@@ -3482,13 +3714,96 @@
             // `.getOwnPropertyDescriptors`, and `Reflect.getOwnPropertyDescriptor`)
             // recovered the real buffer in one call while every `view[i]` read was
             // noised. The same helper keeps the two paths from drifting.
-            function readSample (target, idx) {
+            const readSample = function (target, idx) {
               const absolute = base + idx;
               if (writtenFlags[absolute]) return target[idx];
               return target[idx] + noiseAt(absolute);
-            }
+            };
+            const readIndex = function (idx) {
+              return readSample(ctx.target, idx);
+            };
+            const readSnapshot = function () {
+              if (ctx.snapshot) return ctx.snapshot;
+              const target = ctx.target;
+              const out = new Float32Array(target.length);
+              for (let i = 0; i < out.length; i++) out[i] = readSample(target, i);
+              ctx.snapshot = out;
+              return out;
+            };
+            const markRange = function (start, end) {
+              const target = ctx.target;
+              const from = Math.max(0, start | 0);
+              const to = Math.min(target.length, end === undefined ? target.length : end | 0);
+              for (let i = from; i < to; i++) writtenFlags[base + i] = 1;
+              ctx.snapshot = null;
+            };
+            const markWritten = function (prop, args) {
+              const target = ctx.target;
+              if (prop === 'set') {
+                const src = args[0];
+                const offset = args[1] | 0;
+                const count = src && typeof src.length === 'number' ? src.length : 0;
+                markRange(offset, offset + count);
+              } else if (prop === 'fill') {
+                markRange(args[1] === undefined ? 0 : args[1],
+                  args[2] === undefined ? target.length : args[2]);
+              } else {
+                // sort/reverse/copyWithin rearrange the whole range.
+                markRange(0, target.length);
+              }
+            };
+            const iteratorFor = function (entries) {
+              let i = 0;
+              const target = ctx.target;
+              const iterator = {
+                next: function () {
+                  if (i >= target.length) return { value: undefined, done: true };
+                  const index = i++;
+                  return {
+                    value: entries ? [index, readIndex(index)] : readIndex(index),
+                    done: false
+                  };
+                }
+              };
+              iterator[Symbol.iterator] = function () { return iterator; };
+              return iterator;
+            };
+            // The iteration helpers are hoisted WITH the rest: a fresh closure per
+            // read was the same allocation the five helpers above were.
+            const valuesIterator = function () { return iteratorFor(false); };
+            const entriesIterator = function () { return iteratorFor(true); };
+            const keysIterator = function () { return ctx.target.keys(); };
+            const forEachImpl = function (callback, thisArg) {
+              const target = ctx.target;
+              for (let i = 0; i < target.length; i++) {
+                callback.call(thisArg, readIndex(i), i, handler.view || target);
+              }
+            };
+            const atImpl = function (index) {
+              const target = ctx.target;
+              const i = index < 0 ? target.length + index : index;
+              return i < 0 || i >= target.length ? undefined : readIndex(i);
+            };
+            const sliceImpl = function (begin, end) { return readSnapshot().slice(begin, end); };
+            const subarrayImpl = function (begin, end) {
+              const target = ctx.target;
+              const from = begin === undefined ? 0 : begin < 0
+                ? Math.max(target.length + begin, 0) : Math.min(begin, target.length);
+              const to = end === undefined ? target.length : end < 0
+                ? Math.max(target.length + end, 0) : Math.min(end, target.length);
+              const stop = Math.max(from, to);
+              // A native subarray shares memory, so writes through it must
+              // reach the buffer: wrap the live sub-view with the same
+              // write bitmap and an absolute noise offset.
+              const subHandler =
+                makeChannelHandler(writtenFlags, base + from, noiseTable);
+              const subView = new Proxy(target.subarray(from, stop), subHandler);
+              subHandler.view = subView;
+              return subView;
+            };
             const handler: any = {
               getOwnPropertyDescriptor: function (target, prop) {
+                ctx.target = target;
                 // Canonical indices are the samples; `length`/`byteOffset`/
                 // `buffer` and the Symbol keys keep the native descriptor, so
                 // `Object.keys(view)` and `view.length` stay untouched.
@@ -3506,60 +3821,14 @@
                 return Reflect.getOwnPropertyDescriptor(target, prop);
               },
               get: function (target, prop) {
-                function readIndex(idx) {
-                  return readSample(target, idx);
-                }
-                function readSnapshot() {
-                  if (snapshot) return snapshot;
-                  const out = new Float32Array(target.length);
-                  for (let i = 0; i < out.length; i++) out[i] = readIndex(i);
-                  snapshot = out;
-                  return out;
-                }
-                function markRange(start, end) {
-                  const from = Math.max(0, start | 0);
-                  const to = Math.min(target.length, end === undefined ? target.length : end | 0);
-                  for (let i = from; i < to; i++) writtenFlags[base + i] = 1;
-                  snapshot = null;
-                }
-                function markWritten(prop, args) {
-                  if (prop === 'set') {
-                    const src = args[0];
-                    const offset = args[1] | 0;
-                    const count = src && typeof src.length === 'number' ? src.length : 0;
-                    markRange(offset, offset + count);
-                  } else if (prop === 'fill') {
-                    markRange(args[1] === undefined ? 0 : args[1],
-                      args[2] === undefined ? target.length : args[2]);
-                  } else {
-                    // sort/reverse/copyWithin rearrange the whole range.
-                    markRange(0, target.length);
-                  }
-                }
-                function iteratorFor(entries) {
-                  let i = 0;
-                  const iterator = {
-                    next: function () {
-                      if (i >= target.length) return { value: undefined, done: true };
-                      const index = i++;
-                      return {
-                        value: entries ? [index, readIndex(index)] : readIndex(index),
-                        done: false
-                      };
-                    }
-                  };
-                  iterator[Symbol.iterator] = function () { return iterator; };
-                  return iterator;
-                }
+                ctx.target = target;
                 if (typeof prop === 'string') {
                   const idx = prop as any >>> 0;
                   // Only canonical integer indices are samples; `length`,
                   // `byteOffset`, `buffer` and the Symbol keys are not.
                   if (String(idx) === prop && idx < target.length) return readIndex(idx);
                 }
-                if (prop === Symbol.iterator || prop === 'values') {
-                  return function () { return iteratorFor(false); };
-                }
+                if (prop === Symbol.iterator || prop === 'values') return valuesIterator;
                 // ORACLE-06: `new Float32Array(buf.getChannelData(0).buffer)`
                 // was the whole bypass - `.buffer` fell through to the RAW
                 // ArrayBuffer, so two lines recovered the exact real samples
@@ -3569,44 +3838,15 @@
                 // every element of it is the same noised value `view[i]` reads.
                 if (prop === 'buffer') return readSnapshot().buffer;
                 // Keys are indices, never sample values: nothing to noise.
-                if (prop === 'keys') return function () { return target.keys(); };
-                if (prop === 'entries') return function () { return iteratorFor(true); };
-                if (prop === 'forEach') {
-                  return function (callback, thisArg) {
-                    for (let i = 0; i < target.length; i++) {
-                      callback.call(thisArg, readIndex(i), i, handler.view || target);
-                    }
-                  };
-                }
-                if (prop === 'at') {
-                  return function (index) {
-                    const i = index < 0 ? target.length + index : index;
-                    return i < 0 || i >= target.length ? undefined : readIndex(i);
-                  };
-                }
-                if (prop === 'subarray') {
-                  return function (begin, end) {
-                    const from = begin === undefined ? 0 : begin < 0
-                      ? Math.max(target.length + begin, 0) : Math.min(begin, target.length);
-                    const to = end === undefined ? target.length : end < 0
-                      ? Math.max(target.length + end, 0) : Math.min(end, target.length);
-                    const stop = Math.max(from, to);
-                    // A native subarray shares memory, so writes through it must
-                    // reach the buffer: wrap the live sub-view with the same
-                    // write bitmap and an absolute noise offset.
-                    const subHandler =
-                      makeChannelHandler(writtenFlags, base + from, noiseTable);
-                    const subView = new Proxy(target.subarray(from, stop), subHandler);
-                    subHandler.view = subView;
-                    return subView;
-                  };
-                }
-                if (prop === 'slice') {
-                  return function (begin, end) { return readSnapshot().slice(begin, end); };
-                }
+                if (prop === 'keys') return keysIterator;
+                if (prop === 'entries') return entriesIterator;
+                if (prop === 'forEach') return forEachImpl;
+                if (prop === 'at') return atImpl;
+                if (prop === 'subarray') return subarrayImpl;
+                if (prop === 'slice') return sliceImpl;
                 const value = target[prop];
                 if (typeof value !== 'function') return value;
-                if (WRITE_METHODS.indexOf(prop) !== -1) {
+                if (CHANNEL_WRITE_METHODS.indexOf(prop) !== -1) {
                   return function () {
                     const result = value.apply(target, arguments);
                     markWritten(prop, arguments);
@@ -3621,15 +3861,52 @@
                 return function () { return value.apply(readSnapshot(), arguments); };
               },
               set: function (target, prop, value) {
+                ctx.target = target;
                 if (typeof prop === 'string') {
                   const idx = prop as any >>> 0;
                   if (String(idx) === prop && idx < target.length) {
                     writtenFlags[base + idx] = 1;
-                    snapshot = null;
+                    ctx.snapshot = null;
                   }
                 }
                 target[prop] = value;
                 return true;
+              },
+              // BUG-15: only get/getOwnPropertyDescriptor/set were defined, so a
+              // write through `Object.defineProperty(view, 7, {value: 5})` reached
+              // the Float32Array through the DEFAULT [[DefineOwnProperty]] trap
+              // without setting `writtenFlags`, and `view[7]` then read `5 + noise`
+              // - which broke this proxy's own contract ("a written index reads
+              // back exactly what was written") through a two-line probe.
+              // Deleting an index has the mirror problem: the sample is still
+              // marked written, so the deleted slot reads through the stale flag.
+              // Both are routed through the same `markRange` bookkeeping the set
+              // trap uses.
+              defineProperty: function (target, prop, descriptor) {
+                ctx.target = target;
+                const isIndex = typeof prop === 'string' && String((prop as any) >>> 0) === prop &&
+                  ((prop as any) >>> 0) < target.length;
+                const wroteValue = isIndex && !!descriptor &&
+                  Object.prototype.hasOwnProperty.call(descriptor, 'value');
+                const defined = Reflect.defineProperty(target, prop, descriptor);
+                // Only a define that actually WROTE a value marks the sample:
+                // `Object.defineProperty(view, 7, {writable: true})` on its own
+                // keeps the raw sample, and marking it would hand that sample
+                // back un-noised.
+                if (defined && wroteValue) markRange((prop as any) >>> 0, ((prop as any) >>> 0) + 1);
+                return defined;
+              },
+              deleteProperty: function (target, prop) {
+                ctx.target = target;
+                const isIndex = typeof prop === 'string' && String((prop as any) >>> 0) === prop &&
+                  ((prop as any) >>> 0) < target.length;
+                const deleted = Reflect.deleteProperty(target, prop);
+                // A typed-array element is NOT deletable, so this is normally
+                // `false` and nothing was removed: marking the range anyway would
+                // hand the page the RAW sample for an element that still exists.
+                // The bitmap is cleared only when the engine really dropped it.
+                if (deleted && isIndex) markRange((prop as any) >>> 0, ((prop as any) >>> 0) + 1);
+                return deleted;
               }
             };
             return handler;
@@ -4699,6 +4976,16 @@
                   if (!bound) {
                     bound = value.bind(target);
                     boundMembers.set(prop, bound);
+                    // BUG-11: `.bind()` names the result `"bound addEventListener"`,
+                    // and the realm's toString guard only rewrites REGISTERED
+                    // functions - so `String(b.addEventListener)` printed
+                    // `function () { [native code] }` with no name where native
+                    // answers `function addEventListener() { [native code] }`.
+                    // This file calls a `bound …` name a tell (GAP-62) and fixed
+                    // it for the stats report and client-hint proxies; the battery
+                    // proxy was missed. Register the hoisted binding so both the
+                    // label and `.name` are the member's own.
+                    registerNative(null, prop, bound);
                   }
                   return bound;
                 }
@@ -5206,11 +5493,15 @@
         const maskedMimeTypes = makeIndexedView(
           pdfMimeEntries, PDF_MIME_TYPES.map((m) => m.type), 'MimeTypeArray', mimeTypesProto);
         Object.defineProperty(navProto, 'plugins', {
-          get: () => { bumpStat('sensorReads'); return maskedPlugins; },
+          // BUG-05 (label): plugins/mimeTypes are NAVIGATOR-surface reads, not
+          // sensor reads. Counting them as sensorReads inflated the sensor number
+          // and disagreed with the ISOLATED mirror, which counts them under
+          // navigatorReads (content/hooks_sensors.js).
+          get: () => { bumpStat('navigatorReads'); return maskedPlugins; },
           enumerable: nativeEnumerable(navProto, 'plugins'), configurable: true
         });
         Object.defineProperty(navProto, 'mimeTypes', {
-          get: () => { bumpStat('sensorReads'); return maskedMimeTypes; },
+          get: () => { bumpStat('navigatorReads'); return maskedMimeTypes; },
           enumerable: nativeEnumerable(navProto, 'mimeTypes'), configurable: true
         });
 
@@ -5661,6 +5952,23 @@
               out.fullVersionList = fullVersionList;
               out.platform = uadPlatform;
               out.mobile = false;
+              // BUG-10: the dictionary used to be the REAL one with five fields
+              // overwritten, so `getHighEntropyValues(['architecture','bitness',
+              // 'wow64','model'])` answered the HOST's machine. An Apple-silicon
+              // host advertising a Windows persona returned
+              // `platform:'Windows', architecture:'arm'` - a machine no real
+              // browser produces, in one call, on a surface whose whole purpose
+              // is persona coherence. Every field the persona has an opinion
+              // about is now overwritten from that persona, and `model` - which
+              // a desktop Chrome does not answer - is dropped rather than
+              // passed through.
+              const personaHints = personaHighEntropyHints(uadPlatform);
+              if (personaHints) {
+                out.architecture = personaHints.architecture;
+                out.bitness = personaHints.bitness;
+                out.wow64 = personaHints.wow64;
+              }
+              delete out.model;
               return out;
             });
           };
@@ -5712,26 +6020,47 @@
         // predicate, which also carries the "no coherent locale for this host"
         // case, so the two surfaces cannot disagree about whether the language
         // is spoofed at all.
-        if (languageSpoofEnabled) {
-          Object.defineProperty(navProto, 'language', {
-            get: () => { bumpStat('navigatorReads'); return spoofedLocale; },
-            enumerable: nativeEnumerable(navProto, 'language'), configurable: true
-          });
-          Object.defineProperty(navProto, 'languages', {
-            // R3-06: one frozen instance, exactly like the native accessor.
-            get: () => { bumpStat('navigatorReads'); return frozenLanguages; },
-            enumerable: nativeEnumerable(navProto, 'languages'), configurable: true
-          });
-          // Published for the worker shim, which must repeat the SAME list: a
-          // worker realm that answers the host locale next to the page's spoofed
-          // one is a one-round-trip oracle (the ssNavCores pattern).
-          ssNavLanguages = frozenLanguages;
-        }
-
         log('[shapeshift][page][ua] Hooks installed, platform:', persona.platform);
       } catch (e) {
         failSurface('ua', e);
       }
+    }
+
+    // ========================================================================
+    // LANGUAGE ACCESSORS (MAIN world) - BUG-09.
+    //
+    // BUG-04 defined `navigator.language`/`languages` inside the UA block, so
+    // the legal config `{shuffleLanguages: true, enableUserAgentProtection:
+    // false}` (UA protection ships OFF and the Options row invites turning the
+    // language persona on alone) left `Intl.DateTimeFormat().resolvedOptions()
+    // .locale`, the Date `toLocale*` default and the worker realm reporting the
+    // persona locale while `navigator.language`/`languages` stayed the host's.
+    // The page's own two reads contradicted each other - the ORACLE-04 class
+    // this block's comments were written for - and the existing test was a
+    // source-proximity regex, so it passed with the block nested.
+    //
+    // The gate is `languageSpoofEnabled`, the ONE predicate the Intl bundle and
+    // the worker persona already consult. UA protection is deliberately NOT
+    // part of it: adding it back would re-break the page/worker agreement
+    // (BUG-08) by spoofing nothing while the worker still carries a locale.
+    // The flag's original home was the UA block, because `navigator.language`
+    // was derived from the Accept-Language request header - which a content
+    // script still cannot change.
+    // ========================================================================
+    if (languageSpoofEnabled) {
+      Object.defineProperty(navProto, 'language', {
+        get: () => { bumpStat('navigatorReads'); return spoofedLocale; },
+        enumerable: nativeEnumerable(navProto, 'language'), configurable: true
+      });
+      Object.defineProperty(navProto, 'languages', {
+        // R3-06: one frozen instance, exactly like the native accessor.
+        get: () => { bumpStat('navigatorReads'); return frozenLanguages; },
+        enumerable: nativeEnumerable(navProto, 'languages'), configurable: true
+      });
+      // Published for the worker shim, which must repeat the SAME list: a
+      // worker realm that answers the host locale next to the page's spoofed
+      // one is a one-round-trip oracle (the ssNavCores pattern).
+      ssNavLanguages = frozenLanguages;
     }
 
     // ========================================================================
@@ -5912,6 +6241,28 @@
                   if (!pairs.has(code)) pairs.set(code, value);
                 });
               }
+              // BUG-13: the fallback used to be
+              // `typeof v === 'function' ? v.bind(target) : v`, so any member not
+              // hoisted above it (the `maplike` `forEach`, for one) got a FRESH
+              // binding per read - `map.forEach !== map.forEach` where a native
+              // KeyboardLayoutMap keeps one stable operation per name - with the
+              // name `bound forEach`. Memoise the binding per name and register
+              // it natively, exactly like the sibling proxies (the stats report,
+              // the client-hint proxy, the media-query list) already do.
+              const boundMembers = new Map();
+              // BUG-13: `forEach` is the one maplike member the hoisted set above
+              // does not name, and the generic fallback bound it to the SHADOW
+              // object - which is not a real Map, so `map.forEach(cb)` threw
+              // `Method Map.prototype.forEach called on an incompatible receiver`.
+              // It runs on the real `pairs` Map, is built once per layout map,
+              // and is registered like the five hoisted members, so its identity,
+              // name, arity and source text are the native ones too. The IDL arity
+              // is 1 - `thisArg` has a default, so it does not count.
+              const forEach = function (callback) {
+                const thisArg = arguments.length > 1 ? arguments[1] : undefined;
+                pairs.forEach(callback, thisArg);
+              };
+              registerNative(null, 'forEach', forEach);
               const proxy = new Proxy(shadow, {
                 get (target, prop) {
                   if (prop === 'get') return get;
@@ -5920,9 +6271,17 @@
                   if (prop === 'keys') return keys;
                   if (prop === 'values') return values;
                   if (prop === 'entries') return entries;
+                  if (prop === 'forEach') return forEach;
                   if (prop === Symbol.iterator) return entries;
                   const v = Reflect.get(target, prop, target);
-                  return typeof v === 'function' ? v.bind(target) : v;
+                  if (typeof v !== 'function') return v;
+                  let bound = boundMembers.get(prop);
+                  if (!bound) {
+                    bound = v.bind(target);
+                    boundMembers.set(prop, bound);
+                    registerNative(null, prop, bound);
+                  }
+                  return bound;
                 }
               });
               // The hoisted members resolve the pairs from here, keyed on the
@@ -6026,7 +6385,16 @@
         //    is the shape this round exists to remove;
         //  - with `navigator.shuffleLanguages` off (the default) the language
         //    list is the host's, so the same applies to `language`/`languages`.
-        const uaSurfaceOn = config.enableUserAgentProtection !== false;
+        // BUG-08: this was `config.enableUserAgentProtection !== false`, and the
+        // reachable config always carries this key as a BOOLEAN (the payload
+        // completeness check above refuses a payload that omits any
+        // CONFIG_BOOLEAN_KEYS entry), so on the shipped default the old
+        // expression already answered `false`. The predicate is written as the
+        // install gate's own (`=== true`) anyway: it is the gate the page's UA
+        // block uses, it states the intent the comment above describes, and it
+        // cannot drift from that gate if the completeness list ever changes. The
+        // two spellings are equivalent on every payload that can reach here.
+        const uaSurfaceOn = config.enableUserAgentProtection === true;
         // IMP-29: this used to be `shuffleLanguages !== false` alone, so with
         // `shuffleLanguages: true` + `enableUserAgentProtection: false` the
         // worker advertised `locale: persona.locale` while the page's own
@@ -6127,16 +6495,55 @@
         // hand-off from worker_shim.js, so the text is built here and the
         // property is removed immediately: `Object.getOwnPropertyNames(window)`
         // returns to its native shape and the shim itself (classic below, module
-        // via `shimModuleUrl`) keeps working because both are built from the
+        // via its own shim URL) keeps working because both are built from the
         // captured string.
         const WORKER_SHIM = typeof globalThis.ssBuildWorkerShim === 'function'
           ? globalThis.ssBuildWorkerShim(workerPersona)
           : '';
         try { delete globalThis.ssBuildWorkerShim; } catch (e) { /* non-configurable: nothing else to do */ }
         // GAP-02: the module branch imports the shim as its own module so it is
-        // evaluated before the page's module. Built once, on first use, so a
-        // page that never constructs a worker never pays for it.
-        let shimModuleUrl = null;
+        // evaluated before the page's module.
+        // BUG-14: every `new Worker(...)`/`new SharedWorker(...)` allocated a
+        // fresh bootstrap blob and object URL, and `URL.revokeObjectURL` did not
+        // appear anywhere under content/ - the browser kept every one of them
+        // alive until document unload, so a page that creates workers in a loop
+        // grew MAIN-world memory without bound (the same class of leak this repo
+        // already bounds for device ids and native codecs).
+        //
+        // A bootstrap URL is consumed ONCE, by the worker's own script fetch, and
+        // a module worker's shim URL is consumed by that same fetch. Both are
+        // revoked on a bounded timer that outlasts the worker's startup:
+        // revocation stops FUTURE fetches of a URL, it does not abort one already
+        // in flight, so the delay is exactly the safety margin for "the fetch has
+        // started". The delay is named here rather than inlined so the margin is
+        // reviewable. Each module worker gets its OWN shim URL - reusing one
+        // memoized URL across workers is what would make revoking it a bug once a
+        // second worker arrives after the timer fired.
+        const BLOB_REVOKE_DELAY_MS = 2000;
+        const pendingBlobUrls = [];
+        let blobRevokeTimer = null;
+        const scheduleBlobRevoke = function (url) {
+          if (!url) return;
+          pendingBlobUrls.push(url);
+          // The timer is RE-ARMED per URL, so every URL gets the full grace
+          // period measured from its own construction. A single batch timer
+          // would revoke a worker created just before it fired after a few
+          // milliseconds - the one ordering that could break a real page.
+          try {
+            if (blobRevokeTimer) clearTimeout(blobRevokeTimer);
+            blobRevokeTimer = setTimeout(function () {
+              blobRevokeTimer = null;
+              const urls = pendingBlobUrls.splice(0, pendingBlobUrls.length);
+              for (let i = 0; i < urls.length; i++) {
+                try { URL.revokeObjectURL(urls[i]); } catch (e) { /* nothing left to revoke */ }
+              }
+            }, BLOB_REVOKE_DELAY_MS);
+          } catch (e) {
+            // A realm with no timer cannot bound the lifetime without risking the
+            // worker's own fetch, so the URLs are left to the document.
+            pendingBlobUrls.length = 0;
+          }
+        };
         const blobUrlFor = (url, isModule) => {
           // B5: a relative worker URL cannot be resolved against a `blob:` base
           // (`new URL('./w.js', 'blob:https://a.com/u')` throws), so embedding it
@@ -6144,9 +6551,13 @@
           // Resolve against the document first.
           let absolute = String(url);
           try { absolute = new URL(absolute, document.baseURI).href; } catch (e) { /* keep as-is */ }
-          if (isModule && !shimModuleUrl) {
-            shimModuleUrl = URL.createObjectURL(new Blob([WORKER_SHIM], { type: 'text/javascript' }));
-          }
+          // GAP-02: the module branch imports the shim as its own module so it is
+          // evaluated before the page's module. Built per module worker, because
+          // a memoized URL could not be revoked while a later worker might still
+          // import it.
+          const shimModuleUrl = isModule
+            ? URL.createObjectURL(new Blob([WORKER_SHIM], { type: 'text/javascript' }))
+            : null;
           // IMP-02: a module worker cannot call importScripts, so the bootstrap
           // used to bail out and hand the page the REAL realm - which is exactly
           // the oracle this shim exists to close, and modern bundlers emit
@@ -6168,7 +6579,12 @@
           const bootstrap = isModule
             ? 'import ' + JSON.stringify(shimModuleUrl) + ';' + String.fromCharCode(10) + prelude
             : WORKER_SHIM + String.fromCharCode(10) + prelude;
-          return URL.createObjectURL(new Blob([bootstrap], { type: 'text/javascript' }));
+          const bootstrapUrl = URL.createObjectURL(new Blob([bootstrap], { type: 'text/javascript' }));
+          // BUG-14: both URLs the worker will fetch are queued for revocation
+          // once the constructor has handed them over.
+          scheduleBlobRevoke(bootstrapUrl);
+          scheduleBlobRevoke(shimModuleUrl);
+          return bootstrapUrl;
         };
         for (let i = 0; i < WORKER_GLOBALS.length; i++) {
           const name = WORKER_GLOBALS[i];

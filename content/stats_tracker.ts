@@ -241,6 +241,19 @@
   // is what closes the page-writable variant of this channel too (PROP-10 /
   // SHAPE-16 hardening still applies, because a page can always post).
   function foldMainMessage (data) {
+    // FEAT-03: a registered listener sees every MAIN→ISOLATED message first and
+    // may CLAIM one by returning true, in which case the fold below is skipped.
+    // The private port was one-way in practice (SS_STAT and HOOK_STATUS both
+    // travel MAIN→ISOLATED), and the self-test needs the other direction: it
+    // has to ask the page world for the values a page actually reads. The
+    // listener list is empty in every realm that never registers one, so the
+    // existing fold is untouched; a listener that throws must not cost the
+    // counters, so its failure is swallowed and the fold continues.
+    for (let i = 0; i < mainMessageListeners.length; i++) {
+      try {
+        if (mainMessageListeners[i](data) === true) return;
+      } catch (e) { /* a broken listener must not drop a statistics batch */ }
+    }
     // GAP-89: a frozen prototype silently disables a whole surface in the MAIN
     // world while the popup still reports the site as protected. The MAIN world
     // has no chrome.runtime of its own, so it reports through the same private
@@ -339,6 +352,52 @@
   // end, and it hands it to content/bootstrap.js exactly once.
   let mainPort = null;
 
+  // FEAT-03: the listeners `onMainMessage` registers, and the request side of
+  // the same private channel. Both are deliberately tiny and additive: no
+  // message that existed before this change is affected, and a realm that never
+  // calls `onMainMessage` folds every message exactly as it did.
+  const mainMessageListeners = [];
+
+  /**
+   * Claim MAIN→ISOLATED messages on the private bridge.
+   *
+   * A listener is called with each folded payload and may return `true` to claim
+   * it (the statistics fold is then skipped). Returns an unsubscribe function,
+   * so a diagnostic that runs once does not accumulate listeners.
+   * @param {(data: unknown) => boolean|void} listener - The claimant.
+   * @returns {() => void} Removes the listener.
+   */
+  function onMainMessage (listener) {
+    if (typeof listener !== 'function') return function () { /* nothing registered */ };
+    mainMessageListeners.push(listener);
+    return function () {
+      const at = mainMessageListeners.indexOf(listener);
+      if (at !== -1) mainMessageListeners.splice(at, 1);
+    };
+  }
+
+  /**
+   * Post a request to the MAIN world on the SAME private port the counters use.
+   *
+   * The port carries a request in the other direction only for the self-test's
+   * `MAIN_SAMPLE`; the page holds no end of it, so nothing here is page-visible.
+   * Returns false where no port exists yet (a challenge frame, an
+   * opaque-origin document before its retry lands) or where the port is closed,
+   * so the caller can answer "unavailable" instead of hanging.
+   * @param {unknown} message - The request payload.
+   * @returns {boolean} Whether the port accepted it.
+   */
+  function postToMain (message) {
+    try {
+      if (!mainPort) return false;
+      mainPort.postMessage(message);
+      return true;
+    } catch (e) {
+      // A detached port (an opaque-frame retry replaced the bridge) throws.
+      return false;
+    }
+  }
+
   /**
    * Open the private MAIN bridge and return the end meant for the page world.
    *
@@ -403,6 +462,10 @@
   globalThis.ssStatsTracker = {
     increment,
     flush: flushStats,
-    openMainBridge
+    openMainBridge,
+    // FEAT-03: the request/reply pair the self-test uses on the same private
+    // bridge (see onMainMessage / postToMain above).
+    onMainMessage,
+    postToMain
   } as typeof globalThis.ssStatsTracker;
 })();

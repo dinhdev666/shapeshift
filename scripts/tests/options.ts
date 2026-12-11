@@ -368,8 +368,12 @@ export async function run (h) {
   // -------------------------------------------------------------------------
   // IMP-07: accessible names and a visible focus ring.
   // -------------------------------------------------------------------------
+  // IMP-04: the text block moved into the shared rowTextNode helper, so makeRow
+  // builds the <label> and mounts that block inside it. The binding is the same
+  // label/control pair the assertion is about.
   h.assert('IMP-07 makeRow binds the row text to the control through <label for>',
-    /text\.htmlFor = controlId\(item\.key\)/.test(js) &&
+    /label\.htmlFor = controlId\(item\.key\);/.test(js) &&
+    /label\.appendChild\(rowTextNode\(item\.name, item\.desc\)\);/.test(js) &&
     /function controlId\(key\)/.test(js),
     'the words beside a control are still decorative');
   // a11y pass: the <label for> is the one naming mechanism on a generated row.
@@ -798,6 +802,58 @@ export async function run (h) {
     'the field and the store can disagree until the next reload');
 
   // -------------------------------------------------------------------------
+  // IMP-04: one accessible-name write per slider, one row-text builder, no
+  // duplicate webrtcMode alias.
+  // -------------------------------------------------------------------------
+  // (a) The slider wrote aria-valuetext from the raw stored value and then
+  // overwrote it from the value the control really holds, so the first write was
+  // dead and read as a second naming mechanism. Every surviving write names the
+  // value the control actually holds.
+  const sliderNamingWrites = controlRowSrc.match(/setAttribute\('aria-valuetext', ([^)]*)\)/g) || [];
+  h.assert('IMP-04 the slider builder names itself from the value it holds, not the stored one',
+    sliderNamingWrites.length === 2 &&
+    sliderNamingWrites.every(function (write) { return write.indexOf('formatValue(') !== -1; }) &&
+    controlRowSrc.indexOf("input.setAttribute('aria-valuetext', formatValue(shown));") !== -1 &&
+    controlRowSrc.indexOf("input.setAttribute('aria-valuetext', formatValue(input.value));") !== -1,
+    JSON.stringify(sliderNamingWrites));
+  h.assert('IMP-04 no dead aria-valuetext write from the raw stored value survives',
+    controlRowSrc.indexOf("input.setAttribute('aria-valuetext', String(value));") === -1,
+    'the value that is overwritten before paint is back');
+  // (c) Four row builders carried four copies of the <strong> + <span> block, and
+  // the two Sites panes built theirs without the `row-text` class the stylesheet
+  // targets. One helper owns it now, and every builder goes through it.
+  const rowTextSrc = sliceBetween(js, 'function rowTextNode(name, desc) {', '\n}\n');
+  h.assert('IMP-04 the shared row-text builder is a marked, executable block',
+    rowTextSrc.length > 0 && rowTextSrc.indexOf("className = 'row-text'") !== -1 &&
+    rowTextSrc.indexOf('strong.textContent = name') !== -1 &&
+    rowTextSrc.indexOf('span.textContent = desc') !== -1,
+    'a marker moved, so the row-text assertions below would test nothing');
+  const rowBuilders = {
+    makeRow: sliceBetween(js, 'function makeRow(item) {', '\n}\n'),
+    diagnosticRow: sliceBetween(js, 'function diagnosticRow(label, value) {', '\n}\n'),
+    renderSites: sliceBetween(js, 'async function renderSites() {', '// --- clear overrides (GAP-52) begin ---'),
+    renderOverrides: sliceBetween(js, 'async function renderOverrides() {', '// FEAT-4: one filter box')
+  };
+  const privateBuilders = Object.keys(rowBuilders).filter(function (name) {
+    return rowBuilders[name].indexOf('rowTextNode(') === -1;
+  });
+  h.assert('IMP-04 every settings row builds its text through the one helper',
+    privateBuilders.length === 0, 'still building inline: ' + privateBuilders.join(', '));
+  h.assert('IMP-04 the row-text block is built with textContent only',
+    rowBuilders.makeRow.indexOf('inner' + 'HTML') === -1 &&
+    rowBuilders.diagnosticRow.indexOf('inner' + 'HTML') === -1 &&
+    rowBuilders.renderSites.indexOf('inner' + 'HTML') === -1 &&
+    rowBuilders.renderOverrides.indexOf('inner' + 'HTML') === -1 &&
+    rowTextSrc.indexOf('inner' + 'HTML') === -1,
+    'a row injects markup instead of text');
+  // (b) The Options-side webrtcMode alias is gone; the schema's ssFlatDefaults
+  // owns it. Asserted in the GAP-66 block above (both spellings still resolve).
+  h.assert('IMP-04 the page no longer re-derives the webrtcMode alias',
+    js.indexOf('flat.webrtcMode !== undefined') === -1 &&
+    js.indexOf("if (item.key === 'webrtcMode'") === -1,
+    'the compensating alias is back, so one key has two definitions again');
+
+  // -------------------------------------------------------------------------
   // GAP-24: cross-device config sync is an explicit, persisted choice.
   // -------------------------------------------------------------------------
   h.assert('GAP-24 the schema declares syncConfig and defaults it to off',
@@ -964,9 +1020,10 @@ export async function run (h) {
 
   /**
    * Build one executing copy of the two report exporters.
-   * @param {{failLocal?: boolean, failSession?: boolean}} [options] - failLocal
-   *   makes every local read report lastError (a locked profile); failSession
-   *   does the same for the session read the diagnostics export performs.
+   * @param {{failLocal?: boolean, failSession?: boolean, localConfig?: object}} [options] -
+   *   failLocal makes every local read report lastError (a locked profile);
+   *   failSession does the same for the session read the diagnostics export
+   *   performs; localConfig seeds the stored ssConfig (absent = a fresh install).
    * @returns {object} The block's functions plus the elements they created.
    */
   function makeReportExportApi (options) {
@@ -978,7 +1035,7 @@ export async function run (h) {
         local: {
           get: function (keys, cb) {
             if (opts.failLocal) chromeStub.runtime.lastError = { message: 'storage is locked' };
-            cb(opts.failLocal ? {} : {});
+            cb(opts.failLocal ? {} : (opts.localConfig ? { ssConfig: opts.localConfig } : {}));
             chromeStub.runtime.lastError = null;
           }
         },
@@ -996,7 +1053,7 @@ export async function run (h) {
     try {
       api = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
         'document', 'Blob', 'URL', 'setTimeout',
-        helpersBlock + '\n' + reportExportBlock
+        helpersBlock + '\n' + exportBlock + '\n' + reportExportBlock
         + '\nreturn { exportStatsToFile: exportStatsToFile,'
         + ' exportDiagnosticsToFile: exportDiagnosticsToFile,'
         + ' lastReadError: function () { return lastReadError; } };')(
@@ -1059,6 +1116,41 @@ export async function run (h) {
     js.indexOf("reportReadFailure('Exporting statistics')") !== -1 &&
     js.indexOf("reportReadFailure('Exporting diagnostics')") !== -1,
     'a report export built from a failed read still toasts a success');
+
+  // -------------------------------------------------------------------------
+  // BUG-26: the diagnostics export ships the EFFECTIVE config, not the stored one.
+  //
+  // `config: validated.valid` only carries the keys that were present in the
+  // stored object - `{}` on a fresh install, one key after one edit - under a
+  // comment claiming it was what the hooks receive. A bug report then could not
+  // be reproduced, and re-importing the file was rejected as "no settings to
+  // import". The export now goes through the same helper a config backup uses.
+  // -------------------------------------------------------------------------
+  const freshDiagApi = makeReportExportApi({});
+  const freshDiag = await freshDiagApi.exportDiagnosticsToFile();
+  const freshDiagKeys = Object.keys((freshDiag.payload && freshDiag.payload.config) || {});
+  h.assert('BUG-26 a fresh install exports the effective config, not an empty object',
+    freshDiag.ok === true && freshDiagKeys.length >= 15 &&
+    freshDiag.payload.config.enableCanvasProtection !== undefined,
+    JSON.stringify({ ok: freshDiag.ok, keys: freshDiagKeys.length }));
+  h.assert('BUG-26 the exported diagnostics config can be re-imported',
+    !thrownBy(() => importApi.parseImportEnvelope(freshDiag.payload)),
+    thrownBy(() => importApi.parseImportEnvelope(freshDiag.payload))?.message || 'accepted');
+  const partialDiagApi = makeReportExportApi({ localConfig: { canvasNoiseStrength: 7 } });
+  const partialDiag = await partialDiagApi.exportDiagnosticsToFile();
+  h.assert('BUG-26 a partial store exports its edit on top of every schema default',
+    partialDiag.payload.config.canvasNoiseStrength === 7 &&
+    Object.keys(partialDiag.payload.config).length >= freshDiagKeys.length &&
+    partialDiag.payload.config.enableCanvasProtection !== undefined,
+    JSON.stringify({
+      stored: partialDiag.payload.config.canvasNoiseStrength,
+      keys: Object.keys(partialDiag.payload.config).length,
+      fresh: freshDiagKeys.length
+    }));
+  h.assert('BUG-26 the diagnostics config comes from the same builder as a backup',
+    js.indexOf('const effective = effectiveStoredConfig(storedConfig.ssConfig);') !== -1 &&
+    js.indexOf('const config = effectiveStoredConfig(source.ssConfig);') !== -1,
+    'the two exports can describe two different machines again');
 
   // -------------------------------------------------------------------------
   // PROP-26: the filter term survives every rebuild.
@@ -1501,17 +1593,53 @@ export async function run (h) {
 
   // The page's own default view is sliced out of options.js and executed against
   // the real schema, so a revert of the alias fails here instead of in a browser.
-  const defaultsBlock = sliceBetween(js, 'const DEFAULTS = (function () {', '})();');
+  // IMP-04: the page no longer re-derives the `webrtcMode` alias - that alias now
+  // lives in the schema's own ssFlatDefaults (core/config-schema.js sets
+  // `flatDefaults.webrtcMode` beside the expanded webrtc.mode), and options.ts is
+  // a plain copy of it. Both shapes are accepted so the assertion cannot rot with
+  // the builder, but `webrtcMode` itself is still proved through ssFlatDefaults.
+  const defaultsIife = sliceBetween(js, 'const DEFAULTS = (function () {', '})();');
+  const defaultsOneLine = 'const DEFAULTS = Object.assign({}, globalThis.ssFlatDefaults || {});';
+  const defaultsIsIife = defaultsIife.length > 0;
+  const defaultsBlock = defaultsIsIife ? defaultsIife : defaultsOneLine;
   h.assert('GAP-66 the page default view is a marked, executable block',
-    defaultsBlock.indexOf('globalThis.ssFlatDefaults') !== -1 && defaultsBlock.indexOf('webrtcMode') !== -1,
+    defaultsBlock.length > 0 && (defaultsIsIife || js.indexOf(defaultsOneLine) !== -1) &&
+    defaultsBlock.indexOf('globalThis.ssFlatDefaults') !== -1,
     'the DEFAULTS builder was renamed, so the assertion below would test nothing');
+  // Both shapes are reduced to the initialiser expression of the DEFAULTS
+  // declaration, so the same evaluation works whether the page wraps it in an
+  // IIFE or assigns the schema's flat view directly.
+  const defaultsInitialiser = defaultsIsIife
+    ? '(function () {' + defaultsBlock + '})()'
+    : defaultsBlock.replace(/^\s*const DEFAULTS\s*=\s*/, '').replace(/;\s*$/, '');
   const pageDefaults = new Function('globalThis',
-    'const DEFAULTS = (function () {' + defaultsBlock + '})();\nreturn DEFAULTS;')(schema);
-  const expectedWebrtcDefault = defaults.webrtcMode !== undefined ? defaults.webrtcMode : defaults.mode;
+    'const DEFAULTS = ' + defaultsInitialiser + ';\nreturn DEFAULTS;')(schema);
   h.assert('GAP-66 the page default view carries the webrtcMode alias the policy control renders',
-    expectedWebrtcDefault !== undefined && pageDefaults.webrtcMode === expectedWebrtcDefault,
+    schema.ssFlatDefaults.webrtcMode !== undefined &&
+    pageDefaults.webrtcMode === schema.ssFlatDefaults.webrtcMode,
     'rendered default: ' + String(pageDefaults.webrtcMode) +
-      ' | schema: ' + String(expectedWebrtcDefault));
+      ' | schema: ' + String(schema.ssFlatDefaults.webrtcMode));
+  h.assert('GAP-66 both webrtc spellings still resolve to webrtc.mode on a fresh profile',
+    pageDefaults.webrtcMode === schema.ssFlatDefaults.mode &&
+    schema.ssFlatDefaults.mode === schema.ssConfigSchema.defaults.webrtc.mode,
+    JSON.stringify({
+      rendered: pageDefaults.webrtcMode,
+      flatMode: schema.ssFlatDefaults.mode,
+      nested: schema.ssConfigSchema.defaults.webrtc.mode
+    }));
+  // IMP-04: with the page-side alias deleted, every control the GROUPS table
+  // renders must still be resolvable from the schema's flat view - otherwise the
+  // "deleted alias" left a control with no default at all and the WebRTC select
+  // would silently read its first option.
+  const missingFlatDefaults = [];
+  Object.keys(GROUPS).forEach(function (groupId) {
+    (GROUPS[groupId] || []).forEach(function (item) {
+      if (schema.ssFlatDefaults[item.key] === undefined) missingFlatDefaults.push(item.key);
+    });
+  });
+  h.assert('IMP-04 the page default view resolves every rendered key from ssFlatDefaults',
+    missingFlatDefaults.length === 0,
+    'no schema flat default for: ' + missingFlatDefaults.join(', '));
 
   // -------------------------------------------------------------------------
   // GAP-83: an empty hook-health record is "no page has reported", not a success.
@@ -1826,6 +1954,200 @@ export async function run (h) {
     roundTripped['https://garbage.example'].lastRotation === undefined &&
     roundTripped['https://inert.example'].lastRotation === undefined,
     JSON.stringify(roundTripped));
+
+  // -------------------------------------------------------------------------
+  // BUG-27: the Sites pause/resume button branches on the map, not its snapshot.
+  //
+  // The handler re-read `ss_site_settings` and then branched on `paused` - a value
+  // captured when the row was rendered. When another context moved the origin
+  // since (Ctrl+Shift+Y, the popup, a second Options tab, a timed pause that
+  // lapsed while the row sat there) the button did the opposite of its label and
+  // toasted a change that never happened. The handler is a named function so this
+  // can be executed, not just read.
+  // -------------------------------------------------------------------------
+  const toggleBody = sliceBetween(js,
+    'async function siteToggleHandler(origin, _paused) {',
+    '\n  renderSites();\n  refreshStats();\n}');
+  const toggleBlock = 'async function siteToggleHandler(origin, _paused) {' +
+    toggleBody + '\n}\n';
+  h.assert('BUG-27 the pause/resume handler is a marked, executable block',
+    toggleBody.length > 0 &&
+    toggleBody.indexOf('const before = JSON.parse(JSON.stringify(current));') !== -1 &&
+    toggleBody.indexOf('const wasPaused = !globalThis.ssOriginEnabled(current[origin]);') !== -1,
+    'the handler moved back inline, so the assertions below would test nothing');
+  h.assert('BUG-27 the label keeps coming from the render snapshot',
+    toggleBlock.indexOf('wasPaused') !== -1 &&
+    /function siteToggleHandler\(origin, _paused\)/.test(js) &&
+    js.indexOf("btn.textContent = paused ? 'Resume' : 'Pause';") !== -1 &&
+    js.indexOf("(paused ? 'Resume protection on ' : 'Pause protection on ') + origin") !== -1,
+    'the click-time value leaked into the label or the snapshot into the branch');
+
+  // The real writeSiteSettings() runs here (it is in the per-origin block), so
+  // the assertion is about the payload the page really sends - not a stub's idea
+  // of it. The fake worker answers success, so the delta is applied and the page
+  // is not left guessing.
+  function makeToggleApi (seedStore) {
+    const state: any = { local: { ss_site_settings: seedStore }, sync: {}, calls: [], messages: [] };
+    const chromeStub: any = {
+      runtime: {
+        lastError: null,
+        sendMessage: function (message, callback) {
+          state.messages.push(message);
+          if (typeof callback === 'function') callback({ success: true });
+          return Promise.resolve({ success: true });
+        }
+      },
+      tabs: { query: function (query, cb) { cb([]); } },
+      storage: {
+        local: { get: function (keys, cb) { cb(state.local); }, set: function (items, cb) { Object.assign(state.local, items); cb(); }, remove: function (keys, cb) { cb(); } },
+        sync: { get: function (keys, cb) { cb(state.sync); }, set: function (items, cb) { Object.assign(state.sync, items); cb(); }, remove: function (keys, cb) { cb(); } }
+      }
+    };
+    let api = null;
+    try {
+      api = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS', 'reloadTabsForOrigin', 'reloadSummary',
+        sharedDeltasBlock + '\n' + helpersBlock + '\n' + perOriginBlock + '\n' + toggleBlock
+        + '\nreturn { siteToggleHandler: siteToggleHandler };'
+      )(chromeStub, function () {}, coreSandbox, coreSandbox.ssFlatDefaults || {},
+        async function () { return 0; }, function () { return 'reload the page to apply'; });
+    } catch (_) {
+      api = { siteToggleHandler: async function () { return undefined; } };
+    }
+    api.state = state;
+    api.siteSettingWrites = function () {
+      return state.messages.filter(function (message) { return message && message.type === 'SS_UPDATE_SITE_SETTING'; });
+    };
+    return api;
+  }
+
+  // The row was rendered as "Pause" (not paused) and the origin was paused by
+  // something else before the click: the action must be a RESUME.
+  const resumeApi = makeToggleApi({ 'https://a.example': { enabled: false, reason: 'Paused in options' } });
+  await resumeApi.siteToggleHandler('https://a.example', false);
+  const resumeWrites = resumeApi.siteSettingWrites();
+  h.assert('BUG-27 a stale "Pause" row resumes when the map says the origin is paused',
+    resumeWrites.length === 1 &&
+    resumeWrites[0].updates['https://a.example'].clear === true &&
+    resumeApi.state.local.ss_site_settings['https://a.example'] === undefined,
+    JSON.stringify({ writes: resumeWrites, store: resumeApi.state.local.ss_site_settings }));
+  // The mirror case: rendered as "Resume" (the row believed it was paused) while
+  // another context resumed it. The stale label must not re-pause the origin.
+  const pausedApi = makeToggleApi({ 'https://a.example': { enabled: true } });
+  await pausedApi.siteToggleHandler('https://a.example', true);
+  const pausedWrites = pausedApi.siteSettingWrites();
+  const pausedEntry = pausedApi.state.local.ss_site_settings['https://a.example'];
+  h.assert('BUG-27 a stale "Resume" row pauses when the map says the origin is protected',
+    pausedWrites.length === 1 &&
+    pausedWrites[0].updates['https://a.example'].patch.enabled === false &&
+    pausedEntry && pausedEntry.enabled === false,
+    JSON.stringify({ writes: pausedWrites, store: pausedApi.state.local.ss_site_settings }));
+  // A timed pause whose expiry lapsed while the row sat on screen reads as
+  // protected through the shared predicate, so the stale "Resume" row must
+  // re-pause rather than write a second resume.
+  const lapsedApi = makeToggleApi({
+    'https://a.example': { enabled: false, pausedUntil: '2000-01-01T00:00:00.000Z' }
+  });
+  await lapsedApi.siteToggleHandler('https://a.example', true);
+  const lapsedWrites = lapsedApi.siteSettingWrites();
+  const lapsedEntry = lapsedApi.state.local.ss_site_settings['https://a.example'];
+  h.assert('BUG-27 a lapsed timed pause re-pauses instead of resuming again',
+    lapsedWrites.length === 1 &&
+    (lapsedWrites[0].updates['https://a.example'].unset || []).indexOf('pausedUntil') !== -1 &&
+    lapsedEntry && lapsedEntry.enabled === false && lapsedEntry.pausedUntil === undefined,
+    JSON.stringify({ writes: lapsedWrites, store: lapsedApi.state.local.ss_site_settings }));
+
+  // -------------------------------------------------------------------------
+  // FEAT-01: per-origin noiseOverrides.timingJitter gets a control and a
+  // round-trip.
+  //
+  // core/config.js ssMergeOriginOverrides merges `noiseOverrides` over the
+  // effective config and content/bootstrap.js hands that config to core/timing.js,
+  // so the override really drives the jitter magnitude - but the only control
+  // wrote geolocation.noiseLevel and the import sanitizer dropped every other key,
+  // which made the feature unreachable from the product.
+  // -------------------------------------------------------------------------
+  const jitterBlock = sliceBetween(js,
+    '// --- per-origin timing jitter (FEAT-01) begin ---', '// --- per-origin timing jitter (FEAT-01) end ---');
+  h.assert('FEAT-01 the timing-jitter helpers are a marked, executable block',
+    jitterBlock.indexOf('function setSiteTimingJitter') !== -1 &&
+    jitterBlock.indexOf('function siteTimingJitterValue') !== -1,
+    'a marker moved, so the assertions below would test nothing');
+  const jitterApi = new Function('DEFAULTS', 'globalThis',
+    clampBlock + '\n' + jitterBlock
+    + '\nreturn { setSiteTimingJitter: setSiteTimingJitter, siteTimingJitterValue: siteTimingJitterValue,'
+    + ' clampNumber: clampNumber };')(
+    coreSandbox.ssFlatDefaults || {}, coreSandbox);
+  const engineJitterBounds = coreSandbox.ssConfigNumericBounds.timingJitter;
+  // The control clamps through the shared table, so its reachable range is the
+  // engine's - not a literal copied into the page.
+  h.assert('FEAT-01 the control is bounded by the engine table, not a local literal',
+    jitterApi.clampNumber('timingJitter', 999) === engineJitterBounds[1] &&
+    jitterApi.clampNumber('timingJitter', -5) === engineJitterBounds[0] &&
+    /SITE_TIMING_JITTER/.test(js) === false,
+    JSON.stringify({
+      clamped: jitterApi.clampNumber('timingJitter', 999),
+      engine: engineJitterBounds
+    }));
+  const storedJitter = jitterApi.setSiteTimingJitter({}, 'https://j.example', 5);
+  h.assert('FEAT-01 an entered jitter is written as noiseOverrides.timingJitter',
+    storedJitter['https://j.example'].noiseOverrides.timingJitter === 5,
+    JSON.stringify(storedJitter['https://j.example']));
+  const clampedJitter = jitterApi.setSiteTimingJitter({}, 'https://j.example', 999);
+  h.assert('FEAT-01 an out-of-range jitter is clamped to the engine bounds',
+    clampedJitter['https://j.example'].noiseOverrides.timingJitter === engineJitterBounds[1],
+    JSON.stringify(clampedJitter['https://j.example']));
+  const clearedJitter = jitterApi.setSiteTimingJitter(storedJitter, 'https://j.example', 0);
+  h.assert('FEAT-01 clearing a jitter override leaves no inert entry behind',
+    clearedJitter['https://j.example'] === undefined,
+    JSON.stringify(clearedJitter));
+  const keptGeo = jitterApi.setSiteTimingJitter(
+    { 'https://j.example': { noiseOverrides: { geolocation: { noiseLevel: 0.4 } } } }, 'https://j.example', 0);
+  h.assert('FEAT-01 clearing the jitter keeps a sibling override',
+    keptGeo['https://j.example'].noiseOverrides.timingJitter === undefined &&
+    keptGeo['https://j.example'].noiseOverrides.geolocation.noiseLevel === 0.4,
+    JSON.stringify(keptGeo['https://j.example']));
+  h.assert('FEAT-01 the stored override reads back as the control value',
+    jitterApi.siteTimingJitterValue({ noiseOverrides: { timingJitter: 7.5 } }) === 7.5 &&
+    jitterApi.siteTimingJitterValue({ noiseOverrides: { geolocation: { noiseLevel: 0.4 } } }) === 0 &&
+    jitterApi.siteTimingJitterValue(null) === 0,
+    'the row cannot show what the engine is applying');
+  // The same row writes it, through the same bounds lookup the other numeric
+  // override uses.
+  const overrideHandler = sliceBetween(js, "if ($('addOverrideBtn'))", "if ($('addSiteBtn'))");
+  h.assert('FEAT-01 the overrides row writes the jitter field it renders',
+    overrideHandler.indexOf("$('overrideTimingJitter')") !== -1 &&
+    /clampNumber\('timingJitter', timingJitterRaw\)/.test(overrideHandler) &&
+    /setSiteTimingJitter\(\{ \[origin\]: entry \}, origin, n\)/.test(overrideHandler),
+    'the control renders but nothing persists it');
+  h.assert('FEAT-01 the overrides row resets the jitter field after a save',
+    overrideHandler.indexOf("$('overrideTimingJitter').value = '';") !== -1,
+    'the row keeps a value it already wrote');
+  // The import sanitizer is the only path a site entry can take from a file, so a
+  // backup has to carry the override and a hand-edited file has to be clamped.
+  const jitterRoundTrip = originApi.sanitizeSiteSettings({
+    'https://kept.example': { noiseOverrides: { timingJitter: 5 } },
+    'https://both.example': { noiseOverrides: { geolocation: { noiseLevel: 0.5 }, timingJitter: 3 } },
+    'https://over.example': { noiseOverrides: { timingJitter: 5000 } },
+    'https://bad.example': { noiseOverrides: { timingJitter: 'lots' } }
+  });
+  h.assert('FEAT-01 an imported jitter override survives the round trip',
+    jitterRoundTrip['https://kept.example'].noiseOverrides.timingJitter === 5 &&
+    jitterRoundTrip['https://both.example'].noiseOverrides.timingJitter === 3 &&
+    jitterRoundTrip['https://both.example'].noiseOverrides.geolocation.noiseLevel === 0.5,
+    JSON.stringify(jitterRoundTrip));
+  h.assert('FEAT-01 an imported jitter is clamped and a non-number is dropped',
+    jitterRoundTrip['https://over.example'].noiseOverrides.timingJitter === engineJitterBounds[1] &&
+    jitterRoundTrip['https://bad.example'].noiseOverrides === undefined,
+    JSON.stringify(jitterRoundTrip));
+  const clearedRoundTrip = originApi.sanitizeSiteSettings({
+    'https://gone.example': { noiseOverrides: { timingJitter: 0 } }
+  });
+  h.assert('FEAT-01 an import cannot install an inert zero override',
+    clearedRoundTrip['https://gone.example'].noiseOverrides === undefined,
+    JSON.stringify(clearedRoundTrip));
+  h.assert('FEAT-01 the new control is declared in the markup with an accessible name',
+    /id="overrideTimingJitter"[^>]*class="input--small"[^>]*aria-label=/.test(html),
+    'the field has no label for a screen reader');
 
   h.assert('IP-43 both site panes refuse to assert protection after a failed read',
     (js.match(/Site settings could not be read \(' \+ lastReadError/g) || []).length === 2 &&

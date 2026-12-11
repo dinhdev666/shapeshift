@@ -1419,11 +1419,11 @@ if (manifest) {
     // of passing as a filter that found nothing.
     const optInCovered = unlistedConfigReads(
       { top: ['blockServiceWorkers'], groups: [] },
-      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: [], optInKeys: ['blockServiceWorkers'], groupSubKeys: {} }
+      { booleanKeys: ['debug'], boundsKeys: [], personaKeys: [], optInKeys: ['blockServiceWorkers'], groupSubKeys: {} }
     );
     const optInUncovered = unlistedConfigReads(
       { top: ['blockServiceWorkers'], groups: [] },
-      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: [], optInKeys: [], groupSubKeys: {} }
+      { booleanKeys: ['debug'], boundsKeys: [], personaKeys: [], optInKeys: [], groupSubKeys: {} }
     );
     optInCovered.top.length === 0 && optInUncovered.top.join(',') === 'blockServiceWorkers'
       ? ok('the whitelist check accepts a read the opt-in list names')
@@ -1435,11 +1435,11 @@ if (manifest) {
     // when the gate body returned nothing).
     const seededUnlisted = unlistedConfigReads(
       { top: ['enableSpeechProtection'], groups: [] },
-      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: ['balanced'], groupSubKeys: {} }
+      { booleanKeys: ['debug'], boundsKeys: [], personaKeys: ['balanced'], groupSubKeys: {} }
     );
     const seededCovered = unlistedConfigReads(
-      { top: ['enableCanvasNoise'], groups: ['webrtc.mode'] },
-      { booleanKeys: ['enableCanvasNoise'], boundsKeys: [], personaKeys: ['balanced'], groupSubKeys: { webrtc: ['mode'] } }
+      { top: ['debug'], groups: ['webrtc.mode'] },
+      { booleanKeys: ['debug'], boundsKeys: [], personaKeys: ['balanced'], groupSubKeys: { webrtc: ['mode'] } }
     );
     seededUnlisted.top.length === 1 && seededUnlisted.top[0] === 'enableSpeechProtection' &&
       seededCovered.top.length === 0 && seededCovered.groups.length === 0
@@ -1503,9 +1503,9 @@ if (manifest) {
     // declares and on one each list covers, so a filter that returns nothing
     // cannot pass as a filter that found nothing.
     const controlUnhandled = unhandledSchemaBooleans(
-      ['enableCanvasNoise', 'clearSiteDataOnRotation'], ['enableCanvasNoise'], ['clearSiteDataOnRotation']);
+      ['debug', 'clearSiteDataOnRotation'], ['debug'], ['clearSiteDataOnRotation']);
     const controlClean = unhandledSchemaBooleans(
-      ['enableCanvasNoise', 'clearSiteDataOnRotation'], ['enableCanvasNoise', 'debug'], ['clearSiteDataOnRotation']);
+      ['debug', 'clearSiteDataOnRotation'], ['debug', 'syncConfig'], ['clearSiteDataOnRotation']);
     controlUnhandled.length === 0 && controlClean.length === 0 &&
       unhandledSchemaBooleans(['aBrandNewToggle'], ['debug'], ['syncConfig']).join(',') === 'aBrandNewToggle'
       ? ok('the schema drift check reports a boolean neither list declares')
@@ -2433,6 +2433,13 @@ const screenChecks = [
   ['MAIN screen getters report the read',
     /bumpStat\('screenReads'\)/.test(injectorSrc)],
   ['ISOLATED screen getters report the read',
+    // BUG-04: the tracker call is read through the shared `ssHookTrack` helper
+    // now. The literal `ssStatsTracker.increment('screenReads')` this grepped
+    // for was the copy content/hook_support.ts exists to replace, and it is the
+    // shape that throws when a realm publishes a partial tracker. Accept either
+    // spelling so the gate checks the outcome (a counted screen read) rather
+    // than one implementation of it.
+    /ssHookTrack\('screenReads'\)/.test(screenSrc) ||
     /increment\('screenReads'\)/.test(screenSrc)],
   // P-7: this label said "both worlds" while grepping the injector alone, so the
   // ISOLATED half was asserted nowhere and the literal was false - the ISOLATED
@@ -2846,17 +2853,20 @@ const renderedKeys = new Set((groupsBlock.match(/key:\s*'([A-Za-z0-9_]+)'/g) || 
 //   mode           - schema's flat alias for webrtc.mode; the UI renders webrtcMode
 //   blockIPLeak    - legacy WebRTC boolean, superseded by the webrtcMode tri-state
 //   forceRelay     - legacy WebRTC boolean, superseded by the webrtcMode tri-state
-//   enableCanvasNoise / enableWebGLMasking / enableAudioNoise
-//                  - legacy per-surface flags, superseded by the
-//                    enable<X>Protection masters they duplicated; the hooks
-//                    still honour an explicit `false` so old configs work
+// BUG-28: enableCanvasNoise / enableWebGLMasking / enableAudioNoise used to be
+// listed here. They were schema keys no control rendered, and their hooks
+// honoured an explicit `false`, so an imported `enableCanvasNoise: false`
+// disabled canvas spoofing with no way back from the UI. They are no longer
+// schema keys at all: core/config.ts folds an explicit legacy value into its
+// enable<X>Protection master at read time and deletes the legacy name. A stale
+// exemption would have hidden that, which is why the stale-exemption check
+// below is what caught the old entries once the keys left the schema.
 // IMP-83: `noiseOverrides` used to be listed here. The key left the schema in
 // IMP-17(b) - it lives at ss_site_settings[origin].noiseOverrides now - and the
 // exemption outlived it, which is the exact class the stale-exemption check
 // below exists for. The per-origin container is edited in the Sites/overrides
 // panes, so it needs no exemption from a FLAT-key coverage check at all.
-const ADVANCED_ONLY = new Set(['mode', 'blockIPLeak', 'forceRelay',
-  'enableCanvasNoise', 'enableWebGLMasking', 'enableAudioNoise']);
+const ADVANCED_ONLY = new Set(['mode', 'blockIPLeak', 'forceRelay']);
 const schemaSandbox: any = {};
 try {
   new Function('globalThis', text(rt('core/config-schema.js')))(schemaSandbox);
@@ -2879,6 +2889,33 @@ unrenderedKeys.length === 0
 // stale ADVANCED_ONLY entry reads as a reviewed decision while widening the set
 // of keys the coverage check refuses to look at, so it is a failure - the same
 // rule the MAIN-world boolean whitelist above already enforces.
+// BUG-28: the MAIN world refuses a handshake payload that is missing ANY key in
+// its own CONFIG_BOOLEAN_KEYS list (the completeness loop), so a REQUIRED key the
+// schema stopped producing refuses every real payload and installs nothing at
+// all. That is exactly what happened when the retired per-surface flags left the
+// schema while the injector still required them - and every unit suite stayed
+// green, because the shared handshake fixture synthesises each key the injector
+// lists instead of asking where the key comes from. Pin the two directions: the
+// check below already proves every SCHEMA boolean is declared or exempt; this one
+// proves every REQUIRED MAIN-world boolean is a schema boolean.
+const injectorBooleanSrc = dropComments(text(rt('content/page_world_injector.js')));
+const injectorBooleanBlock = (function () {
+  const start = injectorBooleanSrc.indexOf('const CONFIG_BOOLEAN_KEYS');
+  const end = injectorBooleanSrc.indexOf('];', start);
+  return start === -1 || end === -1 ? '' : injectorBooleanSrc.slice(start, end);
+})();
+const mainRequiredBooleans = (injectorBooleanBlock.match(/'([A-Za-z][A-Za-z0-9]*)'/g) || [])
+  .map((token) => token.slice(1, -1));
+const schemaBooleanKeys = new Set(Object.keys(schemaSandbox.ssConfigSchema.defaults || {})
+  .filter((key) => typeof schemaSandbox.ssConfigSchema.defaults[key] === 'boolean'));
+const requiredNotInSchema = mainRequiredBooleans.filter((key) => !schemaBooleanKeys.has(key));
+mainRequiredBooleans.length >= 20 && requiredNotInSchema.length === 0
+  ? ok('every boolean the MAIN world REQUIRES is a schema boolean (' +
+    mainRequiredBooleans.length + ')')
+  : fail('every boolean the MAIN world REQUIRES is a schema boolean',
+    requiredNotInSchema.join(', ') ||
+    'the required-boolean scan found ' + mainRequiredBooleans.length + ' keys');
+
 const staleAdvancedOnly = staleExemptionsIn(Array.from(ADVANCED_ONLY), schemaFlatKeys);
 staleAdvancedOnly.length === 0
   ? ok('every ADVANCED_ONLY entry still names a schema key (' + ADVANCED_ONLY.size + ')')

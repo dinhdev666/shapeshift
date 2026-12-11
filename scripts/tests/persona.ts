@@ -166,9 +166,16 @@ function record (realm, seed, host, pin?) {
  * @param {{cores?: number, dpr?: number, screenW?: number, screenH?: number}} [host]
  *   Real host shape; defaults to the 8-core 2x 1920x1080 panel.
  * @param {number} [seed] - Handshake seed; defaults to the suite seed.
+ * @param {string} [withZone] - IANA zone the realm reports as the host's own.
+ *   The injector MEASURES the host zone from `Intl` (the realm's real zone is
+ *   whatever machine runs the suite), so a test that needs a foreign host - the
+ *   BUG-03 sweep drives multi-locale zones the host country would otherwise
+ *   pin away - stubs Date/Intl to report one fixed zone. Both come from the
+ *   host realm on purpose: a `Date` built inside the context has no `.UTC` for
+ *   the stubs to forward, and the suite already seeds host-shaped fixtures.
  * @returns {{sandbox: object, dispatch: Function, logs: string[]}} Realm.
  */
-function buildInjectorRealm (root, config, host?, seed?) {
+function buildInjectorRealm (root, config, host?, seed?, withZone?) {
   const handshakeSeed = seed === undefined ? SEED : seed;
   const real = host || {};
   const cores = Number(real.cores) || 8;
@@ -243,6 +250,32 @@ function buildInjectorRealm (root, config, host?, seed?) {
   };
   sandbox.window = sandbox;
   const { innerGlobal } = loadInjectorRealm(root, sandbox, sandbox.__handlerProto);
+  // BUG-03's foreign host: the injector MEASURES the host zone with
+  // `new Intl.DateTimeFormat().resolvedOptions().timeZone`, and the machine this
+  // suite runs on is single-locale (Asia/Saigon -> vi-VN), so a multi-locale
+  // zone can only be driven by a realm that reports one. Only the no-argument
+  // constructor is redirected - a call that names a zone, and every other Intl
+  // member, is the real one, so the canonical-spelling pass and the offset probe
+  // keep answering for themselves.
+  if (withZone) {
+    const RealFormat = Intl.DateTimeFormat;
+    function ZoneFormat (locale, options) {
+      const real = new RealFormat(locale, options);
+      if (!options) {
+        return {
+          resolvedOptions: () => Object.assign(real.resolvedOptions(), { timeZone: withZone }),
+          formatToParts: (date) => real.formatToParts(date),
+          format: (date) => real.format(date)
+        };
+      }
+      return real;
+    }
+    ZoneFormat.prototype = RealFormat.prototype;
+    ZoneFormat.supportedLocalesOf = RealFormat.supportedLocalesOf;
+    sandbox.Intl = new Proxy(Intl, {
+      get: (target, prop) => (prop === 'DateTimeFormat' ? ZoneFormat : target[prop])
+    });
+  }
   // IMP-16: the config crosses a transferred port, so the realm hands one over
   // and posts the payload on it exactly as content/bootstrap.js does. The stub
   // delivers synchronously, which is what lets the suite assert on the install
@@ -775,6 +808,109 @@ export function run (h) {
   h.assert('IMP-05: a request with no zone still reports the persona zone',
     asked.dflt === liveRecord.zone,
     'reported ' + asked.dflt + ' record ' + liveRecord.zone);
+
+  // =========================================================================
+  // BUG-03 - a zone that names more than one locale answers ONE locale.
+  // =========================================================================
+  // core/persona.js picks the locale with `ZONE_LOCALES[zone].slice().sort()[0]`
+  // and deliberately does NOT consult the seed: a zone that named two locales
+  // depending on the seed would be a per-zone pool that disagreed with itself.
+  // The MAIN-world copy still drew with `hashString(seedU + ':tz:locale') %
+  // localeChoices.length`, so for every zone whose table names more than one
+  // locale (Toronto is both en-CA and fr-CA, Bangkok both en-GB and th-TH - the
+  // fourteen the tables name) the page reported a different locale than the
+  // module. `Intl` in the page and the ISOLATED mirror then described two
+  // different machines.
+  //
+  // The host zone cannot be chosen by a realm directly - the injector MEASURES
+  // it from `Intl` - so the realm is given a Date/Intl pair that reports one
+  // fixed zone (`withZone`). The machine timezone is Asia/Saigon, whose own
+  // country (VN) pins the pick to one single-locale zone, so a foreign host is
+  // the only way to drive the multi-locale rows through the real derivation.
+  {
+    const injectorSource = h.read('content/page_world_injector.js');
+    const localeZones: Record<string, string[]> = {};
+    const tableStart = injectorSource.indexOf('const PERSONA_LOCALE_ZONES = {');
+    const localeZonesBody = injectorSource.slice(tableStart,
+      injectorSource.indexOf('\n    };', tableStart));
+    const localeRowRe = /'([a-z]{2}-[A-Z]{2})':\s*\[([^\]]*)\]/g;
+    let localeRow;
+    while ((localeRow = localeRowRe.exec(localeZonesBody))) {
+      localeZones[localeRow[1]] = localeRow[2].split(',')
+        .map((zone) => zone.trim().replace(/'/g, '')).filter(Boolean);
+    }
+    const zoneLocales: Record<string, string[]> = {};
+    Object.keys(localeZones).forEach((locale) => {
+      localeZones[locale].forEach((zone) => {
+        if (!zoneLocales[zone]) zoneLocales[zone] = [];
+        if (zoneLocales[zone].indexOf(locale) === -1) zoneLocales[zone].push(locale);
+      });
+    });
+    const multiLocaleZones = Object.keys(zoneLocales)
+      .filter((zone) => zoneLocales[zone].length > 1).sort();
+    h.assert('BUG-03: the tables still name zones with more than one locale',
+      multiLocaleZones.length >= 10 && multiLocaleZones.indexOf('America/Toronto') !== -1 &&
+      multiLocaleZones.indexOf('Asia/Bangkok') !== -1,
+      'parsed ' + multiLocaleZones.length + ' multi-locale zones from the injector source: ' +
+      multiLocaleZones.slice(0, 6).join(', '));
+
+    // Zones whose DST signature is shared by several zones, so the pick reaches
+    // them, and which name two locales - so the old seeded draw had a real
+    // chance of disagreeing with the module.
+    const BUG03_ZONES = ['America/Toronto', 'Asia/Bangkok', 'Asia/Singapore', 'Asia/Dubai'];
+    const mismatch: string[] = [];
+    let samples = 0;
+    for (const zone of BUG03_ZONES) {
+      const choices = (zoneLocales[zone] || []).slice().sort();
+      if (choices.length < 2) {
+        mismatch.push(zone + ' names only ' + JSON.stringify(zoneLocales[zone]));
+        continue;
+      }
+      const host = {
+        cores: 8, dpr: 2, screenW: 1920, screenH: 1080,
+        zone: zone, offsetA: offsetOf(zone, A), offsetB: offsetOf(zone, B)
+      };
+      for (const seed of [1, 2, 4242, 20260214, 65537]) {
+        const realmForPage = buildInjectorRealm(h.ROOT, CONFIG, host, seed, zone);
+        realmForPage.dispatch();
+        const page = realmForPage.sandbox;
+        const pageZone = runInContext(
+          'new Intl.DateTimeFormat().resolvedOptions().timeZone', page);
+        const moduleRecord = record(realm, seed, host, CONFIG.persona);
+        samples++;
+        if (pageZone !== zone) {
+          mismatch.push(zone + '@' + seed + ': page zone ' + pageZone);
+          continue;
+        }
+        if (page.navigator.language !== choices[0]) {
+          mismatch.push(zone + '@' + seed + ': page locale ' + page.navigator.language +
+            ' want ' + choices[0]);
+        }
+        if (moduleRecord.locale !== choices[0]) {
+          mismatch.push(zone + '@' + seed + ': module locale ' + moduleRecord.locale +
+            ' want ' + choices[0]);
+        }
+        if (new Intl.DateTimeFormat('en-US', { timeZone: zone })
+          .resolvedOptions().timeZone !== pageZone) {
+          mismatch.push(zone + '@' + seed + ': page zone ' + pageZone +
+            ' is not the canonical ' + zone);
+        }
+      }
+    }
+    h.assert('BUG-03: every multi-locale zone answers the same locale in the page and the module',
+      mismatch.length === 0 && samples >= 20,
+      mismatch.slice(0, 5).join(' | ') + ' (samples ' + samples + ')');
+    // Scope the source half to comment-free text: the retired expression is
+    // NAMED in the comment that explains the fix, and a grep over the raw file
+    // would fail on its own documentation.
+    const injectorCode = stripJsComments(injectorSource);
+    h.assert('BUG-03: the MAIN copy no longer draws the locale from the seed',
+      injectorCode.indexOf("hashString(seedU + ':tz:locale')") === -1 &&
+      injectorCode.indexOf('PERSONA_ZONE_LOCALES[zone].slice().sort()') !== -1 &&
+      injectorCode.indexOf('locale = localeChoices[0]') !== -1,
+      'the seeded locale draw is still in page_world_injector.js');
+  }
+
 
   // =========================================================================
   // ORACLE-05 - the panel families answer from the spoofed screen.

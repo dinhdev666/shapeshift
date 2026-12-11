@@ -10,15 +10,12 @@
     // when an early return below skips the patch.
     const SURFACE = 'audio';
     installAudioHooks.surface = SURFACE;
-    // FEAT-1: check the consistent enable*Protection flag first, fall back to
-    // the legacy enableAudioNoise flag for backward compatibility.
+    // BUG-28: the master is the only key that decides this surface. The
+    // retired enableAudioNoise flag is folded into it by core/config.js when the
+    // config is read, and removed there, so a stored legacy `false` cannot
+    // sit invisibly on top of the switch the control room renders.
     if (!env) return;
-    // Round 6 (P): the legacy enableAudioNoise flag sits beside the master in the UI, so
-    // it must be able to switch the surface off. Read master-first, but
-    // treat an explicit `false` on either key as off (old configs only
-    // carry the legacy key).
-    if (env.config?.enableAudioProtection === false || env.config?.enableAudioNoise === false) return;
-    if (!(env.config?.enableAudioProtection ?? env.config?.enableAudioNoise)) return;
+    if (!env.config?.enableAudioProtection) return;
     const { noise, config } = env;
     const strength = config.audioNoiseStrength ?? 1e-7;
     const seed = (env.seed >>> 0) || 0;
@@ -325,17 +322,31 @@
       if (AudioBufferProto.copyToChannel) {
         const origCopyToChannel = AudioBufferProto.copyToChannel;
         // GAP-08: arity 2, matching the IDL; the optional start offset is read
-        // from `arguments[2]` and the body is a pure pass-through, so the
-        // native argument validation answers for itself.
+        // from `arguments[2]`. A non-Float32Array source or a short argument
+        // list reaches the native call, so the native TypeError answers for
+        // itself.
+        //
+        // BUG-01: the accepted call used to be a bare pass-through
+        // (`origCopyToChannel.apply(this, arguments)`), so the native write
+        // never set the per-index `written` flag and never dropped the snapshot.
+        // The read path then answered
+        // `Math.fround(target[index] + sampleNoise(...))` for the index just
+        // written: `buf.copyToChannel([0.5], 0); buf.getChannelData(0)[0]` was
+        // `0.5 + noise` instead of `0.5`. No real browser fails
+        // `write-then-read`, so that was a one-line extension detector, and the
+        // two worlds disagreed about the same buffer - the MAIN copy
+        // (page_world_injector.js `copyToChannel`) already routes the write
+        // through the tracked view. This mirror does the same: `view.set` reaches
+        // the live Float32Array AND marks the copied range as written, so the
+        // samples just written read back exactly while every untouched index
+        // stays noised.
         AudioBufferProto.copyToChannel = function (source, _channelNumber) {
           if (arguments.length < 2 || !(source instanceof Float32Array)) {
             return origCopyToChannel.apply(this, arguments);
           }
-          // The write must reach the REAL buffer - generated audio is the
-          // documented use of this method - so it stays native. The samples a
-          // page writes are read back through the same per-index noise as any
-          // other value in this world.
-          return origCopyToChannel.apply(this, arguments);
+          const view = channelViewFor(origGetChannelData, this, _channelNumber || 0);
+          view.set(source, arguments[2] || 0);
+          return undefined;
         };
       }
     }

@@ -11,8 +11,22 @@
 
   const defaults = {
     debug: false,
-    enableCanvasNoise: true, canvasNoiseStrength: 2,
-    enableWebGLMasking: true, webglJitter: 2, maskWebGLVendorStrings: true, shuffleWebGLExtensions: true,
+    // BUG-28: the legacy per-surface switches (enableCanvasNoise,
+    // enableWebGLMasking, enableAudioNoise) are deliberately NOT schema keys any
+    // more. They were declared here, written by the preset tables and honoured
+    // by every hook through an `=== false` early return, while no GROUPS entry
+    // rendered a control for them - so an imported or synced config carrying
+    // `enableCanvasNoise: false` disabled canvas spoofing on every origin with
+    // no switch anywhere in the product to turn it back on, and the Surfaces
+    // master read "on" while the hook had already bailed out. They are now a
+    // READ-TIME migration in core/config.ts (LEGACY_FLAG_MAP), which folds an
+    // explicit legacy value into its master and deletes the legacy key, so the
+    // stored config that leaves the normaliser carries exactly one key per
+    // surface. A stored legacy key is therefore migrated on the first read after
+    // this build, and `ssValidateConfig` reports it as an unknown key only if a
+    // caller hands it an unnormalised object.
+    canvasNoiseStrength: 2,
+    webglJitter: 2, maskWebGLVendorStrings: true, shuffleWebGLExtensions: true,
     // P2 7.3: navigator.gpu was completely unprotected, so a page could read
     // the real GPU out of GPUAdapter.info while WebGL reported a persona.
     enableWebGPUProtection: true,
@@ -24,7 +38,7 @@
     // prototype with real values preserved, gated on their own toggle so a
     // user can disable keyboard protection without losing viewport protection.
     enableVisualViewportProtection: true,
-    enableAudioNoise: true, audioNoiseStrength: 1e-7,
+    audioNoiseStrength: 1e-7,
     enableNavigatorFuzz: true,
     navigator: {
       fuzzHardwareConcurrency: true, fuzzDeviceMemory: true,
@@ -87,9 +101,11 @@
     // FEAT-1: canvas, WebGL and audio previously used the inconsistent
     // enableCanvasNoise / enableWebGLMasking / enableAudioNoise flags. The new
     // enable*Protection flags follow the same convention as every other
-    // surface, so the hooks check a single key. The old flags are renamed by
-    // the `migrations` table below, which is the only place that knows about
-    // them - there is no clamp helper to keep in sync.
+    // surface, so the hooks check a single key. The old flags are BUG-28's
+    // read-time migration in core/config.ts (LEGACY_FLAG_MAP), which is the
+    // only place that knows about them - there is no clamp helper to keep in
+    // sync, and no schema default to render, because a key that no control can
+    // reach must not be able to disable a surface on its own.
     enableCanvasProtection: true,
     enableWebGlProtection: true,
     enableAudioProtection: true,
@@ -175,11 +191,9 @@
   const presets = {
     light: {
       canvasNoiseStrength: 1,
-      enableCanvasNoise: true,
       enableCanvasProtection: true,
       webglJitter: 1,
       audioNoiseStrength: 1e-8,
-      enableAudioNoise: true,
       enableAudioProtection: true,
       timingJitter: 2,
       useGaussianNoise: false,
@@ -194,13 +208,11 @@
     balanced: {},
     maximum: {
       canvasNoiseStrength: 4,
-      enableCanvasNoise: true,
       enableCanvasProtection: true,
       webglJitter: 5,
       maskWebGLVendorStrings: true,
       shuffleWebGLExtensions: true,
       audioNoiseStrength: 5e-7,
-      enableAudioNoise: true,
       enableAudioProtection: true,
       timingJitter: 5,
       useGaussianNoise: true,
