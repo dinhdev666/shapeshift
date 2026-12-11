@@ -97,8 +97,9 @@ options/                      Full-page settings UI
 ui/                           Helpers both pages load (site-settings delta, copy, toast, reload)
 scripts/                      Node utilities (verify, compile, build, icons, migration)
   lib/                          Shared script helpers
-  tests/                        One unit-test suite per area
-tests/e2e/                    Playwright + axe specs against dist/
+  tests/                        One unit-test suite per area (`pnpm test`)
+tests/                        Playwright/axe specs only; its sole directory is e2e/
+  e2e/                          Browser specs against dist/ (`pnpm run test:e2e`)
 images/                       Icon assets
 _locales/en/                  Message catalog the manifest resolves __MSG_*__ against
 ```
@@ -114,6 +115,7 @@ _locales/en/                  Message catalog the manifest resolves __MSG_*__ ag
 - Register hooks through `globalThis.ssHookInstallers`; guard with `ssStealth.isPatched()` / `markPatched()`.
 - Copy the descriptor flags off the member a patch replaces (`nativeEnumerable(obj, prop)` in `content/page_world_injector.ts`); a hard-coded `enumerable: false` on a shadowed native deletes its name from `Object.keys` and is a one-line tell. Reserve `enumerable: false` for a member that genuinely did not exist before.
 - Namespace everything with `ss`: storage keys (`ssConfig`, `ss_salt`, ...), globals (`ssPRNG`, `ssEnv`, ...), message types (`UPDATE_STATS`, `SS_INIT_PAGE_HOOKS`, ... — the MAIN-world statistics bridge is the singular `SS_STAT`). The legacy `fp` prefix is retired.
+- A deliberately swallowed error is written `catch (_)`; any other catch binding has to be read. `eslint.config.ts` enforces this on both the runtime tree and the tooling, and `scripts/tests/meta.ts` pins the rule itself (IP-67).
 
 ### UI
 

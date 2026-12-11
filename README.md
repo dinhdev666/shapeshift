@@ -269,7 +269,7 @@ from it. Settings stay on this device.
 manifest.json                 MV3 manifest (permissions, content scripts, CSP)
 background/service-worker.ts  Rotation alarms, stats aggregation, message router
 core/                         Pure engine, no DOM assumptions
-  config-schema.ts              Defaults, group table and presets (shared source)
+  config-schema.ts              Defaults, group table, presets and the ordered surface list
   config.ts                     Config load/merge/validate from chrome.storage
   hash.ts                       Deterministic seed derivation (KDF)
   prng.ts                       Xoshiro128** PRNG (splitmix32 seeding)
@@ -283,17 +283,29 @@ core/                         Pure engine, no DOM assumptions
   global-types.d.ts             Ambient types for the globals core/ publishes
 content/                      Content scripts (ISOLATED world) + MAIN-world patches
   hooks_*.ts                    One file per protected surface
-  hook_support.ts               Shared ssHookWrap every hook install body runs through
+  hook_support.ts               The shared helpers every hook runs through: ssHookWrap,
+                                ssHookTrack, ssJitter / ssJitterFull / ssJitterExecution,
+                                ssDefineInterfaceMethod
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
 ui/                           Extension-page module both write surfaces load:
-  site-settings.ts              The ss_site_settings delta protocol
+  site-settings.ts              The ss_site_settings delta protocol: build a delta, apply it to
+                                the map a page just read
   copy.ts                       The counters and refusal wording both pages print
   dom.ts                        The toast and the awaited tab reload
   ui-globals.d.ts               Ambient types for the three files above
-scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
-tests/e2e/                    Playwright + axe coverage against the built dist/
+scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration)
+  lib/                          Shared script helpers
+  tests/                        Node unit suites, one per area (discovered by scripts/lib/suites.ts)
+tests/                        Playwright/axe specs only; the sole directory is e2e/
+  e2e/                          Browser specs against the built dist/ (`pnpm run test:e2e`)
+images/                       Icon assets (16/32/48/128) + icon.png master + logo.svg
+_locales/en/                  Message catalog the manifest's __MSG_*__ tokens resolve against
+.github/workflows/            CI: the verify matrix, the browser suite and the commit-message check
 ```
+The three `tsconfig*.json` projects, `eslint.config.ts`, `playwright.config.ts` and the four
+repository documents (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`) sit at the
+repository root next to `manifest.json` and `package.json`.
 
 `core/persona.ts` decides *which machine* every surface describes: OS family,
 locale, timezone, screen geometry, core count, memory class and touch
