@@ -252,7 +252,7 @@
     for (let i = 0; i < mainMessageListeners.length; i++) {
       try {
         if (mainMessageListeners[i](data) === true) return;
-      } catch (e) { /* a broken listener must not drop a statistics batch */ }
+      } catch (_) { /* a broken listener must not drop a statistics batch */ }
     }
     // GAP-89: a frozen prototype silently disables a whole surface in the MAIN
     // world while the popup still reports the site as protected. The MAIN world
@@ -392,7 +392,7 @@
       if (!mainPort) return false;
       mainPort.postMessage(message);
       return true;
-    } catch (e) {
+    } catch (_) {
       // A detached port (an opaque-frame retry replaced the bridge) throws.
       return false;
     }
@@ -445,7 +445,7 @@
         const inherited = location.ancestorOrigins;
         return !!(inherited && inherited.length > 0 && inherited[0] === origin);
       }
-    } catch (e) { /* no ancestorOrigins: strict comparison only */ }
+    } catch (_) { /* no ancestorOrigins: strict comparison only */ }
     return false;
   }
 

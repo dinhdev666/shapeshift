@@ -114,6 +114,18 @@
 
     log(`[shapeshift][useragent] Original platform: ${origPlatform}, Spoofed: ${spoofedPlatform}`);
 
+    // The platform token navigator.userAgent and navigator.appVersion are both
+    // built from. It is one definition because the two strings must describe
+    // the same machine: two hand-copied ternaries could drift into a UA that
+    // says macOS while appVersion says Windows.
+    function platformUaString () {
+      return platformCategory === 'mac'
+        ? 'Macintosh; Intel Mac OS X 10_15_7'
+        : (platformCategory === 'linux'
+          ? 'X11; Linux x86_64'
+          : 'Windows NT 10.0; Win64; x64');
+    }
+
     // Hook navigator.platform
     safeWrap(() => {
       try {
@@ -122,9 +134,7 @@
             // Track statistics
             globalThis.ssHookTrack('navigatorReads');
 
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return spoofedPlatform;
           }),
           enumerable: nativeEnumerable('platform'),
@@ -186,11 +196,7 @@
       // host's major over another release's build produced combinations that
       // never shipped (`141.0.6998.89`).
       const major = uaVersion.major;
-      const platformUa = platformCategory === 'mac'
-        ? 'Macintosh; Intel Mac OS X 10_15_7'
-        : (platformCategory === 'linux'
-          ? 'X11; Linux x86_64'
-          : 'Windows NT 10.0; Win64; x64');
+      const platformUa = platformUaString();
       const modifiedUserAgent = 'Mozilla/5.0 (' + platformUa +
         ') AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' +
         major + '.' + uaVersion.minor + '.' + uaBuild + '.' + uaBuildPatch + ' Safari/537.36';
@@ -203,9 +209,7 @@
             // Track statistics
             globalThis.ssHookTrack('navigatorReads');
 
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return modifiedUserAgent;
           }),
           enumerable: nativeEnumerable('userAgent'),
@@ -240,11 +244,7 @@
       // had no `Chrome/<4-part>` token, while MAIN still advertised the rebuilt
       // string - one read, two answers.
       const major = uaVersion.major;
-      const platformUa = platformCategory === 'mac'
-        ? 'Macintosh; Intel Mac OS X 10_15_7'
-        : (platformCategory === 'linux'
-          ? 'X11; Linux x86_64'
-          : 'Windows NT 10.0; Win64; x64');
+      const platformUa = platformUaString();
       const modifiedAppVersion = '5.0 (' + platformUa +
         ') AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' +
         major + '.' + uaVersion.minor + '.' + uaBuild + '.' + uaBuildPatch + ' Safari/537.36';
@@ -252,9 +252,7 @@
       try {
         Object.defineProperty(navTarget, 'appVersion', {
           get: namedGetter('appVersion', function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return modifiedAppVersion;
           }),
           enumerable: nativeEnumerable('appVersion'),
@@ -277,9 +275,7 @@
       try {
         Object.defineProperty(navTarget, 'oscpu', {
           get: namedGetter('oscpu', function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             // Keep same OS but slight variation
             return origOscpu;
           }),
@@ -291,7 +287,7 @@
           configurable: true
         });
         log('[shapeshift][useragent] navigator.oscpu hooked');
-      } catch (e) {
+      } catch (_) {
         // R3-11: deliberately NOT reported. This wrapper is a pass-through - it
         // returns the host's own value with a timing delay - so a locked
         // prototype costs a jitter, not a spoofed surface. The four blocks that
@@ -306,9 +302,7 @@
       try {
         Object.defineProperty(navTarget, 'vendor', {
           get: namedGetter('vendor', function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             // Keep same vendor to avoid breaking sites
             return origVendor;
           }),
@@ -316,7 +310,7 @@
           configurable: true
         });
         log('[shapeshift][useragent] navigator.vendor hooked');
-      } catch (e) {
+      } catch (_) {
         // R3-11: deliberately NOT reported - see the oscpu block above. This
         // wrapper returns the host's own vendor, so nothing is left unspoofed.
       }
@@ -389,9 +383,7 @@
       // true natively (methods are stable IDL operations). Built once, with the
       // native arity of one, so identity and `fn.length` both hold.
       const getHighEntropyValues = async function getHighEntropyValues (hints) {
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-        }
+        globalThis.ssJitter();
 
         const values = await origUserAgentData.getHighEntropyValues(hints);
         const out = Object.assign({}, values);
@@ -425,9 +417,7 @@
         const proxiedUserAgentData = new Proxy(origUserAgentData, handler);
         Object.defineProperty(navTarget, 'userAgentData', {
           get: namedGetter('userAgentData', function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return proxiedUserAgentData;
           }),
           enumerable: nativeEnumerable('userAgentData'),

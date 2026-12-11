@@ -54,17 +54,42 @@ export async function run (h) {
 
   // -------------------------------------------------------------------------
   // BUG-02: the Overview score must count the keys the Surfaces pane renders.
+  //
+  // IMPROVEMENTS-B6: the ordered surface list has ONE definition, in
+  // core/config-schema.js (`ssConfigSchema.surfaceKeys`), which both pages load
+  // before their controllers. Options scores it directly and the popup maps its
+  // label/icon table over it, so neither page owns an order any more. The
+  // assertions below therefore read the schema list and hold both views to it:
+  // a chip that is missing, extra or out of the canonical order still fails,
+  // and neither controller may bring a literal list back.
   // -------------------------------------------------------------------------
-  const moduleBlock = sliceBetween(js, 'const MODULE_KEYS = [', '];');
-  const optionKeys = (moduleBlock.match(/'([A-Za-z0-9_]+)'/g) || []).map((token) => token.slice(1, -1));
-  const popupBlock = sliceBetween(popup, 'const MODULES = [', '\n];');
+  const schemaSurfaceKeys: string[] = (schema.ssConfigSchema && schema.ssConfigSchema.surfaceKeys) || [];
+  h.assert('BUG-02 the schema publishes one ordered, unique surface list',
+    schemaSurfaceKeys.length >= 10 &&
+    new Set(schemaSurfaceKeys).size === schemaSurfaceKeys.length,
+    'ssConfigSchema.surfaceKeys = ' + JSON.stringify(schemaSurfaceKeys));
+  h.assert('BUG-02 options scores the schema list instead of its own copy',
+    js.indexOf('globalThis.ssConfigSchema.surfaceKeys') !== -1 &&
+    js.indexOf('const MODULE_KEYS = [') === -1,
+    'the ordered list is declared in options/options.js again');
+  h.assert('BUG-02 the popup takes its order from the schema list, not its own',
+    popup.indexOf('globalThis.ssConfigSchema.surfaceKeys') !== -1 &&
+    popup.indexOf('const MODULES = [') === -1,
+    'the ordered list is declared in popup/popup.js again');
+  const optionKeys = schemaSurfaceKeys;
+  // The popup keeps the labels and icons; the table's key order is what the
+  // suite compares, so a chip that is added, dropped or moved is visible here.
+  const popupBlock = sliceBetween(popup, 'const MODULE_CHIPS = [', '\n];');
   const popupKeys = (popupBlock.match(/key: '([A-Za-z0-9_]+)'/g) || [])
     .map((token) => token.replace(/^key: '/, '').replace(/'$/, ''));
+  h.assert('BUG-02 the popup chip table is a marked, parsable table',
+    popupKeys.length >= 10 && popupKeys.length === (popupBlock.match(/label:/g) || []).length,
+    'the chip table moved, so the assertions below would test nothing');
   h.assert('BUG-02 the Overview score is computed from a non-empty key list',
     optionKeys.length >= 10, 'MODULE_KEYS has ' + optionKeys.length + ' entries');
-  h.assert('BUG-02 the Overview keys are exactly the popup module keys, in order',
+  h.assert('BUG-02 the schema surface keys are exactly the popup chip keys, in order',
     JSON.stringify(optionKeys) === JSON.stringify(popupKeys),
-    'options: ' + optionKeys.join(',') + ' | popup: ' + popupKeys.join(','));
+    'schema: ' + optionKeys.join(',') + ' | popup: ' + popupKeys.join(','));
   const legacyKeys = ['enableCanvasNoise', 'enableWebGLMasking', 'enableAudioNoise'];
   h.assert('BUG-02 the legacy switches are no longer scored',
     legacyKeys.every((key) => optionKeys.indexOf(key) === -1),
@@ -126,9 +151,11 @@ export async function run (h) {
 
   /**
    * Build a fake chrome.storage with local and sync areas plus a call log.
-   * @param {{failSet?: string, failMessage?: boolean}} [options] - failSet makes
-   *   every set() report that chrome.runtime.lastError message, like a quota
-   *   rejection; failMessage makes sendMessage throw like a sleeping worker.
+   * @param {{failSet?: string, failRemove?: string, failMessage?: boolean}} [options] -
+   *   failSet makes every set() report that chrome.runtime.lastError message,
+   *   like a quota rejection; failRemove does the same for remove(), which the
+   *   reset's area clear runs; failMessage makes sendMessage throw like a
+   *   sleeping worker.
    * @returns {{chrome: object, state: object}} The stub and its backing state.
    */
   function makeChrome (options?) {
@@ -162,7 +189,11 @@ export async function run (h) {
           const list = Array.isArray(keys) ? keys : [keys];
           state.calls.push(area + ':remove:' + list.join(','));
           list.forEach((key) => { delete state[area][key]; });
+          if (opts.failRemove) chromeStub.runtime.lastError = { message: opts.failRemove };
           cb();
+          // Chrome clears lastError after the callback returns; mirror that so a
+          // later successful call is not reported as a failure.
+          chromeStub.runtime.lastError = null;
         }
       };
     });
@@ -232,6 +263,25 @@ export async function run (h) {
     js.indexOf("storageFailureToast('Saving settings')") !== -1 &&
     js.indexOf('if (!result.ok)') !== -1,
     'the save handler still toasts success unconditionally');
+  // IMP-08: set(), remove() and the reset's area clear differed only in the one
+  // chrome.storage call - the try/catch, the lastError read inside the callback
+  // and the resolve were three copies, so a fix to one could miss the others.
+  // One helper now runs all three, so pin its shape and its remove path too.
+  h.assert('IMP-08 the write boilerplate has one definition',
+    (helpersBlock.match(/function runStorageWrite/g) || []).length === 1 &&
+    (helpersBlock.match(/runStorageWrite\(function/g) || []).length === 2 &&
+    resetBlock.indexOf('runStorageWrite(function') !== -1,
+    'a storage write path carries its own try/catch again');
+  h.assert('IMP-08 a rejected remove resolves false like a rejected set',
+    (await makeApi(makeChrome({ failRemove: 'QUOTA_BYTES quota exceeded' }).chrome).remove(['ssConfig'])) === false,
+    'a failed remove is still reported as a success');
+  h.assert('IMP-08 a successful remove still resolves true',
+    (await makeApi(makeChrome().chrome).remove(['ssConfig'])) === true,
+    'the helper now fails every removal');
+  const failedClear = await makeApi(makeChrome({ failRemove: 'QUOTA_BYTES quota exceeded' }).chrome).resetAllSettings();
+  h.assert('IMP-08 the reset reports the stores it could not clear',
+    failedClear.local === false && failedClear.sync === false,
+    JSON.stringify(failedClear));
 
   // -------------------------------------------------------------------------
   // IMP-09: one helper, called from every ss_site_settings write.
@@ -239,9 +289,12 @@ export async function run (h) {
   const siteWriteCalls = (js.match(/set\(\{ ss_site_settings/g) || []).length;
   h.assert('IMP-09 exactly one ss_site_settings write exists, inside the shared helper',
     siteWriteCalls === 1, 'raw writes: ' + siteWriteCalls);
-  const siteHelperBody = sliceBetween(js, 'async function writeSiteSettings', '\n}\n');
+  // The marker carries the `(`: `writeSiteSettingsLocally` also starts with the
+  // helper's name, and a bare-prefix slice would test the local wrapper instead.
+  const siteHelperBody = sliceBetween(js, 'async function writeSiteSettings(', '\n}\n');
   h.assert('IMP-09 the site-settings helper re-arms the rotation alarm',
-    siteHelperBody.indexOf('notifyRotationConfigChanged()') !== -1,
+    siteHelperBody.indexOf('notifyRotationConfigChanged()') !== -1 &&
+    siteHelperBody.indexOf('lastSiteSettingsDropped') !== -1,
     'a rotation schedule saved here never arms its alarm');
   h.assert('IMP-09 the notification sends UPDATE_ROTATION_CONFIG to the worker',
     js.indexOf("chrome.runtime.sendMessage({ type: 'UPDATE_ROTATION_CONFIG' })") !== -1,
@@ -251,7 +304,7 @@ export async function run (h) {
     helperCallSites >= 6, 'call sites: ' + helperCallSites);
   const notifyBody = sliceBetween(js, 'async function notifyRotationConfigChanged', '\n}\n');
   h.assert('IMP-09 a missing worker listener is swallowed rather than thrown',
-    notifyBody.indexOf('catch (e)') !== -1 && notifyBody.indexOf('return false;') !== -1,
+    /catch \([A-Za-z_$][\w$]*\)/.test(notifyBody) && notifyBody.indexOf('return false;') !== -1,
     'a sleeping service worker would surface as an error');
   const siteApi = makeApi(makeChrome().chrome);
   const siteChrome = makeChrome();
@@ -1732,12 +1785,14 @@ export async function run (h) {
   ];
   h.assert('IMP-94 ui/site-settings.js carries the marked delta block',
     sharedDeltasBlock.indexOf('function siteSettingDelta') !== -1 &&
-    sharedDeltasBlock.indexOf('function siteSettingDeltas') !== -1,
+    sharedDeltasBlock.indexOf('function siteSettingDeltas') !== -1 &&
+    sharedDeltasBlock.indexOf('function applySiteSettingDeltas') !== -1,
     'the markers moved, so the assertions below would test nothing');
   function loadSharedDeltas () {
     try {
       return new Function(sharedDeltasBlock
-        + '\nreturn { siteSettingDelta: siteSettingDelta, siteSettingDeltas: siteSettingDeltas };')();
+        + '\nreturn { siteSettingDelta: siteSettingDelta, siteSettingDeltas: siteSettingDeltas,'
+        + ' applySiteSettingDeltas: applySiteSettingDeltas };')();
     } catch (e) {
       h.assert('IMP-94 the shared delta helpers can be loaded', false, String(e));
       return null;
@@ -1759,6 +1814,40 @@ export async function run (h) {
     h.assert('IMP-94 the single-entry delta patches only the field that moved',
       JSON.stringify(single) === JSON.stringify({ patch: { persona: 'mac' } }),
       JSON.stringify(single));
+
+    // The merge the dead-channel fallback runs was the second half of the same
+    // copy: both controllers applied their deltas to a fresh read with their own
+    // loop, including the contract's "absence means protected" rule. It is one
+    // function now, so pin its cases the way the delta table is pinned.
+    const mergeTable: Array<[string, any, any, any]> = [
+      ['a clear drops the origin', { 'https://a': { enabled: false }, 'https://b': { persona: 'mac' } },
+        { 'https://a': { clear: true } }, { 'https://b': { persona: 'mac' } }],
+      ['a patch merges into the stored entry', { 'https://a': { enabled: false, reason: 'old' } },
+        { 'https://a': { patch: { reason: 'new' } } }, { 'https://a': { enabled: false, reason: 'new' } }],
+      ['an unset drops just that key', { 'https://a': { enabled: false, persona: 'mac' } },
+        { 'https://a': { unset: ['persona'] } }, { 'https://a': { enabled: false } }],
+      ['an entry holding only enabled:true is not state, so it is dropped',
+        { 'https://a': { enabled: true } }, { 'https://a': { patch: { enabled: true } } }, {}],
+      ['an entry holding enabled:false is state and is kept',
+        {}, { 'https://a': { patch: { enabled: false } } }, { 'https://a': { enabled: false } }],
+      ['an origin the delta does not name is untouched',
+        { 'https://other': { enabled: false } }, { 'https://a': { patch: { enabled: false } } },
+        { 'https://other': { enabled: false }, 'https://a': { enabled: false } }]
+    ];
+    const mergeMismatches: string[] = [];
+    mergeTable.forEach(function (row) {
+      const actual = JSON.stringify(sharedDeltas.applySiteSettingDeltas(row[1], row[2]));
+      const expected = JSON.stringify(row[3]);
+      if (actual !== expected) mergeMismatches.push(row[0] + ': ' + actual + ' != ' + expected);
+    });
+    h.assert('IMP-94 the shared merge applies the contract to every case in the table',
+      mergeMismatches.length === 0, mergeMismatches.join('; '));
+    const mergedFrom = { 'https://a': { enabled: false } };
+    const mergedInto = sharedDeltas.applySiteSettingDeltas(mergedFrom, { 'https://b': { patch: { enabled: false } } });
+    h.assert('IMP-94 the shared merge returns a new map instead of mutating the read',
+      !Object.prototype.hasOwnProperty.call(mergedFrom, 'https://b') &&
+      !!mergedInto['https://b'] && mergedInto !== mergedFrom,
+      'the fallback would still hand the store it read back to storage');
   }
   // A private copy is what this section exists to prevent, so its absence is
   // asserted rather than assumed - and both HTML entries have to load the shared
@@ -1768,10 +1857,40 @@ export async function run (h) {
     ['popup/popup.js', popup]
   ].filter(function (pair) {
     return pair[1].indexOf('function siteSettingDelta') !== -1 ||
-      pair[1].indexOf('function siteSettingDeltas') !== -1;
+      pair[1].indexOf('function siteSettingDeltas') !== -1 ||
+      pair[1].indexOf('function applySiteSettingDeltas') !== -1;
   }).map(function (pair) { return pair[0]; });
   h.assert('IMP-94 neither controller keeps a private copy of the delta helpers',
     privateCopies.length === 0, privateCopies.join(', '));
+  // Each controller's dead-channel fallback has to hand the freshly read map and
+  // its own deltas to the shared merge - a controller that goes back to its own
+  // loop is the copy this section exists to prevent.
+  const localWrites = [
+    ['options/options.js', js],
+    ['popup/popup.js', popup]
+  ].filter(function (pair) {
+    return pair[1].indexOf('applySiteSettingDeltas(data.ss_site_settings') === -1 ||
+      pair[1].indexOf('function writeSiteSettingsLocally') === -1;
+  }).map(function (pair) { return pair[0]; });
+  h.assert('IMP-94 both controllers merge through the shared function in their fallback',
+    localWrites.length === 0, localWrites.join(', '));
+  // The delta SHAPE is shared too (type-only: this is the `.ts` source, because
+  // the shapes are stripped from the compiled tree). A controller that declares
+  // its own interface has re-created the drift one declaration at a time.
+  const sharedDeltasSource = h.read('ui/site-settings.ts');
+  const optionsSource = h.read('options/options.ts');
+  const popupSource = h.read('popup/popup.ts');
+  h.assert('IMP-94 the delta shape is declared once, beside its helpers',
+    (sharedDeltasSource.match(/interface SiteSettingDelta \{/g) || []).length === 1 &&
+    optionsSource.indexOf('interface SiteSettingDelta {') === -1 &&
+    popupSource.indexOf('interface SiteSettingDelta {') === -1,
+    'a controller declares the delta shape again');
+  h.assert('IMP-94 both controllers use the shared ambient delta type',
+    optionsSource.indexOf('Record<string, SsSiteSettingDelta>') !== -1 &&
+    popupSource.indexOf('Record<string, SsSiteSettingDelta>') !== -1 &&
+    optionsSource.indexOf('interface SsSiteSettingDelta {') === -1 &&
+    popupSource.indexOf('interface SsSiteSettingDelta {') === -1,
+    'a controller re-declares the ambient delta shape instead of using it');
   const loadsSharedBeforeController = [['options', html, 'options.js'], ['popup', popupHtml, 'popup.js']]
     .filter(function (pair) {
       return pair[1].indexOf('../ui/site-settings.js') === -1 ||
@@ -1832,7 +1951,7 @@ export async function run (h) {
   h.assert('IMP-71 a failed sync read is not an empty mirror',
     js.indexOf('lastSyncPullError = storageErrorMessage();') !== -1 &&
     js.indexOf('if (lastSyncPullError) return false;') !== -1 &&
-    /try \{\s*await chrome\.runtime\.openOptionsPage\(\);\s*\} catch \(e\) \{/.test(popup),
+    /try \{\s*await chrome\.runtime\.openOptionsPage\(\);\s*\} catch \([A-Za-z_$][\w$]*\) \{/.test(popup),
     'the UI still claims there is nothing to pull, or the promise is dropped');
 
   h.assert('IMP-72 the reset clears site settings through the worker queue',

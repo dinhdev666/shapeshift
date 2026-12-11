@@ -275,10 +275,7 @@
         globalThis.ssHookTrack('webglCalls');
 
         // Add timing resistance
-        if (globalThis.ssTimingUtils) {
-          globalThis.ssTimingUtils.randomDelaySync();
-          globalThis.ssTimingUtils.executionJitter();
-        }
+        globalThis.ssJitterFull();
 
         const value = origGetParameter.call(this, p);
 

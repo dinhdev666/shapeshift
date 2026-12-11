@@ -56,7 +56,7 @@
       if (globalThis.ssStealth && globalThis.ssStealth.cleanupGlobals) {
         globalThis.ssStealth.cleanupGlobals();
       }
-    } catch (e) {
+    } catch (_) {
       // Cleanup is best-effort; never throw from a finally path.
     }
   };
@@ -206,7 +206,7 @@
           }).catch(() => {});
         }
       }
-    } catch (e) {
+    } catch (_) {
       // Diagnostics are optional; installation already succeeded.
     }
 

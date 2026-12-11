@@ -475,7 +475,7 @@
       }).catch(function (error) {
         warnOnce(error);
       });
-    } catch (e) { /* diagnostics are best-effort */ }
+    } catch (_) { /* diagnostics are best-effort */ }
   };
 
   let corruptPauseReported = null;
@@ -488,7 +488,7 @@
     let value = '';
     try {
       value = String(raw).slice(0, 80);
-    } catch (e) {
+    } catch (_) {
       value = '(unstringifiable)';
     }
     // One report per page context: ssOriginEnabled runs on every navigation, so a
@@ -998,7 +998,7 @@
   const configRevision = (value: unknown): string | null => {
     try {
       return revisionOf(value, 0);
-    } catch (e) {
+    } catch (_) {
       return null;
     }
   };
@@ -1127,7 +1127,7 @@
     try {
       if (typeof location === 'undefined' || !location) return true;
       return location.protocol === 'chrome-extension:';
-    } catch (e) {
+    } catch (_) {
       return false;
     }
   };
@@ -1254,6 +1254,6 @@
           });
         });
       });
-    } catch (e) { /* sync unavailable */ }
+    } catch (_) { /* sync unavailable */ }
   }
 })();

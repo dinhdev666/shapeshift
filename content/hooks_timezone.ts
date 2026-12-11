@@ -100,14 +100,12 @@
         let hostZone = null;
         try {
           hostZone = origResolvedOptions.call(new OrigDateTimeFormat()).timeZone || null;
-        } catch (e) { hostZone = null; }
+        } catch (_) { hostZone = null; }
         OrigDateTimeFormat.prototype.resolvedOptions = function () {
           // Track statistics
           globalThis.ssHookTrack('timezoneReads');
 
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-          }
+          globalThis.ssJitter();
 
           const options = origResolvedOptions.call(this);
           // Only spoof the timezone name, offset remains unchanged.
@@ -161,7 +159,7 @@
       let canonicalLocale = persona.locale;
       try {
         canonicalLocale = Intl.getCanonicalLocales(persona.locale as string)[0] || persona.locale;
-      } catch (e) { /* keep the table value */ }
+      } catch (_) { /* keep the table value */ }
 
       // IMP-05: the host's own default locale, read before the first mirror goes
       // in. A request that names no locale resolves to it, so it is the value
@@ -171,7 +169,7 @@
       let hostLocale = null;
       try {
         hostLocale = new Intl.DateTimeFormat().resolvedOptions().locale || null;
-      } catch (e) { hostLocale = null; }
+      } catch (_) { hostLocale = null; }
 
       const LOCALE_CONSTRUCTORS = [
         'DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules',

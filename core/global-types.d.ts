@@ -20,6 +20,9 @@ declare global {
     presets: Record<string, Record<string, unknown>>;
     // IMP-06: the closed string sets core/config.js validates against.
     stringEnums: Record<string, string[]>;
+    // IMPROVEMENTS-B6: the ordered surface list the Overview score and the
+    // popup chips both render, so neither page can carry its own order.
+    surfaceKeys: string[];
     flattenConfig: (v: Record<string, unknown>) => Record<string, unknown>;
   };
   var ssFlatDefaults: Record<string, unknown>;

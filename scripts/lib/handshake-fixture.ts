@@ -36,3 +36,32 @@ export function completeConfig (overrides?: Record<string, any>): Record<string,
   INJECTOR_BOOLEAN_KEYS.forEach((key) => { config[key] = false; });
   return Object.assign(config, overrides || {});
 }
+
+/**
+ * A synchronous `MessagePort` pair standing in for a transferred
+ * `MessageChannel`.
+ *
+ * IMP-16 moved the MAIN<->ISOLATED bridge onto a transferred port, so a realm
+ * has to hand one over. The stub keeps the two properties every handshake suite
+ * relies on: `postMessage` delivers SYNCHRONOUSLY (a suite drives a handshake
+ * and asserts on the install in the same tick), and the ends are
+ * indistinguishable from the page's point of view - there is no name for either
+ * one.
+ *
+ * Shared here rather than repeated per suite: `scripts/test.ts` carried one
+ * copy and `scripts/tests/mainworld.ts` another (it re-exports the shared one
+ * for `scripts/tests/persona.ts` and `scripts/tests/hooks-detection.ts`).
+ * @returns {{local: any, remote: any}} This world's end and the MAIN end.
+ */
+export function makePortPair (): { local: any; remote: any } {
+  const make = () => ({
+    onmessage: null,
+    postMessage: null,
+    close () { this.onmessage = null; }
+  });
+  const local = make();
+  const remote = make();
+  local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
+  remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
+  return { local, remote };
+}

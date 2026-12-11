@@ -213,7 +213,7 @@ async function initializeStorageInner() {
   if (Object.prototype.hasOwnProperty.call(result, 'ss_rotation_history')) {
     try {
       await chrome.storage.local.remove('ss_rotation_history');
-    } catch (e) {
+    } catch (_) {
       // A profile without the key is the normal case; nothing to report.
     }
   }
@@ -245,7 +245,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } catch (error) {
     console.error('[ShapeShift] message handler threw:', error);
     reportWorkerError('onMessage', error).catch(function () { /* reporter failed */ });
-    try { sendResponse({ success: false, error: error && error.message ? error.message : String(error) }); } catch (e) { /* channel already closed */ }
+    try { sendResponse({ success: false, error: error && error.message ? error.message : String(error) }); } catch (_) { /* channel already closed */ }
     return false;
   }
 });
@@ -751,13 +751,13 @@ chrome.commands.onCommand.addListener((command) => {
             message: nowEnabled ? 'Protection resumed for this site' : 'Protection paused for this site',
             priority: 0
           });
-        } catch (e) { /* notifications are best-effort */ }
+        } catch (_) { /* notifications are best-effort */ }
 
         if (typeof tab.id === 'number') {
           // IMP-62: the reload is awaited and its rejection absorbed. A bare
           // call left a rejected promise unhandled when the tab had already
           // navigated away, which the worker cannot report anywhere.
-          try { await chrome.tabs.reload(tab.id); } catch (e) { /* tab gone */ }
+          try { await chrome.tabs.reload(tab.id); } catch (_) { /* tab gone */ }
         }
       } catch (e) {
         console.error('[ShapeShift Commands] toggle failed:', e);
@@ -896,6 +896,26 @@ function reportedOriginRotation (rotationInfo) {
   return typeof raw === 'string' && Number.isFinite(Date.parse(raw)) ? raw : null;
 }
 
+// GET_ROTATION_STATUS: the two dated schedules - the global interval and the
+// shortest per-origin one - answered with the same record, field for field, and
+// the popup renders every field. `source`, `intervalHours` and `nextRotation`
+// are the only things the two schedules say differently, so the record (and the
+// order of its keys, which the popup walks) has one builder instead of two
+// literals that a later edit could let drift apart.
+function rotationStatus (source, intervalHours, nextRotation, rotationInfo, rotateOnStartup) {
+  return {
+    enabled: true,
+    source: source,
+    intervalHours: intervalHours,
+    nextRotation: nextRotation,
+    lastRotation: reportedLastRotation(rotationInfo),
+    rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
+    perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
+    lastOriginRotation: reportedOriginRotation(rotationInfo),
+    rotateOnStartup: rotateOnStartup || false
+  };
+}
+
 // FEAT-02: the one writer of `ss_rotation_info`. Both rotation paths run inside
 // the rotation queue with no await between their read and their write, so
 // neither can lose the other's field - and neither drops a field it does not
@@ -970,7 +990,7 @@ function updateDiagnostics (mutator) {
     if (diagnosticsShape(current) === diagnosticsShape(written)) return current;
     try {
       return await writeSessionDiagnostics(written);
-    } catch (e) {
+    } catch (_) {
       Object.defineProperty(written, DIAGNOSTICS_NOT_STORED, { value: true, enumerable: false });
       return written;
     }
@@ -1249,7 +1269,7 @@ async function updateFailureBadge (diagnostics) {
       await chrome.action.setBadgeText({ text: '' });
     }
     badgeShown = failed;
-  } catch (e) {
+  } catch (_) {
     // Badge updates are best-effort (no window may be open).
   }
 }
@@ -1387,7 +1407,7 @@ function reportedOrigin(reported, sender) {
     if (typeof candidate !== 'string' || !candidate || candidate === 'null') continue;
     try {
       return new URL(candidate).origin;
-    } catch (e) {
+    } catch (_) {
       // Not a URL: try the next candidate.
     }
   }
@@ -1502,7 +1522,7 @@ async function mainInjectAlreadyRan (key) {
     const stored = await chrome.storage.session.get([key]);
     const at = stored ? stored[key] : undefined;
     return typeof at === 'number' && (Date.now() - at) < MAIN_INJECT_WINDOW_MS;
-  } catch (e) {
+  } catch (_) {
     // Best effort: an unreadable stamp must not stop a frame being protected.
     return false;
   }
@@ -1518,7 +1538,7 @@ async function recordMainInject (key) {
     // session area is not free. Drop the expired ones every so often instead of
     // on every call (the read is the expensive half).
     if (mainInjectStampsWritten % 32 === 0) await pruneMainInjectStamps();
-  } catch (e) {
+  } catch (_) {
     // Best effort: a failed stamp only costs one dedupe round trip.
   }
 }
@@ -1546,7 +1566,7 @@ async function sweepOrphanInjectStamps () {
       if (typeof at !== 'number' || (now - at) > MAIN_INJECT_WINDOW_MS) stale.push(key);
     }
     if (stale.length > 0) await chrome.storage.session.remove(stale);
-  } catch (e) {
+  } catch (_) {
     // Best effort: an unreadable session area must not stop a frame being protected.
   }
 }
@@ -1574,7 +1594,7 @@ async function pruneMainInjectStamps () {
       }
     }
     if (stale.length > 0) await chrome.storage.session.remove(stale);
-  } catch (e) {
+  } catch (_) {
     // Best effort.
   }
 }
@@ -1803,7 +1823,7 @@ async function applyStatistics(deltas, origins, generation?) {
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
           origin = parsed.origin;
         }
-      } catch (e) {
+      } catch (_) {
         // Invalid URL, skip
       }
       // IMPROVEMENTS-B5: Set.add() on an existing member keeps its original
@@ -1944,7 +1964,7 @@ function normalizeOrigin (value: unknown): string {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
     return parsed.origin;
-  } catch (e) {
+  } catch (_) {
     return '';
   }
 }
@@ -1983,7 +2003,7 @@ async function readSiteSettingsMap (): Promise<Record<string, any>> {
         corruptSiteSettingsAt: new Date().toISOString()
       });
       if (diagnosticsStored(reported)) corruptSiteSettingsReported = true;
-    } catch (e) { /* best-effort */ }
+    } catch (_) { /* best-effort */ }
   }
   return {};
 }
@@ -2630,7 +2650,7 @@ async function getProtectedOrigins(): Promise<string[]> {
         if (!originEnabled(entry)) return;
         origins.push(origin);
       }
-    } catch (e) {
+    } catch (_) {
       // Not a parseable URL: never hand it to browsingData.
     }
   });
@@ -2801,7 +2821,7 @@ async function rotateFingerprintNowInner(context?) {
         if (!isReloadable(tab.url)) continue;
         try {
           await chrome.tabs.reload(tab.id);
-        } catch (e) {
+        } catch (_) {
           // Tab might not be reloadable, skip
         }
       }
@@ -2817,7 +2837,7 @@ async function rotateFingerprintNowInner(context?) {
           message: 'Your browser fingerprint has been automatically rotated.',
           priority: 1
         });
-      } catch (e) {
+      } catch (_) {
         // Notifications might not be available
       }
     }
@@ -2917,7 +2937,7 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
   allTabs.forEach(function (t) {
     if (typeof t.id !== 'number') return;
     let tabOrigin = '';
-    try { tabOrigin = t.url ? new URL(t.url).origin : ''; } catch (e) { tabOrigin = ''; }
+    try { tabOrigin = t.url ? new URL(t.url).origin : ''; } catch (_) { tabOrigin = ''; }
     if (tabOrigin === origin) { rotatedTabs++; return; }
     const stamp = existingStamps ? existingStamps[TAB_STAMP_PREFIX + t.id] : undefined;
     // Already stale from an earlier rotation: re-stamping it at the new
@@ -3025,17 +3045,7 @@ async function getRotationStatus(): Promise<Record<string, any>> {
         lastOriginRotation: reportedOriginRotation(rotationInfo)
       };
     }
-    return {
-      enabled: true,
-      source: 'per-origin',
-      intervalHours: perOriginHours,
-      nextRotation: perOriginNext ? perOriginNext.toISOString() : null,
-      lastRotation: reportedLastRotation(rotationInfo),
-      rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
-      perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
-      lastOriginRotation: reportedOriginRotation(rotationInfo),
-      rotateOnStartup: config.rotateOnStartup || false
-    };
+    return rotationStatus('per-origin', perOriginHours, perOriginNext ? perOriginNext.toISOString() : null, rotationInfo, config.rotateOnStartup);
   }
 
   // Keep the status countdown consistent with the alarm that drives it.
@@ -3047,17 +3057,7 @@ async function getRotationStatus(): Promise<Record<string, any>> {
   const lastRotation = new Date(rotationLastTime(rotationInfo, Date.now()));
   const nextRotation = new Date(lastRotation.getTime() + intervalMs);
 
-  return {
-    enabled: true,
-    source: 'global',
-    intervalHours,
-    nextRotation: nextRotation.toISOString(),
-    lastRotation: reportedLastRotation(rotationInfo),
-    rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
-    perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
-    lastOriginRotation: reportedOriginRotation(rotationInfo),
-    rotateOnStartup: config.rotateOnStartup || false
-  };
+  return rotationStatus('global', intervalHours, nextRotation.toISOString(), rotationInfo, config.rotateOnStartup);
 }
 
 // ============================================================================
@@ -3346,7 +3346,7 @@ async function reloadStaleTabs() {
     try {
       await chrome.tabs.reload(tab.id);
       reloaded++;
-    } catch (e) {
+    } catch (_) {
       // Tab disappeared mid-loop; skip it.
     }
   }

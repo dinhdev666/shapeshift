@@ -11,7 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
 import { runSuites } from './lib/suites.ts';
-import { completeConfig } from './lib/handshake-fixture.ts';
+import { completeConfig, makePortPair } from './lib/handshake-fixture.ts';
 import { loadCore as loadCoreFrom } from './lib/load-core.ts';
 import { stripLineComments } from './lib/source-scan.ts';
 
@@ -840,8 +840,9 @@ assert('dead plugin helper stayed deleted', !sensorsCode.includes('defineEmptyAr
 // enumerable own accessor a page can spot), and must keep the REAL value.
 assert('MAIN-world re-asserts screen.orientation on the prototype',
   injectorSrc.includes('window.ScreenOrientation') &&
-  injectorSrc.includes("Object.getOwnPropertyDescriptor(OrientationCtor.prototype, prop)") &&
-  injectorSrc.includes("Object.defineProperty(OrientationCtor.prototype, prop, {"),
+  injectorSrc.includes('function neutralizeAccessors (ctor, fields)') &&
+  injectorSrc.includes('Object.getOwnPropertyDescriptor(ctor.prototype, prop)') &&
+  injectorSrc.includes('neutralizeAccessors(OrientationCtor, SCREEN_ORIENTATION_FIELDS)'),
   'screen.orientation is still ISOLATED-only');
 assert('screen.orientation re-assert preserves the real angle',
   injectorSrc.includes('desc.get.call(this)') &&
@@ -870,7 +871,7 @@ assert('keyboard layout hook never draws from a streaming PRNG',
 // every scroll-driven layout, exactly like screen.orientation.
 assert('MAIN-world re-asserts visualViewport on the prototype',
   injectorSrc.includes('window.VisualViewport') &&
-  injectorSrc.includes('Object.getOwnPropertyDescriptor(VisualViewportCtor.prototype, prop)'),
+  injectorSrc.includes('neutralizeAccessors(VisualViewportCtor, VISUAL_VIEWPORT_FIELDS)'),
   'visualViewport is not owned by MAIN');
 // P2 4.4: geolocationReads was declared in stats_tracker.js and aggregated by
 // service-worker.js but never incremented anywhere, so the dashboard reported a
@@ -988,7 +989,7 @@ assert('the worker wrapper shims module workers instead of passing them through'
 // the constructor must not turn a call the native path accepted into a thrown
 // SecurityError. The wrapped path falls back to the untouched URL.
 assert('the worker wrapper degrades to the native URL when a blob worker is blocked',
-  /catch \(e\) \{\s*\/\/[\s\S]{0,400}return new Orig\(url, options\);/.test(injectorSrc),
+  /catch \([A-Za-z_$][\w$]*\) \{\s*\/\/[\s\S]{0,400}return new Orig\(url, options\);/.test(injectorSrc),
   'a CSP-blocked blob worker throws instead of falling back');
 // B5: `new URL('./w.js', 'blob:https://a/…')` throws, so a relative worker URL
 // embedded verbatim made importScripts fail and the worker never ran.
@@ -1252,15 +1253,6 @@ function loadInjector () {
 // IMP-16: the window message is the handshake only - it carries the transferred
 // port - and the config plus the seed arrive on that port. A realm with no
 // MessageChannel installs nothing, which is why every case below builds a pair.
-function makePortPair () {
-  const make = () => ({ onmessage: null, postMessage: null, close () { this.onmessage = null; } });
-  const local = make();
-  const remote = make();
-  local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
-  remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
-  return { local, remote };
-}
-
 // GAP-01: the handshake requires a config that carries every top-level boolean
 // the real config has (an empty object is truthy but protects nothing and used
 // to consume the one-shot latch). `completeConfig` reads that key list from the

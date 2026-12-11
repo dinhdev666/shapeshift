@@ -18,10 +18,10 @@
 //
 // IP-67: the tooling block's `caughtErrorsIgnorePattern` used to be `'^.*$'`,
 // which matches every name and therefore switched the rule off; the deliberate
-// swallow is `catch (_)` now. The build/ block below still carries the old
-// no-op pattern on purpose - the runtime sources are owned by other
-// workstreams and hold ~200 unused bindings, so tightening it here would fail
-// the gate on files this change may not touch.
+// swallow is `catch (_)` now. The build/ block carried the same no-op pattern
+// for as long as the runtime sources held unused catch bindings; those are
+// renamed, so both blocks enforce the same rule: a swallowed error is written
+// `catch (_)` and anything else has to be used.
 //   tests/**/*.ts     the Playwright suite, type-checked by
 //                     `pnpm run typecheck:e2e` (tsc -p tsconfig.e2e.json) and
 //                     linted by the same block as the tooling. It used to match
@@ -167,14 +167,15 @@ export default [
       ],
       // General hygiene
       'no-undef': 'error',
-      // Catch params are exempt: `catch (e) { /* ignore */ }` idiom.
+      // A deliberately swallowed error is `catch (_)`; any other unused catch
+      // binding is reported, exactly as the tooling block already does.
       'no-unused-vars': [
         'error',
         {
           args: 'after-used',
           argsIgnorePattern: '^_',
           caughtErrors: 'all',
-          caughtErrorsIgnorePattern: '^.*$',
+          caughtErrorsIgnorePattern: '^_',
           varsIgnorePattern: '^_',
         },
       ],
@@ -202,6 +203,8 @@ export default [
         // ui/site-settings.js: the one ss_site_settings delta protocol.
         siteSettingDelta: 'readonly',
         siteSettingDeltas: 'readonly',
+        // ui/site-settings.js: the pure delta merge both page-local fallbacks run.
+        applySiteSettingDeltas: 'readonly',
         // ui/copy.js: the copy both write surfaces share.
         formatCount: 'readonly',
         rotationRefusalMessage: 'readonly',

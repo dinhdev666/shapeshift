@@ -12,6 +12,9 @@ import {
   canvasFingerprint,
   canvasFingerprintChanged,
   openOrigin,
+  optionsUrl,
+  popupShellMetrics,
+  popupUrl,
   readConfig,
   reloadUnprotected,
   serviceWorker,
@@ -31,7 +34,7 @@ test.describe('control-room write paths', () => {
 
     const popup = await context.newPage();
     await stubActiveTab(popup, (target) => target + '/index.html', origin);
-    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.goto(popupUrl(extensionId));
 
     // The header shows the host the popup believes it is acting on; if the stub
     // did not take effect this fails here instead of writing to a bogus origin.
@@ -89,7 +92,7 @@ test.describe('control-room write paths', () => {
     context,
     extensionId,
   }) => {
-    await page.goto(`chrome-extension://${extensionId}/options/options.html`);
+    await page.goto(optionsUrl(extensionId));
     // The panels are tabs: only the active one is visible, so the surface switch
     // is in the DOM but not clickable until its panel is open.
     await page.click('[data-panel="surfaces"]');
@@ -151,7 +154,7 @@ test.describe('control-room write paths', () => {
   }) => {
     const popup = await context.newPage();
     await stubActiveTab(popup, (target) => target, 'chrome://extensions/');
-    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.goto(popupUrl(extensionId));
 
     // POPUP-03: an unprotectable page has no fingerprint to shape, so the status
     // block (ring, pill, headline and the explanation) is not rendered at all -
@@ -211,7 +214,7 @@ test.describe('control-room write paths', () => {
 
     const popup = await context.newPage();
     await stubActiveTab(popup, (target) => target + '/index.html', origin);
-    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.goto(popupUrl(extensionId));
 
     const badge = popup.locator('#pausedBadge');
     const panel = popup.locator('#surfacesPanel');
@@ -272,19 +275,12 @@ test.describe('control-room write paths', () => {
       (target) => target + '/index.html',
       'https://popup-default-fit.test'
     );
-    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.goto(popupUrl(extensionId));
     await expect(popup.locator('#currentSite')).toHaveText(
       'popup-default-fit.test'
     );
 
-    const shell = await popup.evaluate(() => {
-      const node = document.querySelector('.shell')!;
-      return {
-        scroll: node.scrollHeight,
-        client: node.clientHeight,
-        doc: document.documentElement.scrollHeight,
-      };
-    });
+    const shell = await popupShellMetrics(popup);
     expect(
       shell.doc,
       'the popup document grows past the 600px cap'
@@ -366,7 +362,7 @@ test.describe('control-room write paths', () => {
       const popup = await context.newPage();
       await popup.setViewportSize({ width: 380, height: 600 });
       await stubActiveTab(popup, fixture.urlFor, fixture.target);
-      await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+      await popup.goto(popupUrl(extensionId));
 
       await expect(popup.locator('#rotationSection')).toBeVisible();
       await expect(popup.locator('#failedHooksSection')).toBeVisible();
@@ -380,14 +376,7 @@ test.describe('control-room write paths', () => {
         `the hero still paints a status block it cannot back up (${fixture.name})`
       ).toBeHidden();
 
-      const shell = await popup.evaluate(() => {
-        const node = document.querySelector('.shell')!;
-        return {
-          scroll: node.scrollHeight,
-          client: node.clientHeight,
-          doc: document.documentElement.scrollHeight,
-        };
-      });
+      const shell = await popupShellMetrics(popup);
       expect(
         shell.doc,
         `the popup document grows past the 600px Chrome clips it at (${fixture.name})`
@@ -433,9 +422,6 @@ test.describe('control-room write paths', () => {
 // had not verified. Each spec below drives the shipped control and asserts the
 // state the user actually reads.
 test.describe('round 4 — honest state in the two write surfaces', () => {
-  const optionsUrl = (extensionId: string) =>
-    `chrome-extension://${extensionId}/options/options.html`;
-
   // GAP-81: storageGet() resolves the same empty object for a failed read as for
   // a fresh store, so the popup used to render the schema defaults - "Protection
   // active", 100, "13 of 13" - over a store it never saw.
@@ -453,7 +439,7 @@ test.describe('round 4 — honest state in the two write surfaces', () => {
         throw new Error('storage read failed');
       };
     });
-    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await popup.goto(popupUrl(extensionId));
 
     await expect(popup.locator('#heroStatus')).toHaveText('Status unavailable');
     await expect(popup.locator('#heroHeadline')).toHaveText(
@@ -638,9 +624,6 @@ test.describe('round 4 — honest state in the two write surfaces', () => {
 // `.card-note` only carries a bottom margin, so it sat flush against the
 // generate button above it.
 test.describe('manual rotation card', () => {
-  const optionsUrl = (extensionId: string) =>
-    `chrome-extension://${extensionId}/options/options.html`;
-
   test('the manual-rotation status line clears the generate button', async ({
     page,
     context,
@@ -699,9 +682,6 @@ test.describe('manual rotation card', () => {
 // a machine full of websites, and the copied diagnostics could never name the page
 // the report was about.
 test.describe('round 5 — the Settings page acts on a real page', () => {
-  const optionsUrl = (extensionId: string) =>
-    `chrome-extension://${extensionId}/options/options.html`;
-
   test('Run self-test samples an open website', async ({
     page,
     context,

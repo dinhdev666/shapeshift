@@ -46,7 +46,7 @@ async function reloadTab (tabId: number | null | undefined): Promise<boolean> {
   try {
     await chrome.tabs.reload(tabId);
     return true;
-  } catch (e) {
+  } catch (_) {
     return false;
   }
 }

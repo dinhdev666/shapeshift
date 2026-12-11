@@ -1,11 +1,25 @@
 // ShapeShift - structural + syntax verification for the MV3 extension.
 // Usage: node scripts/verify.ts [--lint]
+//
+// Section index, in the order the gate prints it (keep this line-up in step when
+// a section is added or renamed - it is the map for a 4 000-line file):
+//   runtime tree / manifest.json / hook coverage / localization / config single
+//   source of truth / MAIN-world init handshake / docs match code / cross-world
+//   constant parity / MAIN-world statistics bridge / Descriptor fidelity /
+//   Screen world ownership / Geolocation world ownership / JavaScript syntax /
+//   message type contract / API version floor / namespace discipline / network
+//   guard / ring circumference / preset single source / config coverage /
+//   statistics contract / surface list / diagnostics export / timed pause / rotation history is
+//   not kept / settings filter / settings sync / options wiring / UI safety /
+//   per-site allowlist / storage contract / storage docs / project files /
+//   branding / brand unification / scripts tooling / dist freshness
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, extname, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import { stripJsComments, stripLineComments } from './lib/source-scan.ts';
+import { callArgs, forEachAliasPair } from './lib/source-scan.ts';
 import { RUNTIME_DIRS } from './lib/emit.ts';
 import { buildInputs, staleBuildFiles } from './lib/staleness.ts';
 
@@ -174,42 +188,6 @@ function pageReachableSurface (manifestData) {
 // so it passed on exactly the drift it exists to catch. These helpers read the
 // calls instead.
 //
-// Split the argument list of a call whose opening paren is already consumed.
-// Returns null when the parens never balance. Braces, brackets and strings are
-// tracked so an object literal or a nested call in one argument cannot end the
-// scan early; every caller passes `dropComments` output, so no comment can
-// contain a paren.
-function callArgs (src, from) {
-  let depth = 1;
-  let braces = 0;
-  let brackets = 0;
-  let quote = null;
-  let start = from;
-  const parts = [];
-  for (let i = from; i < src.length; i++) {
-    const c = src.charAt(i);
-    if (quote) {
-      if (c === '\\') { i++; continue; }
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '\'' || c === '"' || c === '`') { quote = c; continue; }
-    if (c === '(') depth++;
-    else if (c === ')') {
-      depth--;
-      if (depth === 0) { parts.push(src.slice(start, i)); return { parts: parts, end: i + 1 }; }
-    } else if (c === '{') braces++;
-    else if (c === '}') braces--;
-    else if (c === '[') brackets++;
-    else if (c === ']') brackets--;
-    else if (c === ',' && depth === 1 && braces === 0 && brackets === 0) {
-      parts.push(src.slice(start, i));
-      start = i + 1;
-    }
-  }
-  return null;
-}
-
 // The body of a top-level `function name (...) { ... }`, by brace counting.
 // Only used to look inside a local `defineGetter` / `defineSetter` wrapper, which
 // is where such a helper builds the descriptor it passes to defineProperty.
@@ -321,7 +299,6 @@ function prototypeExpression (text) {
 // content/hooks_sensors.js.
 function prototypeReceivers (code) {
   const proto = new Set();
-  const ident = (text) => /^[A-Za-z_$][\w$]*$/.test(String(text).trim());
   const BIND = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)/g;
   let m = BIND.exec(code);
   while (m) {
@@ -329,46 +306,12 @@ function prototypeReceivers (code) {
     BIND.lastIndex = m.index + m[0].length;
     m = BIND.exec(code);
   }
-  for (let pass = 0; pass < 4; pass++) {
-    const before = proto.size;
-    // A helper parameter and the argument it is called with are two names for one
-    // object, so a prototype on either side belongs to both.
-    const HELPERS = /function\s+([A-Za-z_$][\w$]*)\s*\(/g;
-    let h = HELPERS.exec(code);
-    while (h) {
-      const params = callArgs(code, h.index + h[0].length);
-      if (!params) break;
-      const names = params.parts.map((part) => part.trim());
-      const callRe = new RegExp('(?<![.\\w$])' + h[1] + '\\s*\\(', 'g');
-      callRe.lastIndex = h.index + h[0].length;
-      let call = callRe.exec(code);
-      while (call) {
-        const passed = callArgs(code, call.index + call[0].length);
-        if (!passed) break;
-        passed.parts.forEach((part, i) => {
-          if (names[i] === undefined) return;
-          const actual = part.trim();
-          if (!ident(actual)) return;
-          if (proto.has(names[i])) proto.add(actual);
-          else if (proto.has(actual)) proto.add(names[i]);
-        });
-        callRe.lastIndex = passed.end;
-        call = callRe.exec(code);
-      }
-      HELPERS.lastIndex = params.end;
-      h = HELPERS.exec(code);
-    }
-    // `const b = a` / `let b = a || a`: a plain identifier alias.
-    const ALIAS = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*(?:\|\|\s*([A-Za-z_$][\w$]*))?\s*$/gm;
-    let a = ALIAS.exec(code);
-    while (a) {
-      if (proto.has(a[2])) proto.add(a[1]);
-      if (a[3] && proto.has(a[3])) proto.add(a[1]);
-      ALIAS.lastIndex = a.index + a[0].length;
-      a = ALIAS.exec(code);
-    }
-    if (proto.size === before) break;
-  }
+  // A helper parameter and the argument it is called with are two names for one
+  // object, so a prototype on either side belongs to both. The traversal is the
+  // one `scripts/lib/source-scan.ts` owns; it runs the same four-pass fold.
+  forEachAliasPair(code, (source, target) => {
+    if (proto.has(source)) proto.add(target);
+  });
   return proto;
 }
 
@@ -587,51 +530,15 @@ function hardCodedEnumerableFlags (hookSources, nativeMembers) {
       READS.lastIndex = args.end;
       read = READS.exec(code);
     }
-    // The same alias relation prototypeReceivers uses: a helper parameter and the
-    // argument it is called with are two names for one object. Iterated because a
-    // second helper may forward the receiver a third name.
-    for (let pass = 0; pass < 4; pass++) {
-      const before = proved.size;
-      const HELPERS = /function\s+([A-Za-z_$][\w$]*)\s*\(/g;
-      let h = HELPERS.exec(code);
-      while (h) {
-        const params = callArgs(code, h.index + h[0].length);
-        if (!params) break;
-        const names = params.parts.map((part) => part.trim());
-        const callRe = new RegExp('(?<![.\\w$])' + h[1] + '\\s*\\(', 'g');
-        callRe.lastIndex = h.index + h[0].length;
-        let call = callRe.exec(code);
-        while (call) {
-          const passed = callArgs(code, call.index + call[0].length);
-          if (!passed) break;
-          passed.parts.forEach((part, i) => {
-            const actual = part.trim();
-            if (names[i] === undefined || !/^[A-Za-z_$][\w$]*$/.test(actual)) return;
-            Array.from(proved).forEach((key) => {
-              const at = key.indexOf('\u0000');
-              if (key.slice(0, at) === names[i]) proved.add(actual + key.slice(at));
-              else if (key.slice(0, at) === actual) proved.add(names[i] + key.slice(at));
-            });
-          });
-          callRe.lastIndex = passed.end;
-          call = callRe.exec(code);
-        }
-        HELPERS.lastIndex = params.end;
-        h = HELPERS.exec(code);
-      }
-      const ALIAS = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*(?:\|\|\s*([A-Za-z_$][\w$]*))?\s*$/gm;
-      let a = ALIAS.exec(code);
-      while (a) {
-        Array.from(proved).forEach((key) => {
-          const at = key.indexOf('\u0000');
-          if (key.slice(0, at) === a[2]) proved.add(a[1] + key.slice(at));
-          if (a[3] && key.slice(0, at) === a[3]) proved.add(a[1] + key.slice(at));
-        });
-        ALIAS.lastIndex = a.index + a[0].length;
-        a = ALIAS.exec(code);
-      }
-      if (proved.size === before) break;
-    }
+    // The same alias relation prototypeReceivers uses, over the member-qualified
+    // key set: a helper parameter and the argument it is called with are two names
+    // for one object, so a prefix proved through one is proved through the other.
+    forEachAliasPair(code, (source, target) => {
+      Array.from(proved).forEach((key) => {
+        const at = key.indexOf('\u0000');
+        if (key.slice(0, at) === source) proved.add(target + key.slice(at));
+      });
+    });
 
     hookDefineSites(code, bound).forEach((site) => {
       if (site.enumerable !== 'false') return;
@@ -2970,6 +2877,36 @@ const statContractFailures = statContractChecks.filter(([, pass]) => !pass).map(
 statContractFailures.length === 0
   ? ok('the statistics list has one definition across UI, tracker and worker')
   : fail('the statistics list has one definition across UI, tracker and worker', statContractFailures.join(', '));
+
+section('surface list');
+// BUG-02 / IMPROVEMENTS-B6: the ordered surface list the Overview score and the
+// popup chips render had two definitions - options MODULE_KEYS and the popup's
+// own MODULES order - and the two drifted until the Overview score counted 13 of
+// the 18 surfaces. It lives once on the schema object now; neither controller may
+// carry a literal list again, and every key it names must have a popup chip.
+const schemaSurfaceKeys = (schemaSandbox.ssConfigSchema || {}).surfaceKeys || [];
+const surfaceOptionsSrc = text(rt('options/options.js'));
+const surfacePopupSrc = text(rt('popup/popup.js'));
+const surfaceListChecks = [
+  ['the schema publishes an ordered surface list',
+    Array.isArray(schemaSurfaceKeys) && schemaSurfaceKeys.length >= 10],
+  ['the list names every surface once',
+    new Set(schemaSurfaceKeys).size === schemaSurfaceKeys.length],
+  ['options scores the schema list instead of a local copy',
+    surfaceOptionsSrc.includes('globalThis.ssConfigSchema.surfaceKeys') &&
+    !/const MODULE_KEYS = \[/.test(surfaceOptionsSrc)],
+  ['the popup takes its chip order from the schema list',
+    surfacePopupSrc.includes('globalThis.ssConfigSchema.surfaceKeys') &&
+    !/const MODULES = \[/.test(surfacePopupSrc)],
+  ['every schema surface has a popup chip',
+    schemaSurfaceKeys.every((key) => surfacePopupSrc.includes("key: '" + key + "'"))]
+];
+const surfaceListFailures = surfaceListChecks.filter(([, pass]) => !pass).map(([label]) => label);
+surfaceListFailures.length === 0
+  ? ok('the ordered surface list has one definition both UIs render (' +
+    schemaSurfaceKeys.length + ' surfaces)')
+  : fail('the ordered surface list has one definition both UIs render',
+    surfaceListFailures.join(', '));
 
 section('diagnostics export');
 // FEAT-3: a diagnostics export used to ship hook health only, so a reported

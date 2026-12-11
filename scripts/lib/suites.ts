@@ -23,8 +23,8 @@ const SUITE_DIR = join(HERE, '..', 'tests');
 /**
  * The harness a suite receives as its only argument.
  *
- * Declaring it here - rather than leaving `h` implicitly `any` in all seventeen
- * suites - is what lets `pnpm run typecheck:scripts` catch a suite that calls
+ * Declaring it here - rather than leaving `h` implicitly `any` in every suite
+ * file - is what lets `pnpm run typecheck:scripts` catch a suite that calls
  * `h.assert` with a label and no condition, or reads a path that is not a
  * string.
  */

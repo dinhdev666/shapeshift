@@ -21,6 +21,7 @@
 // Run with: npx playwright test --project=chromium-extension tests/e2e/a11y.spec.ts
 import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures.js';
+import { optionsUrl, popupUrl } from './helpers.js';
 import { injectAxe } from 'axe-playwright';
 
 // Rule ids must exist in the installed axe-core: `runOnly.values` throws on an
@@ -140,7 +141,7 @@ async function waitForRenderedPanel(page: Page, name: string): Promise<void> {
 
 test.describe('Accessibility audit', () => {
   test('popup.html has no a11y violations', async ({ page, extensionId }) => {
-    await page.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await page.goto(popupUrl(extensionId));
     // Wait for the dynamic DOM (module chips, hero score, site toggle) to be
     // rendered rather than for a fixed 500 ms.
     await page.waitForSelector('#siteToggle', { state: 'attached' });
@@ -153,7 +154,7 @@ test.describe('Accessibility audit', () => {
     page,
     extensionId,
   }) => {
-    await page.goto(`chrome-extension://${extensionId}/options/options.html`);
+    await page.goto(optionsUrl(extensionId));
     // The nav is static markup, so its presence is the signal that the page
     // parsed; the panels' contents are rendered from the loaded config, which
     // the per-panel selector waits below cover.

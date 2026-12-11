@@ -49,25 +49,9 @@
     // `Object.keys(navigator.permissions)` answered ['query'] where the native
     // answer is []. Define on the prototype, copy the flags off the descriptor
     // being replaced (AGENTS.md §3 rule 5), and fall back to the instance only
-    // when the prototype is locked.
-    function defineInterfaceMethod (holder, prop, wrapper) {
-      const proto = Object.getPrototypeOf(holder) || holder;
-      const desc = Object.getOwnPropertyDescriptor(proto, prop);
-      const flags = {
-        value: wrapper,
-        writable: desc ? desc.writable : true,
-        enumerable: desc ? desc.enumerable : false,
-        configurable: true
-      };
-      try {
-        Object.defineProperty(proto, prop, flags);
-        return wrapper;
-      } catch (e) {
-        // A frozen prototype must not make the protection vanish silently.
-        Object.defineProperty(holder, prop, flags);
-        return wrapper;
-      }
-    }
+    // when the prototype is locked. The definer itself is shared with the other
+    // hook files through content/hook_support.js (ssDefineInterfaceMethod), so
+    // the descriptor written here is literally the same code.
 
     // Prevent FileSystem API quota checks (incognito detection)
     //
@@ -97,12 +81,10 @@
           // ['queryUsageAndQuota'] in this realm instead of []. The helper
           // defines on the prototype and copies the replaced flags, exactly like
           // `estimate` below.
-          const installedQuery = defineInterfaceMethod(
+          const installedQuery = globalThis.ssDefineInterfaceMethod(
             navigator.webkitTemporaryStorage, 'queryUsageAndQuota',
             function queryUsageAndQuota (successCallback, errorCallback) {
-              if (globalThis.ssTimingUtils) {
-                globalThis.ssTimingUtils.randomDelaySync();
-              }
+              globalThis.ssJitter();
 
               log('[shapeshift][detection] queryUsageAndQuota called');
 
@@ -138,11 +120,9 @@
       const origEstimate = navigator.storage.estimate;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.storage.estimate)) {
-        const installedEstimate = defineInterfaceMethod(
+        const installedEstimate = globalThis.ssDefineInterfaceMethod(
           navigator.storage, 'estimate', async function () {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
 
             const estimate = await origEstimate.call(this);
 
@@ -207,16 +187,14 @@
         const nativeDescriptor = Object.getOwnPropertyDescriptor(navTarget, 'webdriver');
         Object.defineProperty(navTarget, 'webdriver', {
           get: function() {
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-            }
+            globalThis.ssJitter();
             return false;
           },
           enumerable: nativeDescriptor ? nativeDescriptor.enumerable : false,
           configurable: true
         });
         log('[shapeshift][detection] navigator.webdriver hooked');
-      } catch (e) {
+      } catch (_) {
         // May already be defined
       }
     });

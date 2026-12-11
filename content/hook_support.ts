@@ -38,7 +38,7 @@
     try {
       const failures = globalThis.ssHookFailures || (globalThis.ssHookFailures = []);
       failures.push(surface);
-    } catch (e) { /* the report is best-effort */ }
+    } catch (_) { /* the report is best-effort */ }
   }
 
   /**
@@ -83,4 +83,87 @@
     if (t && typeof t.increment === 'function') t.increment(counter);
   }
   globalThis.ssHookTrack = hookTrack;
+
+  /**
+   * Run the delay-only timing jitter a hook would otherwise open-code.
+   *
+   * The guard is the part that has to live here. `ssTimingUtils` is published
+   * by core/timing.js, but the hooks also run in realms where it is absent (an
+   * early bootstrap return, a stripped test realm), so every call site carried
+   * its own `if (globalThis.ssTimingUtils)` wrapper. One helper cannot drift.
+   *
+   * The three shapes stay THREE helpers on purpose: a site that only called
+   * `randomDelaySync()` before must not start calling `executionJitter()`, and
+   * a site that only called `executionJitter()` must not start delaying - each
+   * is a different amount of work inside a patched getter and therefore a
+   * different observable timing.
+   * @returns {void}
+   */
+  function jitter (): void {
+    if (globalThis.ssTimingUtils) globalThis.ssTimingUtils.randomDelaySync();
+  }
+  globalThis.ssJitter = jitter;
+
+  /**
+   * Run the full timing jitter (delay + execution) a hook would otherwise
+   * open-code. Same guard and same reason as ssJitter above.
+   * @returns {void}
+   */
+  function jitterFull (): void {
+    if (globalThis.ssTimingUtils) {
+      globalThis.ssTimingUtils.randomDelaySync();
+      globalThis.ssTimingUtils.executionJitter();
+    }
+  }
+  globalThis.ssJitterFull = jitterFull;
+
+  /**
+   * Run the execution-path jitter alone, the shape a hook uses on the exit of an
+   * expensive read. Same guard and same reason as ssJitter above; separate for
+   * the reason in its comment.
+   * @returns {void}
+   */
+  function jitterExecution (): void {
+    if (globalThis.ssTimingUtils) globalThis.ssTimingUtils.executionJitter();
+  }
+  globalThis.ssJitterExecution = jitterExecution;
+
+  /**
+   * Define one interface method on the prototype that natively owns it.
+   *
+   * IMP-20/R3-08: `estimate`, `queryUsageAndQuota`, `decodingInfo`,
+   * `requestMediaKeySystemAccess`, `getUserMedia` and `enumerateDevices` are
+   * data methods of their interface PROTOTYPE natively, so assigning onto the
+   * instance leaves an own key real Chrome never owns -
+   * `Object.keys(navigator.permissions)` then answers ['query'] where the
+   * native answer is []. Define on the prototype, copy the flags off the
+   * descriptor being replaced (AGENTS.md §3 rule 5), and fall back to the
+   * instance only when the prototype is locked.
+   *
+   * This function was copy-pasted into hooks_detection.js, hooks_media.js and
+   * hooks_webrtc.js before it lived here; the descriptor it writes and the
+   * value it returns are identical at every call site.
+   * @param {object} holder - The instance whose prototype owns the member.
+   * @param {string} prop - Member name.
+   * @param {Function} wrapper - The replacement.
+   * @returns {Function} `wrapper`, so the caller can mark it patched.
+   */
+  function defineInterfaceMethod (holder: any, prop: string, wrapper: any): any {
+    const proto = Object.getPrototypeOf(holder) || holder;
+    const desc = Object.getOwnPropertyDescriptor(proto, prop);
+    const flags = {
+      value: wrapper,
+      writable: desc ? desc.writable : true,
+      enumerable: desc ? desc.enumerable : false,
+      configurable: true
+    };
+    try {
+      Object.defineProperty(proto, prop, flags);
+    } catch (_) {
+      // A frozen prototype must not make the protection vanish silently.
+      Object.defineProperty(holder, prop, flags);
+    }
+    return wrapper;
+  }
+  globalThis.ssDefineInterfaceMethod = defineInterfaceMethod;
 })();

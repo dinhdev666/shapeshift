@@ -129,10 +129,7 @@
             // guard, one call site, the same one every sibling hook uses.
             globalThis.ssHookTrack('screenReads');
 
-            if (globalThis.ssTimingUtils) {
-              globalThis.ssTimingUtils.randomDelaySync();
-              globalThis.ssTimingUtils.executionJitter();
-            }
+            globalThis.ssJitterFull();
             return getter.call(this);
           };
           Object.defineProperty(wrapper, 'name', {

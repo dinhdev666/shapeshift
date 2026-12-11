@@ -31,7 +31,7 @@
       const target = /** @type {object} */ (obj);
       const marked = /** @type {Record<symbol, unknown>} */ (target);
       return patchedObjects.has(target) || marked[patchedMarker] === true;
-    } catch (e) {
+    } catch (_) {
       return false;
     }
   }
@@ -42,7 +42,7 @@
     try {
       // Try WeakMap first (cleaner)
       patchedObjects.set(obj, true);
-    } catch (e) {
+    } catch (_) {
       // Fallback to Symbol if WeakMap fails
       try {
         Object.defineProperty(obj, patchedMarker, {
@@ -51,7 +51,7 @@
           enumerable: false,
           configurable: false
         });
-      } catch (e2) {
+      } catch (_) {
         // If both fail, silently continue
       }
     }
@@ -93,6 +93,11 @@
       // The shared counter wrapper content/hook_support.js publishes for every
       // hook install body; a global for the same reason as ssHookWrap.
       'ssHookTrack',
+      // The timing-jitter guards and the interface-method definer that
+      // content/hook_support.js publishes for the hooks. Globals for the same
+      // reason as ssHookWrap, and three more names Object.keys(globalThis)
+      // would otherwise expose.
+      'ssJitter', 'ssJitterFull', 'ssJitterExecution', 'ssDefineInterfaceMethod',
       'ssMergeOriginOverrides',
       'ssHookInstallers', 'ssTestFingerprint', 'ssTestFingerprintReport', 'ssTimingUtils', 'ssStatsTracker',      // P2 7.1: the seed-epoch bump is part of the same namespace and
       // would otherwise be the only ss* globals visible to Object.keys().
@@ -165,7 +170,7 @@
             enumerable: false, // Hide from Object.keys(), for..in, etc.
             configurable: true
           });
-        } catch (e) {
+        } catch (_) {
           // Ignore if property is non-configurable
         }
       }
@@ -192,7 +197,7 @@
       enumerable: false,
       configurable: true
     });
-  } catch (e) {
+  } catch (_) {
     // Ignore if fails
   }
 })();

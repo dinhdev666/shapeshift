@@ -12,6 +12,7 @@ import {
   canvasFingerprintChanged,
   openOrigin,
   reloadUnprotected,
+  runInWorker,
   serveFramePage,
   setSiteEnabled,
   updateConfig,
@@ -306,7 +307,19 @@ test.describe('ShapeShift extension behavior', () => {
     // END of the injector's install, so a worker constructed before that point is
     // the raw one and reports the host's own zone label - a race, not a mismatch.
     await waitForHooks(page);
-    const seen = await page.evaluate(async () => {
+    const source = [
+      'postMessage({',
+      '  zone: new Intl.DateTimeFormat().resolvedOptions().timeZone,',
+      '  locale: new Intl.DateTimeFormat().resolvedOptions().locale,',
+      '  date: new Date(0).toString()',
+      '});',
+    ].join(String.fromCharCode(10));
+    const fromWorker = await runInWorker<{
+      zone: string;
+      locale: string;
+      date: string;
+    }>(page, source);
+    const seen = await page.evaluate((worker) => {
       const parts = (text) => {
         const match = /\(([^()]*)\)\s*$/.exec(text);
         return {
@@ -314,34 +327,13 @@ test.describe('ShapeShift extension behavior', () => {
           label: match ? match[1] : null,
         };
       };
-      const source = [
-        'postMessage({',
-        '  zone: new Intl.DateTimeFormat().resolvedOptions().timeZone,',
-        '  locale: new Intl.DateTimeFormat().resolvedOptions().locale,',
-        '  date: new Date(0).toString()',
-        '});',
-      ].join(String.fromCharCode(10));
-      const worker = new Worker(
-        URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
-      );
-      const fromWorker = await new Promise<{
-        zone: string;
-        locale: string;
-        date: string;
-      }>((resolve, reject) => {
-        worker.onmessage = (event) => {
-          worker.terminate();
-          resolve(event.data);
-        };
-        setTimeout(() => reject(new Error('worker did not answer')), 5000);
-      });
       return {
         pageZone: new Intl.DateTimeFormat().resolvedOptions().timeZone,
         pageParts: parts(new Date(0).toString()),
-        worker: fromWorker,
-        workerParts: parts(fromWorker.date),
+        worker,
+        workerParts: parts(worker.date),
       };
-    });
+    }, fromWorker);
     // The zone name is the one invariant that must hold across realms: the same
     // machine, the same answer. The label TEXT is deliberately NOT compared byte
     // for byte - Chromium prints a zone name in the browser UI locale on a page
@@ -371,51 +363,40 @@ test.describe('ShapeShift extension behavior', () => {
     page,
   }) => {
     await openOrigin(page, 'https://worker-shape.test');
-    const seen = await page.evaluate(async () => {
-      const source = [
-        'var out = {',
-        '  maskOwnProps: Object.getOwnPropertyNames(Function.prototype.toString).sort().join(","),',
-        '  offenders: []',
-        '};',
-        'var N = Object.getPrototypeOf(navigator) || navigator;',
-        'var scan = function (label, obj) {',
-        '  if (!obj) return;',
-        '  var names = Object.getOwnPropertyNames(obj);',
-        '  for (var i = 0; i < names.length; i++) {',
-        '    if (names[i] === "constructor") continue;',
-        '    var d = Object.getOwnPropertyDescriptor(obj, names[i]);',
-        '    if (!d) continue;',
-        '    ["value", "get", "set"].forEach(function (slot) {',
-        '      var fn = d[slot];',
-        '      if (typeof fn === "function" && Object.prototype.hasOwnProperty.call(fn, "prototype")) {',
-        '        out.offenders.push(label + "." + names[i] + ":" + slot);',
-        '      }',
-        '    });',
-        '  }',
-        '};',
-        'scan("WorkerNavigator", N);',
-        'scan("Date", Date.prototype);',
-        'scan("Intl.DateTimeFormat", Intl.DateTimeFormat.prototype);',
-        'out.ua = navigator.userAgent;',
-        'out.platform = navigator.platform;',
-        'postMessage(out);',
-      ].join(String.fromCharCode(10));
-      const worker = new Worker(
-        URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
-      );
-      return await new Promise<{
-        maskOwnProps: string;
-        offenders: string[];
-        ua: string;
-        platform: string;
-      }>((resolve, reject) => {
-        worker.onmessage = (event) => {
-          worker.terminate();
-          resolve(event.data);
-        };
-        setTimeout(() => reject(new Error('worker did not answer')), 5000);
-      });
-    });
+    const source = [
+      'var out = {',
+      '  maskOwnProps: Object.getOwnPropertyNames(Function.prototype.toString).sort().join(","),',
+      '  offenders: []',
+      '};',
+      'var N = Object.getPrototypeOf(navigator) || navigator;',
+      'var scan = function (label, obj) {',
+      '  if (!obj) return;',
+      '  var names = Object.getOwnPropertyNames(obj);',
+      '  for (var i = 0; i < names.length; i++) {',
+      '    if (names[i] === "constructor") continue;',
+      '    var d = Object.getOwnPropertyDescriptor(obj, names[i]);',
+      '    if (!d) continue;',
+      '    ["value", "get", "set"].forEach(function (slot) {',
+      '      var fn = d[slot];',
+      '      if (typeof fn === "function" && Object.prototype.hasOwnProperty.call(fn, "prototype")) {',
+      '        out.offenders.push(label + "." + names[i] + ":" + slot);',
+      '      }',
+      '    });',
+      '  }',
+      '};',
+      'scan("WorkerNavigator", N);',
+      'scan("Date", Date.prototype);',
+      'scan("Intl.DateTimeFormat", Intl.DateTimeFormat.prototype);',
+      'out.ua = navigator.userAgent;',
+      'out.platform = navigator.platform;',
+      'postMessage(out);',
+    ].join(String.fromCharCode(10));
+    const seen = await runInWorker<{
+      maskOwnProps: string;
+      offenders: string[];
+      ua: string;
+      platform: string;
+    }>(page, source);
     expect(seen.maskOwnProps).toBe('length,name');
     expect(
       seen.offenders,

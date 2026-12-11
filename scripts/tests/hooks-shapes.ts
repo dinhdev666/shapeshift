@@ -68,7 +68,7 @@
 // IMP-93 (hooks_fonts / hooks_webrtc vs page_world_injector): the hand-copied
 // FONT_FAMILIES / GENERIC_FAMILIES tables and the `effectiveWebrtcMode`
 // derivation must not drift between the two worlds.
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInContext } from 'node:vm';
 import { buildRealm, install, loadInto } from '../lib/isolated-realm.ts';
@@ -1134,5 +1134,58 @@ export async function run (h) {
       squash(modeTable(webrtcSrc)) === squash(modeTable(injectorSrc)) &&
       squash(modeFn(webrtcSrc)) !== '',
       'the two mode derivations differ');
+  }
+
+  // ======================================================================
+  // Duplication pins - the shared hook plumbing must stay shared.
+  //
+  // `defineInterfaceMethod` was byte-identical in hooks_detection.js,
+  // hooks_media.js and hooks_webrtc.js, and the guarded timing-jitter idiom was
+  // open-coded at 44 call sites across the hook files. Both now live once in
+  // content/hook_support.js (`ssDefineInterfaceMethod` / `ssJitter` /
+  // `ssJitterFull`, all published on the concealed namespace). A copy is a
+  // contract that can drift, so these assertions fail if one comes back - and
+  // they pin the one open-coded shape that is deliberately left alone: the
+  // executionJitter-only guard, which neither helper can express without
+  // starting to delay a site that never did (that would be a behaviour change).
+  // ======================================================================
+  {
+    const read = (file) => readFileSync(join(h.BUILD, file), 'utf8');
+    const supportSrc = read('content/hook_support.js');
+    const hookFiles = readdirSync(join(h.BUILD, 'content'))
+      .filter((name) => /^hooks_.*\.js$/.test(name))
+      .sort()
+      .map((name) => ({ rel: 'content/' + name, src: read('content/' + name) }));
+
+    const localDefiners = hookFiles.filter((file) => file.src.includes('function defineInterfaceMethod'));
+    h.assert('the descriptor-faithful definer is defined once, in hook_support',
+      supportSrc.includes('function defineInterfaceMethod') &&
+      supportSrc.includes('globalThis.ssDefineInterfaceMethod = defineInterfaceMethod;') &&
+      localDefiners.length === 0,
+      localDefiners.length > 0
+        ? 'a hook file copied the definer again: ' + localDefiners.map((file) => file.rel).join(', ')
+        : 'content/hook_support.js no longer defines/publishes the shared definer');
+
+    const localJitters = hookFiles.filter((file) => /function jitter[A-Za-z]*\s*\(/.test(file.src));
+    h.assert('the three timing-jitter guards are published once, in hook_support',
+      supportSrc.includes('function jitter ()') &&
+      supportSrc.includes('globalThis.ssJitter = jitter;') &&
+      supportSrc.includes('function jitterFull ()') &&
+      supportSrc.includes('globalThis.ssJitterFull = jitterFull;') &&
+      supportSrc.includes('function jitterExecution ()') &&
+      supportSrc.includes('globalThis.ssJitterExecution = jitterExecution;') &&
+      localJitters.length === 0,
+      localJitters.length > 0
+        ? 'a hook file defines its own jitter guard: ' + localJitters.map((file) => file.rel).join(', ')
+        : 'content/hook_support.js no longer defines/publishes all three jitter guards');
+
+    // The three helpers cover every shape a hook used: delay only, delay plus
+    // execution, and execution only. A hook that names `ssTimingUtils` directly
+    // is either a fourth shape (extend the helpers) or the duplication coming
+    // back, so the gate refuses both instead of counting an exception.
+    const timingUses = hookFiles.filter((file) => file.src.includes('ssTimingUtils'));
+    h.assert('no hook file names ssTimingUtils, so every jitter call runs one guard',
+      timingUses.length === 0,
+      'still open-coded in: ' + timingUses.map((file) => file.rel).join(', '));
   }
 }

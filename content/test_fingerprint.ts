@@ -31,13 +31,13 @@
     try {
       if (detail === undefined) console.log(label);
       else console.log(label, detail);
-    } catch (e) { /* a console that refuses must not break the sample */ }
+    } catch (_) { /* a console that refuses must not break the sample */ }
   }
 
   function safe (fn, fallback) {
     try {
       return fn();
-    } catch (e) {
+    } catch (_) {
       return fallback;
     }
   }
@@ -338,7 +338,7 @@
     if (typeof mainSampler === 'function') {
       try {
         mainSamples = await mainSampler(MAIN_SAMPLE_IDS.slice());
-      } catch (e) {
+      } catch (_) {
         mainSamples = null;
       }
     }

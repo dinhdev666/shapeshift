@@ -17,6 +17,29 @@ export const FIXTURE_HTML =
   '<!doctype html><html><body><p>fixture</p></body></html>';
 
 /**
+ * The extension's own options page URL.
+ *
+ * Every spec that opens the control room needs the same
+ * `chrome-extension://<id>/options/options.html` string; it lives here so a
+ * change to the manifest's page path is one edit, not nine.
+ * @param extensionId - The unpacked extension's id.
+ * @returns The options page URL.
+ */
+export const optionsUrl = (extensionId: string): string =>
+  `chrome-extension://${extensionId}/options/options.html`;
+
+/**
+ * The extension's own toolbar popup URL.
+ *
+ * A Playwright page cannot be an action popup, so the specs open the popup as a
+ * tab; every one of them needs this same URL.
+ * @param extensionId - The unpacked extension's id.
+ * @returns The popup URL.
+ */
+export const popupUrl = (extensionId: string): string =>
+  `chrome-extension://${extensionId}/popup/popup.html`;
+
+/**
  * Wait until the MAIN world has installed its hooks.
  * @param page - Target page or frame.
  * @param timeout - Milliseconds before giving up.
@@ -396,6 +419,86 @@ export async function surfaceSnapshot(
       colorGamutP3: window.matchMedia('(color-gamut: p3)').matches,
       dynamicRangeHigh: window.matchMedia('(dynamic-range: high)').matches,
       ownedNavigatorKeys: Object.getOwnPropertyNames(navigator).length,
+    };
+  });
+}
+
+/**
+ * Run `source` as a Blob worker in the page and resolve its first message.
+ *
+ * The worker-realm specs all need the same probe shape: the extension's Worker
+ * wrapper only sees a worker that a page really constructs, so the code is
+ * handed over as a Blob (the manifest declares no web_accessible_resources, so
+ * a URL-loaded worker cannot be used) and the realm's own `postMessage` is
+ * awaited. The worker is terminated on its first message and the wait is
+ * bounded, so a wrapper that swallows the message fails the spec instead of
+ * hanging it.
+ * @param page - Target page.
+ * @param source - The worker script text.
+ * @returns The value the worker posted, or a rejection after 5 s.
+ */
+export async function runInWorker<T>(page: Page, source: string): Promise<T> {
+  const data = await page.evaluate(
+    (code) =>
+      new Promise((resolve, reject) => {
+        const worker = new Worker(
+          URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+        );
+        worker.onmessage = (event) => {
+          worker.terminate();
+          resolve(event.data);
+        };
+        setTimeout(() => reject(new Error('worker did not answer')), 5000);
+      }),
+    source
+  );
+  return data as T;
+}
+
+/**
+ * The popup shell's scroll and client heights plus the document height.
+ *
+ * The popup is documented as 380x600 without scrolling, so two specs measure
+ * the same three numbers against that contract: `.shell` is the scroll
+ * container (a clipped tail shows up as `scroll > client`) and the document
+ * must not grow past the 600px window Chrome clips it at.
+ * @param popup - The open popup page.
+ * @returns The shell's `scrollHeight`/`clientHeight` and the document's.
+ */
+export async function popupShellMetrics(
+  popup: Page
+): Promise<{ scroll: number; client: number; doc: number }> {
+  return popup.evaluate(() => {
+    const node = document.querySelector('.shell')!;
+    return {
+      scroll: node.scrollHeight,
+      client: node.clientHeight,
+      doc: document.documentElement.scrollHeight,
+    };
+  });
+}
+
+/**
+ * Read the rotation record the worker writes, as the storage contract in
+ * AGENTS.md §6 defines it.
+ *
+ * Both reads in the rotation spec are the same two fields of
+ * `ss_rotation_info` (the profile-wide counter and its timestamp), so the
+ * shape is coerced in one place; a hand-edited string cannot leak in here any
+ * more than it can in the worker's own writer.
+ * @param worker - The extension's background service worker.
+ * @returns The rotation count and the last rotation timestamp.
+ */
+export async function readRotationInfo(
+  worker: Worker
+): Promise<{ count: number; lastRotation: string | null }> {
+  return worker.evaluate(async () => {
+    const stored = await chrome.storage.local.get<{
+      ss_rotation_info?: { rotationCount?: number; lastRotation?: string };
+    }>('ss_rotation_info');
+    return {
+      count: (stored.ss_rotation_info || {}).rotationCount || 0,
+      lastRotation: (stored.ss_rotation_info || {}).lastRotation || null,
     };
   });
 }

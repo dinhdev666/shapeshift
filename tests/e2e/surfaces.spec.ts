@@ -341,16 +341,33 @@ test.describe('protected surfaces', () => {
       ).toBe(snap.dpr > 1);
     });
 
-    // 5. And the spoof is really applied: a deleted hook leaves the host panel and
-    //    the host ratio in place. One origin can draw the host's own panel by
-    //    chance - 1920x1080 alone carries 30% of the persona weight - so the proof
-    //    is spread across three origins, each with its own draw. With the surface
-    //    deleted every draw matches the host and this fails.
-    const shape = (snap) => `${snap.width}x${snap.height}|${snap.dpr}`;
+    // 5. And the spoof is really applied: a deleted hook leaves EVERY field at the
+    //    host's value. The comparison is therefore the whole display signature, not
+    //    just the panel and the ratio. One origin can draw the host's own panel by
+    //    chance - 1920x1080 carries 30% of the persona weight and the emulated
+    //    window is 1920x1080, which measured at about one origin in two - and a
+    //    panel-only comparison failed the suite on those draws even though the hook
+    //    had run. Measured on this host, the colour depth and the capability
+    //    answers cut the coincidence to about one origin in ten, so three
+    //    independent draws are enough evidence while a deleted surface still
+    //    matches the host in every field on every draw.
+    const signature = (snap) =>
+      [
+        snap.width,
+        snap.height,
+        snap.dpr,
+        snap.colorDepth,
+        snap.availHeight,
+        snap.availTop,
+        snap.srgb,
+        snap.p3,
+        snap.rec2020,
+        snap.highRange,
+      ].join('|');
     expect(
-      draws.map(({ snap }) => shape(snap)),
-      `all three protected origins reported the host display (${shape(real)}): ` +
+      draws.map(({ snap }) => signature(snap)),
+      `all three protected origins reported the host display (${signature(real)}): ` +
         'the screen surface is not being spoofed'
-    ).not.toEqual(draws.map(() => shape(real)));
+    ).not.toEqual(draws.map(() => signature(real)));
   });
 });

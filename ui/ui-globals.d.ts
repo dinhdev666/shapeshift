@@ -24,6 +24,9 @@ declare global {
   }
   var siteSettingDelta: (nextEntry: Record<string, any> | null, previousEntry: Record<string, any> | null) => SsSiteSettingDelta | null;
   var siteSettingDeltas: (next: Record<string, any> | null, previous: Record<string, any> | null) => Record<string, SsSiteSettingDelta>;
+  // The pure merge both controllers run in their dead-channel fallback (GAP-14),
+  // so neither carries its own copy.
+  var applySiteSettingDeltas: (store: Record<string, any> | null, origins: Record<string, SsSiteSettingDelta>) => Record<string, any>;
 
   // ui/copy.js: the user-facing copy both write surfaces share (GAP-53).
   var formatCount: (value: unknown) => string;

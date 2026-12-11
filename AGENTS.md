@@ -14,7 +14,7 @@ Core idea: derive a deterministic PRNG seed from `(persistent salt, page origin)
 manifest.json                 MV3 manifest (permissions, content scripts, CSP)
 background/service-worker.ts  Rotation alarms, stats aggregation, message router
 core/                         Pure engine, no DOM assumptions
-  config-schema.ts              Defaults, group table, presets (the one source)
+  config-schema.ts              Defaults, group table, presets and the ordered surface list (the one source)
   config.ts                     Config load/merge/defaults from chrome.storage
   hash.ts                       Deterministic seed derivation (KDF)
   prng.ts                       Xoshiro128** PRNG
@@ -28,10 +28,13 @@ core/                         Pure engine, no DOM assumptions
   global-types.d.ts             Ambient types for the globals core/ publishes
 content/                      Content scripts (ISOLATED world unless noted)
   hooks_*.ts                    One file per protected surface
-  hook_support.ts               Shared ssHookWrap every hook install body runs through
+  hook_support.ts               The shared helpers every hook runs through: ssHookWrap,
+                                ssHookTrack, ssJitter / ssJitterFull / ssJitterExecution,
+                                ssDefineInterfaceMethod
   bootstrap.ts                  Builds PRNG/env from config + origin
   stats_tracker.ts              Counts intercepted reads
-  test_fingerprint.ts           Self-test harness (diagnostic only)
+  test_fingerprint.ts           Self-test harness (diagnostic only; injected on demand by
+                                the Diagnostics pane, never listed in manifest.json)
   content_main.ts               Installs all registered hooks
   page_world_injector.ts        MAIN world: page-visible patches + bridge
   worker_shim.ts                MAIN world: worker-realm shim
@@ -39,14 +42,18 @@ content/                      Content scripts (ISOLATED world unless noted)
 popup/                        Toolbar popup — status, per-site toggle, rotation
 options/                      Full-page settings UI (the "control room")
 ui/                           Extension-page module both write surfaces load before their controller
-  site-settings.ts              The one ss_site_settings delta protocol (CORE-02)
+  site-settings.ts              The one ss_site_settings delta protocol: build a delta, apply it to
+                                the map a page just read (CORE-02)
   copy.ts                       The counters and refusal wording both pages print (GAP-53)
   dom.ts                        The toast and the awaited tab reload
   ui-globals.d.ts               Ambient types for the globals these three publish
-scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration); lib/ holds the shared helpers, tests/ the unit suites
+scripts/                      Node utilities (verify, compile, test, bench, build, icons, migration)
+  lib/                          Shared script helpers
+  tests/                        Node unit suites, one per area (discovered by scripts/lib/suites.ts)
 _locales/en/                  Message catalog the manifest's __MSG_*__ tokens resolve against
 images/                       Icon assets (16/32/48/128) + icon.png master + logo.svg
-tests/e2e/                    Playwright + axe specs against dist/
+tests/                        Playwright/axe specs only; its sole directory is e2e/
+  e2e/                          Browser specs against dist/ (`pnpm run test:e2e`)
 .github/workflows/            CI: the gate, ESLint, Prettier, typecheck, bench, e2e, commit lint
 build/                        GENERATED: the type-stripped .js Chrome loads
 dist/                         GENERATED: packaged build/ + docs, git-ignored
@@ -78,7 +85,7 @@ never commit them.
 
 ## 4. Adding a new protected surface
 
-1. Create `content/hooks_<surface>.ts` following the existing file shape: push an installer onto `globalThis.ssHookInstallers`, guard with `ssStealth`, read values from `ssConfig`, perturb using `ssPRNG`, and call `ssStatsTracker.increment('<surface>Reads')`.
+1. Create `content/hooks_<surface>.ts` following the existing file shape: push an installer onto `globalThis.ssHookInstallers`, guard with `ssStealth`, read values from `ssConfig`, perturb using `ssPRNG`, and call `globalThis.ssHookTrack('<surface>Reads')` (the tracker call is guarded once, in `content/hook_support.ts`).
 2. Add the file to the **ISOLATED** `content_scripts[0].js` array in `manifest.json`, before `bootstrap.js`. A core helper the surface needs goes in that same array with the other `core/` entries, ahead of the hooks (`core/antibot.ts` is the example).
 3. If the page must see the patch, add a MAIN-world counterpart: `content/page_world_injector.ts` for page APIs, `content/worker_shim.ts` for worker realms. The manifest declares no `web_accessible_resources` at all (IP-20), so nothing is injected by URL.
 4. Add the default to `core/config-schema.ts`, a `GROUPS` entry (which renders the toggle) in `options/options.ts`, and a chip in the `popup/popup.ts` module list if it deserves one.

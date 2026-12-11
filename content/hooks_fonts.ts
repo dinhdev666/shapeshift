@@ -148,10 +148,7 @@
           // Track statistics
           globalThis.ssHookTrack('fontReads');
 
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-            globalThis.ssTimingUtils.executionJitter();
-          }
+          globalThis.ssJitterFull();
 
           // Return the native TextMetrics exactly as the browser computed it.
           // Adding noise made measureText() values disagree with a real device
@@ -175,10 +172,10 @@
                 // the string "undefined" and answered a width for a call the
                 // browser rejects.
                 return origMeasureText.apply(this, arguments);
-              } catch (e) {
+              } catch (_) {
                 /* fall through to the native measurement */
               } finally {
-                try { this.font = original; } catch (e) { /* ignore */ }
+                try { this.font = original; } catch (_) { /* ignore */ }
               }
             }
           }
@@ -215,10 +212,7 @@
         // `arguments` and forwarded exactly as given.
         const installedCheck = function (font) {
           const text = arguments.length > 1 ? arguments[1] : undefined;
-          if (globalThis.ssTimingUtils) {
-            globalThis.ssTimingUtils.randomDelaySync();
-            globalThis.ssTimingUtils.executionJitter();
-          }
+          globalThis.ssJitterFull();
 
           // FEAT-01: the old blanket false -> true upgrade claimed every font
           // the page asked about, which is itself the fingerprint (and it
@@ -238,7 +232,7 @@
             enumerable: nativeDesc ? nativeDesc.enumerable : false,
             configurable: true
           });
-        } catch (e) {
+        } catch (_) {
           // A frozen prototype must never mean the protection silently
           // disappears from the log, but inventing an own property on the
           // instance is the leak IP-31 removed, so the native stays.
