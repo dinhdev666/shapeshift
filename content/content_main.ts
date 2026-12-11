@@ -245,4 +245,58 @@
       return true; // keep the channel open for the async reply
     });
   }
+
+  // FEAT-03: the MAIN-world half of the self-test. Every digest the report used
+  // to print was sampled HERE, in the ISOLATED realm, so a MAIN world that never
+  // installed - or that was patched differently - looked identical to a healthy
+  // one. The report now asks the page world, over the SAME private port the
+  // counters use (IMP-16), for the value a page reads on the cheap surfaces, and
+  // prints a per-surface "page == self-test" verdict.
+  //
+  // `ssStatsTracker` owns this world's end of that port; `postToMain` /
+  // `onMainMessage` are the additive request/reply pair content/stats_tracker.js
+  // publishes for exactly this. The page holds no end of the port, so the
+  // request and its reply are unreachable from page script. A realm with no
+  // bridge (a challenge frame, an opaque-origin document before its retry)
+  // resolves `null` and the report marks every surface `unavailable`.
+  const MAIN_SAMPLE_TIMEOUT_MS = 1000;
+  type MainBridge = {
+    onMainMessage?: (listener: (data: any) => boolean | void) => (() => void) | void;
+    postToMain?: (message: unknown) => boolean;
+  };
+  const bindMainSampler = (globalThis as unknown as {
+    ssBindMainSampler?: (fn: (ids: string[]) => Promise<Record<string, unknown> | null>) => boolean;
+  }).ssBindMainSampler;
+  if (typeof bindMainSampler === 'function') {
+    bindMainSampler(function (ids: string[]) {
+      return new Promise<Record<string, unknown> | null>(function (resolve) {
+        const bridge = globalThis.ssStatsTracker as unknown as MainBridge | undefined;
+        if (!Array.isArray(ids) || ids.length === 0 || !bridge ||
+            typeof bridge.onMainMessage !== 'function' || typeof bridge.postToMain !== 'function') {
+          resolve(null);
+          return;
+        }
+        let settled = false;
+        let unsubscribe: (() => void) | void = undefined;
+        const finish = function (value: Record<string, unknown> | null) {
+          if (settled) return;
+          settled = true;
+          if (typeof unsubscribe === 'function') unsubscribe();
+          resolve(value);
+        };
+        unsubscribe = bridge.onMainMessage(function (data) {
+          if (!data || data.type !== 'SS_MAIN_SAMPLE_RESULT' || data.protocol !== 1) return false;
+          finish(data.samples && typeof data.samples === 'object' ? data.samples : null);
+          return true;
+        });
+        if (!bridge.postToMain({ type: 'SS_MAIN_SAMPLE', protocol: 1, surfaces: ids })) {
+          finish(null);
+          return;
+        }
+        // A MAIN world that never installed answers nothing at all, so the
+        // diagnostic has to give up rather than hold the Options request open.
+        setTimeout(function () { finish(null); }, MAIN_SAMPLE_TIMEOUT_MS);
+      });
+    });
+  }
 })();
