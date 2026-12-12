@@ -744,3 +744,84 @@ test.describe('round 5 — the Settings page acts on a real page', () => {
     await site.close();
   });
 });
+
+test.describe('settings row alignment', () => {
+  // UI-23: the row's text block lives inside the row's <label>, so the flexible
+  // item is the label. It stayed `flex-grow: 0` while the stylesheet set
+  // `flex: 1` on the inner div - which a block cannot use - so every switch,
+  // range, number field and select sat just after the words and the rest of the
+  // row was empty. The class rule is pinned in scripts/tests/ui-contract.ts; this
+  // measures what the user sees, because the failure was missing geometry rather
+  // than a missing class.
+  const PANES: Array<[string, string]> = [
+    ['#tab-surfaces', '#groupSurfaces'],
+    ['#tab-network', '#groupNetwork'],
+    ['#tab-identity', '#groupIdentity'],
+    ['#tab-advanced', '#groupCrypto'],
+    ['#tab-advanced', '#groupDebug'],
+  ];
+
+  test('every settings control sits on the right edge of its row', async ({
+    page,
+    extensionId,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(optionsUrl(extensionId));
+
+    const offenders: string[] = [];
+    let measured = 0;
+    for (const [tab, group] of PANES) {
+      await page.click(tab);
+      await page.waitForSelector(`${group} .row`, { timeout: 15000 });
+      const rows = await page.$$eval(`${group} .row`, (nodes) =>
+        nodes.map((row) => {
+          const control = row.querySelector('.row-control, .switch');
+          if (!control) return null;
+          const rowBox = row.getBoundingClientRect();
+          const controlBox = control.getBoundingClientRect();
+          const text = row.querySelector('.row-text');
+          const textBox = text ? text.getBoundingClientRect() : null;
+          return {
+            label: row.querySelector('strong')?.textContent || group,
+            kind: control.querySelector('select')
+              ? 'select'
+              : control.querySelector('input[type="range"]')
+                ? 'range'
+                : control.querySelector('input[type="number"]')
+                  ? 'number'
+                  : control.classList.contains('switch')
+                    ? 'switch'
+                    : 'control',
+            gapRight: Math.round(rowBox.right - controlBox.right),
+            gapText: textBox
+              ? Math.round(controlBox.left - textBox.right)
+              : Number.POSITIVE_INFINITY,
+          };
+        })
+      );
+      for (const row of rows) {
+        if (!row) continue;
+        measured += 1;
+        // The row's `gap` is 16px, so a control pushed to the right edge leaves
+        // exactly that between itself and the text block. A control that sits
+        // after the words has no gap to the right edge of the row at all.
+        if (row.gapRight > 1 || row.gapText < 8) {
+          offenders.push(
+            `${row.label} (${row.kind}): ${row.gapRight}px from the right edge, ` +
+              `${row.gapText}px after the text`
+          );
+        }
+      }
+    }
+
+    expect(
+      measured,
+      'no settings row was measured, so the assertion proves nothing'
+    ).toBeGreaterThan(20);
+    expect(
+      offenders,
+      'a settings control is not right-aligned: the row label has to be the flex ' +
+        'item that grows (.row-main in options.css)'
+    ).toEqual([]);
+  });
+});
