@@ -547,6 +547,25 @@ export async function run (h) {
     'AGENTS section 5 asks for all three states on anything interactive');
 
   // -------------------------------------------------------------------------
+  // UI-23: the settings row's <label> is the flex item that grows.
+  //
+  // `makeRow` puts the text block (`.row-text`) inside the row's <label>, so the
+  // flexible item is the label. The stylesheet only gave `.row-text` `flex: 1`,
+  // which a plain div inside a block cannot use, so the label stayed
+  // `flex-grow: 0`: every switch, range, number field and select sat just after
+  // the words with the rest of the row empty. Both halves of the mechanism are
+  // pinned here; the rendered geometry is measured in tests/e2e/ui.spec.ts,
+  // because a missing `flex-grow` is not a missing class and IMP-05 cannot see it.
+  // -------------------------------------------------------------------------
+  const rowMainRule = /\.row-main\s*\{([^}]*)\}/.exec(optionsCss);
+  h.assert('UI-23 the settings row label is the flexible item',
+    optionsJs.indexOf("label.className = 'row-main'") !== -1 &&
+    !!rowMainRule && /flex:\s*1/.test(rowMainRule[1]),
+    optionsJs.indexOf("label.className = 'row-main'") === -1
+      ? 'makeRow no longer marks its label, so the controls sit next to the text'
+      : (rowMainRule ? rowMainRule[1].trim() : '.row-main has no rule'));
+
+  // -------------------------------------------------------------------------
   // UI-13: the two halves of one product print the same number the same way.
   // -------------------------------------------------------------------------
   h.assert('UI-13 formatCount matches the popup for thousands',

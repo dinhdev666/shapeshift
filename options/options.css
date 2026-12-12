@@ -306,6 +306,11 @@ body::-webkit-scrollbar-track { background: transparent; }
 .site-item[hidden], .preset[hidden], .empty[hidden] { display: none; }
 .no-match { font-size: 12.5px; }
 .row:last-child { border-bottom: none; }
+/* UI-23: the row's <label> is the flex item that grows, so every control -
+   switch, range, number field, select - lands on the right edge of the row
+   instead of just after the words. `.row-text` stays flexible for the sites
+   panes, which put it directly inside their own flex row. */
+.row-main { flex: 1; min-width: 0; }
 .row-text { flex: 1; min-width: 0; }
 .row-text strong { display: block; font-size: 13.5px; font-weight: 560; }
 .row-text span { display: block; font-size: 12.5px; color: var(--text-faint); margin-top: 2px; }

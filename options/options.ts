@@ -765,7 +765,16 @@ function makeRow(item: any): HTMLElement {
   // The visible text block is a <label> bound to the row's control: previously it
   // was a plain <div> with <strong>, so no control was programmatically labelled
   // by the words sitting next to it.
+  //
+  // UI-23: the label is the row's flexible item. When the text block became a
+  // child of this label, `.row-text { flex: 1 }` stopped doing anything - it
+  // styles a div inside a block, and the flex item was the label, which stayed
+  // `flex-grow: 0`. Every switch, range, number field and select therefore sat
+  // just after its text instead of at the right edge of the row, leaving the rest
+  // of the row empty. `row-main` is the flex item that grows; the inner
+  // `.row-text` is what the sites panes still lay out directly.
   const label = document.createElement('label');
+  label.className = 'row-main';
   label.htmlFor = controlId(item.key);
   label.appendChild(rowTextNode(item.name, item.desc));
   row.appendChild(label);
