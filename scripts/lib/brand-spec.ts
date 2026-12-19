@@ -51,7 +51,7 @@ export function markParts () {
 }
 
 // 45 degrees across the glyph's own bounding box.
-export function markGradient (id) {
+function markGradient (id) {
   return `<linearGradient id="${id}" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">${stops()}</linearGradient>`;
 }
 

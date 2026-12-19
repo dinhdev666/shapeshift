@@ -9,6 +9,7 @@
 // waiting for a human to notice.
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { stripJsComments } from '../lib/source-scan.ts';
 
 export const name = 'UI contract (options + popup)';
 
@@ -64,16 +65,6 @@ function contrast (a, b) {
 function cssVar (css, token) {
   const match = new RegExp('\\n\\s*' + token + '\\s*:\\s*([^;]+);').exec(css);
   return match ? match[1].trim() : '';
-}
-
-/**
- * Drop `//` line comments so the source scans below count code, not prose about
- * code. A comment that names a call site must never satisfy a call-site count.
- * @param {string} source - JavaScript source.
- * @returns {string} The same source without line comments.
- */
-function stripComments (source) {
-  return source.replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1');
 }
 
 /**
@@ -275,9 +266,9 @@ export async function run (h) {
   // `chrome.tabs.reload()` is called in exactly one place in the whole runtime:
   // the shared reloadTab() in ui/dom.js. A private call site in either controller
   // is the duplication this row exists to prevent.
-  const optionsReloads = (stripComments(optionsJs).match(/chrome\.tabs\.reload\(/g) || []).length;
-  const popupReloads = (stripComments(popupJs).match(/chrome\.tabs\.reload\(/g) || []).length;
-  const sharedReloads = (stripComments(sharedDomSrc).match(/chrome\.tabs\.reload\(/g) || []).length;
+  const optionsReloads = (stripJsComments(optionsJs).match(/chrome\.tabs\.reload\(/g) || []).length;
+  const popupReloads = (stripJsComments(popupJs).match(/chrome\.tabs\.reload\(/g) || []).length;
+  const sharedReloads = (stripJsComments(sharedDomSrc).match(/chrome\.tabs\.reload\(/g) || []).length;
   h.assert('UI-16 the runtime has exactly one chrome.tabs.reload call site',
     optionsReloads === 0 && popupReloads === 0 && sharedReloads === 1,
     'options: ' + optionsReloads + ', popup: ' + popupReloads + ', ui/dom.js: ' + sharedReloads);

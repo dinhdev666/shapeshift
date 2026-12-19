@@ -266,76 +266,43 @@
       }
     });
 
-    // Hook RTCRtpSender.getCapabilities (WebRTC codec fingerprinting)
-    safeWrap(() => {
-      if (!window.RTCRtpSender || !RTCRtpSender.getCapabilities) return;
-
-      const origGetCapabilities = RTCRtpSender.getCapabilities;
+    // P1 2.3: swap a private copy, indexed from (seed, kind), so two calls agree
+    // and the shared native result is never mutated in place.
+    function installRtpCapabilityHook (ctor, label, rollKey) {
+      if (!ctor || !ctor.getCapabilities) return;
+      const origGetCapabilities = ctor.getCapabilities;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(RTCRtpSender.getCapabilities)) {
-        RTCRtpSender.getCapabilities = function(kind) {
+      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(ctor.getCapabilities)) {
+        ctor.getCapabilities = function(kind) {
           globalThis.ssJitter();
 
           const capabilities = origGetCapabilities.call(this, kind);
 
-          // P1 2.3: the swap used to be drawn from a streaming PRNG on every
-          // call and applied to the object the native method returned, so two
-          // getCapabilities('video') calls disagreed and the shared native
-          // result was mutated in place. Swap a private copy, indexed from
-          // (seed, kind) so the order is stable across calls.
           if (capabilities && capabilities.codecs && capabilities.codecs.length > 1) {
             const codecs = capabilities.codecs.slice();
-            const roll = stableRoll('rtp-sender', kind || '');
+            const roll = stableRoll(rollKey, kind || '');
             const idx1 = Math.floor(roll * codecs.length);
             const idx2 = (idx1 + 1 + Math.floor(roll * 997) % (codecs.length - 1)) % codecs.length;
             [codecs[idx1], codecs[idx2]] = [codecs[idx2], codecs[idx1]];
 
             const copy = Object.assign({}, capabilities);
             copy.codecs = codecs;
-            log(`[shapeshift][media] RTCRtpSender.getCapabilities: Shuffled codec order for ${kind}`);
+            log(`[shapeshift][media] ${label}.getCapabilities: Shuffled codec order for ${kind}`);
             return copy;
           }
 
           return capabilities;
         };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(RTCRtpSender.getCapabilities);
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(ctor.getCapabilities);
 
-        log('[shapeshift][media] RTCRtpSender.getCapabilities hooked');
+        log(`[shapeshift][media] ${label}.getCapabilities hooked`);
       }
-    });
+    }
+
+    // Hook RTCRtpSender.getCapabilities (WebRTC codec fingerprinting)
+    safeWrap(() => installRtpCapabilityHook(window.RTCRtpSender, 'RTCRtpSender', 'rtp-sender'));
 
     // Hook RTCRtpReceiver.getCapabilities
-    safeWrap(() => {
-      if (!window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
-
-      const origGetCapabilities = RTCRtpReceiver.getCapabilities;
-      // GAP-85: guard and mark the installed wrapper, not the captured native.
-      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(RTCRtpReceiver.getCapabilities)) {
-        RTCRtpReceiver.getCapabilities = function(kind) {
-          globalThis.ssJitter();
-
-          const capabilities = origGetCapabilities.call(this, kind);
-
-          // Same fix as the sender above: copy, then swap deterministically.
-          if (capabilities && capabilities.codecs && capabilities.codecs.length > 1) {
-            const codecs = capabilities.codecs.slice();
-            const roll = stableRoll('rtp-receiver', kind || '');
-            const idx1 = Math.floor(roll * codecs.length);
-            const idx2 = (idx1 + 1 + Math.floor(roll * 997) % (codecs.length - 1)) % codecs.length;
-            [codecs[idx1], codecs[idx2]] = [codecs[idx2], codecs[idx1]];
-
-            const copy = Object.assign({}, capabilities);
-            copy.codecs = codecs;
-            log(`[shapeshift][media] RTCRtpReceiver.getCapabilities: Shuffled codec order for ${kind}`);
-            return copy;
-          }
-
-          return capabilities;
-        };
-        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(RTCRtpReceiver.getCapabilities);
-
-        log('[shapeshift][media] RTCRtpReceiver.getCapabilities hooked');
-      }
-    });
+    safeWrap(() => installRtpCapabilityHook(window.RTCRtpReceiver, 'RTCRtpReceiver', 'rtp-receiver'));
   });
 })();

@@ -843,7 +843,7 @@ export async function run (h) {
     typeof unknownField.stored === 'number' && !Number.isFinite(unknownField.stored) &&
     unknownField.shown === '3',
     JSON.stringify(unknownField));
-  const controlRowSrc = sliceBetween(js, 'function controlRow(item, config) {', '// GAP-96:');
+  const controlRowSrc = sliceBetween(js, 'function controlRow(item, config) {', 'function renderGroups(config) {');
   h.assert('PROP-29 the number branch sets min, max and step from the bounds table',
     controlRowSrc.indexOf('const bounds = numberBounds(item.key);') !== -1 &&
     controlRowSrc.indexOf('input.min = String(bounds.min);') !== -1 &&
@@ -1742,10 +1742,13 @@ export async function run (h) {
   h.assert('GAP-96 the service-worker block is a plain switch in the Advanced group',
     swItems.length === 1 && !swItems[0].range && !swItems[0].select && !swItems[0].number,
     'the toggle is missing or is not a plain switch');
+  const groupedKeys = (groupsBody.match(/key: '([^']+)'/g) || [])
+    .map((token) => token.replace(/^key: '|'$/g, ''));
+  const undeclaredKeys = groupedKeys.filter((key) => !Object.prototype.hasOwnProperty.call(defaults, key));
   h.assert('GAP-96 a toggle for a key the schema has not declared is not rendered',
-    js.indexOf('item.requiresKey && !schemaKnowsKey(item.key)') !== -1 &&
-    js.indexOf('function schemaKnowsKey') !== -1,
-    'the page renders an option the save path would validate away');
+    groupedKeys.length > 0 && undeclaredKeys.length === 0 &&
+    js.indexOf('item.requiresKey') === -1 && js.indexOf('function schemaKnowsKey') === -1,
+    'undeclared keys: ' + undeclaredKeys.join(', '));
   h.assert('GAP-96 the block ships off by default',
     defaults.blockServiceWorkers === false,
     'blockServiceWorkers default = ' + String(defaults.blockServiceWorkers) +

@@ -245,7 +245,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } catch (error) {
     console.error('[ShapeShift] message handler threw:', error);
     reportWorkerError('onMessage', error).catch(function () { /* reporter failed */ });
-    try { sendResponse({ success: false, error: error && error.message ? error.message : String(error) }); } catch (_) { /* channel already closed */ }
+    try { sendResponse({ success: false, error: errorText(error) }); } catch (_) { /* channel already closed */ }
     return false;
   }
 });
@@ -605,7 +605,7 @@ function handleMessage (message, sender, sendResponse) {
       sendResponse(result);
     }).catch((error) => {
       console.error('Failed to update site settings:', error);
-      sendResponse({ success: false, error: error && error.message ? error.message : String(error), code: 'write-failed' });
+      sendResponse({ success: false, error: errorText(error), code: 'write-failed' });
     });
     return true;
   }
@@ -656,7 +656,7 @@ function handleMessage (message, sender, sendResponse) {
       // "use Generate new identity" instead of "rotation failed".
       sendResponse({
         success: false,
-        error: error && error.message ? error.message : String(error),
+        error: errorText(error),
         code: (error && error.code) || 'rotation-failed'
       });
     });
@@ -896,6 +896,15 @@ function reportedOriginRotation (rotationInfo) {
   return typeof raw === 'string' && Number.isFinite(Date.parse(raw)) ? raw : null;
 }
 
+function rotationMeta (rotationInfo) {
+  return {
+    lastRotation: reportedLastRotation(rotationInfo),
+    rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
+    perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
+    lastOriginRotation: reportedOriginRotation(rotationInfo)
+  };
+}
+
 // GET_ROTATION_STATUS: the two dated schedules - the global interval and the
 // shortest per-origin one - answered with the same record, field for field, and
 // the popup renders every field. `source`, `intervalHours` and `nextRotation`
@@ -908,10 +917,7 @@ function rotationStatus (source, intervalHours, nextRotation, rotationInfo, rota
     source: source,
     intervalHours: intervalHours,
     nextRotation: nextRotation,
-    lastRotation: reportedLastRotation(rotationInfo),
-    rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
-    perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
-    lastOriginRotation: reportedOriginRotation(rotationInfo),
+    ...rotationMeta(rotationInfo),
     rotateOnStartup: rotateOnStartup || false
   };
 }
@@ -1236,7 +1242,7 @@ async function reportPageDiagnostics (patch, fromTab?) {
 // The overflow message also lands in the worker console, because a failure that
 // only shows up in a Diagnostics pane the user never opens is still invisible.
 function reportWorkerError (where, error) {
-  const detail = error && error.message ? error.message : String(error);
+  const detail = errorText(error);
   return updateDiagnostics(function (current) {
     current.lastWorkerError = String(where || 'worker') + ': ' + detail;
     current.lastWorkerErrorAt = new Date().toISOString();
@@ -1627,7 +1633,7 @@ async function runMainInject(sender, stampKey) {
   } catch (e) {
     // A frame that navigated away between the request and the call is normal;
     // report it so Diagnostics can show a page that stayed unprotected.
-    return { success: false, error: e && e.message ? e.message : String(e) };
+    return { success: false, error: errorText(e) };
   }
   // GAP-49: the stamp is written only AFTER the injection resolved. It used to
   // be written before the attempt, so a failed executeScript (a frame that
@@ -2539,6 +2545,15 @@ async function checkAndRotateFingerprint(): Promise<void> {
   }
 }
 
+// CORE-16: create-or-replace an alarm and skip the write when the period is
+// already right. Never clear first: an eviction between clear and create would
+// leave the profile with no alarm until the next install or browser start.
+async function ensurePeriodicAlarm (alarmName: string, periodInMinutes: number): Promise<void> {
+  const existing = typeof chrome.alarms.get === 'function' ? await chrome.alarms.get(alarmName) : null;
+  if (existing && existing.periodInMinutes === periodInMinutes) return;
+  await chrome.alarms.create(alarmName, { periodInMinutes });
+}
+
 // Setup alarm to periodically check for rotation
 async function setupRotationAlarm(): Promise<void> {
   const result = await chrome.storage.local.get(['ssConfig']);
@@ -2588,16 +2603,7 @@ async function setupRotationAlarm(): Promise<void> {
   // so exactly one of the two fires rotates.
   const periodInMinutes = Math.max(1, Math.round(shortestHours * 30));
 
-  // CORE-16: this used to be clear-then-create. An eviction between the two
-  // calls left the profile with NO rotation alarm at all, and nothing re-arms it
-  // until the next install or browser start - auto-rotation silently stopped for
-  // good. `alarms.create` with an existing name replaces it in place, so the
-  // create is atomic from the caller's point of view and no clear is needed. The
-  // period is compared first so an unchanged schedule is not re-armed (which
-  // would push the next fire into the future on every startup).
-  const existing = typeof chrome.alarms.get === 'function' ? await chrome.alarms.get(alarmName) : null;
-  if (existing && existing.periodInMinutes === periodInMinutes) return;
-  await chrome.alarms.create(alarmName, { periodInMinutes });
+  await ensurePeriodicAlarm(alarmName, periodInMinutes);
 }
 
 // Listen for alarm
@@ -3029,20 +3035,14 @@ async function getRotationStatus(): Promise<Record<string, any>> {
           enabled: true,
           source: 'startup',
           nextRotation: null,
-          lastRotation: reportedLastRotation(rotationInfo),
-          rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
-          perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
-          lastOriginRotation: reportedOriginRotation(rotationInfo),
+          ...rotationMeta(rotationInfo),
           rotateOnStartup: true
         };
       }
       return {
         enabled: false,
         nextRotation: null,
-        lastRotation: reportedLastRotation(rotationInfo),
-        rotationCount: rotationCountValue(rotationInfo, 'rotationCount'),
-        perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'),
-        lastOriginRotation: reportedOriginRotation(rotationInfo)
+        ...rotationMeta(rotationInfo)
       };
     }
     return rotationStatus('per-origin', perOriginHours, perOriginNext ? perOriginNext.toISOString() : null, rotationInfo, config.rotateOnStartup);
@@ -3360,13 +3360,8 @@ async function setupSaltGuardAlarm(): Promise<void> {
   const result = await chrome.storage.local.get(['ssConfig']);
   const config: Record<string, any> = result.ssConfig || {};
   const period = Math.min(1440, Math.max(1, Number(config.saltGuardIntervalMinutes) || 30));
-  // CORE-16: create-or-replace first and never clear a live alarm. The old
-  // clear-then-create opened a window in which the profile had NO salt-guard
-  // alarm, and an eviction there stopped the bfcache staleness check until the
-  // next install or browser start.
-  const existing = typeof chrome.alarms.get === 'function' ? await chrome.alarms.get(SALT_GUARD_ALARM) : null;
-  if (existing && existing.periodInMinutes === period) return;
-  await chrome.alarms.create(SALT_GUARD_ALARM, { periodInMinutes: period });
+  // CORE-16: create-or-replace first and never clear a live alarm.
+  await ensurePeriodicAlarm(SALT_GUARD_ALARM, period);
 }
 
 // A completed load refreshes the stamp so only a bfcache restore can leave a tab

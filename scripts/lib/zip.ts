@@ -11,7 +11,8 @@
 // read: a local file header per entry, then the central directory, then the
 // end-of-central-directory record.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join, relative, sep, dirname } from 'node:path';
+import { join, sep, dirname } from 'node:path';
+import { crc32 } from './crc32.ts';
 
 // 2020-01-01 00:00:00 in DOS form: bits 15-9 year-1980, 8-5 month, 4-0 day.
 const FIXED_DOS_TIME = 0;
@@ -25,35 +26,6 @@ const VERSION = 20;
 const FLAG_UTF8 = 0x0800;
 const METHOD_STORE = 0;
 
-let crcTable = null;
-
-/**
- * The CRC-32 table, built once.
- * @returns {Uint32Array} 256 precomputed values.
- */
-function crc32Table () {
-  if (crcTable) return crcTable;
-  crcTable = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    crcTable[i] = c >>> 0;
-  }
-  return crcTable;
-}
-
-/**
- * CRC-32 of a buffer, as the ZIP specification requires.
- * @param {Buffer} buf - Entry contents.
- * @returns {number} Unsigned CRC-32.
- */
-function crc32 (buf) {
-  const table = crc32Table();
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 /**
  * Every file under `srcDir`, as `/`-separated paths relative to it, sorted.
  *
@@ -62,7 +34,7 @@ function crc32 (buf) {
  * @param {string} srcDir - Directory to walk.
  * @returns {string[]} Relative entry names.
  */
-export function zipEntries (srcDir) {
+function zipEntries (srcDir) {
   const out = [];
   const walk = (rel) => {
     const abs = rel === '' ? srcDir : join(srcDir, rel);
@@ -156,14 +128,4 @@ export function writeZip (srcDir, outFile) {
   mkdirSync(dirname(outFile), { recursive: true });
   writeFileSync(outFile, buf);
   return { entries: zipEntries(srcDir).length, bytes: buf.length, outFile: outFile };
-}
-
-/**
- * Repo-relative path of a file inside a walked tree, for diagnostics.
- * @param {string} root - Tree the walk started at.
- * @param {string} abs - Absolute file path.
- * @returns {string} `/`-separated relative path.
- */
-export function zipRel (root, abs) {
-  return relative(root, abs).split(sep).join('/');
 }

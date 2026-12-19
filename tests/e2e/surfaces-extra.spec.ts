@@ -16,7 +16,7 @@
 // Run with: npx playwright test --project=chromium-extension tests/e2e/surfaces-extra.spec.ts
 import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures.js';
-import { openOrigin, surfaceSnapshot, waitForHooks } from './helpers.js';
+import { openOrigin, sampleAcrossReload, surfaceSnapshot } from './helpers.js';
 
 const ORIGIN = 'https://extra-surfaces.test';
 const OTHER_ORIGIN = 'https://extra-surfaces-other.test';
@@ -28,12 +28,7 @@ const OTHER_ORIGIN = 'https://extra-surfaces-other.test';
  * @returns Both samples.
  */
 async function twice<T>(page: Page, read: () => Promise<T>): Promise<[T, T]> {
-  await openOrigin(page, ORIGIN);
-  const first = await read();
-  await page.reload();
-  await waitForHooks(page);
-  const second = await read();
-  return [first, second];
+  return sampleAcrossReload(page, ORIGIN, read);
 }
 
 test.describe('surfaces without prior browser coverage', () => {
