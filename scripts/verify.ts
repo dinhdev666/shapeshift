@@ -3024,8 +3024,11 @@ const syncChecks = [
   ['options can pull the synced config', syncOptionsSrc.includes('pullConfigFromSync')],
   ['the pull normalizes then validates',
     // IMP-71 added the lastError read inside the callback, so the normalize and
-    // validate calls sit further from the function head than they used to.
-    /pullConfigFromSync[\s\S]{0,1600}ssNormalizeConfig[\s\S]{0,900}ssValidateConfig/.test(syncOptionsSrc)],
+    // validate calls sit further from the function head than they used to. The
+    // three write paths now share prepareConfigForStorage(), so the pull must
+    // reach that helper and the helper must still run normalize then validate.
+    /function prepareConfigForStorage\s*\([\s\S]*?ssNormalizeConfig[\s\S]*?ssValidateConfig/.test(syncOptionsSrc) &&
+    /pullConfigFromSync[\s\S]{0,1600}prepareConfigForStorage\s*\(/.test(syncOptionsSrc)],
   ['the pull writes only ssConfig', syncOptionsSrc.includes('set({ ssConfig: cleaned })')],
   ['the pull control exists and is labelled',
     syncOptionsSrc.includes("'pullSyncBtn'") && syncOptionsSrc.includes('Pull settings from sync')],

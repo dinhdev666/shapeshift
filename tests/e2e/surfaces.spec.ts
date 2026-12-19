@@ -15,6 +15,7 @@ import { test, expect } from './fixtures.js';
 import {
   openOrigin,
   reloadUnprotected,
+  sampleAcrossReload,
   setSiteEnabled,
   surfaceSnapshot,
   waitForChange,
@@ -91,11 +92,11 @@ async function snapshotTwice(
   page: Page,
   origin: string
 ): Promise<{ first: Snapshot; second: Snapshot }> {
-  await openOrigin(page, origin);
-  const first = (await surfaceSnapshot(page)) as Snapshot;
-  await page.reload();
-  await waitForHooks(page);
-  const second = (await surfaceSnapshot(page)) as Snapshot;
+  const [first, second] = await sampleAcrossReload(
+    page,
+    origin,
+    async () => (await surfaceSnapshot(page)) as Snapshot
+  );
   return { first, second };
 }
 

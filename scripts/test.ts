@@ -319,7 +319,8 @@ assert('MAIN-world injector hashes its per-read values',
 assert('MAIN-world canvas noise is folded into a 256-entry table, not per byte',
   injectorSrc.includes('const CANVAS_NOISE_TABLE = new Float64Array(256)') &&
   injectorSrc.includes('fnvUpdate(canvasPrefixState, i)') &&
-  injectorSrc.includes('CANVAS_NOISE_TABLE[x & 0xff]') &&
+  injectorSrc.includes('function lowbias32 (value)') &&
+  injectorSrc.includes('CANVAS_NOISE_TABLE[lowbias32(index) & 0xff]') &&
   injectorSrc.includes('function canvasPixelNoise(index)') &&
   !injectorSrc.includes("hashString(canvasSeed + ':' + index)") &&
   !injectorSrc.includes('fnvUpdate(canvasPrefixState, index)'),
@@ -772,7 +773,10 @@ assert('neither world leaks an extension marker into a vendor string',
 // about one codec. Both worlds now answer from a single per-codec record.
 assert('media capabilities answer from one per-codec record',
   mediaSrc.includes('function stableRoll') &&
-  mediaSrc.includes("stableRoll('rtp-sender'") &&
+  mediaSrc.includes('function installRtpCapabilityHook (ctor, label, rollKey)') &&
+  mediaSrc.includes("installRtpCapabilityHook(window.RTCRtpSender, 'RTCRtpSender', 'rtp-sender')") &&
+  mediaSrc.includes("installRtpCapabilityHook(window.RTCRtpReceiver, 'RTCRtpReceiver', 'rtp-receiver')") &&
+  mediaSrc.includes('stableRoll(rollKey, kind') &&
   mediaSrc.includes("':codec:' + family") &&
   injectorSrc.includes("':codec:' + family"),
   'canPlayType and isTypeSupported no longer share one per-codec derivation');

@@ -28,7 +28,7 @@ const SUITE_DIR = join(HERE, '..', 'tests');
  * `h.assert` with a label and no condition, or reads a path that is not a
  * string.
  */
-export interface SuiteHost {
+interface SuiteHost {
   assert: (label: string, condition: unknown, detail?: string) => void;
   section: (name: string) => void;
   ROOT: string;

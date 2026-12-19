@@ -8,7 +8,7 @@ import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ROOT } from './emit.ts';
 
-export const ASSET_DIRS = ['images', '_locales'];
+const ASSET_DIRS = ['images', '_locales'];
 
 export const ASSET_FILES = [
   'manifest.json',
