@@ -110,7 +110,8 @@ const GROUPS = {
     // controls a block the page actually performs. IMP-95: this row used to
     // carry `requiresKey: true` and a comment calling the key "opt-in rather
     // than required". The key is in the schema, so the flag never fired and the
-    // comment described a distinction that does not exist - both are gone.
+    // comment described a distinction that does not exist - the flag, its
+    // unused render guard and the comment are all gone.
     { key: 'blockServiceWorkers', name: 'Block service workers', desc: 'Stop protected pages from registering a service worker, so fingerprint reads cannot move into a realm ShapeShift does not shape. Sites that need one, e.g. offline caching, will fail to register it.' },
     // IMP-1: both keys were read by background/service-worker.js but had no
     // control anywhere, so the bfcache guard cadence and the rotation reload
@@ -680,27 +681,33 @@ async function clearAllSiteSettings(): Promise<boolean> {
 // --- reset (BUG-01) end ---
 
 // --- config write path (IMP-08, FEAT-03) begin ---
-// One write path for ssConfig: drop the phantom `mode` alias, normalize legacy
-// flat keys, validate against the schema, stamp the schema version and persist
-// only the validated subset - so a stray key, an out-of-range number or a
-// wrong-typed boolean can never reach the hooks. The save button, the per-group
-// restore control and nothing else write a full config, so they cannot drift.
+// One write path for ssConfig: normalize legacy flat keys, validate against the
+// schema, stamp the schema version and persist only the validated subset - so a
+// stray key, an out-of-range number or a wrong-typed boolean can never reach
+// the hooks. Save, per-group reset, import and sync pull all prepare a config
+// through this helper, so they cannot drift apart.
+function prepareConfigForStorage(raw: Record<string, any>): { cleaned: Record<string, any>; dropped: string[] } {
+  const normalized = typeof globalThis.ssNormalizeConfig === 'function'
+    ? globalThis.ssNormalizeConfig(raw) : raw;
+  const validated = typeof globalThis.ssValidateConfig === 'function'
+    ? globalThis.ssValidateConfig(normalized) : { valid: normalized, dropped: [] };
+  const cleaned = Object.assign({}, validated.valid);
+  cleaned.ssConfigVersion = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.version) || 1;
+  return { cleaned, dropped: Array.isArray(validated.dropped) ? validated.dropped : [] };
+}
+
 async function persistConfig(merged: Record<string, unknown>) {
   const input = Object.assign({}, merged);
   // Round 6 (K): `collect()` supplies `webrtcMode` while the flat defaults expand
   // `webrtc.mode` into a top-level `mode`; both fold into `webrtc.mode` and the
   // alias used to be applied last, so the WebRTC policy select reverted on save.
   if (Object.prototype.hasOwnProperty.call(input, 'webrtcMode')) delete input.mode;
-  const normalized = typeof globalThis.ssNormalizeConfig === 'function'
-    ? globalThis.ssNormalizeConfig(input) : input;
-  const validated = typeof globalThis.ssValidateConfig === 'function'
-    ? globalThis.ssValidateConfig(normalized) : { valid: normalized, dropped: [] };
-  const cleaned = Object.assign({}, validated.valid);
-  cleaned.ssConfigVersion = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.version) || 1;
+  const prepared = prepareConfigForStorage(input);
+  const cleaned = prepared.cleaned;
   const written = await set({ ssConfig: cleaned });
   if (!written) return { ok: false, cleaned: cleaned, dropped: [] };
   await notifyRotationConfigChanged();
-  return { ok: true, cleaned: cleaned, dropped: Array.isArray(validated.dropped) ? validated.dropped : [] };
+  return { ok: true, cleaned: cleaned, dropped: prepared.dropped };
 }
 // --- config write path (IMP-08, FEAT-03) end ---
 
@@ -914,25 +921,12 @@ function controlRow(item, config) {
   return row;
 }
 
-// GAP-96: a control is only rendered when the engine's schema declares its key.
-// Writing an option the schema does not know would be dropped by
-// ssValidateConfig on the next save ("Dropped invalid keys"), so a switch for it
-// would flip back after every reload. The check reads the shared schema, never a
-// private list.
-function schemaKnowsKey (key: string): boolean {
-  const flat = globalThis.ssFlatDefaults || {};
-  if (Object.prototype.hasOwnProperty.call(flat, key)) return true;
-  const nested = (globalThis.ssFlatToNested || {})[key];
-  return Array.isArray(nested);
-}
-
 function renderGroups(config) {
   Object.keys(GROUPS).forEach(function (groupId) {
     const host = $(groupId);
     if (!host) return;
     host.textContent = '';
     GROUPS[groupId].forEach(function (item) {
-      if (item.requiresKey && !schemaKnowsKey(item.key)) return;
       host.appendChild(isControl(item) ? controlRow(item, config) : switchRow(item, config));
     });
   });
@@ -1827,14 +1821,8 @@ async function importConfigFromFile(file: File) {
   // Normalize + validate the imported config before it is even reviewed, so a
   // stale schema version, legacy flat keys or invalid enums cannot reach the
   // hooks and the review list only shows values that would really be stored.
-  const normalized = typeof globalThis.ssNormalizeConfig === 'function'
-    ? globalThis.ssNormalizeConfig(envelope.config)
-    : envelope.config;
-  const validated = typeof globalThis.ssValidateConfig === 'function'
-    ? globalThis.ssValidateConfig(normalized)
-    : { valid: normalized, dropped: [] };
-  const cleaned = Object.assign({}, validated.valid);
-  cleaned.ssConfigVersion = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.version) || 1;
+  const prepared = prepareConfigForStorage(envelope.config);
+  const cleaned = prepared.cleaned;
 
   const storedRaw = (await get(['ssConfig'])).ssConfig || {};
   const flatStored = (typeof globalThis.ssFlattenConfig === 'function')
@@ -1850,7 +1838,7 @@ async function importConfigFromFile(file: File) {
     config: cleaned,
     siteSettings: envelope.siteSettings ? sanitizeSiteSettings(envelope.siteSettings) : null,
     changes: changes,
-    dropped: Array.isArray(validated.dropped) ? validated.dropped : [],
+    dropped: prepared.dropped,
     schemaVersion: envelope.schemaVersion,
     exportedAt: envelope.exportedAt
   };
@@ -2742,14 +2730,8 @@ async function pullConfigFromSync(): Promise<boolean> {
     if (!synced.ssConfig || typeof synced.ssConfig !== 'object' || Array.isArray(synced.ssConfig)) return false;
     // Same normalize + validate path every other write uses, so a config from
     // an older build or a hand-edited sync store cannot reach the hooks raw.
-    const normalized = typeof globalThis.ssNormalizeConfig === 'function'
-      ? globalThis.ssNormalizeConfig(synced.ssConfig)
-      : synced.ssConfig;
-    const validated = typeof globalThis.ssValidateConfig === 'function'
-      ? globalThis.ssValidateConfig(normalized)
-      : { valid: normalized, dropped: [] };
-    const cleaned = Object.assign({}, validated.valid);
-    cleaned.ssConfigVersion = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.version) || 1;
+    const prepared = prepareConfigForStorage(synced.ssConfig);
+    const cleaned = prepared.cleaned;
     const written = await set({ ssConfig: cleaned });
     // IMP-08: report a rejected write instead of reloading onto unchanged settings.
     if (!written) {
@@ -2760,8 +2742,8 @@ async function pullConfigFromSync(): Promise<boolean> {
     // only arms the alarm on install, startup or this message. Without it the
     // pulled settings looked applied and stayed inert until a restart.
     await notifyRotationConfigChanged();
-    if (validated.dropped && validated.dropped.length > 0) {
-      toast('Pulled settings, dropped: ' + validated.dropped.join(', '));
+    if (prepared.dropped.length > 0) {
+      toast('Pulled settings, dropped: ' + prepared.dropped.join(', '));
     }
     return true;
   } catch (_) {
@@ -3528,24 +3510,31 @@ async function main() {
   }
 
 
+  function bindEnterToClick(input: OptionsElement | null, button: OptionsElement | null): void {
+    if (!input || !button) return;
+    input.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      button.click();
+    });
+  }
+
+  function originFromTypedDomain(raw: string): string {
+    if (!raw) { toast('Enter a domain such as example.com'); return ''; }
+    try { return new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
+    catch (_) { toast('Enter a valid domain'); return ''; }
+  }
+
   if ($('addOverrideBtn')) {
     // Round 6 (IMP-26): Enter is the expected gesture in a single-line field and
     // did nothing here - no toast, no write, the text still sitting in the box -
     // so the page looked like it had ignored the user.
-    if ($('overrideSiteInput')) {
-      $('overrideSiteInput').addEventListener('keydown', function (event) {
-        if (event.key !== 'Enter') return;
-        event.preventDefault();
-        $('addOverrideBtn').click();
-      });
-    }
+    bindEnterToClick($('overrideSiteInput'), $('addOverrideBtn'));
     $('addOverrideBtn').addEventListener('click', async function () {
       const input = $('overrideSiteInput');
       const raw = (input.value || '').trim().toLowerCase();
-      if (!raw) { toast('Enter a domain such as example.com'); return; }
-      let origin;
-      try { origin = new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
-      catch (_) { toast('Enter a valid domain'); return; }
+      const origin = originFromTypedDomain(raw);
+      if (!origin) return;
       const store = (await get(['ss_site_settings'])).ss_site_settings || {};
       const before = JSON.parse(JSON.stringify(store));
       // IMP-73: a new entry used to be seeded with `{ enabled: true }`, which the
@@ -3620,20 +3609,12 @@ async function main() {
   }
   if ($('addSiteBtn')) {
     // IMP-26: same Enter affordance as the override field above.
-    if ($('newSiteInput')) {
-      $('newSiteInput').addEventListener('keydown', function (event) {
-        if (event.key !== 'Enter') return;
-        event.preventDefault();
-        $('addSiteBtn').click();
-      });
-    }
+    bindEnterToClick($('newSiteInput'), $('addSiteBtn'));
     $('addSiteBtn').addEventListener('click', async function () {
       const input = $('newSiteInput');
       const raw = (input.value || '').trim().toLowerCase();
-      if (!raw) { toast('Enter a domain such as example.com'); return; }
-      let origin;
-      try { origin = new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
-      catch (_) { toast('Enter a valid domain'); return; }
+      const origin = originFromTypedDomain(raw);
+      if (!origin) return;
       const store = (await get(['ss_site_settings'])).ss_site_settings || {};
       const before = JSON.parse(JSON.stringify(store));
       // Round 6 (O): a wholesale assignment dropped any persona /

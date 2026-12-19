@@ -96,6 +96,24 @@
       return canvasNoiseTable[lowbias32(index) & 0xff];
     }
 
+    // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not on
+    // the offset inside the returned window. A full-canvas read keeps its old
+    // values, so existing identities do not shift.
+    function applyCanvasPixelNoise (data, x, y, w, canvasWidth) {
+      const rowBytes = w * 4;
+      const rowStride = canvasWidth * 4;
+      let rowStart = (y * canvasWidth + x) * 4;
+      let col = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const abs = rowStart + col;
+        data[i] += pixelNoise(abs);
+        data[i + 1] += pixelNoise(abs + 1);
+        data[i + 2] += pixelNoise(abs + 2);
+        col += 4;
+        if (col >= rowBytes) { col = 0; rowStart += rowStride; }
+      }
+    }
+
     // (JS merged) Keep same canvasPrefixState pattern in MAIN: prefix folded
     // once, table derived once, slot picked by the same lowbias32 mix - two
     // reads stable, both worlds equal.
@@ -141,26 +159,9 @@
 
         const imgData = origGetImageData.call(ctx, x, y, w, h);
         const data = imgData.data;
-        // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not on
-        // the offset inside the returned window. Index-keyed noise gave one
-        // physical pixel different values depending on the crop it was read
-        // through, so `getImageData(0,0,W,H)` and `getImageData(10,10,W,H)`
-        // disagreed about the same pixel - a two-read oracle. A full-canvas read
-        // (x = y = 0) keeps its old values, so existing identities do not shift.
         // Mirrors the formula in page_world_injector.js.
         const canvasWidth = (ctx && ctx.canvas && ctx.canvas.width) || w;
-        const rowBytes = w * 4;
-        const rowStride = canvasWidth * 4;
-        let rowStart = (y * canvasWidth + x) * 4;
-        let col = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          const abs = rowStart + col;
-          data[i] += pixelNoise(abs);
-          data[i + 1] += pixelNoise(abs + 1);
-          data[i + 2] += pixelNoise(abs + 2);
-          col += 4;
-          if (col >= rowBytes) { col = 0; rowStart += rowStride; }
-        }
+        applyCanvasPixelNoise(data, x, y, w, canvasWidth);
 
         // Add exit jitter
         globalThis.ssJitterExecution();
@@ -201,20 +202,8 @@
             globalThis.ssJitterFull();
             const imgData = origOffscreenGetImageData.call(this, x, y, w, h);
             const data = imgData.data;
-            // B2: absolute-offset keying, same as the HTML canvas path above.
             const canvasWidth = (this && this.canvas && this.canvas.width) || w;
-            const rowBytes = w * 4;
-            const rowStride = canvasWidth * 4;
-            let rowStart = (y * canvasWidth + x) * 4;
-            let col = 0;
-            for (let i = 0; i < data.length; i += 4) {
-              const abs = rowStart + col;
-              data[i] += pixelNoise(abs);
-              data[i + 1] += pixelNoise(abs + 1);
-              data[i + 2] += pixelNoise(abs + 2);
-              col += 4;
-              if (col >= rowBytes) { col = 0; rowStart += rowStride; }
-            }
+            applyCanvasPixelNoise(data, x, y, w, canvasWidth);
             globalThis.ssJitterExecution();
             return imgData;
           };
