@@ -35,6 +35,12 @@
   function hashString(str) {
     return fnvUpdate(FNV_OFFSET, str);
   }
+  function lowbias32 (value) {
+    let x = value | 0;
+    x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+    x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+    return (x ^ (x >>> 16)) >>> 0;
+  }
 
   // IMP-40: regex literals hoisted to install scope. A literal written inside a
   // function body is re-created on EVERY call - and inside a loop, on every
@@ -1271,12 +1277,6 @@
       linux: { mobile: false, memory: [2, 4, 8] },
       android: { mobile: true, memory: [2, 4] }
     };
-    const PERSONA_OS_FONTS = {
-      windows: ['Segoe UI', 'Arial', 'Calibri', 'Tahoma', 'Times New Roman', 'Verdana'],
-      mac: ['Helvetica Neue', 'Helvetica', 'Menlo', 'San Francisco', 'Times', 'Arial'],
-      linux: ['DejaVu Sans', 'Liberation Sans', 'Noto Sans', 'Ubuntu', 'Cantarell'],
-      android: ['Roboto', 'Noto Sans', 'Droid Sans']
-    };
     const PERSONA_SCREENS = [
       { w: 1920, h: 1080, weight: 0.30 },  // Most common
       { w: 1366, h: 768, weight: 0.14 },
@@ -1729,8 +1729,7 @@
         zones: zones,
         screen: { w: resolution.w, h: resolution.h, dpr: dpr },
         cores: cores,
-        memory: memory,
-        fonts: PERSONA_OS_FONTS[os].slice()
+        memory: memory
       };
     }
 
@@ -1901,13 +1900,7 @@
             ((fnvUpdate(canvasPrefixState, i) / 4294967296) - 0.5) * noiseStrength;
         }
         function canvasPixelNoise(index) {
-          // 32-bit avalanche (the "lowbias32" constants): consecutive offsets
-          // land in unrelated slots, so neighbouring bytes do not share noise.
-          let x = index | 0;
-          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-          x = (x ^ (x >>> 16)) >>> 0;
-          return CANVAS_NOISE_TABLE[x & 0xff];
+          return CANVAS_NOISE_TABLE[lowbias32(index) & 0xff];
         }
         // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not
         // on the index inside the returned window. Index-keyed noise gave the
@@ -3134,14 +3127,7 @@
             ((fnvUpdate(readPixelsPrefixState, i + ':') / 4294967296) - 0.5) * 2;
         }
         function readPixelsByteNoise (index) {
-          // 32-bit avalanche (the "lowbias32" constants): consecutive byte
-          // offsets land in unrelated slots, so neighbouring bytes do not share
-          // noise.
-          let x = index | 0;
-          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-          x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-          x = (x ^ (x >>> 16)) >>> 0;
-          return READPIXELS_NOISE_TABLE[x & 0xff];
+          return READPIXELS_NOISE_TABLE[lowbias32(index) & 0xff];
         }
         // Prototypes whose readPixels is already patched. A WeakSet keeps
         // the guard off the prototype itself: an own enumerable property
@@ -3707,13 +3693,7 @@
             return table;
           }
           function audioTableNoise (table, index) {
-            // 32-bit avalanche (the "lowbias32" constants), as in the canvas and
-            // readPixels tables: consecutive indices land in unrelated slots.
-            let x = index | 0;
-            x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-            x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-            x = (x ^ (x >>> 16)) >>> 0;
-            return table[x & 0xff];
+            return table[lowbias32(index) & 0xff];
           }
           // IMP-01: every helper the `get` trap needs is hoisted to THIS scope,
           // so a property read of the view allocates nothing. They used to be

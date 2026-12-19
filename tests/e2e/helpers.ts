@@ -13,8 +13,7 @@ import type {
   Worker,
 } from '@playwright/test';
 
-export const FIXTURE_HTML =
-  '<!doctype html><html><body><p>fixture</p></body></html>';
+const FIXTURE_HTML = '<!doctype html><html><body><p>fixture</p></body></html>';
 
 /**
  * The extension's own options page URL.
@@ -76,6 +75,26 @@ export async function openOrigin(page: Page, origin: string): Promise<void> {
   );
   await page.goto(`${origin}/index.html`);
   await waitForHooks(page);
+}
+
+/**
+ * Open an origin, read a surface, reload and read it again.
+ * @param page - Target page.
+ * @param origin - Fake origin to serve.
+ * @param read - Samples the surface on the current document.
+ * @returns Both samples, in reload order.
+ */
+export async function sampleAcrossReload<T>(
+  page: Page,
+  origin: string,
+  read: () => Promise<T>
+): Promise<[T, T]> {
+  await openOrigin(page, origin);
+  const first = await read();
+  await page.reload();
+  await waitForHooks(page);
+  const second = await read();
+  return [first, second];
 }
 
 /**
