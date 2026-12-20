@@ -172,6 +172,76 @@
       const origMatchMedia = window.matchMedia;
       if (!origMatchMedia) return;
 
+      // Top-level comma alternatives are OR; `and` joins conditions inside
+      // one alternative, and a leading `not` negates the alternative. Only the
+      // touch/persona features this hook owns are evaluated: anything the
+      // evaluator cannot parse exactly is left to the native MediaQueryList.
+      function splitTopLevel (text, separator) {
+        const parts = [];
+        let depth = 0;
+        let start = 0;
+        for (let i = 0; i < text.length; i++) {
+          const ch = text.charAt(i);
+          if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+          else if (depth === 0) {
+            if (separator === ',' && ch === ',') {
+              parts.push(text.slice(start, i));
+              start = i + 1;
+            } else if (separator === 'and' && (i === 0 || /\s/.test(text.charAt(i - 1))) &&
+                text.slice(i, i + 3) === 'and' && (i + 3 >= text.length || /\s/.test(text.charAt(i + 3)))) {
+              parts.push(text.slice(start, i));
+              start = i + 3;
+            }
+          }
+        }
+        parts.push(text.slice(start));
+        return parts;
+      }
+      function evaluateTouchQuery (lowerQuery, shouldHaveTouch) {
+        const alternatives = splitTopLevel(lowerQuery, ',');
+        if (alternatives.length === 0) return { supported: false, value: false };
+        let value = false;
+        for (let a = 0; a < alternatives.length; a++) {
+          let text = alternatives[a].trim();
+          if (!text) return { supported: false, value: false };
+          let negate = false;
+          if (text.slice(0, 4) === 'not ') {
+            negate = true;
+            text = text.slice(4).trim();
+          } else if (text.slice(0, 4) === 'not(') {
+            negate = true;
+            text = text.slice(3).trim();
+          }
+          if (text.slice(0, 5) === 'only ') text = text.slice(5).trim();
+          const conditions = splitTopLevel(text, 'and');
+          let alternative = true;
+          for (let c = 0; c < conditions.length; c++) {
+            const condition = conditions[c].trim();
+            if (!condition) return { supported: false, value: false };
+            if (condition === 'all' || condition === 'screen') continue;
+            const feature = /^\(\s*([a-z-]+)\s*:\s*([a-z0-9-]+)\s*\)$/.exec(condition);
+            if (!feature) return { supported: false, value: false };
+            const name = feature[1];
+            const setting = feature[2];
+            if (name === 'pointer' || name === 'any-pointer') {
+              if (setting === 'coarse') alternative = alternative && shouldHaveTouch;
+              else if (setting === 'fine') alternative = alternative && !shouldHaveTouch;
+              else return { supported: false, value: false };
+            } else if (name === 'hover' || name === 'any-hover') {
+              if (setting === 'none') alternative = alternative && shouldHaveTouch;
+              else if (setting === 'hover') alternative = alternative && !shouldHaveTouch;
+              else return { supported: false, value: false };
+            } else {
+              return { supported: false, value: false };
+            }
+          }
+          if (negate) alternative = !alternative;
+          value = value || alternative;
+        }
+        return { supported: true, value: value };
+      }
+
       window.matchMedia = function(query) {
         const result = origMatchMedia.call(this, query);
 
@@ -189,47 +259,37 @@
           // (pointer: fine) = mouse/stylus
           // (hover: none) = touch device
           // (hover: hover) = mouse
+          //
+          // BUG-23: the old evaluator substring-matched the whole query, so a
+          // top-level comma OR list or a `not (...)` alternative answered from
+          // the wrong half of the string. Split the top-level alternatives and
+          // evaluate each one; any grammar this evaluator does not understand
+          // falls back to the native MediaQueryList untouched.
+          const evaluated = evaluateTouchQuery(lowerQuery, shouldHaveTouch);
 
-          // Platform methods must be invoked with the real MediaQueryList as
-          // `this`; calling them through a Proxy throws "Illegal invocation".
-          // Every function is therefore returned already bound to `result`,
-          // and the getters are read from `result` so `matches` and the
-          // change listeners stay consistent with each other.
-          function spoofedMatches () {
-            if (lowerQuery.includes('pointer:') && lowerQuery.includes('coarse')) {
-              // Touch device query
-              return shouldHaveTouch;
-            } else if (lowerQuery.includes('pointer:') && lowerQuery.includes('fine')) {
-              // Mouse/precise pointer query
-              return !shouldHaveTouch;
-            } else if (lowerQuery.includes('hover:') && lowerQuery.includes('none')) {
-              // No hover capability (touch)
-              return shouldHaveTouch;
-            } else if (lowerQuery.includes('hover:') && lowerQuery.includes('hover')) {
-              // Hover capability (mouse)
-              return !shouldHaveTouch;
-            }
-            return result.matches;
-          }
+          if (evaluated.supported) {
+            const spoofedMatches = () => evaluated.value;
 
-          // P2 4.4 (listener oracle): addEventListener was forwarded to the
-          // REAL MediaQueryList, so a handler fired with `event.target` and
-          // `this` equal to the real list - reading `e.target.matches` there
-          // returned the un-spoofed value and defeated the whole shim. Each
-          // callback is wrapped so the event it observes carries this proxy as
-          // target/currentTarget and the spoofed `matches`; removal is mapped
-          // back to the original reference so removeEventListener still works.
-          const listenerMap = new WeakMap();
-          let proxy = null;
+            // P2 4.4 (listener oracle): addEventListener was forwarded to the
+            // REAL MediaQueryList, so a handler fired with `event.target` and
+            // `this` equal to the real list - reading `e.target.matches` there
+            // returned the un-spoofed value and defeated the whole shim. Each
+            // callback is wrapped so the event it observes carries this proxy as
+            // target/currentTarget and the spoofed `matches`; removal is mapped
+            // back to the original reference so removeEventListener still works.
+            //
+            // BUG-23: the modern EventTarget API is (type, listener, options).
+            // The old wrappers treated the first argument as the listener, so
+            // the real callback was stored unwrapped, options were dropped and
+            // {handleEvent} objects never wrapped at all. Build native-shaped
+            // members once per proxy; forward every argument verbatim.
+            const listenerMap = new WeakMap();
+            let proxy = null;
 
-          const wrapListener = (listener) => {
-            if (typeof listener !== 'function') return listener;
-            let wrapped = listenerMap.get(listener);
-            if (wrapped) return wrapped;
-            wrapped = function (event) {
-              let seen = event;
+            const wrapEvent = (event) => {
+              if (!event || (typeof event !== 'object' && typeof event !== 'function')) return event;
               try {
-                seen = new Proxy(event, {
+                return new Proxy(event, {
                   get (t, prop) {
                     if (prop === 'target' || prop === 'currentTarget') return proxy;
                     if (prop === 'matches') return spoofedMatches();
@@ -237,59 +297,84 @@
                     return typeof v === 'function' ? v.bind(t) : v;
                   }
                 });
-              } catch (_) { seen = event; }
-              return listener.call(proxy, seen);
+              } catch (_) {
+                return event;
+              }
             };
-            listenerMap.set(listener, wrapped);
-            return wrapped;
-          };
 
-          // IMP-23: the wrapper functions used to be built inside the `get`
-          // trap, so `mql.addEventListener === mql.addEventListener` was false
-          // where it is true natively (methods are stable IDL operations) - a
-          // one-line oracle. One cache per proxy, keyed by property, keeps the
-          // identity stable for the lifetime of that MediaQueryList.
-          const boundCache = new Map();
-          const handler = {
-            get(target, prop) {
-              if (prop === 'matches') return spoofedMatches();
-              if (prop === 'addEventListener' || prop === 'addListener') {
+            const wrapListener = (listener) => {
+              if (typeof listener === 'function') {
+                let wrapped = listenerMap.get(listener);
+                if (wrapped) return wrapped;
+                wrapped = function (event) {
+                  return listener.call(proxy, wrapEvent(event));
+                };
+                listenerMap.set(listener, wrapped);
+                return wrapped;
+              }
+              if (listener && typeof listener === 'object' &&
+                  typeof listener.handleEvent === 'function') {
+                let wrapped = listenerMap.get(listener);
+                if (wrapped) return wrapped;
+                wrapped = {
+                  handleEvent: function (event) {
+                    return listener.handleEvent.call(listener, wrapEvent(event));
+                  }
+                };
+                listenerMap.set(listener, wrapped);
+                return wrapped;
+              }
+              return listener;
+            };
+
+            const addEventListener = function addEventListener (type, listener) {
+              const args = Array.prototype.slice.call(arguments);
+              if (args.length > 1) args[1] = wrapListener(listener);
+              return result.addEventListener.apply(result, args);
+            };
+            const removeEventListener = function removeEventListener (type, listener) {
+              const args = Array.prototype.slice.call(arguments);
+              if (args.length > 1) args[1] = listenerMap.get(listener) || listener;
+              return result.removeEventListener.apply(result, args);
+            };
+            const addListener = function addListener (listener) {
+              return result.addListener(wrapListener(listener));
+            };
+            const removeListener = function removeListener (listener) {
+              return result.removeListener(listenerMap.get(listener) || listener);
+            };
+
+            // IMP-23: the wrapper functions used to be built inside the `get`
+            // trap, so `mql.addEventListener === mql.addEventListener` was false
+            // where it is true natively (methods are stable IDL operations) - a
+            // one-line oracle. One cache per proxy, keyed by property, keeps the
+            // identity stable for the lifetime of that MediaQueryList.
+            const boundCache = new Map();
+            const handler = {
+              get(target, prop) {
+                if (prop === 'matches') return spoofedMatches();
+                if (prop === 'addEventListener') return addEventListener;
+                if (prop === 'removeEventListener') return removeEventListener;
+                if (prop === 'addListener') return addListener;
+                if (prop === 'removeListener') return removeListener;
+                const value = target[prop];
+                if (typeof value !== 'function') return value;
                 let fn = boundCache.get(prop);
                 if (!fn) {
-                  fn = function (listener, rest) {
-                    return target[prop](wrapListener(listener), rest);
-                  };
+                  fn = value.bind(target);
                   boundCache.set(prop, fn);
                 }
                 return fn;
               }
-              if (prop === 'removeEventListener' || prop === 'removeListener') {
-                let fn = boundCache.get(prop);
-                if (!fn) {
-                  fn = function (listener, rest) {
-                    return target[prop](listenerMap.get(listener) || listener, rest);
-                  };
-                  boundCache.set(prop, fn);
-                }
-                return fn;
-              }
-              const value = target[prop];
-              if (typeof value !== 'function') return value;
-              let fn = boundCache.get(prop);
-              if (!fn) {
-                fn = value.bind(target);
-                boundCache.set(prop, fn);
-              }
-              return fn;
-            }
-          };
+            };
 
-          proxy = new Proxy(result, handler);
-          // B8: defining `matches` on the proxy escaped it (the handler has no
-          // `defineProperty` trap), so it shadowed the live property on the
-          // REAL MediaQueryList for every other holder of that object. The
-          // `get` trap already answers `matches`.
-          return proxy;
+            proxy = new Proxy(result, handler);
+            // B8: defining `matches` on the proxy escaped it (the handler has no
+            // `defineProperty` trap), so it shadowed the live property on the
+            // REAL MediaQueryList for every other holder of that object. The
+            // `get` trap already answers `matches`.
+            return proxy;
+          }
         }
 
         return result;

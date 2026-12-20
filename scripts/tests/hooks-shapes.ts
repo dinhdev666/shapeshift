@@ -329,16 +329,44 @@ const NATIVES_F = `(function () {
   function MediaQueryList (query) {
     this._query = query;
     this._calls = [];
+    // Native-shaped listener bookkeeping: the hook has to preserve the
+    // (type, listener, options) triple it was given so removal matches.
+    this._listeners = [];
   }
   MediaQueryList.prototype.addEventListener = function (type, listener, options) {
     this._calls.push([type, listener, options, arguments.length]);
+    this._listeners.push([type, listener, options]);
   };
   MediaQueryList.prototype.removeEventListener = function (type, listener, options) {
     this._calls.push([type, listener, options, arguments.length]);
+    for (var i = 0; i < this._listeners.length; i++) {
+      if (this._listeners[i][0] === type && this._listeners[i][1] === listener) {
+        this._listeners.splice(i, 1);
+        return;
+      }
+    }
+  };
+  MediaQueryList.prototype.addListener = function (listener) {
+    this._listeners.push(['change', listener, undefined]);
+  };
+  MediaQueryList.prototype.removeListener = function (listener) {
+    for (var i = 0; i < this._listeners.length; i++) {
+      if (this._listeners[i][1] === listener) { this._listeners.splice(i, 1); return; }
+    }
+  };
+  MediaQueryList.prototype.__fire = function (matches) {
+    var event = { target: this, currentTarget: this, matches: matches };
+    this._listeners.slice().forEach(function (entry) {
+      var listener = entry[1];
+      if (typeof listener === 'function') listener.call(this, event);
+      else if (listener && typeof listener.handleEvent === 'function') {
+        listener.handleEvent.call(listener, event);
+      }
+    }, this);
   };
   ['matches', 'media'].forEach(function (key) {
     Object.defineProperty(MediaQueryList.prototype, key, {
-      get: function () { return key === 'media' ? this._query : false; },
+      get: function () { return key === 'media' ? this._query : true; },
       enumerable: true, configurable: true
     });
   });
@@ -951,6 +979,102 @@ export async function run (h) {
       mql.add === true && mql.remove === true,
       'addEventListener stable ' + mql.add + ', removeEventListener stable ' +
       mql.remove);
+
+    // BUG-23: the modern API is (type, listener, options). The callback must be
+    // wrapped (so its event.target/currentTarget/matches are the spoofed ones),
+    // options must survive verbatim, and removal must map back to the wrapper
+    // the native list actually holds.
+    const modern = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: coarse)');
+      var seen = null;
+      var options = { once: true };
+      var listener = function (event) {
+        seen = {
+          self: this === list,
+          target: event.target === list,
+          currentTarget: event.currentTarget === list,
+          matches: event.target.matches,
+          eventMatches: event.matches
+        };
+      };
+      list.addEventListener('change', listener, options);
+      var stored = list._calls[list._calls.length - 1];
+      list.__fire(false);
+      list.removeEventListener('change', listener, options);
+      return {
+        seen: seen,
+        type: stored[0],
+        argc: stored[3],
+        optionsSame: stored[2] === options,
+        remaining: list._listeners.length
+      };
+    })()`, realm);
+    h.assert('BUG-23: the modern listener observes the spoofed list as target',
+      modern.seen && modern.seen.self && modern.seen.target && modern.seen.currentTarget &&
+      modern.seen.matches === false && modern.seen.eventMatches === false,
+      JSON.stringify(modern.seen));
+    h.assert('BUG-23: addEventListener keeps (type, listener, options) intact',
+      modern.type === 'change' && modern.argc === 3 && modern.optionsSame === true,
+      'type=' + modern.type + ' argc=' + modern.argc + ' options=' + modern.optionsSame);
+    h.assert('BUG-23: removeEventListener maps back to the installed wrapper',
+      modern.remaining === 0,
+      modern.remaining + ' listener(s) still registered');
+
+    const handleEvent = runInContext(`(function () {
+      var list = window.matchMedia('(hover: none)');
+      var seen = null;
+      var objectListener = { handleEvent: function (event) {
+        seen = { self: this === objectListener, target: event.target === list,
+          matches: event.target.matches };
+      } };
+      list.addEventListener('change', objectListener, true);
+      var stored = list._calls[list._calls.length - 1];
+      list.__fire(true);
+      list.removeEventListener('change', objectListener, true);
+      return { seen: seen, wrapped: stored[1] !== objectListener,
+        remaining: list._listeners.length };
+    })()`, realm);
+    h.assert('BUG-23: {handleEvent} listeners are wrapped and delivered the spoofed event',
+      handleEvent.seen && handleEvent.seen.self && handleEvent.seen.target &&
+      handleEvent.seen.matches === false && handleEvent.wrapped === true,
+      JSON.stringify(handleEvent.seen));
+    h.assert('BUG-23: an object listener is removed by its original identity',
+      handleEvent.remaining === 0,
+      handleEvent.remaining + ' listener(s) still registered');
+
+    const legacy = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: fine)');
+      var seen = null;
+      var listener = function (event) { seen = event.target.matches; };
+      list.addListener(listener);
+      list.__fire(false);
+      list.removeListener(listener);
+      return { seen: seen, remaining: list._listeners.length };
+    })()`, realm);
+    h.assert('BUG-23: the legacy addListener pair wraps and removes the callback',
+      legacy.seen === true && legacy.remaining === 0,
+      'matches=' + legacy.seen + ' remaining=' + legacy.remaining);
+
+    const grammar = runInContext(`(function () {
+      var mm = function (q) { return window.matchMedia(q).matches; };
+      return {
+        coarse: mm('(pointer: coarse)'),
+        fine: mm('(pointer: fine)'),
+        or: mm('(pointer: coarse), (hover: hover)'),
+        negated: mm('not (pointer: coarse)'),
+        negatedFalse: mm('not (hover: hover)'),
+        screenAnd: mm('screen and (pointer: fine)'),
+        fallback: mm('(pointer: coarse) and (min-width: 100px)')
+      };
+    })()`, realm);
+    h.assert('BUG-23: comma alternatives are OR and not negates the spoofed feature',
+      grammar.coarse === false && grammar.fine === true && grammar.or === true &&
+      grammar.negated === true && grammar.negatedFalse === false &&
+      grammar.screenAnd === true,
+      JSON.stringify(grammar));
+    h.assert('BUG-23: unsupported grammar falls back to the native answer',
+      grammar.fallback === true,
+      'the evaluator rewrote a query it does not understand: ' + grammar.fallback);
   }
 
   // ======================================================================
