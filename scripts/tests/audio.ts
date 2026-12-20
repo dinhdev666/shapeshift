@@ -21,8 +21,25 @@ const CHANNEL = [0.5, -0.25, 0.125, 0.75, -0.5, 0.375, 0.0625, -0.125];
 function buildRealm () {
   const AudioBuffer = makeAudioBufferCtor(CHANNEL);
   const AudioContext = makeAudioContextCtor();
+  // FEAT-02: a native-shaped AnalyserNode fixture whose four readers fill the
+  // caller's array with known values, so the hook's noise/clamp is observable.
+  function AnalyserNode () {}
+  AnalyserNode.prototype.getFloatFrequencyData = function (array) {
+    for (let i = 0; i < array.length; i++) array[i] = -60 + i * 0.5;
+  };
+  AnalyserNode.prototype.getByteFrequencyData = function (array) {
+    for (let i = 0; i < array.length; i++) array[i] = (i * 7) % 256;
+  };
+  AnalyserNode.prototype.getFloatTimeDomainData = function (array) {
+    for (let i = 0; i < array.length; i++) array[i] = 0.5;
+  };
+  AnalyserNode.prototype.getByteTimeDomainData = function (array) {
+    const samples = [0, 1, 127, 128, 254, 255, 128, 64];
+    for (let i = 0; i < array.length; i++) array[i] = samples[i % samples.length];
+  };
+
   const sandbox: Record<string, any> = {
-    AudioBuffer, AudioContext,
+    AudioBuffer, AudioContext, AnalyserNode,
     console: { log: () => {}, error: () => {}, warn: () => {} },
     Math, Object, Array, Number, String, JSON, Error, TypeError, Float32Array,
     Infinity, NaN, setTimeout, clearTimeout, queueMicrotask
@@ -425,5 +442,86 @@ export function run (h) {
       'view[2]=' + view[2] + ' view[1]=' + view[1]);
   }
 
+  // ======================================================================
+  // FEAT-02 - analyser frequency and time-domain noise, golden vectors
+  // ======================================================================
+  {
+    const analyser = runInContext('new AnalyserNode()', sandbox);
+    const floatFreq = new RealmFloat32(12);
+    const byteFreq = new RealmFloat32(12);
+    const floatTime = new RealmFloat32(12);
+    const byteTime = new RealmFloat32(12);
+    runInContext('globalThis.__audioCounts = []; globalThis.ssStatsTracker = ' +
+      '{ increment: function (name) { globalThis.__audioCounts.push(name); } };', sandbox);
+    analyser.getFloatFrequencyData(floatFreq);
+    analyser.getByteFrequencyData(byteFreq);
+    analyser.getFloatTimeDomainData(floatTime);
+    analyser.getByteTimeDomainData(byteTime);
+    const counts = runInContext('globalThis.__audioCounts.slice()', sandbox);
+    h.assert('FEAT-02: every analyser read bumps audioCalls',
+      counts.filter((name) => name === 'audioCalls').length === 4,
+      JSON.stringify(counts));
+
+    const fFreqTable = noiseTable(SEED + ':audio:float:', strength);
+    const fByteTable = noiseTable(SEED + ':audio:byte:', 1.5);
+    const tFloatTable = noiseTable(SEED + ':audio:timefloat:', strength);
+    const tByteTable = noiseTable(SEED + ':audio:timebyte:', 1.5);
+    const expectFFreq = Array.from({ length: 12 }, (_, i) =>
+      Math.fround(-60 + i * 0.5 + fFreqTable[lowbias32(i) & 0xff]));
+    const expectByteFreq = Array.from({ length: 12 }, (_, i) => {
+      const step = Math.round(fByteTable[lowbias32(i) & 0xff]);
+      const next = ((i * 7) % 256) + step;
+      return Math.fround(next < 0 ? 0 : (next > 255 ? 255 : next));
+    });
+    const expectFloatTime = Array.from({ length: 12 }, (_, i) => {
+      const next = 0.5 + tFloatTable[lowbias32(i) & 0xff];
+      return Math.fround(next > 1 ? 1 : (next < -1 ? -1 : next));
+    });
+    const byteSamples = [0, 1, 127, 128, 254, 255, 128, 64];
+    const expectByteTime = Array.from({ length: 12 }, (_, i) => {
+      const next = byteSamples[i % 8] + Math.round(tByteTable[lowbias32(i) & 0xff]);
+      return Math.fround(next < 0 ? 0 : (next > 255 ? 255 : next));
+    });
+    h.assert('FEAT-02: frequency-domain float/byte analyser vectors match the shared tables',
+      Array.from(floatFreq).every((v, i) => v === expectFFreq[i]) &&
+      Array.from(byteFreq).every((v, i) => v === expectByteFreq[i]),
+      'float=' + Array.from(floatFreq).join(',') + ' byte=' + Array.from(byteFreq).join(','));
+    h.assert('FEAT-02: time-domain float/byte analyser vectors match the shared tables',
+      Array.from(floatTime).every((v, i) => v === expectFloatTime[i]) &&
+      Array.from(byteTime).every((v, i) => v === expectByteTime[i]),
+      'float=' + Array.from(floatTime).join(',') + ' byte=' + Array.from(byteTime).join(','));
+    h.assert('FEAT-02: time-domain outputs stay inside the native float and byte ranges',
+      Array.from(floatTime).every((v) => v >= -1 && v <= 1 && v === Math.fround(v)) &&
+      Array.from(byteTime).every((v) => v >= 0 && v <= 255 && Math.floor(v) === v),
+      'float=' + Array.from(floatTime).join(',') + ' byte=' + Array.from(byteTime).join(','));
+
+    // Clamp edges: a float time sample at 1 stays <= 1 and a byte at 255 stays <= 255.
+    const edgeFloat = new RealmFloat32(8);
+    for (let i = 0; i < 8; i++) edgeFloat[i] = 1;
+    const edgeByte = new RealmFloat32(8);
+    for (let i = 0; i < 8; i++) edgeByte[i] = 255;
+    analyser.getFloatTimeDomainData(edgeFloat);
+    analyser.getByteTimeDomainData(edgeByte);
+    h.assert('FEAT-02: time-domain noise clamps at the native bounds',
+      Array.from(edgeFloat).every((v) => v >= -1 && v <= 1) &&
+      Array.from(edgeByte).every((v) => v >= 0 && v <= 255),
+      'float=' + Array.from(edgeFloat).join(',') + ' byte=' + Array.from(edgeByte).join(','));
+
+    const shape = runInContext(`(function () {
+      var p = AnalyserNode.prototype;
+      return {
+        floatTimeName: p.getFloatTimeDomainData.name,
+        floatTimeLength: p.getFloatTimeDomainData.length,
+        byteTimeName: p.getByteTimeDomainData.name,
+        byteTimeLength: p.getByteTimeDomainData.length,
+        floatTimeStable: p.getFloatTimeDomainData === p.getFloatTimeDomainData
+      };
+    })()`, sandbox);
+    h.assert('FEAT-02: the analyser wrappers keep native names, arity and identity',
+      shape.floatTimeName === 'getFloatTimeDomainData' && shape.floatTimeLength === 1 &&
+      shape.byteTimeName === 'getByteTimeDomainData' && shape.byteTimeLength === 1 &&
+      shape.floatTimeStable === true,
+      JSON.stringify(shape));
+  }
 
 }
