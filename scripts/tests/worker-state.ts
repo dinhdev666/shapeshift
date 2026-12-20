@@ -35,6 +35,7 @@ const PER_ORIGIN_SALT = '5f5e5d5c5b5a59585756555453525150';
 // Repository root, injected by the host harness (h.ROOT) at the start of run().
 let ROOT = '';
 
+
 /**
  * Evaluate background/service-worker.js against a stub `chrome`.
  * @param {object} [options] - `{ local, session, tabs, withAlarmsGet }` seeds.
@@ -57,13 +58,15 @@ function loadWorker (options) {
     // stub accepted the listener and threw it away. Record it like the rest.
     onStartup: { addListener (fn) { listeners.startup.push(fn); } },
     onMessage: { addListener (fn) { listeners.message.push(fn); } },
+    // FEAT-03: a notification click opens the Options page.
+    openOptionsPage () { openedOptions += 1; return Promise.resolve(); },
     getURL (path) { return 'chrome-extension://unit-test/' + path; }
   };
   // PROP-12: the keyboard shortcut is a listener like any other, so the harness
   // records it and the suite fires it the way Chrome does.
   const listeners = {
     message: [], updated: [], activated: [], removed: [], alarm: [], commands: [],
-    startup: [], installed: []
+    startup: [], installed: [], notificationClicked: []
   };
   const local = makeArea(opts.local, runtime);
   const session = makeArea(opts.session, runtime);
@@ -74,7 +77,10 @@ function loadWorker (options) {
   const badgeTexts = [];
   const reloads = [];
   const notifications = [];
+  const notificationIds = [];
+  const clearedNotifications = [];
   const warns = [];
+  let openedOptions = 0;
   // IMP-02: every chrome.browsingData.remove call, in call order. The wipe is
   // the destructive half of a rotation, so the origins it is handed are
   // recorded rather than discarded - an assertion that the stub was called
@@ -100,7 +106,13 @@ function loadWorker (options) {
   // configuration so the worker's `typeof === 'function'` guard is exercised.
   if (opts.withAlarmsGet !== false) {
     alarmsApi.get = function (name) {
-      return Promise.resolve(alarms.has(name) ? Object.assign({ name }, alarms.get(name)) : undefined);
+      if (!alarms.has(name)) return Promise.resolve(undefined);
+      const stored = alarms.get(name) || {};
+      // Chrome's alarm record exposes `scheduledTime`; the one-shot rotation
+      // alarm compares it so an unchanged due instant is not re-created.
+      const record: Record<string, any> = Object.assign({ name }, stored);
+      if (typeof stored.when === 'number') record.scheduledTime = stored.when;
+      return Promise.resolve(record);
     };
   }
 
@@ -124,8 +136,8 @@ function loadWorker (options) {
       warn () { warns.push(Array.prototype.join.call(arguments, ' ')); },
       error () {}
     },
-    setTimeout: setTimeout,
-    clearTimeout: clearTimeout,
+    setTimeout: opts.setTimeout || setTimeout,
+    clearTimeout: opts.clearTimeout || clearTimeout,
     URL: URL,
     chrome: {
       runtime: runtime,
@@ -161,7 +173,16 @@ function loadWorker (options) {
       },
       commands: { onCommand: { addListener (fn) { listeners.commands.push(fn); } } },
       notifications: {
-        create (options) { notifications.push(options); return Promise.resolve('id'); }
+        // FEAT-03: the worker passes a stable id as the first argument.
+        create (idOrOptions, maybeOptions) {
+          const id = typeof idOrOptions === 'string' ? idOrOptions : null;
+          const options = maybeOptions || idOrOptions;
+          notificationIds.push(id);
+          notifications.push(options);
+          return Promise.resolve(id || 'id');
+        },
+        clear (id) { clearedNotifications.push(id); return Promise.resolve(true); },
+        onClicked: { addListener (fn) { listeners.notificationClicked.push(fn); } }
       },
       browsingData: {
         remove (options, dataTypes) {
@@ -198,6 +219,9 @@ function loadWorker (options) {
     badgeTexts: badgeTexts,
     reloads: reloads,
     notifications: notifications,
+    notificationIds: notificationIds,
+    clearedNotifications: clearedNotifications,
+    openedOptions: function () { return openedOptions; },
     warns: warns,
     wipes: wipes,
     setTabs (next) { tabs = next; },
@@ -965,8 +989,12 @@ export async function run (h) {
     await live.api('setupRotationAlarm')();
     await settle();
     const armed = live.alarms.get('fingerprint-rotation-check');
-    assert('BUG-23: a live schedule still arms the alarm at its interval',
-      !!armed && armed.periodInMinutes === 15,
+    // BUG-01: the alarm is one-shot at the due instant, not periodic at half
+    // the interval. The resumed origin was just stamped, so the due instant is
+    // its fresh lastRotation + 30 minutes.
+    assert('BUG-23: a live schedule still arms the alarm at its due instant',
+      !!armed && typeof armed.when === 'number' &&
+      Math.abs(armed.when - (Date.now() + 30 * 60 * 1000)) < 60000,
       JSON.stringify(armed));
   }
 
@@ -1504,9 +1532,12 @@ export async function run (h) {
   // =====================================================================
   h.section('CORE-16: alarms are never cleared before they are re-created');
   {
+    const anchor = new Date().toISOString();
     const w = loadWorker({
       local: {
-        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 2, saltGuardIntervalMinutes: 15 }
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 2, saltGuardIntervalMinutes: 15 },
+        // A fixed anchor makes the due instant stable across two setup calls.
+        ss_rotation_info: { lastRotation: anchor, rotationCount: 0 }
       }
     });
     await settle();
@@ -1519,38 +1550,39 @@ export async function run (h) {
       log.length === 1 && log[0][0] === 'create', JSON.stringify(log));
 
     // Re-arming with an unchanged period must not touch the alarm at all: a
-    // re-create would push the next fire into the future on every start.
+    // re-create would push the next fire into the future on every start. The
+    // rotation alarm is one-shot at `lastRotation + interval`, so the second
+    // call computes the same `when` and skips the write.
     w.alarmLog.length = 0;
     await w.api('setupRotationAlarm')();
     await settle();
-    assert('CORE-16: an unchanged period does not re-arm the alarm',
+    assert('CORE-16: an unchanged due instant does not re-arm the alarm',
       w.alarmLog.length === 0, JSON.stringify(w.alarmLog));
 
-    // A changed period replaces the alarm in place (create, never clear-first).
-    // IP-41: the alarm is armed at HALF the configured interval - the worker
-    // computes `Math.max(1, Math.round(shortestHours * 30))` - so a 0.5 h
-    // setting is 15 minutes on the clock, not 30.
+    // A changed interval replaces the alarm in place (create, never clear-first)
+    // at the new due instant, lastRotation + interval.
+    const anchorMs = Date.parse(anchor);
     w.local.store.ssConfig = { autoRotateFingerprint: true, rotationIntervalHours: 0.5 };
     await w.api('setupRotationAlarm')();
     await settle();
     const replaceLog = w.alarmLog.filter((entry) => entry[1] === 'fingerprint-rotation-check');
-    assert('CORE-16: a changed period replaces the alarm without a gap',
+    assert('CORE-16: a changed interval re-arms the alarm without a gap',
       replaceLog.length === 1 && replaceLog[0][0] === 'create',
       JSON.stringify(w.alarmLog));
-    assert('CORE-16: the alarm carries the new period, halved and rounded',
-      w.alarms.get('fingerprint-rotation-check').periodInMinutes === 15,
+    assert('CORE-16: the alarm carries the new due instant',
+      w.alarms.get('fingerprint-rotation-check').when === anchorMs + 30 * 60 * 1000,
       JSON.stringify(w.alarms.get('fingerprint-rotation-check')));
 
-    // The same rule at a full day: 24 h configured, 720 minutes armed, and the
-    // replacement is still a create rather than a clear-then-create.
+    // The same rule at a full day: the replacement is still a create rather
+    // than a clear-then-create, armed at lastRotation + 24 h.
     w.alarmLog.length = 0;
     w.local.store.ssConfig = { autoRotateFingerprint: true, rotationIntervalHours: 24 };
     await w.api('setupRotationAlarm')();
     await settle();
     const dayLog = w.alarmLog.filter((entry) => entry[1] === 'fingerprint-rotation-check');
-    assert('CORE-16: a day-long interval arms 720 minutes without a clear',
+    assert('CORE-16: a day-long interval arms one day ahead without a clear',
       dayLog.length === 1 && dayLog[0][0] === 'create' &&
-      w.alarms.get('fingerprint-rotation-check').periodInMinutes === 720,
+      w.alarms.get('fingerprint-rotation-check').when === anchorMs + 24 * 60 * 60 * 1000,
       JSON.stringify(w.alarmLog) + ' ' +
       JSON.stringify(w.alarms.get('fingerprint-rotation-check')));
 
@@ -2937,9 +2969,11 @@ export async function run (h) {
     // to be edited together; they share one builder now, and this pins that the
     // result did not move - and that the two interval-less states did not grow
     // an `intervalHours` for a date they do not have.
+    // IMP-01/BUG-02: the additive fields carry the per-origin schedule rows and
+    // the real armed state; every older field keeps its place ahead of them.
     const datedStatusKeys = ['enabled', 'source', 'intervalHours', 'nextRotation',
       'lastRotation', 'rotationCount', 'perOriginRotationCount', 'lastOriginRotation',
-      'rotateOnStartup'];
+      'rotateOnStartup', 'origins', 'alarmArmed'];
     [
       ['global', globalStatus.status],
       ['per-origin', perOriginStatus.status]
@@ -2951,11 +2985,19 @@ export async function run (h) {
     assert('IMP-18: the startup and idle statuses keep their own field sets',
       JSON.stringify(Object.keys(startupStatus.status)) ===
         JSON.stringify(['enabled', 'source', 'nextRotation', 'lastRotation', 'rotationCount',
-          'perOriginRotationCount', 'lastOriginRotation', 'rotateOnStartup']) &&
+          'perOriginRotationCount', 'lastOriginRotation', 'rotateOnStartup', 'origins', 'alarmArmed']) &&
       JSON.stringify(Object.keys(nowhereStatus.status)) ===
         JSON.stringify(['enabled', 'nextRotation', 'lastRotation', 'rotationCount',
-          'perOriginRotationCount', 'lastOriginRotation']),
+          'perOriginRotationCount', 'lastOriginRotation', 'origins', 'alarmArmed']),
       JSON.stringify({ startup: Object.keys(startupStatus.status), idle: Object.keys(nowhereStatus.status) }));
+    assert('IMP-01: the status exposes per-origin rows and the armed state',
+      Array.isArray(globalStatus.status.origins) &&
+      typeof globalStatus.status.alarmArmed === 'boolean' &&
+      perOriginStatus.status.origins.length === 1 &&
+      perOriginStatus.status.origins[0].origin === 'https://hourly.example' &&
+      perOriginStatus.status.origins[0].intervalHours === 1 &&
+      typeof perOriginStatus.status.origins[0].nextRotation === 'string',
+      JSON.stringify(perOriginStatus.status));
     const workerStatusSource = h.read('background/service-worker.js');
     assert('IMP-18: both dated schedules share ONE status builder',
       (workerStatusSource.match(/function rotationStatus \(/g) || []).length === 1 &&
@@ -3172,19 +3214,40 @@ export async function run (h) {
     const normal = { hostname: 'example.test', pathname: '/login', ancestorOrigins: [] };
     const hostAccount = { hostname: 'foo.hcaptcha.com', pathname: '/1/api.js', ancestorOrigins: [] };
     const pathAccount = { hostname: 'example.test', pathname: '/cdn-cgi/challenge-platform/x', ancestorOrigins: [] };
+    const shimSrc = h.read('content/worker_shim.js');
+    // BUG-14 adds a bounded self-destruct timer (BUILDER_TTL_MS) as the third
+    // setTimeout. When it is present, the ordinary-document case must fire the
+    // deferred checks WITHOUT the TTL first, then the TTL and see the builder go.
+    const hasBuilderTtl = shimSrc.indexOf('BUILDER_TTL_MS') !== -1;
 
     const quiet = realmWithTimers(normal, fakeDoc([]));
     assert('GAP-46: an ordinary document keeps the builder until the injector consumes it',
       quiet.run('typeof ssBuildWorkerShim') === 'function' &&
       quiet.run('Object.keys(globalThis).indexOf("ssBuildWorkerShim")') === -1,
       quiet.run('Object.keys(globalThis).join(",")'));
-    quiet.fire();
+    const quietDelays = quiet.__scheduled.map((entry) => entry.ms);
+    const quietDeferred = quiet.__scheduled.filter((entry) => entry.ms < 5000);
+    const quietTtl = quiet.__scheduled.filter((entry) => entry.ms >= 5000);
+    quietDeferred.forEach((entry) => { entry.fn(); });
     assert('GAP-46: the deferred check does nothing on an ordinary document',
       quiet.run('typeof ssBuildWorkerShim') === 'function',
       'the self-check deleted the builder on a page the injector still needs it on');
     assert('GAP-46: the self-check runs early and again after the injector window',
-      quiet.__scheduled.length === 2 && quiet.__scheduled[0].ms === 0 && quiet.__scheduled[1].ms === 300,
-      JSON.stringify(quiet.__scheduled.map((entry) => entry.ms)));
+      quietDeferred.length === 2 && quietDeferred[0].ms === 0 && quietDeferred[1].ms === 300,
+      JSON.stringify(quietDelays));
+    if (hasBuilderTtl) {
+      assert('BUG-14/GAP-46: the shim schedules a bounded TTL as its third timer',
+        quietDelays.length === 3 && quietTtl.length === 1 && quietTtl[0].ms === 5000,
+        JSON.stringify(quietDelays));
+      quietTtl.forEach((entry) => { entry.fn(); });
+      assert('BUG-14/GAP-46: an unconsumed builder self-destructs at the TTL',
+        quiet.run('typeof ssBuildWorkerShim') === 'undefined' &&
+        quiet.run('Object.prototype.hasOwnProperty.call(globalThis, "ssBuildWorkerShim")') === false,
+        'builder survived its TTL: ' + quiet.run('typeof ssBuildWorkerShim'));
+    } else {
+      assert('GAP-46: the ordinary document schedules only the two deferred checks',
+        quietDelays.length === 2, JSON.stringify(quietDelays));
+    }
 
     [['a challenge widget host', hostAccount], ['a challenge-platform path', pathAccount]].forEach(([label, loc]) => {
       const frame = realmWithTimers(loc, fakeDoc([]));
@@ -3203,7 +3266,6 @@ export async function run (h) {
     // JSON.parse: a CSS selector carries `"` inside `[name="..."]`, so a
     // quote-swap would be a syntax error, and the closing `]` is found through
     // the `];` that ends the declaration - a selector carries brackets too.
-    const shimSrc = h.read('content/worker_shim.js');
     const selectorBlock = shimSrc.slice(shimSrc.indexOf('var CHALLENGE_SELECTORS = ['));
     const selectorLiteral = selectorBlock.slice(
       selectorBlock.indexOf('['), selectorBlock.indexOf('];') + 1);
@@ -3232,7 +3294,7 @@ export async function run (h) {
     const throwing = realmWithTimers(normal, {
       querySelector () { throw new Error('Selector is not valid'); }
     });
-    throwing.fire();
+    throwing.__scheduled.filter((entry) => entry.ms < 5000).forEach((entry) => { entry.fn(); });
     assert('GAP-46: a document that cannot be interrogated keeps the builder',
       throwing.run('typeof ssBuildWorkerShim') === 'function',
       'an unreadable document was treated as positive evidence');
@@ -3934,11 +3996,13 @@ export async function run (h) {
     // NAMES. The set is derivable from the origins the profile records, so the
     // assertion is both halves: the full read is gone, and every salt the
     // profile can name is still dropped.
-    assert('IMP-46: the rotation no longer reads the whole local area',
-      workerSrc.indexOf('storage.local.get(null)') === -1 &&
-      workerSrc.indexOf('async function collectSaltKeys') !== -1,
-      'the full local read is still present: ' +
-      String(workerSrc.indexOf('storage.local.get(null)') !== -1));
+    // BUG-04: naming the keys is still the rule on a host with getKeys(); the
+    // value-reading get(null) fallback remains only for a host without it.
+    assert('IMP-46/BUG-04: the rotation names the salt keys via getKeys with a value fallback',
+      workerSrc.indexOf('async function collectSaltKeys') !== -1 &&
+      workerSrc.indexOf('chrome.storage.local.getKeys') !== -1 &&
+      workerSrc.indexOf('chrome.storage.local.get(null)') !== -1,
+      'getKeys() or the documented fallback is missing');
     const w = loadWorker({
       local: {
         ss_salt: GLOBAL_SALT,
@@ -4390,7 +4454,7 @@ export async function run (h) {
     // is real, so the assertion is on the shape of the race instead: the
     // timeout is created before the handler runs and cleared on the answer.
     assert('IP-48: the settled path clears the timer',
-      /function respond \(promise, sendResponse, label, ok\)[\s\S]{0,900}clearTimeout\(timer\)/.test(workerSrc),
+      /function respond \(promise, sendResponse, label, ok, timeoutMs\s*\)[\s\S]{0,1200}clearTimeout\(timer\)/.test(workerSrc),
       'a fast answer leaves a 5 s timer behind');
   }
 
@@ -4417,5 +4481,309 @@ export async function run (h) {
     assert('IP-54: applyStatistics still accumulates through total()',
       w.local.store.ss_stats.totalCanvasReads === 5,
       JSON.stringify(w.local.store.ss_stats));
+  }
+
+  // =====================================================================
+  // BUG-03 - the flush carries the generation it was captured under
+  // =====================================================================
+  h.section('BUG-03: a window captured before a reset is dropped by the real flush path');
+  {
+    // `flushStatistics()` pulls the window out and drops it BEFORE it queues the
+    // write; the queued task used to read `statsGeneration` when it finally ran.
+    // A reset that ran meanwhile bumped the generation, the stale window saw the
+    // NEW number, passed the guard and was applied on top of the zeroed store.
+    const w = loadWorker({ local: { ss_stats: { totalCanvasReads: 5, sitesProtected: 1 } } });
+    await settle();
+    await w.api('updateStatistics')({ canvasReads: 9 }, 'https://race.example/', null);
+    await settle();
+    // Hold the stats queue so the reset can land between the flush's capture and
+    // the queued apply task.
+    let releaseHold;
+    const held = new Promise(function (resolve) { releaseHold = resolve; });
+    const holdTask = w.api('enqueueStats')(function () { return held; });
+    const reset = w.api('resetStatistics')();
+    // This call captures the pending window and the CURRENT generation, then
+    // queues behind the held task and the reset.
+    const flush = w.api('flushStatistics')();
+    await new Promise(function (resolve) { setTimeout(resolve, 5); });
+    releaseHold();
+    await Promise.all([holdTask, reset, flush]);
+    await settle();
+    const stats = w.local.store.ss_stats || {};
+    assert('BUG-03: the reset answers and zeroes the stored counters',
+      stats.totalCanvasReads === 0 && stats.sitesProtected === 0,
+      JSON.stringify(stats));
+    assert('BUG-03: the pre-reset window is not applied after the zeroing',
+      stats.totalCanvasReads === 0,
+      JSON.stringify(stats));
+
+    // A window captured AFTER the reset still lands: the guard only drops a
+    // generation that really changed under it.
+    const after = loadWorker({ local: { ss_stats: { totalCanvasReads: 0 } } });
+    await settle();
+    await after.send({ type: 'RESET_STATS' }, {});
+    await settle();
+    await after.api('updateStatistics')({ canvasReads: 4 }, 'https://after.example/', null);
+    await after.api('flushStatistics')();
+    await settle();
+    assert('BUG-03: a window captured after the reset still lands',
+      (after.local.store.ss_stats || {}).totalCanvasReads === 4,
+      JSON.stringify(after.local.store.ss_stats));
+  }
+
+  // =====================================================================
+  // BUG-04 - the worker names every actual salt key, getKeys() first
+  // =====================================================================
+  h.section('BUG-04: the global rotation drops overrides the profile has no record of');
+  {
+    const UNLISTED = 'https://unlisted.example';
+    const w = loadWorker({
+      local: {
+        ss_salt: GLOBAL_SALT,
+        ['ss_salt:' + UNLISTED]: PER_ORIGIN_SALT,
+        ss_site_settings: {},
+        ss_stats: { sitesProtectedArray: [], sitesProtected: 0 }
+      }
+    });
+    await settle();
+    let valueReads = 0;
+    const originalGet = w.local.get;
+    w.local.get = function (keys) {
+      if (keys === null || keys === undefined) valueReads += 1;
+      return originalGet.call(w.local, keys);
+    };
+    // The modern host exposes getKeys(): the rotation must use it, not read the
+    // values of every key in the area.
+    let getKeysCalls = 0;
+    w.local.getKeys = async function () {
+      getKeysCalls += 1;
+      return Object.keys(w.local.store);
+    };
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    assert('BUG-04: getKeys() is preferred over reading the whole area',
+      getKeysCalls === 1 && valueReads === 0,
+      JSON.stringify({ getKeys: getKeysCalls, valueReads: valueReads }));
+    assert('BUG-04: an unlisted origin override is dropped by the global rotation',
+      w.local.store['ss_salt:' + UNLISTED] === undefined &&
+      typeof w.local.store.ss_salt === 'string' && w.local.store.ss_salt !== GLOBAL_SALT,
+      JSON.stringify(Object.keys(w.local.store)));
+  }
+
+  // =====================================================================
+  // BUG-05 - ROTATE_NOW gets a rotation-sized reply budget
+  // =====================================================================
+  h.section('BUG-05: a long ROTATE_NOW is not killed by the shared 5 s timer');
+  {
+    const timers = [];
+    const w = loadWorker({
+      local: { ssConfig: { notifyOnRotation: false, reloadTabsOnRotation: false } },
+      setTimeout: function (fn, ms) { timers.push(ms); return { fn: fn, ms: ms }; },
+      clearTimeout: function () { /* the fake timers never fire */ }
+    });
+    let resolveRotation;
+    w.sandbox.rotateFingerprintNow = function () {
+      return new Promise(function (resolve) { resolveRotation = resolve; });
+    };
+    let answered = false as boolean;
+    let reply: any;
+    const keepOpen: boolean = w.listeners.message[0](
+      { type: 'ROTATE_NOW' },
+      { id: 'unit-test' },
+      function (value) { answered = true; reply = value; }
+    );
+    assert('BUG-05: the rotation channel stays open while it works',
+      keepOpen === true && answered === false, JSON.stringify({ keepOpen: keepOpen, answered: answered }));
+    assert('BUG-05: the rotation branch arms a budget longer than the shared timeout',
+      timers.length === 1 && timers[0] > 5000,
+      JSON.stringify(timers));
+    resolveRotation();
+    await settle();
+    assert('BUG-05: the long rotation still answers success, not worker-timeout',
+      answered === true && !!reply && reply.success === true,
+      JSON.stringify(reply));
+
+    // Every other branch keeps the short budget: a genuinely hung handler must
+    // become visible instead of leaving the UI waiting.
+    const shortTimers = [];
+    const short = loadWorker({
+      local: {},
+      setTimeout: function (fn, ms) { shortTimers.push(ms); return { fn: fn, ms: ms }; },
+      clearTimeout: function () { }
+    });
+    short.sandbox.getStatistics = function () { return new Promise(function () { }); };
+    short.listeners.message[0]({ type: 'GET_STATS' }, {}, function () { });
+    assert('BUG-05: the shared 5 s budget still applies to ordinary branches',
+      shortTimers.length === 1 && shortTimers[0] === 5000, JSON.stringify(shortTimers));
+  }
+
+  // =====================================================================
+  // BUG-06 - subframe totals, finite counts, serialised badge, corrupt record
+  // =====================================================================
+  h.section('BUG-06: diagnostics counts are bounded and a subframe cannot lower the total');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    await w.send({
+      type: 'HOOK_STATUS', failed: Infinity, total: 1e12, origin: 'https://a.example', top: true
+    }, {});
+    await settle();
+    const clamped = w.session.store.ss_diagnostics || {};
+    assert('BUG-06: an infinite or oversized count is clamped to a finite integer',
+      clamped.failedInstallers === 1000 && clamped.totalInstallers === 1000 &&
+      Number.isInteger(clamped.failedInstallers) && Number.isInteger(clamped.totalInstallers),
+      JSON.stringify(clamped));
+    await w.send({
+      type: 'HOOK_STATUS', failed: 1.9, total: 2.7, origin: 'https://a.example', top: true
+    }, {});
+    await settle();
+    const rounded = w.session.store.ss_diagnostics || {};
+    assert('BUG-06: a fractional or negative report is floored and bounded',
+      rounded.failedInstallers === 1 && rounded.totalInstallers === 2,
+      JSON.stringify(rounded));
+
+    const framed = loadWorker({ local: {}, session: {} });
+    await settle();
+    await framed.send({ type: 'HOOK_STATUS', failed: 0, total: 18, origin: 'https://a.example', top: true }, {});
+    await framed.send({ type: 'HOOK_STATUS', failed: 0, total: 3, origin: 'https://a.example', top: false }, {});
+    await settle();
+    const afterSubframe = framed.session.store.ss_diagnostics || {};
+    assert('BUG-06: a subframe cannot lower the top frame’s total',
+      afterSubframe.totalInstallers === 18, JSON.stringify(afterSubframe));
+    await framed.send({ type: 'HOOK_STATUS', failed: 0, total: 25, origin: 'https://a.example', top: false }, {});
+    await settle();
+    assert('BUG-06: a subframe may raise the total',
+      (framed.session.store.ss_diagnostics || {}).totalInstallers === 25,
+      JSON.stringify(framed.session.store.ss_diagnostics));
+  }
+
+  h.section('BUG-06: badge rendering is serialised with the diagnostics merge');
+  {
+    const w = loadWorker({ local: {}, session: {} });
+    await settle();
+    let releaseBadge;
+    const gate = new Promise(function (resolve) { releaseBadge = resolve; });
+    let held = false;
+    const action = w.sandbox.chrome.action;
+    const originalBackground = action.setBadgeBackgroundColor;
+    action.setBadgeBackgroundColor = async function (options) {
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      return originalBackground.call(action, options);
+    };
+    // The failure's badge paint is held inside the diagnostics queue; the clean
+    // report must not paint over it and then lose to it.
+    const failure = w.send({
+      type: 'HOOK_STATUS', failed: 2, total: 12, origin: 'https://a.example', top: true, failedSurfaces: ['fonts']
+    }, {});
+    const clean = w.send({
+      type: 'HOOK_STATUS', failed: 0, total: 12, origin: 'https://a.example', top: true, failedSurfaces: []
+    }, {});
+    await new Promise(function (resolve) { setTimeout(resolve, 5); });
+    releaseBadge();
+    await Promise.all([failure, clean]);
+    await settle();
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('BUG-06: the diagnostics record is the clean one',
+      diagnostics.failedInstallers === 0, JSON.stringify(diagnostics));
+    assert('BUG-06: the badge is the clean state too, not a late failure paint',
+      w.badgeTexts[w.badgeTexts.length - 1] === '',
+      JSON.stringify(w.badgeTexts));
+  }
+
+  h.section('BUG-06: a non-plain-object ss_rotation_info is replaced, not smeared');
+  {
+    const w = loadWorker({ local: { ss_rotation_info: 'garbage', ssConfig: { notifyOnRotation: false, reloadTabsOnRotation: false } } });
+    await settle();
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    const stored = w.local.store.ss_rotation_info;
+    assert('BUG-06: a corrupt rotation record is replaced by a plain object',
+      !!stored && typeof stored === 'object' && !Array.isArray(stored) &&
+      stored.rotationCount === 1 && stored['0'] === undefined && stored['1'] === undefined,
+      JSON.stringify(stored));
+    const diagnostics = w.session.store.ss_diagnostics || {};
+    assert('BUG-06: the corrupt rotation record is diagnosed',
+      diagnostics.corruptRotationInfo === 'garbage' &&
+      typeof diagnostics.corruptRotationAt === 'string',
+      JSON.stringify(diagnostics));
+
+    // A per-origin rotation writes the same record: the array must not become
+    // numbered keys there either.
+    const perOrigin = loadWorker({
+      local: {
+        ssConfig: { perOriginFingerprint: true },
+        ss_rotation_info: [1, 2, 3]
+      }
+    });
+    await settle();
+    await perOrigin.send({ type: 'ROTATE_ORIGIN', origin: 'https://arr.example' }, {});
+    await settle();
+    const afterOrigin = perOrigin.local.store.ss_rotation_info;
+    assert('BUG-06: an array rotation record cannot smear index keys into storage',
+      !!afterOrigin && !Array.isArray(afterOrigin) &&
+      afterOrigin.perOriginRotationCount === 1 &&
+      afterOrigin['0'] === undefined,
+      JSON.stringify(afterOrigin));
+    assert('BUG-06: the array corruption is reported once',
+      (perOrigin.session.store.ss_diagnostics || {}).corruptRotationInfo === '1,2,3',
+      JSON.stringify(perOrigin.session.store.ss_diagnostics));
+
+    // Startup repairs the key too, so a corrupt record does not survive a
+    // browser start with no rotation.
+    const startup = loadWorker({ local: { ss_rotation_info: 7 } });
+    await settle();
+    await startup.api('initializeStorage')();
+    await settle();
+    assert('BUG-06: startup replaces a corrupt rotation record',
+      !!startup.local.store.ss_rotation_info &&
+      typeof startup.local.store.ss_rotation_info === 'object' &&
+      startup.local.store.ss_rotation_info.rotationCount === 0,
+      JSON.stringify(startup.local.store.ss_rotation_info));
+  }
+
+  // =====================================================================
+  // FEAT-03 - stable notification ids and a click that opens Options
+  // =====================================================================
+  h.section('FEAT-03: notifications have stable ids and a click opens Options');
+  {
+    const rotation = loadWorker({
+      local: { ssConfig: { notifyOnRotation: true, reloadTabsOnRotation: false } }
+    });
+    await settle();
+    await rotation.api('rotateFingerprintNow')();
+    await settle();
+    assert('FEAT-03: the rotation notification carries its stable id',
+      rotation.notificationIds.length === 1 && rotation.notificationIds[0] === 'ss-rotation' &&
+      rotation.notifications[0].title === 'Fingerprint Rotated',
+      JSON.stringify({ ids: rotation.notificationIds, notifications: rotation.notifications }));
+
+    const toggle = loadWorker({
+      local: {},
+      tabs: [{ id: 4, url: 'https://toggle.example/page', active: true }]
+    });
+    await settle();
+    toggle.listeners.commands[0]('toggle-protection');
+    await settle();
+    assert('FEAT-03: the shortcut notification carries its own stable id',
+      toggle.notificationIds.length === 1 && toggle.notificationIds[0] === 'ss-protection',
+      JSON.stringify({ ids: toggle.notificationIds, notifications: toggle.notifications }));
+
+    const clicked = toggle.listeners.notificationClicked[0];
+    assert('FEAT-03: the worker listens for notification clicks',
+      typeof clicked === 'function', 'chrome.notifications.onClicked has no listener');
+    clicked('ss-protection');
+    await settle();
+    assert('FEAT-03: clicking a notification clears it and opens Options',
+      toggle.openedOptions() === 1 &&
+      toggle.clearedNotifications.length === 1 &&
+      toggle.clearedNotifications[0] === 'ss-protection',
+      JSON.stringify({ opened: toggle.openedOptions(), cleared: toggle.clearedNotifications }));
+    clicked('someone-elses-notification');
+    await settle();
+    assert('FEAT-03: an unknown notification id is ignored',
+      toggle.openedOptions() === 1, String(toggle.openedOptions()));
   }
 }
