@@ -458,14 +458,25 @@ const NATIVES_G = `(function () {
       enumerable: true, configurable: true
     });
   });
-  MediaDeviceInfo.prototype.toJSON = function () { return {}; };
-  function RTCPeerConnection () {}
-  RTCPeerConnection.prototype.createOffer = function () { return Promise.resolve({}); };
-  RTCPeerConnection.prototype.createAnswer = function () { return Promise.resolve({}); };
-  RTCPeerConnection.prototype.setLocalDescription = function () { return Promise.resolve(); };
-  RTCPeerConnection.prototype.setRemoteDescription = function () { return Promise.resolve(); };
-  RTCPeerConnection.prototype.addIceCandidate = function () { return Promise.resolve(); };
+  // Native toJSON serializes the REAL fields, which is exactly the leak the
+  // ISOLATED proxy has to shadow with spoofed ones.
+  MediaDeviceInfo.prototype.toJSON = function () {
+    return { deviceId: this.deviceId, groupId: this.groupId, kind: this.kind, label: this.label };
+  };
+  function RTCPeerConnection (configuration) {
+    if (!new.target) throw new TypeError('Failed to construct RTCPeerConnection: use new');
+    Object.defineProperty(this, '__configuration', {
+      value: configuration || {}, writable: true, enumerable: false, configurable: true
+    });
+  }
+  RTCPeerConnection.prototype.createOffer = function () { return Promise.resolve({ type: 'offer', sdp: 'v=0\\r\\n' }); };
+  RTCPeerConnection.prototype.createAnswer = function () { return Promise.resolve({ type: 'answer', sdp: 'v=0\\r\\n' }); };
+  RTCPeerConnection.prototype.setLocalDescription = function (description) { return Promise.resolve(description); };
+  RTCPeerConnection.prototype.setRemoteDescription = function (description) { return Promise.resolve(description); };
+  RTCPeerConnection.prototype.addIceCandidate = function (candidate) { return Promise.resolve(candidate); };
   RTCPeerConnection.prototype.close = function () { };
+  RTCPeerConnection.generateCertificate = function () { return Promise.resolve({}); };
+  MediaDeviceInfo.__nativeGenerateCertificate = RTCPeerConnection.generateCertificate;
   function MediaDevices () {}
   MediaDevices.prototype.enumerateDevices = function () {
     return Promise.resolve([
@@ -1454,6 +1465,124 @@ export async function run (h) {
       device.id !== 'device-1',
       'own names ' + device.ownNames + ', keys ' + device.keys +
       ', instanceof ' + device.isInfo + ', id ' + device.id);
+
+    // BUG-25: toJSON/JSON.stringify must answer the spoofed fields, not the
+    // real ones the native toJSON on the Proxy target would serialize.
+    const serialized = await runInContext(`navigator.mediaDevices.enumerateDevices()
+      .then(function (devices) {
+        var d = devices[0];
+        var parsed = JSON.parse(JSON.stringify(d));
+        var direct = d.toJSON();
+        return {
+          parsed: parsed,
+          direct: direct,
+          id: d.deviceId,
+          groupId: d.groupId,
+          label: d.label,
+          stable: d.toJSON === d.toJSON,
+          name: d.toJSON.name,
+          length: d.toJSON.length,
+          arrayParsed: JSON.parse(JSON.stringify(devices))[0]
+        };
+      })`, realm);
+    h.assert('BUG-25: JSON.stringify and toJSON answer the spoofed device fields',
+      serialized.parsed.deviceId === serialized.id &&
+      serialized.parsed.groupId === serialized.groupId &&
+      serialized.parsed.label === serialized.label &&
+      serialized.parsed.label !== 'FaceTime HD Camera' &&
+      serialized.parsed.deviceId !== 'device-1' &&
+      serialized.direct.deviceId === serialized.id &&
+      serialized.arrayParsed.label === serialized.label,
+      JSON.stringify(serialized));
+    h.assert('BUG-25: the proxy toJSON is stable, named and zero-arity like the native',
+      serialized.stable === true && serialized.name === 'toJSON' && serialized.length === 0,
+      'stable=' + serialized.stable + ' name=' + serialized.name + ' length=' + serialized.length);
+
+    // BUG-33: native constructor contract, subclassing, prototype methods and
+    // static shape.
+    const rtcShape = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      var pc = new RTCPeerConnection({});
+      var members = ['createOffer', 'createAnswer', 'setLocalDescription',
+        'setRemoteDescription', 'addIceCandidate'];
+      var ownEnumerable = Object.keys(pc);
+      var sameAsProto = members.every(function (name) {
+        return typeof pc[name] === 'function' &&
+          pc[name] === RTCPeerConnection.prototype[name] &&
+          ssStealth.isPatched(pc[name]);
+      });
+      var arities = members.map(function (name) { return RTCPeerConnection.prototype[name].length; }).join(',');
+      class Sub extends RTCPeerConnection {}
+      var sub = new Sub();
+      return {
+        bare: attempt(function () { return RTCPeerConnection(); }),
+        ownEnumerable: ownEnumerable.length,
+        sameAsProto: sameAsProto,
+        arities: arities,
+        constructorIdentity: pc.constructor === RTCPeerConnection &&
+          RTCPeerConnection.prototype.constructor === RTCPeerConnection,
+        instanceofBase: pc instanceof RTCPeerConnection,
+        subIsSub: sub instanceof Sub,
+        subIsBase: sub instanceof RTCPeerConnection,
+        subProto: Object.getPrototypeOf(sub) === Sub.prototype,
+        staticSame: RTCPeerConnection.generateCertificate === MediaDeviceInfo.__nativeGenerateCertificate,
+        staticEnumerable: Object.prototype.propertyIsEnumerable.call(RTCPeerConnection, 'generateCertificate')
+      };
+    })()`, realm);
+    h.assert('BUG-33: a bare RTCPeerConnection() call throws like the native constructor',
+      rtcShape.bare === 'TypeError', 'got ' + rtcShape.bare);
+    h.assert('BUG-33: subclassing preserves new.target and instance prototype identity',
+      rtcShape.subIsSub === true && rtcShape.subIsBase === true && rtcShape.subProto === true &&
+      rtcShape.instanceofBase === true && rtcShape.constructorIdentity === true,
+      JSON.stringify(rtcShape));
+    h.assert('BUG-33: methods live on the prototype with native names, arity and stable identity',
+      rtcShape.ownEnumerable === 0 && rtcShape.sameAsProto === true &&
+      rtcShape.arities === '0,0,0,1,0',
+      'own=' + rtcShape.ownEnumerable + ' same=' + rtcShape.sameAsProto +
+      ' arities=' + rtcShape.arities);
+    h.assert('BUG-33: the static generateCertificate keeps its native identity and flags',
+      rtcShape.staticSame === true && rtcShape.staticEnumerable === true,
+      JSON.stringify(rtcShape));
+
+    // BUG-25: enumerateDevices is gated on enableMediaDeviceProtection alone,
+    // independently of enableWebRTCProtection.
+    const mediaOnly = buildRealm();
+    loadInto(h, mediaOnly, ['core/hash.js', 'content/hooks_webrtc.js'], NATIVES_G);
+    const nativeRtc = runInContext('RTCPeerConnection', mediaOnly);
+    const nativeEnumerate = runInContext('MediaDevices.prototype.enumerateDevices', mediaOnly);
+    install(mediaOnly, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableWebRTCProtection: false, enableMediaDeviceProtection: true } }', 1);
+    const mediaOnlyState = await runInContext(`(function () {
+      return navigator.mediaDevices.enumerateDevices().then(function (devices) {
+        return {
+          id: devices[0].deviceId,
+          label: devices[0].label
+        };
+      });
+    })()`, mediaOnly);
+    mediaOnlyState.rtcUntouched = runInContext('RTCPeerConnection', mediaOnly) === nativeRtc;
+    mediaOnlyState.enumeratePatched =
+      runInContext('MediaDevices.prototype.enumerateDevices', mediaOnly) !== nativeEnumerate;
+    h.assert('BUG-25: media-only config still spoofs enumerateDevices and leaves RTCPeerConnection native',
+      mediaOnlyState.rtcUntouched === true && mediaOnlyState.enumeratePatched === true &&
+      mediaOnlyState.id !== 'device-1' && mediaOnlyState.label !== 'FaceTime HD Camera',
+      JSON.stringify(mediaOnlyState));
+    h.assert('BUG-25: the native constructor really was the fixture value',
+      nativeRtc === runInContext('RTCPeerConnection', mediaOnly) &&
+      nativeEnumerate !== runInContext('MediaDevices.prototype.enumerateDevices', mediaOnly),
+      'fixture reference mismatch');
+
+    const webrtcOnly = buildRealm();
+    loadInto(h, webrtcOnly, ['core/hash.js', 'content/hooks_webrtc.js'], NATIVES_G);
+    const webrtcNativeEnumerate = runInContext('MediaDevices.prototype.enumerateDevices', webrtcOnly);
+    const webrtcNativeRtc = runInContext('RTCPeerConnection', webrtcOnly);
+    install(webrtcOnly, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableWebRTCProtection: true, enableMediaDeviceProtection: false } }', 1);
+    h.assert('BUG-25: a WebRTC-only config patches RTCPeerConnection and leaves enumerateDevices native',
+      runInContext('RTCPeerConnection', webrtcOnly) !== webrtcNativeRtc &&
+      runInContext('MediaDevices.prototype.enumerateDevices', webrtcOnly) === webrtcNativeEnumerate,
+      'webrtc patched=' + (runInContext('RTCPeerConnection', webrtcOnly) !== webrtcNativeRtc) +
+      ' enumerate same=' + (runInContext('MediaDevices.prototype.enumerateDevices', webrtcOnly) === webrtcNativeEnumerate));
   }
 
   // ======================================================================

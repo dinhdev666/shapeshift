@@ -820,12 +820,18 @@ function buildSheetRealm () {
 function buildWebrtcRealm () {
   const sandbox = realmBase();
   function RTCPeerConnection (configuration) {
+    if (!new.target) throw new TypeError('Failed to construct RTCPeerConnection: use new');
     this.__configuration = configuration || {};
-    this.createOffer = function () { return Promise.resolve({ type: 'offer', sdp: 'v=0\r\n' }); };
-    this.createAnswer = function () { return Promise.resolve({ type: 'answer', sdp: 'v=0\r\n' }); };
-    this.setLocalDescription = function () { return Promise.resolve(); };
-    this.addIceCandidate = function () { return Promise.resolve(); };
   }
+  // BUG-33: native RTCPeerConnection methods live on the shared prototype, not
+  // as own enumerable closures on every instance. The fixture carries that
+  // shape so the hook's prototype patch and constructor contract are testable.
+  RTCPeerConnection.prototype.createOffer = function () { return Promise.resolve({ type: 'offer', sdp: 'v=0\r\n' }); };
+  RTCPeerConnection.prototype.createAnswer = function () { return Promise.resolve({ type: 'answer', sdp: 'v=0\r\n' }); };
+  RTCPeerConnection.prototype.setLocalDescription = function () { return Promise.resolve(); };
+  RTCPeerConnection.prototype.setRemoteDescription = function () { return Promise.resolve(); };
+  RTCPeerConnection.prototype.addIceCandidate = function () { return Promise.resolve(); };
+  RTCPeerConnection.generateCertificate = function () { return Promise.resolve({}); };
   // R3-03/R3-08: `getUserMedia` and `enumerateDevices` are PROTOTYPE members of
   // MediaDevices natively, so a hook that assigns onto the holder leaves an own
   // enumerable key, and one that guards the captured native re-wraps on a second
