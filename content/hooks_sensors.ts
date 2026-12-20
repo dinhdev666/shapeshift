@@ -340,76 +340,62 @@
       const baseBytes = performance.memory ? (performance.memory.usedJSHeapSize || 10000000) : 10000000;
       const memBytesNoise = Math.floor(baseBytes * 0.1);
 
-      // BUG-35: scale nested `bytes` fields by the same ratio as the total,
-      // rounding nested values and assigning the top-level breakdown rounding
-      // leftover so its entries still sum to exactly the reported bytes.
-      function scaleNestedBytes (value, ratio) {
-        if (Array.isArray(value)) return value.map(function (item) { return scaleNestedBytes(item, ratio); });
-        if (!value || typeof value !== 'object') return value;
-        const copy = Object.assign({}, value);
-        const keys = Object.keys(copy);
-        for (let i = 0; i < keys.length; i++) {
-          const key = keys[i];
-          const held = copy[key];
-          if (key === 'bytes' && typeof held === 'number' && isFinite(held)) {
-            copy[key] = Math.round(held * ratio);
-          } else if (held && typeof held === 'object') {
-            copy[key] = scaleNestedBytes(held, ratio);
+      // BUG-35: perturbing only the total left every breakdown.bytes untouched,
+      // so summing the breakdown recovered the real value and contradicted
+      // `bytes`. Scale the whole tree by the same derived ratio; top-level
+      // rounding is distributed so the sum equals the reported total exactly.
+      // Mirrors the MAIN-world rule.
+      function scaleMemoryTree (value, ratio) {
+        if (Array.isArray(value)) return value.map(function (item) { return scaleMemoryTree(item, ratio); });
+        if (value && typeof value === 'object') {
+          const copy: any = {};
+          for (const key in value) {
+            if (key === 'bytes' && typeof value[key] === 'number' &&
+                isFinite(value[key]) && value[key] >= 0) {
+              copy[key] = Math.max(0, Math.round(value[key] * ratio));
+            } else {
+              copy[key] = scaleMemoryTree(value[key], ratio);
+            }
           }
+          return copy;
         }
-        return copy;
+        return value;
       }
-      function scaleMemoryBreakdown (breakdown, target) {
-        if (!Array.isArray(breakdown) || breakdown.length === 0) return breakdown;
-        let total = 0;
-        const entries = [];
-        for (let i = 0; i < breakdown.length; i++) {
-          const entry = breakdown[i];
-          if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
-              isFinite(entry.bytes) && entry.bytes > 0) {
-            total += entry.bytes;
-            entries.push({ index: i, exact: 0, value: 0, frac: 0 });
-          }
-        }
-        if (!(total > 0)) return breakdown;
-        const ratio = target / total;
-        let floorSum = 0;
+      function scaleMemoryBreakdown (entries, targetBytes) {
+        let realTotal = 0;
+        const numeric = [];
         for (let i = 0; i < entries.length; i++) {
-          const entry = breakdown[entries[i].index];
-          const exact = entry.bytes * ratio;
-          const floor = Math.floor(exact);
-          entries[i].exact = exact;
-          entries[i].value = floor;
-          entries[i].frac = exact - floor;
-          floorSum += floor;
-        }
-        let residual = target - floorSum;
-        const order = entries.slice().sort(function (a, b) {
-          return (b.frac - a.frac) || (a.index - b.index);
-        });
-        let guard = 0;
-        while (residual !== 0 && order.length > 0 && guard < 100000) {
-          const count = Math.min(Math.abs(residual), order.length);
-          for (let i = 0; i < count; i++) {
-            const part = residual > 0
-              ? order[i]
-              : order[order.length - 1 - i];
-            part.value += residual > 0 ? 1 : -1;
+          const entry = entries[i];
+          if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
+              isFinite(entry.bytes) && entry.bytes >= 0) {
+            realTotal += entry.bytes;
+            numeric.push(i);
           }
-          residual -= residual > 0 ? count : -count;
-          guard++;
         }
-        const assigned = new Map();
-        for (let i = 0; i < entries.length; i++) assigned.set(entries[i].index, entries[i].value);
-        const out = new Array(breakdown.length);
-        for (let i = 0; i < breakdown.length; i++) {
-          const entry = breakdown[i];
-          if (!entry || typeof entry !== 'object') { out[i] = entry; continue; }
-          const copy = scaleNestedBytes(entry, ratio);
-          if (assigned.has(i)) copy.bytes = assigned.get(i);
-          out[i] = copy;
+        const ratio = realTotal > 0 ? targetBytes / realTotal : 0;
+        const scaled = entries.map(function (entry) { return scaleMemoryTree(entry, ratio); });
+        if (numeric.length > 0) {
+          const remainders = [];
+          let summed = 0;
+          for (let n = 0; n < numeric.length; n++) {
+            const index = numeric[n];
+            const exact = entries[index].bytes * ratio;
+            const floor = Math.floor(exact);
+            scaled[index].bytes = floor;
+            summed += floor;
+            remainders.push({ index: index, remainder: exact - floor });
+          }
+          remainders.sort(function (a, b) {
+            return b.remainder - a.remainder || a.index - b.index;
+          });
+          let remaining = targetBytes - summed;
+          for (let r = 0; r < remainders.length && remaining > 0; r++) {
+            scaled[remainders[r].index].bytes += 1;
+            remaining--;
+          }
+          if (remaining > 0) scaled[numeric[0]].bytes += remaining;
         }
-        return out;
+        return scaled;
       }
 
       const spoofedMeasureMem = function () {
@@ -423,18 +409,18 @@
         return origMeasureMem.call(this).then(function (result) {
           if (!result || typeof result !== 'object') return result;
           const noiseHash = hashString ? hashString(sensorSeed + ':membytes:' + baseBytes) : 0;
-          const perturbedBytes = Math.max(0, result.bytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
-          const target = Math.floor(perturbedBytes);
+          const realBytes = (typeof result.bytes === 'number' && isFinite(result.bytes) && result.bytes >= 0)
+            ? result.bytes : 0;
+          const perturbedBytes = Math.max(0,
+            realBytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
+          const targetBytes = Math.floor(perturbedBytes);
           // BUG-35: copy the native record, preserve every key it carried, and
           // scale the breakdown so summing it still gives the total.
           const out = Object.assign({}, result);
-          out.bytes = target;
+          out.bytes = targetBytes;
           if (Array.isArray(result.breakdown)) {
-            out.breakdown = scaleMemoryBreakdown(result.breakdown, target);
-          } else if (result.breakdown === undefined) {
-            out.breakdown = [];
+            out.breakdown = scaleMemoryBreakdown(result.breakdown, targetBytes);
           }
-          if (!Object.prototype.hasOwnProperty.call(result, 'callable')) out.callable = result.callable;
           return out;
         });
       };
