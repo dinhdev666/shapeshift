@@ -4186,16 +4186,17 @@ export async function run (h) {
       platform: 'Win32', userAgent: 'persona-ua', appVersion: 'persona-app',
       language: 'en-US', languages: ['en-US'],
       userAgentData: {
-        brands: [{ brand: 'Chromium', version: '156' }], mobile: false, platform: 'Windows'
+        brands: [{ brand: 'Chromium', version: '156' }], mobile: false, platform: 'Windows',
+        architecture: 'x86', bitness: '64', wow64: false, uaFullVersion: '156.0.0.0'
       }
     });
     const workerValues = await runInContext(
       'navigator.userAgentData.getHighEntropyValues(' +
-      '["architecture","bitness","wow64","model","platform"])', workerSandbox);
+      '["architecture","bitness","wow64","model","platform","uaFullVersion"])', workerSandbox);
     h.assert('BUG-10: the worker high-entropy dictionary describes the same persona',
       workerValues.architecture === 'x86' && workerValues.bitness === '64' &&
       workerValues.wow64 === false && workerValues.platform === 'Windows' &&
-      (workerValues.model === '' || workerValues.model === undefined),
+      workerValues.model === '' && workerValues.uaFullVersion === '156.0.0.0',
       JSON.stringify(workerValues));
   }
 

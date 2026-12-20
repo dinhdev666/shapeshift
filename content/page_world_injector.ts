@@ -2575,6 +2575,7 @@
     // would be an async `getHighEntropyValues()` call per worker construction.
     let ssUadPlatformVersion = '';
     let ssUadFullVersionList = null;
+    let ssUadFullVersion = '';
     if (config.enableNavigatorFuzz) {
       try {
         // FEAT-02/ORACLE-01: both values are read off the persona record, so
@@ -6653,6 +6654,9 @@
         const pickedRelease = pickChromeVersion(buildHash, realMajor) || hostRelease;
         const uaVersionString = pickedRelease.major + '.' + pickedRelease.minor + '.' +
           pickedRelease.build + '.' + pickedRelease.patch;
+        // Published for the worker shim's high-entropy answer, so a worker
+        // cannot fall back to the host's `uaFullVersion` (BUG-30).
+        ssUadFullVersion = uaVersionString;
         // UA-CH reports the same major the UA string carries.
         const major = pickedRelease.major;
         const uaGet = () =>
@@ -7255,6 +7259,7 @@
               for (let i = 0; i < list.length; i++) {
                 brands.push({ brand: String(list[i].brand), version: String(list[i].version) });
               }
+              const workerHints = personaHighEntropyHints();
               return {
                 brands: brands,
                 mobile: !!uad.mobile,
@@ -7263,7 +7268,13 @@
                 // worker that copied only the real ones answered a different
                 // platform beside the same brand list.
                 platformVersion: ssUadPlatformVersion,
-                fullVersionList: ssUadFullVersionList
+                fullVersionList: ssUadFullVersionList,
+                // BUG-30 (worker realm): the page's own high-entropy answer and
+                // the worker must describe the same machine.
+                architecture: workerHints.architecture,
+                bitness: workerHints.bitness,
+                wow64: workerHints.wow64,
+                uaFullVersion: ssUadFullVersion
               };
             } catch (_) { return null; }
           })()
