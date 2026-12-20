@@ -118,11 +118,90 @@
         // stable member per name; forwarding against the receiver handed the
         // Proxy to a native accessor, which raises Illegal invocation.
         const batteryBoundMembers = new Map();
-        const spoofedBattery = new Proxy(battery, {
+        // BUG-34: forwarding listeners to the real BatteryManager delivered an
+        // event whose target/currentTarget was the REAL battery, so a
+        // levelchange handler read the real level through `this`/`event.target`.
+        // Wrap every listener shape (function and {handleEvent}) so the event
+        // it sees has this proxy as target/currentTarget and the spoofed
+        // fields; removal maps back to the wrapper actually registered.
+        const batteryListenerMap = new WeakMap();
+        const BATTERY_ON_HANDLERS = [
+          'onchargingchange', 'onlevelchange', 'onchargingtimechange', 'ondischargingtimechange'
+        ];
+        const batteryOnHandlers = new Map();
+        let spoofedBattery = null;
+
+        const wrapBatteryEvent = (event) => {
+          if (!event || (typeof event !== 'object' && typeof event !== 'function')) return event;
+          try {
+            return new Proxy(event, {
+              get (t, prop) {
+                if (prop === 'target' || prop === 'currentTarget') return spoofedBattery;
+                if (prop === 'level') return spoofedLevel;
+                if (prop === 'chargingTime') return spoofedChargingTime;
+                if (prop === 'dischargingTime') return spoofedDischargingTime;
+                const v = t[prop];
+                return typeof v === 'function' ? v.bind(t) : v;
+              }
+            });
+          } catch (_) {
+            return event;
+          }
+        };
+        const wrapBatteryListener = (listener) => {
+          if (typeof listener === 'function') {
+            let wrapped = batteryListenerMap.get(listener);
+            if (wrapped) return wrapped;
+            wrapped = function (event) {
+              return listener.call(spoofedBattery, wrapBatteryEvent(event));
+            };
+            batteryListenerMap.set(listener, wrapped);
+            return wrapped;
+          }
+          if (listener && typeof listener === 'object' &&
+              typeof listener.handleEvent === 'function') {
+            let wrapped = batteryListenerMap.get(listener);
+            if (wrapped) return wrapped;
+            wrapped = {
+              handleEvent: function (event) {
+                return listener.handleEvent.call(listener, wrapBatteryEvent(event));
+              }
+            };
+            batteryListenerMap.set(listener, wrapped);
+            return wrapped;
+          }
+          return listener;
+        };
+        const batteryAddEventListener = function addEventListener (type, listener) {
+          const args = Array.prototype.slice.call(arguments);
+          if (args.length > 1) args[1] = wrapBatteryListener(listener);
+          return battery.addEventListener.apply(battery, args);
+        };
+        const batteryRemoveEventListener = function removeEventListener (type, listener) {
+          const args = Array.prototype.slice.call(arguments);
+          if (args.length > 1) args[1] = batteryListenerMap.get(listener) || listener;
+          return battery.removeEventListener.apply(battery, args);
+        };
+        const batteryAddListener = function addListener (listener) {
+          return battery.addListener(wrapBatteryListener(listener));
+        };
+        const batteryRemoveListener = function removeListener (listener) {
+          return battery.removeListener(batteryListenerMap.get(listener) || listener);
+        };
+
+        spoofedBattery = new Proxy(battery, {
           get (target, prop) {
             if (prop === 'level') return spoofedLevel;
             if (prop === 'chargingTime') return spoofedChargingTime;
             if (prop === 'dischargingTime') return spoofedDischargingTime;
+            if (prop === 'addEventListener') return batteryAddEventListener;
+            if (prop === 'removeEventListener') return batteryRemoveEventListener;
+            if (prop === 'addListener') return batteryAddListener;
+            if (prop === 'removeListener') return batteryRemoveListener;
+            if (typeof prop === 'string' && BATTERY_ON_HANDLERS.indexOf(prop) !== -1) {
+              if (batteryOnHandlers.has(prop)) return batteryOnHandlers.get(prop);
+              return Reflect.get(target, prop, target);
+            }
             const value = Reflect.get(target, prop, target);
             if (typeof value !== 'function') return value;
             let bound = batteryBoundMembers.get(prop);
@@ -131,6 +210,20 @@
               batteryBoundMembers.set(prop, bound);
             }
             return bound;
+          },
+          set (target, prop, value) {
+            if (typeof prop === 'string' && BATTERY_ON_HANDLERS.indexOf(prop) !== -1) {
+              batteryOnHandlers.set(prop, value);
+              // Register a wrapper with the native accessor so a fired event
+              // reaches the page handler with this proxy and the spoofed event.
+              try {
+                target[prop] = typeof value === 'function'
+                  ? function (event) { return value.call(spoofedBattery, wrapBatteryEvent(event)); }
+                  : value;
+              } catch (_) { /* a locked accessor: the page still reads the stored handler */ }
+              return true;
+            }
+            return Reflect.set(target, prop, value, target);
           }
         });
 
