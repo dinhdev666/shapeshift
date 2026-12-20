@@ -225,7 +225,11 @@
       // source text the identity guard answers with the native text. A `Proxy`
       // was tried first and rejected - `String(proxy)` prints an ANONYMOUS
       // `function () { [native code] }`, which is itself a tell.
-      '  if(P.locale){',
+      // BUG-17: the zone has to be mirrored even when the language surface is
+      // off (`shuffleLanguages` ships false). The constructors are wrapped when
+      // EITHER persona field is available; only the built-in formatting methods
+      // below require a persona locale.
+      '  if(P.locale||P.timeZone){',
       '    for(var cj=0;cj<IC.length;cj++){',
       '      var CN=IC[cj];',
       '      var CO=(typeof Intl!=="undefined")?Intl[CN]:null;',
@@ -244,7 +248,7 @@
       // reported as persona defaults.
       '          var opts=(options!==null&&typeof options==="object")?options:null;',
       '          var explicit={locale:!usesDefault,timeZone:!!(opts&&opts.timeZone!==undefined),calendar:!!(opts&&opts.calendar!==undefined),numberingSystem:!!(opts&&opts.numberingSystem!==undefined)};',
-      '          var args=usesDefault?(arguments.length<2?[P.locale]:[P.locale,options]):[locales,options];',
+      '          var args=usesDefault?(P.locale?(arguments.length<2?[P.locale]:[P.locale,options]):Array.prototype.slice.call(arguments)):[locales,options];',
       // BUG-17: `new orig(...)` dropped new.target, so `class X extends
       // Intl.NumberFormat {}` returned a base-realm object instead of an X.
       // Reflect.construct preserves the caller's new.target (or the native
@@ -272,6 +276,7 @@
       // default" is answered with the persona's. Each wrapper declares the arity
       // the native member has (`localeCompare` 1, the rest 0) and reads the value
       // off `arguments`, because an arity is a fingerprint (GAP-48).
+      '    if(P.locale){',
       '    var LBM=[[Number.prototype,"toLocaleString",0],[typeof BigInt!=="undefined"?BigInt.prototype:null,"toLocaleString",0],[String.prototype,"localeCompare",1],[String.prototype,"toLocaleUpperCase",0],[String.prototype,"toLocaleLowerCase",0],[dp,"toLocaleString",0],[dp,"toLocaleDateString",0],[dp,"toLocaleTimeString",0]];',
       '    for(var lj=0;lj<LBM.length;lj++){',
       '      var LP=LBM[lj][0],LM=LP?LBM[lj][1]:null,LA=LBM[lj][2];',
@@ -285,6 +290,7 @@
       '        try{Object.defineProperty(proto,name,{value:lfn,writable:ldesc.writable!==false,enumerable:ldesc.enumerable===true,configurable:ldesc.configurable!==false});}catch(e){}',
       '        labs.set(lfn,nativeText(name));',
       '      })(LP,LM,LA);',
+      '    }',
       '    }',
       '  }',
       // IMP-06: WorkerNavigator exposes `userAgentData`, and this shim shadowed

@@ -2866,7 +2866,7 @@ export async function run (h) {
   // realm the page owns, so both are checked here in a realm shaped like a real
   // worker - a prototype that owns the members and an instance that owns nothing.
   {
-    const buildWorkerRealm = () => {
+    const buildRawWorkerRealm = () => {
       const sandbox: Record<string, any> = { console: { log: () => {} } };
       sandbox.self = sandbox;
       sandbox.globalThis = sandbox;
@@ -2889,8 +2889,8 @@ export async function run (h) {
         sandbox);
       return sandbox;
     };
-    const cleanWorker = buildWorkerRealm();
-    const shimWorker = buildWorkerRealm();
+    const cleanWorker = buildRawWorkerRealm();
+    const shimWorker = buildRawWorkerRealm();
     const bootstrap = w.captured.blobs.length
       ? w.captured.blobs[w.captured.blobs.length - 1].__parts.join('')
       : '';
@@ -2957,6 +2957,23 @@ export async function run (h) {
       workerZone === pageZone && workerLocale === pageLocale,
       'worker=' + JSON.stringify([workerZone, workerLocale]) +
       ' page=' + JSON.stringify([pageZone, pageLocale]));
+    // BUG-17 (CI Linux): with `shuffleLanguages` off the persona carries a
+    // timeZone but no locale. The Intl constructors must still be wrapped so
+    // resolvedOptions answers the persona zone; gating that wrapper on P.locale
+    // left a UTC host answering "UTC" from a worker beside "Africa/Accra" on
+    // the page.
+    const zoneOnlyWorker = buildWorkerRealm(h, {}, { timeZone: 'Africa/Accra' });
+    const zoneOnlyNative = buildWorkerRealm(h, {}, {});
+    const zoneOnlyResult = runInContext(
+      'JSON.stringify([new Intl.DateTimeFormat().resolvedOptions().timeZone,' +
+      ' new Intl.NumberFormat().resolvedOptions().locale])', zoneOnlyWorker);
+    const nativeZoneOnly = runInContext(
+      'JSON.stringify([new Intl.DateTimeFormat().resolvedOptions().timeZone,' +
+      ' new Intl.NumberFormat().resolvedOptions().locale])', zoneOnlyNative);
+    h.assert('BUG-17: the worker mirrors the persona zone without a persona locale',
+      JSON.parse(zoneOnlyResult)[0] === 'Africa/Accra' &&
+      JSON.parse(zoneOnlyResult)[1] === JSON.parse(nativeZoneOnly)[1],
+      'zone-only worker=' + zoneOnlyResult + ' native=' + nativeZoneOnly);
     h.assert('IMP-04: the patched resolvedOptions still answers the native source',
       runInContext('String(Intl.DateTimeFormat.prototype.resolvedOptions)', shimWorker) ===
       'function resolvedOptions() { [native code] }',
