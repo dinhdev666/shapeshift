@@ -623,4 +623,269 @@ export async function run (h) {
       bound.frozenPush === 'TypeError', 'push answered ' + bound.frozenPush);
   }
 
+  // ======================================================================
+  // BUG-17 - explicit Intl arguments survive; formatting matches persona only
+  // when the locale was genuinely unspecified; subclasses keep new.target.
+  // ======================================================================
+  {
+    const pristine = createContext({});
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_timezone.js'], NATIVES);
+    runInContext(`(function () {
+      var hostZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+      var hostLocale = new Intl.NumberFormat().resolvedOptions().locale;
+      globalThis.__hostZone = hostZone;
+      globalThis.__hostLocale = hostLocale;
+      var personaLocale = hostLocale === 'ja-JP' ? 'en-US' : 'ja-JP';
+      var personaZone = hostZone === 'Asia/Tokyo' ? 'America/Chicago' : 'Asia/Tokyo';
+      globalThis.__personaLocale = personaLocale;
+      globalThis.__personaZone = personaZone;
+      globalThis.ssCreatePersona = function () {
+        return { locale: personaLocale, languages: [personaLocale, personaLocale.split('-')[0]], zone: personaZone };
+      };
+    })()`, realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableTimezoneProtection: true, enableUserAgentProtection: true, ' +
+      'navigator: { shuffleLanguages: true } } }', 1);
+    const values = runInContext('({ hostZone: __hostZone, hostLocale: __hostLocale, ' +
+      'personaLocale: __personaLocale, personaZone: __personaZone })', realm);
+    const q = JSON.stringify;
+    const L = values.hostLocale;
+    const PL = values.personaLocale;
+    const Z = values.hostZone;
+    const PZ = values.personaZone;
+
+    // Explicit locale equal to the host default must be honoured end-to-end.
+    const explicitLocale = runInContext(`(function () {
+      var nf = new Intl.NumberFormat(${q(L)});
+      return {
+        locale: nf.resolvedOptions().locale,
+        format: nf.format(1234.5),
+        dtLocale: new Intl.DateTimeFormat(${q(L)}).resolvedOptions().locale
+      };
+    })()`, realm);
+    const nativeExplicitLocale = runInContext(`(function () {
+      var nf = new Intl.NumberFormat(${q(L)});
+      return { locale: nf.resolvedOptions().locale, format: nf.format(1234.5),
+        dtLocale: new Intl.DateTimeFormat(${q(L)}).resolvedOptions().locale };
+    })()`, pristine);
+    h.assert('BUG-17: an explicit locale equal to the host default is reported and formats as requested',
+      explicitLocale.locale === L && explicitLocale.dtLocale === L &&
+      explicitLocale.format === nativeExplicitLocale.format &&
+      explicitLocale.locale === nativeExplicitLocale.locale,
+      JSON.stringify(explicitLocale) + ' vs native ' + JSON.stringify(nativeExplicitLocale));
+
+    // Explicit host-default timeZone must not be rewritten to the persona zone.
+    const explicitZone = runInContext(`(function () {
+      var dtf = new Intl.DateTimeFormat(${q(L)}, { timeZone: ${q(Z)} });
+      var opts = dtf.resolvedOptions();
+      var dtfDefaultLocale = new Intl.DateTimeFormat(undefined, { timeZone: ${q(Z)} });
+      return {
+        zone: opts.timeZone,
+        format: dtf.format(0),
+        locale: opts.locale,
+        defaultLocaleZone: dtfDefaultLocale.resolvedOptions().timeZone,
+        defaultLocaleFormat: dtfDefaultLocale.format(0),
+        defaultLocaleLocale: dtfDefaultLocale.resolvedOptions().locale
+      };
+    })()`, realm);
+    const nativeExplicitZone = runInContext(`(function () {
+      var dtf = new Intl.DateTimeFormat(${q(L)}, { timeZone: ${q(Z)} });
+      return { format: dtf.format(0), locale: dtf.resolvedOptions().locale,
+        defaultFormat: new Intl.DateTimeFormat(${q(PL)}, { timeZone: ${q(Z)} }).format(0) };
+    })()`, pristine);
+    h.assert('BUG-17: an explicit timeZone equal to the host default is kept in report and formatting',
+      explicitZone.zone === Z && explicitZone.format === nativeExplicitZone.format &&
+      explicitZone.locale === L && explicitZone.defaultLocaleZone === Z &&
+      explicitZone.defaultLocaleFormat === nativeExplicitZone.defaultFormat &&
+      explicitZone.defaultLocaleLocale === PL,
+      JSON.stringify(explicitZone) + ' native=' + JSON.stringify(nativeExplicitZone));
+
+    // Genuinely omitted fields take the persona defaults, in both metadata and
+    // formatting, and the persona defaults are normalized to gregory/latn.
+    const defaults = runInContext(`(function () {
+      return {
+        nf: new Intl.NumberFormat(),
+        dtf: new Intl.DateTimeFormat(),
+        string: new Intl.DateTimeFormat().format(0)
+      };
+    })()`, realm);
+    const defaultsOut = runInContext(`(function () {
+      var nf = new Intl.NumberFormat();
+      var dtf = new Intl.DateTimeFormat();
+      return {
+        nfLocale: nf.resolvedOptions().locale,
+        nfNumbering: nf.resolvedOptions().numberingSystem,
+        nfFormat: nf.format(1234.5),
+        dtfLocale: dtf.resolvedOptions().locale,
+        dtfZone: dtf.resolvedOptions().timeZone,
+        dtfCalendar: dtf.resolvedOptions().calendar,
+        dtfNumbering: dtf.resolvedOptions().numberingSystem,
+        dtfString: dtf.format(0)
+      };
+    })()`, realm);
+    const nativeDefaults = runInContext(`({
+      nfFormat: new Intl.NumberFormat(${q(PL)}).format(1234.5),
+      dtfString: new Intl.DateTimeFormat(${q(PL)}).format(0)
+    })`, pristine);
+    h.assert('BUG-17: omitted locale/timeZone report the persona and format in the persona locale',
+      defaultsOut.nfLocale === PL && defaultsOut.nfNumbering === 'latn' &&
+      defaultsOut.dtfLocale === PL && defaultsOut.dtfZone === PZ &&
+      defaultsOut.dtfCalendar === 'gregory' && defaultsOut.dtfNumbering === 'latn' &&
+      defaultsOut.nfFormat === nativeDefaults.nfFormat &&
+      defaultsOut.dtfString === nativeDefaults.dtfString,
+      JSON.stringify(defaultsOut) + ' native=' + JSON.stringify(nativeDefaults));
+
+    // Explicit ar-EG / th-TH: native-resolved locale, calendar and numbering
+    // system survive and formatting is byte-identical with a pristine realm.
+    for (const tag of ['ar-EG', 'th-TH']) {
+      const patched = runInContext(`(function () {
+        var nf = new Intl.NumberFormat(${q(tag)});
+        var dtf = new Intl.DateTimeFormat(${q(tag)});
+        return {
+          num: nf.resolvedOptions(), number: nf.format(1234.5),
+          date: dtf.resolvedOptions(), dateString: dtf.format(0)
+        };
+      })()`, realm);
+      const pristineResult = runInContext(`(function () {
+        var nf = new Intl.NumberFormat(${q(tag)});
+        var dtf = new Intl.DateTimeFormat(${q(tag)});
+        return {
+          num: nf.resolvedOptions(), number: nf.format(1234.5),
+          date: dtf.resolvedOptions(), dateString: dtf.format(0)
+        };
+      })()`, pristine);
+      h.assert('BUG-17: explicit ' + tag + ' keeps the engine-resolved metadata and formatting',
+        patched.num.locale === pristineResult.num.locale &&
+        patched.num.numberingSystem === pristineResult.num.numberingSystem &&
+        patched.num.calendar === pristineResult.num.calendar &&
+        patched.number === pristineResult.number &&
+        patched.date.locale === pristineResult.date.locale &&
+        patched.date.calendar === pristineResult.date.calendar &&
+        patched.date.numberingSystem === pristineResult.date.numberingSystem &&
+        patched.dateString === pristineResult.dateString &&
+        (tag !== 'th-TH' || patched.date.calendar === pristineResult.date.calendar),
+        JSON.stringify(patched) + ' vs ' + JSON.stringify(pristineResult));
+    }
+    const thaiCalendar = runInContext('new Intl.DateTimeFormat("th-TH").resolvedOptions().calendar', realm);
+    const nativeThaiCalendar = runInContext('new Intl.DateTimeFormat("th-TH").resolvedOptions().calendar', pristine);
+    h.assert('BUG-17: th-TH is not forced to gregory when the engine resolves another calendar',
+      thaiCalendar === nativeThaiCalendar && (nativeThaiCalendar !== 'gregory' || thaiCalendar === 'gregory'),
+      'patched=' + thaiCalendar + ' native=' + nativeThaiCalendar);
+
+    // Japanese-era calendar: explicit tag and explicit option both survive.
+    const japanese = runInContext(`(function () {
+      var tagged = new Intl.DateTimeFormat('ja-JP-u-ca-japanese');
+      var opted = new Intl.DateTimeFormat('ja-JP', { calendar: 'japanese' });
+      var unspecified = new Intl.DateTimeFormat(undefined, { calendar: 'buddhist' });
+      return {
+        tagCalendar: tagged.resolvedOptions().calendar,
+        tagFormat: tagged.format(0),
+        optCalendar: opted.resolvedOptions().calendar,
+        optFormat: opted.format(0),
+        unspecifiedCalendar: unspecified.resolvedOptions().calendar,
+        unspecifiedLocale: unspecified.resolvedOptions().locale,
+        unspecifiedFormat: unspecified.format(0)
+      };
+    })()`, realm);
+    const nativeJapanese = runInContext(`({
+      tagFormat: new Intl.DateTimeFormat('ja-JP-u-ca-japanese').format(0),
+      optFormat: new Intl.DateTimeFormat('ja-JP', { calendar: 'japanese' }).format(0),
+      buddhistFormat: new Intl.DateTimeFormat(${q(PL)}, { calendar: 'buddhist' }).format(0)
+    })`, pristine);
+    h.assert('BUG-17: Japanese-era calendars keep their resolved calendar and era formatting',
+      japanese.tagCalendar === 'japanese' && japanese.optCalendar === 'japanese' &&
+      japanese.tagFormat === nativeJapanese.tagFormat &&
+      japanese.optFormat === nativeJapanese.optFormat,
+      JSON.stringify(japanese));
+    h.assert('BUG-17: an explicit calendar option survives locale substitution',
+      japanese.unspecifiedCalendar === 'buddhist' && japanese.unspecifiedLocale === PL &&
+      japanese.unspecifiedFormat === nativeJapanese.buddhistFormat,
+      JSON.stringify(japanese) + ' native=' + nativeJapanese.buddhistFormat);
+
+    // Explicit numberingSystem option survives when only the locale is defaulted.
+    const numbering = runInContext(`(function () {
+      var nf = new Intl.NumberFormat(undefined, { numberingSystem: 'arab' });
+      return { numbering: nf.resolvedOptions().numberingSystem,
+        locale: nf.resolvedOptions().locale, format: nf.format(1234.5) };
+    })()`, realm);
+    const nativeNumbering = runInContext(
+      'new Intl.NumberFormat(' + q(PL) + ", { numberingSystem: 'arab' }).format(1234.5)", pristine);
+    h.assert('BUG-17: an explicit numberingSystem survives locale substitution',
+      numbering.numbering === 'arab' && numbering.locale === PL &&
+      numbering.format === nativeNumbering,
+      JSON.stringify(numbering) + ' native=' + nativeNumbering);
+
+    // Subclassing and shape: new.target is preserved and instances own nothing.
+    const shape = runInContext(`(function () {
+      class MyNumberFormat extends Intl.NumberFormat {}
+      class MyDateTimeFormat extends Intl.DateTimeFormat {}
+      var nf = new MyNumberFormat();
+      var dtf = new MyDateTimeFormat();
+      var base = new Intl.NumberFormat();
+      return {
+        nfSubclass: nf instanceof MyNumberFormat,
+        nfBase: nf instanceof Intl.NumberFormat,
+        nfProto: Object.getPrototypeOf(nf) === MyNumberFormat.prototype,
+        nfLocale: nf.resolvedOptions().locale,
+        dtfSubclass: dtf instanceof MyDateTimeFormat,
+        dtfBase: dtf instanceof Intl.DateTimeFormat,
+        dtfProto: Object.getPrototypeOf(dtf) === MyDateTimeFormat.prototype,
+        dtfZone: dtf.resolvedOptions().timeZone,
+        constructorIdentity: base.constructor === Intl.NumberFormat &&
+          Object.getPrototypeOf(Intl.NumberFormat) === Function.prototype &&
+          Intl.NumberFormat.name === 'NumberFormat' &&
+          typeof Intl.NumberFormat.supportedLocalesOf === 'function',
+        ownProps: Object.getOwnPropertyNames(base).length +
+          Object.getOwnPropertyNames(new Intl.DateTimeFormat()).length
+      };
+    })()`, realm);
+    h.assert('BUG-17: Intl subclasses keep their prototype and new.target',
+      shape.nfSubclass && shape.nfBase && shape.nfProto && shape.nfLocale === PL &&
+      shape.dtfSubclass && shape.dtfBase && shape.dtfProto && shape.dtfZone === PZ,
+      JSON.stringify(shape));
+    h.assert('BUG-17: the wrapped constructors keep native identity/prototype shape and instances own nothing',
+      shape.constructorIdentity === true && shape.ownProps === 0,
+      JSON.stringify(shape));
+
+    // Date locale wrappers and the Number/String built-ins follow the same
+    // default-only rule as the Intl constructors.
+    const builtins = runInContext(`({
+      numberDefault: (1234.5).toLocaleString(),
+      numberExplicit: (1234.5).toLocaleString(${q(L)}),
+      stringDefault: 'I'.toLocaleLowerCase(),
+      compareDefault: 'a'.localeCompare('b'),
+      dateDefault: new Date(0).toLocaleString(),
+      dateExplicit: new Date(0).toLocaleString(${q(L)}),
+      dateString: new Date(0).toString()
+    })`, realm);
+    const nativeBuiltins = runInContext(`({
+      numberDefault: (1234.5).toLocaleString(${q(PL)}),
+      numberExplicit: (1234.5).toLocaleString(${q(L)}),
+      stringDefault: 'I'.toLocaleLowerCase(${q(PL)}),
+      compareDefault: 'a'.localeCompare('b', ${q(PL)}),
+      dateDefault: new Date(0).toLocaleString(${q(PL)}),
+      dateExplicit: new Date(0).toLocaleString(${q(L)}),
+      zoneLabel: (function () {
+        var parts = new Intl.DateTimeFormat(${q(PL)}, { timeZone: ${q(PZ)}, timeZoneName: 'long' }).formatToParts(new Date(0));
+        for (var i = 0; i < parts.length; i++) if (parts[i].type === 'timeZoneName') return parts[i].value;
+        return '';
+      })()
+    })`, pristine);
+    h.assert('BUG-17: locale built-ins and Date.toLocale* default to the persona and honour explicit locales',
+      builtins.numberDefault === nativeBuiltins.numberDefault &&
+      builtins.numberExplicit === nativeBuiltins.numberExplicit &&
+      builtins.stringDefault === nativeBuiltins.stringDefault &&
+      builtins.compareDefault === nativeBuiltins.compareDefault &&
+      builtins.dateDefault === nativeBuiltins.dateDefault &&
+      builtins.dateExplicit === nativeBuiltins.dateExplicit,
+      JSON.stringify(builtins) + ' native=' + JSON.stringify(nativeBuiltins));
+    h.assert('BUG-17: Date.toString finishes with the persona zone long label',
+      nativeBuiltins.zoneLabel === '' ? true :
+        builtins.dateString.slice(-nativeBuiltins.zoneLabel.length - 2) ===
+          '(' + nativeBuiltins.zoneLabel + ')',
+      'dateString=' + builtins.dateString + ' label=' + nativeBuiltins.zoneLabel);
+  }
+
 }
