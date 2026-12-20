@@ -162,6 +162,114 @@
       if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return;
 
       const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
+      // BUG-31: the roll key is a safe read of ONLY the known dictionary
+      // fields - the same value string MAIN derives. `JSON.stringify(configuration)`
+      // after the native promise resolved threw on a circular reference, a
+      // BigInt extra or a throwing getter, turning a valid native resolution
+      // into a hook rejection.
+      const safeKeyString = function (value) {
+        try { return value === undefined ? null : String(value); } catch (_) { return null; }
+      };
+      const safeKeyNumber = function (value) {
+        try {
+          if (value === undefined || value === null) return null;
+          const n = Number(value);
+          return isFinite(n) ? n : null;
+        } catch (_) { return null; }
+      };
+      const safeField = function (object, key) {
+        if (!object || typeof object !== 'object') return undefined;
+        try { return object[key]; } catch (_) { return undefined; }
+      };
+      function decodingKey (configuration) {
+        try {
+          if (!configuration || typeof configuration !== 'object') {
+            return JSON.stringify({
+              type: safeKeyString(configuration), video: null, audio: null
+            });
+          }
+          const videoRaw = safeField(configuration, 'video');
+          const audioRaw = safeField(configuration, 'audio');
+          const video = videoRaw && typeof videoRaw === 'object'
+            ? {
+              contentType: safeKeyString(safeField(videoRaw, 'contentType')),
+              width: safeKeyNumber(safeField(videoRaw, 'width')),
+              height: safeKeyNumber(safeField(videoRaw, 'height')),
+              bitrate: safeKeyNumber(safeField(videoRaw, 'bitrate')),
+              framerate: safeKeyNumber(safeField(videoRaw, 'framerate'))
+            }
+            : null;
+          const audio = audioRaw && typeof audioRaw === 'object'
+            ? {
+              contentType: safeKeyString(safeField(audioRaw, 'contentType')),
+              channels: safeKeyNumber(safeField(audioRaw, 'channels')),
+              bitrate: safeKeyNumber(safeField(audioRaw, 'bitrate')),
+              samplerate: safeKeyNumber(safeField(audioRaw, 'samplerate'))
+            }
+            : null;
+          return JSON.stringify({
+            type: safeKeyString(safeField(configuration, 'type')),
+            video: video,
+            audio: audio
+          });
+        } catch (_) {
+          return 'decoding-info:fallback';
+        }
+      }
+      // Value-keyed, per the MAIN rule: mutating and reusing one configuration
+      // object answers the new values, and the bounded cache means a reused
+      // dictionary string never re-hashes.
+      const powerRolls = new Map();
+      function powerRollForKey (key) {
+        let roll = powerRolls.get(key);
+        if (roll === undefined) {
+          roll = hashString ? hashString(seed + ':power:' + key) / 4294967296 : 1;
+          if (powerRolls.size >= 256) powerRolls.clear();
+          powerRolls.set(key, roll);
+        }
+        return roll;
+      }
+      // GAP-85: guard and mark the installed wrapper, not the captured native.
+      if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(MediaSource.isTypeSupported)) {
+        MediaSource.isTypeSupported = function(type) {
+          globalThis.ssHookTrack('mediaCodecReads');
+
+          globalThis.ssJitterFull();
+
+          // BUG-28: a zero-argument call must throw like the native method.
+          const result = origIsTypeSupported.apply(this, arguments);
+
+          // P0: `type` is caller-controlled and may be a Symbol or an object with
+          // a throwing toString; calling .includes() on it threw TypeError where
+          // the native method would simply return false. codecRecordFor coerces
+          // defensively.
+          const typeStr = typeof type === 'string' ? type : String(type);
+          // P1: only ever upgrade "unsupported" to "supported", never the
+          // reverse. Reporting a codec the browser really can decode as
+          // unsupported makes the player fall back to a worse format (or
+          // fail), while the opposite merely keeps the page on a format it
+          // can already handle.
+          // ORACLE-18: the SAME per-codec record canPlayType reads, so the two
+          // answers cannot diverge.
+          const record = codecRecordFor(typeStr);
+          if (result === false && record && record.claimsSupport) {
+            log(`[shapeshift][media] isTypeSupported: reported supported for ${typeStr}`);
+            return true;
+          }
+
+          return result;
+        };
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(MediaSource.isTypeSupported);
+
+        log('[shapeshift][media] MediaSource.isTypeSupported hooked');
+      }
+    });
+
+    // Hook MediaCapabilities API
+    safeWrap(() => {
+      if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return;
+
+      const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
       // BUG-31: the roll key is a safe read of the KNOWN dictionary fields.
       // `JSON.stringify(configuration)` after the native promise resolved threw
       // on a circular reference, a BigInt extra or a throwing getter, turning a
