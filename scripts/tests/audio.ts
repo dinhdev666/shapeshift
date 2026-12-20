@@ -339,15 +339,15 @@ export function run (h) {
     // sort's comparator must see noised values and the result must be sorted.
     const buf = makeBuffer();
     const view = buf.getChannelData(0);
-    const rawBefore = Array.from(buf.__data[0]);
-    const before = Array.from(view);
-    const seen = [];
+    const rawBefore: number[] = Array.from(buf.__data[0] as ArrayLike<number>);
+    const before: number[] = Array.from(view as ArrayLike<number>);
+    const seen: number[] = [];
     const returned = view.sort((a, b) => { seen.push(a, b); return a - b; });
     const sorted = before.slice().sort((a, b) => a - b);
     h.assert('BUG-21: sort operates on noised samples and commits the sorted result',
-      returned === view && Array.from(view).every((value, i) => value === Math.fround(sorted[i])) &&
+      returned === view && Array.from(view as ArrayLike<number>).every((value, i) => value === Math.fround(sorted[i])) &&
       seen.every((value) => before.some((x) => x === value)),
-      'view=' + Array.from(view).join(',') + ' expected=' + sorted.join(','));
+      'view=' + Array.from(view as ArrayLike<number>).join(',') + ' expected=' + sorted.join(','));
     h.assert('BUG-21: sort never hands the raw samples to its comparator',
       seen.length > 0 && seen.every((value) => before.includes(value)) &&
       seen.some((value) => !rawBefore.includes(value)),
@@ -488,17 +488,17 @@ export function run (h) {
       return Math.fround(next < 0 ? 0 : (next > 255 ? 255 : next));
     });
     h.assert('FEAT-02: frequency-domain float/byte analyser vectors match the shared tables',
-      Array.from(floatFreq).every((v, i) => v === expectFFreq[i]) &&
-      Array.from(byteFreq).every((v, i) => v === expectByteFreq[i]),
-      'float=' + Array.from(floatFreq).join(',') + ' byte=' + Array.from(byteFreq).join(','));
+      Array.from(floatFreq as ArrayLike<number>).every((v, i) => v === expectFFreq[i]) &&
+      Array.from(byteFreq as ArrayLike<number>).every((v, i) => v === expectByteFreq[i]),
+      'float=' + Array.from(floatFreq as ArrayLike<number>).join(',') + ' byte=' + Array.from(byteFreq as ArrayLike<number>).join(','));
     h.assert('FEAT-02: time-domain float/byte analyser vectors match the shared tables',
-      Array.from(floatTime).every((v, i) => v === expectFloatTime[i]) &&
-      Array.from(byteTime).every((v, i) => v === expectByteTime[i]),
-      'float=' + Array.from(floatTime).join(',') + ' byte=' + Array.from(byteTime).join(','));
+      Array.from(floatTime as ArrayLike<number>).every((v, i) => v === expectFloatTime[i]) &&
+      Array.from(byteTime as ArrayLike<number>).every((v, i) => v === expectByteTime[i]),
+      'float=' + Array.from(floatTime as ArrayLike<number>).join(',') + ' byte=' + Array.from(byteTime as ArrayLike<number>).join(','));
     h.assert('FEAT-02: time-domain outputs stay inside the native float and byte ranges',
-      Array.from(floatTime).every((v) => v >= -1 && v <= 1 && v === Math.fround(v)) &&
-      Array.from(byteTime).every((v) => v >= 0 && v <= 255 && Math.floor(v) === v),
-      'float=' + Array.from(floatTime).join(',') + ' byte=' + Array.from(byteTime).join(','));
+      Array.from(floatTime as ArrayLike<number>).every((v) => v >= -1 && v <= 1 && v === Math.fround(v)) &&
+      Array.from(byteTime as ArrayLike<number>).every((v) => v >= 0 && v <= 255 && Math.floor(v) === v),
+      'float=' + Array.from(floatTime as ArrayLike<number>).join(',') + ' byte=' + Array.from(byteTime as ArrayLike<number>).join(','));
 
     // Clamp edges: a float time sample at 1 stays <= 1 and a byte at 255 stays <= 255.
     const edgeFloat = new RealmFloat32(8);
@@ -508,9 +508,9 @@ export function run (h) {
     analyser.getFloatTimeDomainData(edgeFloat);
     analyser.getByteTimeDomainData(edgeByte);
     h.assert('FEAT-02: time-domain noise clamps at the native bounds',
-      Array.from(edgeFloat).every((v) => v >= -1 && v <= 1) &&
-      Array.from(edgeByte).every((v) => v >= 0 && v <= 255),
-      'float=' + Array.from(edgeFloat).join(',') + ' byte=' + Array.from(edgeByte).join(','));
+      Array.from(edgeFloat as ArrayLike<number>).every((v) => v >= -1 && v <= 1) &&
+      Array.from(edgeByte as ArrayLike<number>).every((v) => v >= 0 && v <= 255),
+      'float=' + Array.from(edgeFloat as ArrayLike<number>).join(',') + ' byte=' + Array.from(edgeByte as ArrayLike<number>).join(','));
 
     const shape = runInContext(`(function () {
       var p = AnalyserNode.prototype;
