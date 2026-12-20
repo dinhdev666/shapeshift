@@ -21,6 +21,14 @@ let config: FlatConfig = {};
 let storedConfig: FlatConfig = {};
 // True when a storage change arrived while this page had unsaved edits.
 let externalChangePending = false;
+// FEAT-04: true only around a reload this page itself scheduled (import, sync
+// pull, reset all), so the beforeunload guard skips the confirmation for it.
+let internalReloadPending = false;
+
+function reloadPageInternally(delay?: number): void {
+  internalReloadPending = true;
+  setTimeout(function () { location.reload(); }, typeof delay === 'number' ? delay : 600);
+}
 
 const GROUPS = {
   groupSurfaces: [
@@ -159,6 +167,23 @@ let lastStorageError: string = '';
 // that snapshot over the config it never saw. Remember the message separately
 // from the write one - a failed read and a failed write are different bugs.
 let lastReadError: string = '';
+// BUG-41: the raw shapes storage can hand back. `ss_site_settings` is a plain
+// map of plain entries; a string, number, array or a corrupt entry is treated
+// as absent for display and is never spread into a new object by a merge.
+function isPlainObject(value: any): boolean {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function validSiteSettings(raw: any): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!isPlainObject(raw)) return out;
+  Object.keys(raw).forEach(function (origin) {
+    if (isPlainObject(raw[origin])) out[origin] = raw[origin];
+  });
+  return out;
+}
+function validSiteEntry(raw: any): Record<string, any> | null {
+  return isPlainObject(raw) ? raw : null;
+}
 function storageErrorMessage(): string {
   try {
     return (chrome.runtime && chrome.runtime.lastError && chrome.runtime.lastError.message) || '';
@@ -238,7 +263,9 @@ function storageFailureToast(action: string): void {
 // lapsed. Every non-timed pause path now goes through here, so the expiry can
 // only exist when one was set deliberately.
 function pauseEntry(entry: Record<string, any> | null, patch: Record<string, unknown> | null): Record<string, any> {
-  const next = Object.assign({}, entry || {}, patch || {});
+  // BUG-41: Object.assign({}, 'string') spreads the characters into fields.
+  const base = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
+  const next = Object.assign({}, base, patch || {});
   delete next.pausedUntil;
   return next;
 }
@@ -281,8 +308,45 @@ function requestSiteSettingUpdate(updates: Record<string, SsSiteSettingDelta>): 
 async function writeSiteSettingsLocally(origins: Record<string, SsSiteSettingDelta>): Promise<boolean> {
   const data = await get(['ss_site_settings']);
   if (lastReadError) return false;
-  const store = applySiteSettingDeltas(data.ss_site_settings || null, origins);
+  // BUG-41: never hand the shared merge a primitive or an array to spread. A
+  // corrupt whole key is removed first; a corrupt entry is dropped.
+  if (data.ss_site_settings !== undefined && !isPlainObject(data.ss_site_settings)) {
+    const cleared = await remove(['ss_site_settings']);
+    if (!cleared) return false;
+  }
+  const store = applySiteSettingDeltas(validSiteSettings(data.ss_site_settings), origins);
   return await set({ ss_site_settings: store });
+}
+
+// BUG-41: one validated read for every site-settings write path. It answers
+// the clean map to build the next state from and the matching previous map to
+// diff against, or the read/repair failure. A corrupt whole key is replaced by
+// a single key removal; a map with corrupt entries becomes the entries that
+// are real, and each corrupt origin gets an empty sentinel in `before` so the
+// delta sends an explicit patch/clear that rewrites it cleanly instead of
+// spreading the garbage. Nothing is written until the caller actually submits.
+async function readSiteSettingsForWrite (): Promise<{
+  ok: boolean;
+  error: string;
+  store: Record<string, any>;
+  before: Record<string, any>;
+}> {
+  const data = await get(['ss_site_settings']);
+  if (lastReadError) return { ok: false, error: lastReadError, store: {}, before: {} };
+  const raw = data.ss_site_settings;
+  if (raw !== undefined && !isPlainObject(raw)) {
+    const cleared = await remove(['ss_site_settings']);
+    if (!cleared) return { ok: false, error: lastStorageError || 'the corrupt site settings could not be cleared', store: {}, before: {} };
+    return { ok: true, error: '', store: {}, before: {} };
+  }
+  const store = validSiteSettings(raw);
+  const before = JSON.parse(JSON.stringify(store));
+  if (isPlainObject(raw)) {
+    Object.keys(raw).forEach(function (origin) {
+      if (!isPlainObject(raw[origin])) before[origin] = {};
+    });
+  }
+  return { ok: true, error: '', store: store, before: before };
 }
 // Every ss_site_settings write in this file goes through this one function, so
 // no path can save a schedule without re-arming the alarm (IMP-09) or claim a
@@ -332,6 +396,23 @@ let lastSiteSettingsDropped: string[] = [];
 function siteSettingsDroppedNote(): string {
   if (!lastSiteSettingsDropped.length) return '';
   return ' (ignored: ' + lastSiteSettingsDropped.join(', ') + ')';
+}
+
+// BUG-41: one site-settings write at a time, with the control that started it
+// disabled until the read, write and reload have settled. A second click can
+// therefore never build a delta from a stale read or race the first write.
+let siteWriteBusy = false;
+async function runSiteWrite<T>(control: any, task: () => Promise<T>): Promise<T | undefined> {
+  if (siteWriteBusy) return undefined;
+  siteWriteBusy = true;
+  const wasDisabled = !!(control && control.disabled);
+  if (control) control.disabled = true;
+  try {
+    return await task();
+  } finally {
+    siteWriteBusy = false;
+    if (control && control.isConnected) control.disabled = wasDisabled;
+  }
 }
 // --- per-origin state (BUG-13, IMP-09) end ---
 
@@ -435,7 +516,9 @@ function sitePersonaValue(entry: Record<string, any> | null): string {
 
 function setSitePersona(store: Record<string, any>, origin: string, mode: unknown): Record<string, any> {
   const next = Object.assign({}, store || {});
-  const entry = Object.assign({}, next[origin] || {});
+  // BUG-41: a corrupt entry is replaced, never spread into character fields.
+  const current = next[origin];
+  const entry = Object.assign({}, current && typeof current === 'object' && !Array.isArray(current) ? current : {});
   const wanted = typeof mode === 'string' ? mode : '';
   if (!wanted || wanted === 'auto') delete entry.persona;
   else entry.persona = wanted;
@@ -469,7 +552,9 @@ function siteTimingJitterValue(entry: Record<string, any> | null): number {
 
 function setSiteTimingJitter(store: Record<string, any>, origin: string, raw: unknown): Record<string, any> {
   const next = Object.assign({}, store || {});
-  const entry = Object.assign({}, next[origin] || {});
+  // BUG-41: a corrupt entry is replaced, never spread into character fields.
+  const current = next[origin];
+  const entry = Object.assign({}, current && typeof current === 'object' && !Array.isArray(current) ? current : {});
   const boundsKey = boundsKeyFor('timingJitter');
   const bounds = boundsKey ? globalThis.ssConfigNumericBounds[boundsKey] : null;
   const value = clampNumber('timingJitter', raw);
@@ -505,10 +590,12 @@ interface DiagnosticsPayload {
   scope: {
     default: string;
     origin: string | null;
-    protected: boolean;
+    protected: boolean | null;
     persona: string;
-    pausedSites: number;
-    overrides: number;
+    perOriginFingerprint: boolean | null;
+    pausedSites: number | null;
+    overrides: number | null;
+    readError?: string;
   };
   diagnostics: Record<string, any>;
   diagnosticsError?: string;
@@ -520,19 +607,27 @@ function buildDiagnosticsPayload(input: Record<string, any>): DiagnosticsPayload
   const scope = source.scope && typeof source.scope === 'object' ? source.scope : {};
   const pausedSites = Number(scope.pausedSites);
   const overrides = Number(scope.overrides);
+  // BUG-44: a report copied with no web tab open used to assert
+  // `protected: true` about no origin at all, and it never said which
+  // per-origin decision the config actually resolves to. Both are answered
+  // from what the page really resolved: unknown stays null instead of being
+  // painted as a confident default.
+  const resolvedScope: DiagnosticsPayload['scope'] = {
+    default: 'per-origin',
+    origin: typeof scope.origin === 'string' ? scope.origin : null,
+    protected: typeof scope.protected === 'boolean' ? scope.protected : null,
+    persona: typeof scope.persona === 'string' ? scope.persona : 'auto',
+    perOriginFingerprint: typeof scope.perOriginFingerprint === 'boolean' ? scope.perOriginFingerprint : null,
+    pausedSites: scope.pausedSites === null || scope.pausedSites === undefined || !Number.isFinite(pausedSites) ? null : pausedSites,
+    overrides: scope.overrides === null || scope.overrides === undefined || !Number.isFinite(overrides) ? null : overrides
+  };
+  if (typeof scope.readError === 'string' && scope.readError) resolvedScope.readError = scope.readError;
   return {
     app: 'ShapeShift',
     kind: 'ssDiagnostics',
     exportedAt: typeof source.exportedAt === 'string' ? source.exportedAt : new Date().toISOString(),
     version: typeof source.version === 'string' && source.version ? source.version : 'unknown',
-    scope: {
-      default: 'per-origin',
-      origin: typeof scope.origin === 'string' ? scope.origin : null,
-      protected: scope.protected !== false,
-      persona: typeof scope.persona === 'string' ? scope.persona : 'auto',
-      pausedSites: Number.isFinite(pausedSites) ? pausedSites : 0,
-      overrides: Number.isFinite(overrides) ? overrides : 0
-    },
+    scope: resolvedScope,
     diagnostics: diagnostics
   };
 }
@@ -550,14 +645,25 @@ async function reloadTabsForOrigin(origin: string): Promise<number> {
   let tabs = [];
   try {
     tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
-      chrome.tabs.query({ url: origin + '/*' }, function (list) { resolve(list || []); });
+      // BUG-48: a match pattern cannot carry an explicit port, so
+      // `https://localhost:3000/*` matched no tab at all. Query every http(s)
+      // tab and compare the parsed origin instead. lastError is read inside
+      // the callback so a refused query is a zero, not an unchecked warning.
+      chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] }, function (list) {
+        if (storageErrorMessage()) { resolve([]); return; }
+        resolve(list || []);
+      });
     });
   } catch (_) {
     return 0;
   }
   let reloaded = 0;
   for (const tab of tabs) {
-    if (tab && (await reloadTab(tab.id))) reloaded++;
+    if (!tab || tab.id == null || !tab.url) continue;
+    let tabOrigin = '';
+    try { tabOrigin = new URL(tab.url).origin; } catch (_) { continue; }
+    if (tabOrigin !== origin) continue;
+    if (await reloadTab(tab.id)) reloaded++;
   }
   return reloaded;
 }
@@ -611,6 +717,24 @@ function reloadSummary(count: number): string {
 // rotations cannot lose an increment - a page-local read-modify-write of them is
 // a second writer, even on the dead-channel path. What only the page can do
 // stays here: remove the salts (above) and reload the tabs (below).
+// BUG-05: an explicit reply from the worker is never a dead channel. A timeout
+// or pending code means the rotation is still running and the page must not
+// wipe the salts underneath it; any other explicit failure is a refusal the
+// page reports instead of retrying locally. Only no reply at all is dead.
+function rotationReplyState (response: any): 'done' | 'pending' | 'failed' | 'dead' {
+  if (response && response.success === true) return 'done';
+  if (!response || typeof response !== 'object') return 'dead';
+  const code = typeof response.code === 'string' ? response.code : '';
+  if (response.pending === true || code === 'worker-timeout' || code === 'rotation-in-progress' || code === 'rotation-pending') {
+    return 'pending';
+  }
+  return 'failed';
+}
+
+function rotationFailureMessage (response: any): string {
+  const detail = response && (response.error || response.code);
+  return 'Rotation failed: ' + (detail || 'the background worker refused it');
+}
 // --- rotation fallback (GAP-12) end ---
 
 // --- reset (BUG-01) begin ---
@@ -660,8 +784,19 @@ async function resetAllSettings() {
 async function clearAllSiteSettings(): Promise<boolean> {
   const data = await get(['ss_site_settings']);
   if (lastReadError) return false;
-  const store = data.ss_site_settings && typeof data.ss_site_settings === 'object' ? data.ss_site_settings : {};
-  const origins = Object.keys(store);
+  const raw = data.ss_site_settings;
+  if (raw === undefined || raw === null) return true;
+  // BUG-41: a corrupt whole key has no origins to clear through the worker's
+  // per-origin protocol. Reset must actually remove it, not report success
+  // while the garbage stays in storage.
+  if (!isPlainObject(raw)) {
+    const cleared = await remove(['ss_site_settings']);
+    if (!cleared) storageFailureToast('Resetting site settings');
+    return cleared;
+  }
+  // Every key is cleared, including any whose entry is corrupt: the worker's
+  // clear delta deletes the key whether or not its value was an object.
+  const origins = Object.keys(raw);
   if (!origins.length) return true;
   const updates: Record<string, SsSiteSettingDelta> = {};
   origins.forEach(function (origin) { updates[origin] = { clear: true }; });
@@ -1091,31 +1226,95 @@ function updateOverview(config: Record<string, any>): void {
 // Round 6 (IMP-23): the identity card is where the interval is chosen, and it
 // said nothing about when the schedule would fire - the only live countdown was
 // in the toolbar popup. Pure, so the gate can execute it.
-function describeNextRotation(info: Record<string, any> | null, cfg: Record<string, any> | null): string {
-  const settings = cfg || {};
-  // Round 7 (P-1): `rotateOnStartup` replaces the identity on every browser
-  // start, so saying "Automatic rotation is off" whenever the interval is off
-  // contradicted what the engine does. Name the startup schedule instead: it is
-  // the only mode with no interval and no dated next fire.
-  if (settings.autoRotateFingerprint === false) {
-    if (settings.rotateOnStartup === true) return 'Automatic rotation runs on every browser start';
-    return 'Automatic rotation is off';
+// BUG-39: the card renders the worker's GET_ROTATION_STATUS answer, the same
+// source the popup uses, instead of re-deriving a schedule from global config.
+// That answer already names the schedule that is really armed - a per-origin
+// schedule with global rotation off, a startup rotation, or a global interval -
+// and it counts an unanchored schedule from now exactly like the checker does.
+// `status === null` is an honest unavailable state, never "off".
+function rotationIntervalLabel(hours: number): string {
+  // formatHours() is the page's one schedule formatter. The fallback keeps this
+  // marked block executable on its own (the unit suite slices it out), and only
+  // runs where the page-wide formatter is not in scope.
+  if (typeof formatHours === 'function') return formatHours(hours);
+  if (hours < 1) return 'Every ' + Math.round(hours * 60) + ' minutes';
+  if (hours === 1) return 'Every hour';
+  if (hours < 24) return 'Every ' + hours + ' hours';
+  if (hours === 24) return 'Every day';
+  if (hours % 24 === 0) return 'Every ' + (hours / 24) + ' days';
+  return 'Every ' + hours + ' hours';
+}
+
+function describeNextRotation(status: Record<string, any> | null, now?: number, error?: string): string {
+  const reference = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  if (!status || typeof status !== 'object') {
+    return error ? 'Schedule unavailable - ' + error : 'Schedule unavailable - could not read the rotation schedule';
   }
-  const last = info && info.lastRotation ? Date.parse(info.lastRotation) : NaN;
-  if (!Number.isFinite(last)) return 'No rotation recorded yet';
-  const hours = Math.max(0.5, Number(settings.rotationIntervalHours) || 24);
-  const dueAt = last + hours * 60 * 60 * 1000;
-  const remaining = dueAt - Date.now();
-  const when = new Date(dueAt).toLocaleString();
-  if (remaining <= 0) return 'Last rotated ' + new Date(last).toLocaleString() + ' - next rotation is due';
+  if (status.enabled !== true) return 'Automatic rotation is off';
+  if (status.source === 'startup') return 'Automatic rotation runs on every browser start';
+  const hours = Math.max(0.5, Number(status.intervalHours) || 24);
+  const intervalMs = hours * 3600000;
+  const head = status.source === 'per-origin' ? rotationIntervalLabel(hours) + ' per site' : rotationIntervalLabel(hours);
+  const lastMs = status.lastRotation ? Date.parse(status.lastRotation) : NaN;
+  const lastPart = Number.isFinite(lastMs) ? 'Last rotated ' + new Date(lastMs).toLocaleString() + ' - ' : '';
+  const parsedNext = status.nextRotation ? Date.parse(status.nextRotation) : NaN;
+  // A missing timestamp is not "never": the worker anchors it on its next tick
+  // and the origin is due one full interval later, so count from now.
+  const dueAt = Number.isFinite(parsedNext) ? parsedNext : reference + intervalMs;
+  const remaining = dueAt - reference;
+  if (remaining <= 0) return head + ' - ' + lastPart + 'next rotation is due';
   const mins = Math.max(1, Math.round(remaining / 60000));
   const label = mins >= 60 ? Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm' : mins + 'm';
-  return 'Last rotated ' + new Date(last).toLocaleString() + ' - next in ' + label + ' (' + when + ')';
+  return head + ' - ' + lastPart + 'next in ' + label + ' (' + new Date(dueAt).toLocaleString() + ')';
 }
 // --- rotation status copy (P-1) end ---
 
+let rotationStatusData: Record<string, any> | null = null;
+let rotationStatusError = '';
+let optionsRotationTimer: number | null = null;
+
+function renderRotationStatus(): void {
+  const el = $('nextRotation');
+  if (el) el.textContent = describeNextRotation(rotationStatusData, Date.now(), rotationStatusError);
+}
+
+async function refreshRotationStatus(): Promise<void> {
+  try {
+    const response = await chrome.runtime.sendMessage({ type: 'GET_ROTATION_STATUS' });
+    if (response && response.success && response.status) {
+      rotationStatusData = response.status;
+      rotationStatusError = '';
+    } else {
+      rotationStatusData = null;
+      rotationStatusError = (response && (response.error || response.code)) || 'the background worker did not answer';
+    }
+  } catch (e) {
+    rotationStatusData = null;
+    rotationStatusError = (e && e.message) || 'the background worker did not answer';
+  }
+  renderRotationStatus();
+}
+
+function startRotationTicker(): void {
+  if (optionsRotationTimer !== null) return;
+  optionsRotationTimer = setInterval(function () {
+    renderRotationStatus();
+    if (document.visibilityState !== 'hidden') refreshRotationStatus();
+  }, 30000) as unknown as number;
+  window.addEventListener('unload', function () {
+    if (optionsRotationTimer !== null) clearInterval(optionsRotationTimer);
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) refreshRotationStatus();
+  });
+}
+
 async function refreshStats(): Promise<void> {
   const data = await get(['ss_stats', 'ss_site_settings', 'ss_rotation_info']);
+  // BUG-44: a failed read used to fall through to `{}` and overwrite real
+  // counters with zeros. Leave what is on screen alone and say nothing about
+  // numbers this read never saw.
+  if (lastReadError) return;
   const stats = data.ss_stats || {};
   // IMP-4: same shared list the popup uses, so both UIs report one total.
   const total = typeof globalThis.ssSumStats === 'function' ? globalThis.ssSumStats(stats) : 0;
@@ -1134,9 +1333,6 @@ async function refreshStats(): Promise<void> {
   if ($('aboutSites')) $('aboutSites').textContent = formatCount(stats.sitesProtected || 0);
   if ($('aboutSignals')) $('aboutSignals').textContent = formatCount(total);
   if ($('aboutRotations')) $('aboutRotations').textContent = formatCount((data.ss_rotation_info || {}).rotationCount || 0);
-  // IMP-23: rendered from the same read, so it refreshes with the storage watch
-  // added in IMP-11 instead of only on a nav click.
-  if ($('nextRotation')) $('nextRotation').textContent = describeNextRotation(data.ss_rotation_info || {}, storedConfig);
 }
 
 // Diagnostics (P2): the hook installers report failures to the service worker,
@@ -1301,6 +1497,16 @@ async function renderDiagnostics() {
     host.appendChild(diagnosticRow('Corrupt site settings', String(diagnostics.corruptSiteSettings)));
     if (diagnostics.corruptSiteSettingsAt) {
       host.appendChild(diagnosticRow('Corrupt site settings at', new Date(diagnostics.corruptSiteSettingsAt).toLocaleString()));
+    }
+  }
+  // BUG-44: the entry half of the same channel was recorded by the worker and
+  // documented in the storage contract but never rendered. A map can be valid
+  // while one origin held a string, and that row is the only place the replaced
+  // entry becomes visible.
+  if (diagnostics.corruptSiteEntry) {
+    host.appendChild(diagnosticRow('Corrupt site entry', String(diagnostics.corruptSiteEntry)));
+    if (diagnostics.corruptSiteEntryAt) {
+      host.appendChild(diagnosticRow('Corrupt site entry at', new Date(diagnostics.corruptSiteEntryAt).toLocaleString()));
     }
   }
   // IMPROVEMENTS-C2: an unparseable `ss_rotation_info.lastRotation` used to stop
@@ -1605,9 +1811,8 @@ function effectiveStoredConfig(storedRaw: unknown): Record<string, any> {
 function buildExportPayload(stored: any, version: unknown, now?: string) {
   const source = stored && typeof stored === 'object' ? stored : {};
   const config = effectiveStoredConfig(source.ssConfig);
-  const siteSettings = source.ss_site_settings && typeof source.ss_site_settings === 'object'
-    ? source.ss_site_settings
-    : {};
+  // BUG-41: export the valid map, never a primitive or character-spread copy.
+  const siteSettings = validSiteSettings(source.ss_site_settings);
   return {
     app: 'ShapeShift',
     kind: 'ssConfig',
@@ -1626,9 +1831,9 @@ function buildExportPayload(stored: any, version: unknown, now?: string) {
 
 // Returns { ok, error } so the click handler can report a failed READ instead of
 // toasting "Configuration exported" for a file built out of a failed read.
-async function exportConfigToFile(): Promise<{ ok: boolean; error?: string; payload?: unknown }> {
+async function exportConfigToFile(): Promise<{ ok: boolean; error?: string; payload?: unknown; configRead?: boolean }> {
   const stored = (await get(['ssConfig', 'ss_site_settings']));
-  if (lastReadError) return { ok: false, error: lastReadError };
+  if (lastReadError) return { ok: false, error: lastReadError, configRead: true };
   const version = (globalThis.ssConfigSchema && globalThis.ssConfigSchema.version) || 1;
   const payload = buildExportPayload(stored, version);
   // IMP-95: this was the fourth copy of the create/click/remove/revoke sequence,
@@ -1792,16 +1997,108 @@ function parseImportEnvelope(parsed: any) {
 function diffConfig(current: any, incoming: any): Array<{ key: string; from: any; to: any }> {
   const before = current && typeof current === 'object' ? current : {};
   const after = incoming && typeof incoming === 'object' ? incoming : {};
-  const keys = Object.keys(after).sort();
+  // BUG-38: only Object.keys(after) was walked, so a key the backup no longer
+  // carried was silently removed on apply and never shown in the review.
+  const keys = Object.keys(after).filter(function (key) { return key !== 'ssConfigVersion'; });
+  Object.keys(before).forEach(function (key) {
+    if (key === 'ssConfigVersion') return;
+    if (!Object.prototype.hasOwnProperty.call(after, key)) keys.push(key);
+  });
+  keys.sort();
   const changes: Array<{ key: string; from: any; to: any }> = [];
   keys.forEach(function (key) {
-    if (key === 'ssConfigVersion') return;
     const from = before[key];
     const to = after[key];
     if (JSON.stringify(from) === JSON.stringify(to)) return;
     changes.push({ key: key, from: from, to: to });
   });
   return changes;
+}
+
+function importIsPlain(value: any): boolean {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// BUG-42 / BUG-38: one imported site entry is merged field by field over the
+// stored entry. An imported persona keeps an existing pause and its other
+// overrides; an imported timing jitter keeps an existing geolocation override
+// and vice versa. Only fields the backup actually carries can change, and the
+// only way a pause is lifted is an explicit `enabled: true`.
+function mergeImportedSiteEntry(existing: any, incoming: any): Record<string, any> {
+  const base: Record<string, any> = importIsPlain(existing) ? existing : {};
+  const imported: Record<string, any> = importIsPlain(incoming) ? incoming : {};
+  const merged: Record<string, any> = Object.assign({}, base);
+  Object.keys(imported).forEach(function (key) {
+    if (key === 'noiseOverrides' && importIsPlain(imported.noiseOverrides)) {
+      const baseNoise: Record<string, any> = importIsPlain(base.noiseOverrides) ? base.noiseOverrides : {};
+      const mergedNoise: Record<string, any> = Object.assign({}, baseNoise);
+      Object.keys(imported.noiseOverrides).forEach(function (sub) {
+        if (sub === 'geolocation' && importIsPlain(imported.noiseOverrides.geolocation)) {
+          const baseGeo: Record<string, any> = importIsPlain(baseNoise.geolocation) ? baseNoise.geolocation : {};
+          mergedNoise.geolocation = Object.assign({}, baseGeo, imported.noiseOverrides.geolocation);
+        } else {
+          mergedNoise[sub] = imported.noiseOverrides[sub];
+        }
+      });
+      merged.noiseOverrides = mergedNoise;
+    } else {
+      merged[key] = imported[key];
+    }
+  });
+  if (merged.enabled === true) {
+    delete merged.reason;
+    delete merged.pausedUntil;
+  }
+  return merged;
+}
+
+// What the worker would actually keep: an entry holding nothing but the
+// protected default is absence (AGENTS.md section 6).
+function siteEntryState(entry: any): Record<string, any> | null {
+  if (!importIsPlain(entry)) return null;
+  const carriesState = Object.keys(entry).some(function (key) {
+    return key !== 'enabled' || entry[key] === false;
+  });
+  return carriesState ? entry : null;
+}
+
+// BUG-38: per-origin review rows for a site-settings import. Each imported
+// entry is merged over its existing entry (the same function apply uses) so a
+// row is only listed when the merged result really differs.
+function diffSiteSettings(current: any, incoming: any): Array<{ origin: string; from: any; to: any }> {
+  const before: Record<string, any> = {};
+  const after: Record<string, any> = {};
+  if (importIsPlain(current)) {
+    Object.keys(current).forEach(function (origin) {
+      if (importIsPlain(current[origin])) before[origin] = current[origin];
+    });
+  }
+  if (importIsPlain(incoming)) {
+    Object.keys(incoming).forEach(function (origin) {
+      if (importIsPlain(incoming[origin])) after[origin] = incoming[origin];
+    });
+  }
+  const changes: Array<{ origin: string; from: any; to: any }> = [];
+  Object.keys(after).sort().forEach(function (origin) {
+    const fromState = siteEntryState(before[origin]);
+    const merged = mergeImportedSiteEntry(before[origin], after[origin]);
+    const toState = siteEntryState(merged);
+    if (JSON.stringify(fromState) === JSON.stringify(toState)) return;
+    changes.push({ origin: origin, from: fromState, to: toState });
+  });
+  return changes;
+}
+
+// BUG-38: a real export carries the effective config (every schema default
+// under the stored values). A file missing known keys is a partial backup, not
+// a complete one, and must be merged over what is stored instead of resetting
+// every omitted setting to its default.
+function importConfigIsPartial(flatIncoming: Record<string, any>, defaults?: Record<string, any>): boolean {
+  const source = defaults || globalThis.ssFlatDefaults || {};
+  const flat = importIsPlain(flatIncoming) ? flatIncoming : {};
+  return Object.keys(source).some(function (key) {
+    return !Object.prototype.hasOwnProperty.call(flat, key);
+  });
 }
 // --- import envelope (BUG-12) end ---
 
@@ -1824,7 +2121,11 @@ async function importConfigFromFile(file: File) {
   const prepared = prepareConfigForStorage(envelope.config);
   const cleaned = prepared.cleaned;
 
-  const storedRaw = (await get(['ssConfig'])).ssConfig || {};
+  const storedData = await get(['ssConfig', 'ss_site_settings']);
+  // BUG-38: the review is built against the current state, and a failed read
+  // cannot be reviewed honestly - it would look like an empty profile.
+  if (lastReadError) throw new Error('could not read the current settings: ' + lastReadError);
+  const storedRaw = validSiteEntry(storedData.ssConfig) || {};
   const flatStored = (typeof globalThis.ssFlattenConfig === 'function')
     ? globalThis.ssFlattenConfig(storedRaw)
     : storedRaw;
@@ -1832,11 +2133,22 @@ async function importConfigFromFile(file: File) {
   const flatIncoming = (typeof globalThis.ssFlattenConfig === 'function')
     ? globalThis.ssFlattenConfig(cleaned)
     : cleaned;
-  const changes = diffConfig(current, flatIncoming);
+  const partial = importConfigIsPartial(flatIncoming);
+  // A complete backup replaces the config (so a key it dropped is a removal
+  // worth showing); a partial one is merged over what is stored, so the review
+  // shows only the keys the file really supplies.
+  const reviewTarget = partial ? Object.assign({}, current, flatIncoming) : flatIncoming;
+  const changes = diffConfig(current, reviewTarget);
+  const currentSites = validSiteSettings(storedData.ss_site_settings);
+  const siteSettings = envelope.siteSettings ? sanitizeSiteSettings(envelope.siteSettings) : null;
+  const siteChanges = siteSettings ? diffSiteSettings(currentSites, siteSettings) : [];
 
   return {
     config: cleaned,
-    siteSettings: envelope.siteSettings ? sanitizeSiteSettings(envelope.siteSettings) : null,
+    flatIncoming: flatIncoming,
+    partial: partial,
+    siteSettings: siteSettings,
+    siteChanges: siteChanges,
     changes: changes,
     dropped: prepared.dropped,
     schemaVersion: envelope.schemaVersion,
@@ -1848,31 +2160,45 @@ async function importConfigFromFile(file: File) {
 // config, so an unconfirmed import cannot reach storage.
 async function applyPendingImport(pending: any) {
   if (!pending || !pending.config) return { ok: false, reason: 'nothing to apply' };
-  const written = await set({ ssConfig: pending.config });
-  if (!written) {
+  // BUG-38: a partial backup merges over the config storage holds NOW, so an
+  // omitted setting keeps its current value instead of being reset to the
+  // schema default. A complete backup replaces it.
+  let target: Record<string, any>;
+  if (pending.partial) {
+    const read = await readStoredFlat();
+    if (!read.ok) return { ok: false, reason: 'could not read the current settings: ' + read.error };
+    target = Object.assign({}, read.flat, pending.flatIncoming || {});
+  } else {
+    target = Object.assign({}, pending.config);
+  }
+  const persisted = await persistConfig(target);
+  if (!persisted.ok) {
     storageFailureToast('Import');
     return { ok: false, reason: lastStorageError || 'the browser rejected the write' };
   }
-  // SHAPE-19: the worker has no storage.onChanged listener, so an imported
-  // config that enables auto-rotation or changes an interval was armed only on
-  // the next browser start. Re-arm here like persistConfig() does.
-  await notifyRotationConfigChanged();
   // Restore per-origin site settings when the envelope carried them, sanitized
   // so a forged or hand-edited file cannot push rotationHours/persona/noise past
-  // the schema bounds or inject unknown keys. Merge with existing settings
-  // (rather than replacing) so pauses/overrides not present in the file survive.
+  // the schema bounds or inject unknown keys. BUG-38: each imported entry is
+  // merged field by field over the entry storage holds now; an unspecified
+  // pause or override is never deleted.
   if (pending.siteSettings) {
-    const existing = (await get(['ss_site_settings'])).ss_site_settings || {};
-    const merged = Object.assign({}, existing, pending.siteSettings);
-    // SHAPE-23: a refused site-settings write left the config applied and the
-    // overrides silently missing, so the import reported a success it did not
-    // achieve. Say which half failed.
-    if (!(await writeSiteSettings(merged, existing))) {
-      storageFailureToast('Restoring imported site settings');
-      return { ok: false, reason: lastStorageError || 'the site settings were refused' };
+    const read = await readSiteSettingsForWrite();
+    if (!read.ok) {
+      return { ok: false, partial: true, configApplied: true, reason: 'site settings could not be read: ' + read.error };
+    }
+    const next = JSON.parse(JSON.stringify(read.store));
+    Object.keys(pending.siteSettings).forEach(function (origin) {
+      next[origin] = mergeImportedSiteEntry(read.store[origin], pending.siteSettings[origin]);
+    });
+    // SHAPE-23 / BUG-38: a refused site-settings write leaves the config
+    // applied. Report that partial success instead of claiming the whole import
+    // failed, and keep the reason the write itself produced.
+    if (!(await writeSiteSettings(next, read.before))) {
+      return { ok: false, partial: true, configApplied: true, reason: lastStorageError || 'the site settings were refused' };
     }
   }
-  return { ok: true, dropped: pending.dropped || [] };
+  const dropped = Array.from(new Set((pending.dropped || []).concat(persisted.dropped || [])));
+  return { ok: true, dropped: dropped };
 }
 
 // FEAT-04: the review list shown before an import is applied. Built with
@@ -1887,10 +2213,20 @@ function renderImportReview(pending: any, errorMessage: string): void {
     return;
   }
   const changes = pending.changes || [];
-  const summary = changes.length === 0
+  const siteChanges = pending.siteChanges || [];
+  const total = changes.length + siteChanges.length;
+  const summary = total === 0
     ? 'Nothing would change - the import matches your current settings'
-    : changes.length + (changes.length === 1 ? ' setting would change' : ' settings would change');
+    : (changes.length ? changes.length + (changes.length === 1 ? ' setting' : ' settings') : '')
+      + (changes.length && siteChanges.length ? ' and ' : '')
+      + (siteChanges.length ? siteChanges.length + (siteChanges.length === 1 ? ' site rule' : ' site rules') : '')
+      + ' would change';
   host.appendChild(diagnosticRow('Review', summary));
+  // BUG-38: say which kind of backup this is, so a partial file is not
+  // mistaken for a complete one that happens to match.
+  if (pending.partial) {
+    host.appendChild(diagnosticRow('Backup type', 'Partial backup - settings it does not carry stay as they are'));
+  }
   if (pending.exportedAt) {
     host.appendChild(diagnosticRow('Exported at', new Date(pending.exportedAt).toLocaleString()));
   }
@@ -1898,7 +2234,9 @@ function renderImportReview(pending: any, errorMessage: string): void {
     host.appendChild(diagnosticRow('Schema version', String(pending.schemaVersion)));
   }
   changes.slice(0, 40).forEach(function (change) {
-    host.appendChild(diagnosticRow(change.key, formatDiffValue(change.from) + ' to ' + formatDiffValue(change.to)));
+    host.appendChild(diagnosticRow(change.key, change.to === undefined
+      ? 'removed (was ' + formatDiffValue(change.from) + ')'
+      : formatDiffValue(change.from) + ' to ' + formatDiffValue(change.to)));
   });
   if (changes.length > 40) {
     host.appendChild(diagnosticRow('', '+' + (changes.length - 40) + ' more'));
@@ -1906,19 +2244,30 @@ function renderImportReview(pending: any, errorMessage: string): void {
   if (pending.dropped.length > 0) {
     host.appendChild(diagnosticRow('Dropped invalid keys', pending.dropped.join(', ')));
   }
+  siteChanges.slice(0, 40).forEach(function (change) {
+    host.appendChild(diagnosticRow('Site ' + change.origin,
+      formatDiffValue(change.from) + ' to ' + formatDiffValue(change.to)));
+  });
+  if (siteChanges.length > 40) {
+    host.appendChild(diagnosticRow('', '+' + (siteChanges.length - 40) + ' more site rules'));
+  }
 
   const actions = document.createElement('div');
   actions.className = 'card-actions';
   const applyBtn = document.createElement('button');
   applyBtn.className = 'btn primary';
   applyBtn.type = 'button';
-  applyBtn.textContent = changes.length === 0 ? 'Apply anyway' : 'Apply import';
+  applyBtn.textContent = total === 0 ? 'Apply anyway' : 'Apply import';
   applyBtn.addEventListener('click', async function () {
     applyBtn.disabled = true;
     const result = await applyPendingImport(pending);
     applyBtn.disabled = false;
     if (!result.ok) {
-      toast('Import failed: ' + result.reason);
+      // BUG-38: the config write and the site-settings write are two steps.
+      // When the first landed and the second failed, say which half is stored.
+      toast(result.partial || result.configApplied
+        ? 'Import partly applied: settings were saved, but site rules failed - ' + result.reason
+        : 'Import failed: ' + result.reason);
       return;
     }
     renderImportReview(null, '');
@@ -1927,7 +2276,7 @@ function renderImportReview(pending: any, errorMessage: string): void {
     toast(result.dropped.length > 0
       ? 'Import applied, dropped: ' + result.dropped.join(', ')
       : 'Import applied - reloading');
-    setTimeout(function () { location.reload(); }, 600);
+    reloadPageInternally();
   });
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'btn ghost';
@@ -2014,7 +2363,7 @@ async function readSessionDiagnostics (): Promise<{
 // healthy install that does not exist.
 async function exportStatsToFile() {
   const stored = await get(['ss_stats']);
-  if (lastReadError) return { ok: false, error: lastReadError };
+  if (lastReadError) return { ok: false, error: lastReadError, configRead: false };
   const stats = stored.ss_stats && typeof stored.ss_stats === 'object' ? stored.ss_stats : {};
   const payload = {
     app: 'ShapeShift',
@@ -2043,11 +2392,13 @@ async function exportDiagnosticsToFile() {
   // reportReadFailure() reads lastReadError, so the session area's own message is
   // put there: the failure was not the config read and must not be reported as one.
   if (sessionError) {
-    lastReadError = sessionError;
-    return { ok: false, error: sessionError };
+    // BUG-43: a session read failure is not a config read failure. Do not
+    // borrow lastReadError (the Save button and config banner key off that);
+    // report this action's own failure.
+    return { ok: false, error: sessionError, configRead: false };
   }
   const storedConfig = await get(['ssConfig']);
-  if (lastReadError) return { ok: false, error: lastReadError };
+  if (lastReadError) return { ok: false, error: lastReadError, configRead: true };
   // BUG-26: the stored object, not `validated.valid`. ssValidateConfig only
   // returns the keys the caller handed it, so a fresh install produced
   // `config:{}` and a partial store one key - the opposite of the "effective
@@ -2104,7 +2455,14 @@ async function readDiagnosticsForClipboard() {
 // user was looking at, plus how much of the store is non-default. Read, never
 // written, and no salt is touched - ss_salt is the root of every derived identity.
 async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope'], 'default'>> {
-  const scope = { origin: null, protected: true, persona: 'automatic', pausedSites: 0, overrides: 0 };
+  const scope: Omit<DiagnosticsPayload['scope'], 'default'> = {
+    origin: null,
+    protected: null,
+    persona: 'automatic',
+    perOriginFingerprint: null,
+    pausedSites: 0,
+    overrides: 0
+  };
   try {
     // R3-19: same query bug as the self-test - from the Options page,
     // `active` + `currentWindow` is the Options page itself, so this skipped
@@ -2116,7 +2474,23 @@ async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope
       try { scope.origin = new URL(tab.url).origin; } catch (_) { scope.origin = null; }
     }
   } catch (_) { /* no tabs permission result */ }
-  const store = (await get(['ss_site_settings'])).ss_site_settings || {};
+  // BUG-44: the effective per-origin decision comes from the resolved config
+  // (schema defaults under the stored values), not from an assumption.
+  const resolvedConfig = Object.assign({}, DEFAULTS, storedConfig || {});
+  scope.perOriginFingerprint = typeof resolvedConfig.perOriginFingerprint === 'boolean'
+    ? resolvedConfig.perOriginFingerprint
+    : (typeof DEFAULTS.perOriginFingerprint === 'boolean' ? DEFAULTS.perOriginFingerprint : true);
+  const rawStore = await get(['ss_site_settings']);
+  // BUG-44: a failed read is not an empty map. Do not assert paused/override
+  // counts or an origin's protection state from data this read never saw.
+  if (lastReadError) {
+    scope.protected = null;
+    scope.pausedSites = null;
+    scope.overrides = null;
+    scope.readError = lastReadError;
+    return scope;
+  }
+  const store = validSiteSettings(rawStore.ss_site_settings);
   if (scope.origin) {
     scope.protected = globalThis.ssOriginEnabled(store[scope.origin]);
     const pinned = sitePersonaValue(store[scope.origin]);
@@ -2127,7 +2501,7 @@ async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope
     scope.persona = typeof globalPersona === 'string' && globalPersona ? globalPersona : 'auto';
   }
   Object.keys(store).forEach(function (origin) {
-    const entry = store[origin] || {};
+    const entry = validSiteEntry(store[origin]) || {};
     if (!globalThis.ssOriginEnabled(entry)) scope.pausedSites++;
     if (entry.rotationHours != null || sitePersonaValue(entry) || (entry.noiseOverrides && Object.keys(entry.noiseOverrides).length > 0)) {
       scope.overrides++;
@@ -2241,12 +2615,20 @@ function isPaneRenderCurrent (hostId: string, token: number): boolean {
 // The snapshot parameter is kept (`_paused`) so the call site still hands over what
 // the row showed and the contract stays visible; this body must never read it.
 async function siteToggleHandler(origin: string, _paused: boolean): Promise<void> {
-  const current = (await get(['ss_site_settings'])).ss_site_settings || {};
-  // CORE-02: keep the map exactly as storage handed it over, so the delta
-  // this handler sends names the pause fields it really meant to change.
-  const before = JSON.parse(JSON.stringify(current));
+  // BUG-41: validated read. A failed read is reported and never treated as an
+  // empty map, and a corrupt map/entry is repaired by the delta instead of
+  // being spread into junk fields.
+  const read = await readSiteSettingsForWrite();
+  if (!read.ok) {
+    toast('Could not read site settings: ' + read.error);
+    return;
+  }
+  const current = read.store;
+  // CORE-02: keep the map as storage handed it over (with an empty sentinel
+  // for any corrupt entry), so the delta names only the pause fields changed.
+  const before = read.before;
   // The freshly read map owns the branch. `paused` is only the label.
-  const wasPaused = !globalThis.ssOriginEnabled(current[origin]);
+  const wasPaused = !globalThis.ssOriginEnabled(validSiteEntry(current[origin]));
   if (!current[origin]) current[origin] = {};
   if (wasPaused) {
     current[origin].enabled = true;
@@ -2292,7 +2674,11 @@ async function renderSites() {
   const focusKey = paneFocusKey('siteList');
   host.textContent = '';
   const renderToken = beginPaneRender('siteList');
-  const store = (await get(['ss_site_settings'])).ss_site_settings || {};
+  const readData = await get(['ss_site_settings']);
+  // BUG-41: validate the map and every entry before rendering. A corrupt whole
+  // value reads as the empty map; a corrupt entry reads as the protected
+  // default instead of turning into a row of character origins.
+  const store = validSiteSettings(readData.ss_site_settings);
   // IMP-66: a newer render for this host started while the read was in flight.
   // It owns the host now, so this one drops its output rather than appending a
   // second copy of every row.
@@ -2322,7 +2708,7 @@ async function renderSites() {
     return;
   }
   origins.forEach(function (origin) {
-    const entry = store[origin] || {};
+    const entry = validSiteEntry(store[origin]) || {};
     // BUG-13: a lapsed timed pause must read as protected here, exactly like the
     // popup and content/bootstrap.js do, so the two UIs cannot contradict each
     // other. The shared predicate owns that rule.
@@ -2359,7 +2745,9 @@ async function renderSites() {
     btn.dataset.focusKey = 'sites:' + origin + ':toggle';
     // BUG-27: the action itself lives in siteToggleHandler, which reads the map
     // again and branches on THAT (`paused` stays the label/aria source above).
-    btn.addEventListener('click', function () { return siteToggleHandler(origin, paused); });
+    btn.addEventListener('click', function () {
+      return runSiteWrite(btn, function () { return siteToggleHandler(origin, paused); });
+    });
     const rotBtn = document.createElement('button');
     rotBtn.className = 'btn ghost';
     rotBtn.type = 'button';
@@ -2410,20 +2798,24 @@ async function renderSites() {
       timedBtn.setAttribute('aria-label', 'Pause 1h on ' + origin);
       timedBtn.dataset.focusKey = 'sites:' + origin + ':pause-hour';
       timedBtn.addEventListener('click', async function () {
-        const current = (await get(['ss_site_settings'])).ss_site_settings || {};
-        const before = JSON.parse(JSON.stringify(current));
-        const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-        // The expiry is deliberate here, so it is written after pauseEntry has
-        // cleared any older one.
-        current[origin] = pauseEntry(current[origin], { enabled: false, reason: 'Paused for one hour in options' });
-        current[origin].pausedUntil = until;
-        const written = await writeSiteSettings(current, before);
-        if (!written) return;
-        const reloaded = await reloadTabsForOrigin(origin);
-        toast('Protection paused on ' + origin + ' until ' + new Date(until).toLocaleTimeString()
-          + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
-        renderSites();
-        refreshStats();
+        return runSiteWrite(timedBtn, async function () {
+          const read = await readSiteSettingsForWrite();
+          if (!read.ok) { toast('Could not read site settings: ' + read.error); return; }
+          const current = read.store;
+          const before = read.before;
+          const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+          // The expiry is deliberate here, so it is written after pauseEntry has
+          // cleared any older one.
+          current[origin] = pauseEntry(current[origin], { enabled: false, reason: 'Paused for one hour in options' });
+          current[origin].pausedUntil = until;
+          const written = await writeSiteSettings(current, before);
+          if (!written) return;
+          const reloaded = await reloadTabsForOrigin(origin);
+          toast('Protection paused on ' + origin + ' until ' + new Date(until).toLocaleTimeString()
+            + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+          renderSites();
+          refreshStats();
+        });
       });
       item.appendChild(timedBtn);
     }
@@ -2442,23 +2834,27 @@ async function renderSites() {
     });
     persona.value = sitePersonaValue(entry);
     persona.addEventListener('change', async function () {
-      const current = (await get(['ss_site_settings'])).ss_site_settings || {};
-      const before = JSON.parse(JSON.stringify(current));
-      const next = setSitePersona(current, origin, persona.value);
-      const written = await writeSiteSettings(next, before);
-      // IMP-69: a refused write used to leave the <select> on the value the user
-      // just picked, so the row showed a persona the engine was not applying.
-      // The popup already restores its control here; this page now does too.
-      if (!written) { persona.value = sitePersonaValue(entry); return; }
-      // Round 6 (IMP-10): the sibling controls in this row reload the origin and
-      // word the toast from the real count. content/bootstrap.js reads the pinned
-      // persona ONCE at document_start, so without this the open tab kept the old
-      // OS family while the toast claimed the pin had taken effect.
-      const reloaded = await reloadTabsForOrigin(origin);
-      toast((persona.value ? personaLabel(persona.value) + ' persona pinned for ' + origin : 'Automatic persona for ' + origin)
-        + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
-      renderSites();
-      renderOverrides();
+      return runSiteWrite(persona, async function () {
+        const read = await readSiteSettingsForWrite();
+        if (!read.ok) { toast('Could not read site settings: ' + read.error); persona.value = sitePersonaValue(entry); return; }
+        const current = read.store;
+        const before = read.before;
+        const next = setSitePersona(current, origin, persona.value);
+        const written = await writeSiteSettings(next, before);
+        // IMP-69: a refused write used to leave the <select> on the value the user
+        // just picked, so the row showed a persona the engine was not applying.
+        // The popup already restores its control here; this page now does too.
+        if (!written) { persona.value = sitePersonaValue(entry); return; }
+        // Round 6 (IMP-10): the sibling controls in this row reload the origin and
+        // word the toast from the real count. content/bootstrap.js reads the pinned
+        // persona ONCE at document_start, so without this the open tab kept the old
+        // OS family while the toast claimed the pin had taken effect.
+        const reloaded = await reloadTabsForOrigin(origin);
+        toast((persona.value ? personaLabel(persona.value) + ' persona pinned for ' + origin : 'Automatic persona for ' + origin)
+          + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+        renderSites();
+        renderOverrides();
+      });
     });
     item.appendChild(text);
     item.appendChild(persona);
@@ -2485,7 +2881,7 @@ const OVERRIDE_FIELDS = ['rotationHours', 'persona', 'noiseOverrides'];
 function withoutOverrides(store: Record<string, any>, origin: string): Record<string, any> {
   const next = Object.assign({}, store || {});
   const entry = next[origin];
-  if (!entry || typeof entry !== 'object') return next;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return next;
   const kept = Object.assign({}, entry);
   OVERRIDE_FIELDS.forEach(function (key) { delete kept[key]; });
   // R3-13: `lastRotation` is the anchor of the rotation schedule, not a
@@ -2514,6 +2910,79 @@ function confirmClearOverrides(origin: string): boolean {
 }
 // --- clear overrides (GAP-52) end ---
 
+// --- override form (BUG-42) begin ---
+// The override form used to be destructive on any existing origin: submitting a
+// blank persona or noise field deleted those stored overrides even though the
+// user only meant to change the schedule, and clearing the schedule left its
+// `lastRotation` anchor behind as inert state. The form now prefills from the
+// stored entry and only applies the controls the user touched; clearing a
+// prefilled control is the explicit way to remove that field. This pure helper
+// takes the stored entry, the form values and the touched flags and returns the
+// next entry (or the bounds error to toast).
+interface OverrideFormFields {
+  rotationHours: string;
+  persona: string;
+  noiseLevel: string;
+  timingJitter: string;
+}
+
+function buildOverrideEntry(existingRaw: any, fields: OverrideFormFields, touched: Record<string, boolean>): { ok: boolean; error?: string; entry?: Record<string, any> } {
+  const existing = validSiteEntry(existingRaw) || {};
+  // Deep copy so a failed submit never mutates the snapshot the delta diffs.
+  let entry: Record<string, any> = JSON.parse(JSON.stringify(existing));
+  if (touched.rotationHours) {
+    if (fields.rotationHours) {
+      const n = clampNumber('rotationIntervalHours', fields.rotationHours);
+      if (!Number.isFinite(n)) return { ok: false, error: 'Rotation hours out of range' };
+      entry.rotationHours = n;
+      // A schedule without a usable anchor starts counting from now, so the
+      // worker does not treat the origin as overdue since 1970.
+      const lastMs = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
+      if (!Number.isFinite(lastMs)) entry.lastRotation = new Date().toISOString();
+    } else {
+      // Removing the schedule removes its anchor too; `lastRotation` without
+      // `rotationHours` is inert state the whole page refuses to keep.
+      delete entry.rotationHours;
+      delete entry.lastRotation;
+    }
+  }
+  if (touched.persona) {
+    if (fields.persona) entry.persona = fields.persona;
+    else delete entry.persona;
+  }
+  if (touched.noiseLevel) {
+    const noiseLevel = fields.noiseLevel;
+    if (noiseLevel) {
+      // GAP-17: the bounds table addresses this control as
+      // 'geolocation.noiseLevel', not by its flat control name.
+      const n = clampNumber('geolocation.noiseLevel', noiseLevel);
+      if (!Number.isFinite(n)) return { ok: false, error: 'Noise level out of range' };
+      const noise = isPlainObject(entry.noiseOverrides) ? entry.noiseOverrides : {};
+      const geo = isPlainObject(noise.geolocation) ? noise.geolocation : {};
+      geo.noiseLevel = n;
+      noise.geolocation = geo;
+      entry.noiseOverrides = noise;
+    } else if (isPlainObject(entry.noiseOverrides)) {
+      delete entry.noiseOverrides.geolocation;
+      if (Object.keys(entry.noiseOverrides).length === 0) delete entry.noiseOverrides;
+    }
+  }
+  if (touched.timingJitter) {
+    let jitterValue = 0;
+    if (fields.timingJitter) {
+      const n = clampNumber('timingJitter', fields.timingJitter);
+      if (!Number.isFinite(n)) return { ok: false, error: 'Timing jitter out of range' };
+      jitterValue = n;
+    }
+    // The shared helper owns the "zero or cleared means absent" rule and keeps
+    // sibling noise overrides intact.
+    const jitterNext = setSiteTimingJitter({ __target: entry }, '__target', jitterValue);
+    entry = jitterNext.__target || {};
+  }
+  return { ok: true, entry: entry };
+}
+// --- override form (BUG-42) end ---
+
 async function renderOverrides() {
   const host = $('overrideList');
   if (!host) return;
@@ -2521,7 +2990,9 @@ async function renderOverrides() {
   const focusKey = paneFocusKey('overrideList');
   host.textContent = '';
   const renderToken = beginPaneRender('overrideList');
-  const store = (await get(['ss_site_settings'])).ss_site_settings || {};
+  const readData = await get(['ss_site_settings']);
+  // BUG-41: a corrupt map reads as empty and a corrupt entry as no overrides.
+  const store = validSiteSettings(readData.ss_site_settings);
   if (!isPaneRenderCurrent('overrideList', renderToken)) return;
   // IP-43: same refusal as renderSites() - "No per-origin overrides set." is a
   // claim about a map this page could not read.
@@ -2538,7 +3009,7 @@ async function renderOverrides() {
   }
   const origins = Object.keys(store);
   const overrides = origins.filter(function (o) {
-    const e = store[o];
+    const e = validSiteEntry(store[o]);
     return e && (e.rotationHours != null || (e.persona && e.persona !== 'auto') || (e.noiseOverrides && Object.keys(e.noiseOverrides).length > 0));
   });
   if (!overrides.length) {
@@ -2581,18 +3052,22 @@ async function renderOverrides() {
       // pinned persona and the noise overrides at once, with no confirmation and
       // no undo - while every other destructive control on this page asks first.
       if (!confirmClearOverrides(origin)) return;
-      const current = (await get(['ss_site_settings'])).ss_site_settings || {};
-      const before = JSON.parse(JSON.stringify(current));
-      const next = withoutOverrides(current, origin);
-      // SHAPE-23: every sibling handler branches on the write result; this one
-      // toasted success unconditionally, so a refused write told the user an
-      // override was gone while the page kept applying it.
-      if (!(await writeSiteSettings(next, before))) {
-        storageFailureToast('Clearing overrides');
-        return;
-      }
-      toast('Overrides cleared for ' + origin + siteSettingsDroppedNote());
-      renderOverrides();
+      return runSiteWrite(btn, async function () {
+        const read = await readSiteSettingsForWrite();
+        if (!read.ok) { toast('Could not read site settings: ' + read.error); return; }
+        const current = read.store;
+        const before = read.before;
+        const next = withoutOverrides(current, origin);
+        // SHAPE-23: every sibling handler branches on the write result; this one
+        // toasted success unconditionally, so a refused write told the user an
+        // override was gone while the page kept applying it.
+        if (!(await writeSiteSettings(next, before))) {
+          storageFailureToast('Clearing overrides');
+          return;
+        }
+        toast('Overrides cleared for ' + origin + siteSettingsDroppedNote());
+        renderOverrides();
+      });
     });
     item.appendChild(text);
     item.appendChild(btn);
@@ -2772,7 +3247,7 @@ function installSyncPull() {
     // IMP-71: a failed sync read is not an empty mirror.
     if (lastSyncPullError) toast('Could not read synced settings: ' + lastSyncPullError);
     else toast(pulled ? 'Settings pulled from sync - reloading' : 'No synced settings found');
-    if (pulled) setTimeout(function () { location.reload(); }, 600);
+    if (pulled) reloadPageInternally();
   });
   panel.appendChild(btn);
 }
@@ -2993,6 +3468,10 @@ function updateDirtyStatus() {
         + (externalChangePending ? ' - settings changed elsewhere' : '');
     status.classList.toggle('dirty', pending.length > 0);
   }
+  // FEAT-04: "Discard changes" is only offered while there is something to
+  // discard. A disabled control that could never act reads as broken.
+  const discard = $('discardBtn');
+  if (discard) discard.disabled = pending.length === 0;
   return pending;
 }
 
@@ -3024,6 +3503,17 @@ function reportReadFailure(action) {
   }
 }
 
+// BUG-43: a failed stats/diagnostics/session export is this action's failure,
+// not a broken config read. Toast what failed and leave the Save button, the
+// config banner and the dirty status alone so unsaved edits stay usable.
+function reportActionFailure(action, error) {
+  const message = error || lastReadError || 'the browser did not return the data';
+  toast(action + ' failed: ' + message);
+  // The failure belonged to this action's read; do not leave it in the shared
+  // config-read slot for a later handler to misread as unreadable settings.
+  lastReadError = '';
+}
+
 // UI-01: subscribe to the two keys the engine actually reads. `core/config.js`
 // rebuilds the live config from storage.onChanged, so a page that never
 // subscribed could show a switch as ON while the engine saw OFF.
@@ -3046,6 +3536,7 @@ function installStorageWatch() {
     // above does not apply.
     if (changes.ss_rotation_info || changes.ss_stats) {
       refreshStats();
+      refreshRotationStatus();
     }
   });
   return true;
@@ -3118,6 +3609,11 @@ async function main() {
   renderGroups(config);
   updateOverview(config);
   refreshStats();
+  // BUG-39: the rotation card reads the same worker status the popup renders,
+  // then ticks locally and re-asks on visibility so the countdown is never
+  // frozen at page-load time.
+  refreshRotationStatus();
+  startRotationTicker();
   renderSites();
   renderOverrides();
   installSettingsFilter();
@@ -3138,6 +3634,17 @@ async function main() {
   }
   updateDirtyStatus();
 
+  // FEAT-04: closing or reloading the tab with unsaved edits used to drop them
+  // silently. Ask the browser to confirm while the page is dirty; the page's
+  // own intentional reloads set internalReloadPending first so they never
+  // trigger the prompt.
+  window.addEventListener('beforeunload', function (event) {
+    if (internalReloadPending) return;
+    if (dirtyKeys().length === 0) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+
   document.addEventListener('change', function () { updateOverview(collect()); updateDirtyStatus(); });
   document.addEventListener('input', function () { updateOverview(collect()); updateDirtyStatus(); });
 
@@ -3154,25 +3661,14 @@ async function main() {
     // row of buttons with no role, no selection state and no keyboard model, so
     // a screen-reader user heard seven unrelated buttons and a keyboard user
     // had to tab through all seven to reach the panel.
-    nav.addEventListener('keydown', function (event: any) {
-      const items = nav.querySelectorAll('.nav-item');
-      let index = -1;
-      for (let i = 0; i < items.length; i++) if (items[i] === document.activeElement) index = i;
-      if (index === -1) return;
-      let next = -1;
-      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % items.length;
-      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length;
-      else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = items.length - 1;
-      else return;
-      event.preventDefault();
-      const target = items[next] as HTMLElement;
-      target.focus();
-      target.click();
-    });
-    nav.addEventListener('click', function (event: any) {
-      const btn = event.target.closest('.nav-item');
-      if (!btn) return;
+    //
+    // BUG-40: keyboard movement and activation are separate. Arrows, Home and
+    // End move focus AND selection among the tabs and leave focus in the
+    // tablist; only a pointer click or Enter/Space (a native button click) moves
+    // focus to the panel heading. The old handler called target.click(), whose
+    // click listener then stole focus to the heading, so the next arrow saw
+    // activeElement === heading (index -1) and did nothing.
+    function activateTab(btn: HTMLElement, moveFocusToPanel: boolean): void {
       const target = btn.dataset.panel;
       const items = nav.querySelectorAll('.nav-item');
       // IMP-97: the inactive items were given aria-current="false", which is not
@@ -3193,20 +3689,45 @@ async function main() {
       const meta = TITLES[target] || ['', ''];
       if ($('panelTitle')) $('panelTitle').textContent = meta[0];
       if ($('panelSub')) $('panelSub').textContent = meta[1];
-      // Round 6 (IMP-25): the panel swap replaces the whole accessible subtree
-      // and left focus on the sidebar button, so a screen-reader user heard the
-      // button's own name and then nothing - no heading, no indication the page
-      // body had changed. Move focus to the new panel's heading (the header block
-      // is also a live region, so the change is announced even when focus stays).
-      const activePanel = document.getElementById('panel-' + target);
-      const panelHeading = activePanel ? activePanel.querySelector('h2') : null;
-      if (panelHeading) {
-        if (!panelHeading.hasAttribute('tabindex')) panelHeading.setAttribute('tabindex', '-1');
-        try { panelHeading.focus(); } catch (_) { /* focus is best effort */ }
+      if (moveFocusToPanel) {
+        // Round 6 (IMP-25): the panel swap replaces the whole accessible subtree
+        // and left focus on the sidebar button, so a screen-reader user heard the
+        // button's own name and then nothing - no heading, no indication the page
+        // body had changed. Move focus to the new panel's heading (the header block
+        // is also a live region, so the change is announced even when focus stays).
+        const activePanel = document.getElementById('panel-' + target);
+        const panelHeading = activePanel ? activePanel.querySelector('h2') : null;
+        if (panelHeading) {
+          if (!panelHeading.hasAttribute('tabindex')) panelHeading.setAttribute('tabindex', '-1');
+          try { panelHeading.focus(); } catch (_) { /* focus is best effort */ }
+        }
       }
       if (target === 'sites') renderSites();
       if (target === 'advanced') renderDiagnostics();
-      if (target === 'about' || target === 'overview') { updateOverview(collect()); refreshStats(); }
+      if (target === 'about' || target === 'overview') { updateOverview(collect()); refreshStats(); refreshRotationStatus(); }
+    }
+    nav.addEventListener('keydown', function (event: any) {
+      const items = nav.querySelectorAll('.nav-item');
+      let index = -1;
+      for (let i = 0; i < items.length; i++) if (items[i] === document.activeElement) index = i;
+      if (index === -1) return;
+      let next = -1;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % items.length;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = items.length - 1;
+      else return;
+      event.preventDefault();
+      const target = items[next] as HTMLElement;
+      target.focus();
+      activateTab(target, false);
+    });
+    nav.addEventListener('click', function (event: any) {
+      const btn = event.target.closest('.nav-item');
+      if (!btn) return;
+      // Pointer click and Enter/Space activation (native button click) move
+      // focus into the newly shown panel.
+      activateTab(btn as HTMLElement, true);
     });
   }
 
@@ -3339,6 +3860,26 @@ async function main() {
     });
   }
 
+  // FEAT-04: discard unsaved edits and restore what storage holds now.
+  if ($('discardBtn')) {
+    $('discardBtn').addEventListener('click', async function () {
+      const read = await readStoredFlat();
+      if (!read.ok) {
+        reportReadFailure('Discarding changes');
+        return;
+      }
+      config = read.flat;
+      storedConfig = read.flat;
+      externalChangePending = false;
+      renderGroups(config);
+      updateOverview(config);
+      updateDirtyStatus();
+      refreshStats();
+      refreshRotationStatus();
+      toast('Unsaved changes discarded');
+    });
+  }
+
   if ($('refreshDiagnosticsBtn')) {
     $('refreshDiagnosticsBtn').addEventListener('click', function () {
       renderDiagnostics();
@@ -3394,7 +3935,8 @@ async function main() {
       // export - the toast no longer claims a file that was built from nothing.
       const result = await exportStatsToFile();
       if (!result || !result.ok) {
-        reportReadFailure('Exporting statistics');
+        // BUG-43: a stats read failure is this export's failure only.
+        reportActionFailure('Exporting statistics', result && result.error);
         return;
       }
       toast('Statistics exported');
@@ -3407,7 +3949,10 @@ async function main() {
       // is written from.
       const result = await exportDiagnosticsToFile();
       if (!result || !result.ok) {
-        reportReadFailure('Exporting diagnostics');
+        // BUG-43: only the config half of the diagnostics export touches
+        // ssConfig. A session-read failure must not disable Save.
+        if (result && result.configRead) reportReadFailure('Exporting diagnostics');
+        else reportActionFailure('Exporting diagnostics', result && result.error);
         return;
       }
       toast('Diagnostics exported');
@@ -3468,7 +4013,7 @@ async function main() {
       toast(result.sync
         ? 'All settings restored to defaults'
         : 'Defaults restored here - the sync mirror could not be cleared');
-      setTimeout(function () { location.reload(); }, 600);
+      reloadPageInternally();
     });
   }
 
@@ -3477,13 +4022,32 @@ async function main() {
       // UI-08: this replaces every per-origin salt in one click and the equally
       // destructive "Reset all" asks first. It asks too.
       if (!window.confirm('Generate a new identity for every site? Every stored identity is replaced and open tabs may reload. This cannot be undone.')) return;
+      const rotateBtn = $('rotateNowBtn');
+      rotateBtn.disabled = true;
       // Same path as the popup: let the service worker own the rotation so the
       // notification, rotation info and alarm re-arm all happen exactly once.
       let rotated = false;
+      let rotationReply: any = null;
       try {
-        const res = await chrome.runtime.sendMessage({ type: 'ROTATE_NOW' });
-        rotated = !!(res && res.success);
-      } catch (_) { /* fall through to the local path */ }
+        rotationReply = await chrome.runtime.sendMessage({ type: 'ROTATE_NOW' });
+      } catch (_) {
+        // No reply at all is the one dead-channel case that falls back.
+        rotationReply = null;
+      }
+      const replyState = rotationReplyState(rotationReply);
+      if (replyState === 'done') rotated = true;
+      if (replyState === 'pending') {
+        // BUG-05: the worker is still rotating. A local wipe now would delete
+        // the salt it is about to finish writing.
+        toast('Rotation is still running in the background - check the rotation count in a moment');
+        rotateBtn.disabled = false;
+        return;
+      }
+      if (replyState === 'failed') {
+        toast(rotationFailureMessage(rotationReply));
+        rotateBtn.disabled = false;
+        return;
+      }
       if (!rotated) {
         // Per-origin salts live under "ss_salt:<origin>", so removing the single
         // legacy key would no longer rotate anything.
@@ -3502,10 +4066,12 @@ async function main() {
         const reloaded = await reloadRotationTabs();
         toast('New identity generated - ' + reloadSummary(reloaded));
         refreshStats();
+        rotateBtn.disabled = false;
         return;
       }
       toast('New identity generated');
       refreshStats();
+      rotateBtn.disabled = false;
     });
   }
 
@@ -3519,10 +4085,17 @@ async function main() {
     });
   }
 
+  function parseTypedOrigin(raw: string): string {
+    if (!raw) return '';
+    try { return new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
+    catch (_) { return ''; }
+  }
+
   function originFromTypedDomain(raw: string): string {
     if (!raw) { toast('Enter a domain such as example.com'); return ''; }
-    try { return new URL(/^https?:/.test(raw) ? raw : 'https://' + raw).origin; }
-    catch (_) { toast('Enter a valid domain'); return ''; }
+    const origin = parseTypedOrigin(raw);
+    if (!origin) { toast('Enter a valid domain'); return ''; }
+    return origin;
   }
 
   if ($('addOverrideBtn')) {
@@ -3530,110 +4103,162 @@ async function main() {
     // did nothing here - no toast, no write, the text still sitting in the box -
     // so the page looked like it had ignored the user.
     bindEnterToClick($('overrideSiteInput'), $('addOverrideBtn'));
-    $('addOverrideBtn').addEventListener('click', async function () {
-      const input = $('overrideSiteInput');
-      const raw = (input.value || '').trim().toLowerCase();
-      const origin = originFromTypedDomain(raw);
+    // BUG-42: prefill from the stored entry whenever the typed origin matches
+    // one, and track which controls the user actually touched. Programmatic
+    // prefill does not dispatch input/change events, so it never marks a field.
+    const overrideInput = $('overrideSiteInput');
+    const overrideRot = $('overrideRotationHours');
+    const overridePersona = $('overridePersona');
+    const overrideNoise = $('overrideNoiseLevel');
+    const overrideJitter = $('overrideTimingJitter');
+    const overrideControls = [overrideRot, overridePersona, overrideNoise, overrideJitter];
+    let prefillToken = 0;
+    function clearOverrideTouched(): void {
+      overrideControls.forEach(function (control) { if (control) delete control.dataset.touched; });
+    }
+    function resetOverrideForm(): void {
+      overrideRot.value = '';
+      overridePersona.value = '';
+      overrideNoise.value = '';
+      overrideJitter.value = '';
+      const dynamic = overrideRot.querySelectorAll('option[data-dynamic]');
+      for (let i = 0; i < dynamic.length; i++) dynamic[i].remove();
+      clearOverrideTouched();
+    }
+    function ensureRotationOption(value: string, label: string): void {
+      for (let i = 0; i < overrideRot.options.length; i++) {
+        if (overrideRot.options[i].value === value) return;
+      }
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      option.dataset.dynamic = '1';
+      overrideRot.appendChild(option);
+    }
+    overrideControls.forEach(function (control) {
+      if (!control) return;
+      control.addEventListener('input', function () { control.dataset.touched = '1'; });
+      control.addEventListener('change', function () { control.dataset.touched = '1'; });
+    });
+    overrideInput.addEventListener('input', async function () {
+      const token = ++prefillToken;
+      const origin = parseTypedOrigin((overrideInput.value || '').trim().toLowerCase());
+      resetOverrideForm();
       if (!origin) return;
-      const store = (await get(['ss_site_settings'])).ss_site_settings || {};
-      const before = JSON.parse(JSON.stringify(store));
-      // IMP-73: a new entry used to be seeded with `{ enabled: true }`, which the
-      // contract says is NOT state - absence of an origin means protected - so the
-      // map carried a key whose only content was the default. Copy the existing
-      // entry (never mutate the snapshot `before` is compared against) and add no
-      // `enabled` of its own.
-      let entry = Object.assign({}, store[origin] || {});
-      const rotHours = $('overrideRotationHours').value;
-      const personaVal = $('overridePersona').value;
-      const noiseLevel = $('overrideNoiseLevel').value;
-      const timingJitterRaw = $('overrideTimingJitter').value;
-      if (rotHours) {
-        const n = clampNumber('rotationIntervalHours', rotHours);
-        if (!Number.isFinite(n)) { toast('Rotation hours out of range'); return; }
-        entry.rotationHours = n;
-        // Round 6 (M): without a timestamp the service worker treated the
-        // origin as overdue since 1970 and rotated it on the very next check
-        // instead of waiting the interval the user just chose.
-        if (!entry.lastRotation) entry.lastRotation = new Date().toISOString();
-      } else delete entry.rotationHours;
-      if (personaVal) entry.persona = personaVal;
-      else delete entry.persona;
-      if (noiseLevel) {
-        // GAP-17: the bounds table addresses this control as
-        // 'geolocation.noiseLevel'. The flat name found no entry, so "no bounds"
-        // meant "no clamp" and 5 was stored for a value that is clamped to 1 when
-        // the override is applied.
-        const n = clampNumber('geolocation.noiseLevel', noiseLevel);
-        if (!Number.isFinite(n)) { toast('Noise level out of range'); return; }
-        entry.noiseOverrides = entry.noiseOverrides || {};
-        entry.noiseOverrides.geolocation = entry.noiseOverrides.geolocation || {};
-        entry.noiseOverrides.geolocation.noiseLevel = n;
-      } else if (entry.noiseOverrides) {
-        delete entry.noiseOverrides.geolocation;
-        if (Object.keys(entry.noiseOverrides).length === 0) delete entry.noiseOverrides;
+      const data = await get(['ss_site_settings']);
+      if (token !== prefillToken || lastReadError) return;
+      const entry = validSiteEntry(validSiteSettings(data.ss_site_settings)[origin]);
+      if (!entry) return;
+      if (entry.rotationHours != null && Number.isFinite(Number(entry.rotationHours)) && Number(entry.rotationHours) > 0) {
+        const hours = String(Number(entry.rotationHours));
+        ensureRotationOption(hours, formatHours(Number(entry.rotationHours)));
+        overrideRot.value = hours;
       }
-      // FEAT-01: the same row writes the per-origin timing jitter through the
-      // shared helper, so the "zero (or cleared) means the key is absent" rule has
-      // one definition. `enabled` is deliberately not carried through the wrapper:
-      // the pause-preserving block below rewrites it from the stored entry.
-      if (timingJitterRaw) {
-        const n = clampNumber('timingJitter', timingJitterRaw);
-        if (!Number.isFinite(n)) { toast('Timing jitter out of range'); return; }
-        const jitterNext = setSiteTimingJitter({ [origin]: entry }, origin, n);
-        entry = jitterNext[origin] || {};
-      }
-      // Preserve the user's paused state instead of silently un-pausing. IMP-73:
-      // only an explicit pause is carried; a brand-new origin gets no `enabled`
-      // key at all.
-      if (store[origin] && store[origin].enabled === false) entry.enabled = false;
-      else delete entry.enabled;
-      // Nothing was entered and there was no entry: there is no override to save.
-      if (!Object.keys(entry).length) {
-        toast('Enter an interval, a persona, a noise level or a jitter value');
-        return;
-      }
-      store[origin] = entry;
-      const written = await writeSiteSettings(store, before);
-      if (!written) return;
-      input.value = '';
-      $('overrideRotationHours').value = '';
-      $('overridePersona').value = '';
-      $('overrideNoiseLevel').value = '';
-      $('overrideTimingJitter').value = '';
-      renderOverrides();
-      // UI-06: an override only reaches a page that reloads. The popup's row
-      // button already reloaded; this path wrote the entry and stopped.
-      const reloaded = await reloadTabsForOrigin(origin);
-      toast('Override saved for ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+      overridePersona.value = sitePersonaValue(entry);
+      const noise = entry.noiseOverrides && entry.noiseOverrides.geolocation
+        ? entry.noiseOverrides.geolocation.noiseLevel : undefined;
+      if (noise != null && Number.isFinite(Number(noise))) overrideNoise.value = String(noise);
+      const jitter = siteTimingJitterValue(entry);
+      if (jitter > 0) overrideJitter.value = String(jitter);
+      clearOverrideTouched();
+    });
+    $('addOverrideBtn').addEventListener('click', async function () {
+      const addBtn = $('addOverrideBtn');
+      return runSiteWrite(addBtn, async function () {
+        const input = overrideInput;
+        const raw = (input.value || '').trim().toLowerCase();
+        const origin = originFromTypedDomain(raw);
+        if (!origin) return;
+        const fields: OverrideFormFields = {
+          rotationHours: overrideRot.value,
+          persona: overridePersona.value,
+          noiseLevel: overrideNoise.value,
+          timingJitter: overrideJitter.value
+        };
+        const touched: Record<string, boolean> = {
+          rotationHours: overrideRot.dataset.touched === '1',
+          persona: overridePersona.dataset.touched === '1',
+          noiseLevel: overrideNoise.dataset.touched === '1',
+          timingJitter: overrideJitter.dataset.touched === '1'
+        };
+        const touchedKeys = Object.keys(touched).filter(function (key) { return touched[key]; });
+        const read = await readSiteSettingsForWrite();
+        if (!read.ok) { toast('Could not read site settings: ' + read.error); return; }
+        const store = read.store;
+        const before = read.before;
+        const existing = validSiteEntry(store[origin]);
+        // IMP-73: a brand-new origin gets no `enabled` key of its own. Nothing
+        // touched and no entry means there is no override to save; nothing
+        // touched on an existing origin leaves every stored override alone.
+        if (!existing && touchedKeys.length === 0) {
+          toast('Enter an interval, a persona, a noise level or a jitter value');
+          return;
+        }
+        if (existing && touchedKeys.length === 0) {
+          toast('Change a field to update the override for ' + origin);
+          return;
+        }
+        // The form only submits touched fields; untouched fields stay exactly
+        // as stored (pause included).
+        const built = buildOverrideEntry(existing, fields, touched);
+        if (!built.ok) { toast(built.error || 'Override out of range'); return; }
+        const entry = built.entry || {};
+        const keys = Object.keys(entry);
+        if (keys.length === 0 || (keys.length === 1 && keys[0] === 'enabled' && entry.enabled !== false)) {
+          delete store[origin];
+        } else {
+          store[origin] = entry;
+        }
+        const afterEntry = Object.prototype.hasOwnProperty.call(store, origin) ? validSiteEntry(store[origin]) : null;
+        const beforeEntry = Object.prototype.hasOwnProperty.call(before, origin) ? validSiteEntry(before[origin]) : null;
+        if (JSON.stringify(afterEntry || null) === JSON.stringify(beforeEntry || null)) {
+          toast('No changes to save for ' + origin);
+          return;
+        }
+        const written = await writeSiteSettings(store, before);
+        if (!written) return;
+        input.value = '';
+        resetOverrideForm();
+        renderOverrides();
+        // UI-06: an override only reaches a page that reloads. The popup's row
+        // button already reloaded; this path wrote the entry and stopped.
+        const reloaded = await reloadTabsForOrigin(origin);
+        toast((afterEntry ? 'Override saved for ' : 'Override cleared for ') + origin
+          + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+      });
     });
   }
   if ($('addSiteBtn')) {
     // IMP-26: same Enter affordance as the override field above.
     bindEnterToClick($('newSiteInput'), $('addSiteBtn'));
     $('addSiteBtn').addEventListener('click', async function () {
-      const input = $('newSiteInput');
-      const raw = (input.value || '').trim().toLowerCase();
-      const origin = originFromTypedDomain(raw);
-      if (!origin) return;
-      const store = (await get(['ss_site_settings'])).ss_site_settings || {};
-      const before = JSON.parse(JSON.stringify(store));
-      // Round 6 (O): a wholesale assignment dropped any persona /
-      // rotationHours / noiseOverrides the same origin already carried. Merge,
-      // like the keyboard-shortcut path in the service worker.
-      store[origin] = Object.assign({}, store[origin] || {},
-        { enabled: false, reason: 'Disabled in options' });
-      // BUG-13: this is an indefinite pause, so it must not inherit the expiry of
-      // an earlier timed pause (which would auto-resume it later).
-      delete store[origin].pausedUntil;
-      const written = await writeSiteSettings(store, before);
-      if (!written) return;
-      input.value = '';
-      renderSites();
-      refreshStats();
-      // UI-06: same as above - the row button reloads, this one did not, so the
-      // page kept running the hooks the toast said were paused.
-      const reloaded = await reloadTabsForOrigin(origin);
-      toast('Paused on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+      const addBtn = $('addSiteBtn');
+      return runSiteWrite(addBtn, async function () {
+        const input = $('newSiteInput');
+        const raw = (input.value || '').trim().toLowerCase();
+        const origin = originFromTypedDomain(raw);
+        if (!origin) return;
+        const read = await readSiteSettingsForWrite();
+        if (!read.ok) { toast('Could not read site settings: ' + read.error); return; }
+        const store = read.store;
+        const before = read.before;
+        // Round 6 (O): a wholesale assignment dropped any persona /
+        // rotationHours / noiseOverrides the same origin already carried. Merge,
+        // like the keyboard-shortcut path in the service worker.
+        store[origin] = Object.assign({}, store[origin] || {}, { enabled: false, reason: 'Disabled in options' });
+        // BUG-13: this is an indefinite pause, so it must not inherit the expiry of
+        // an earlier timed pause (which would auto-resume it later).
+        delete store[origin].pausedUntil;
+        const written = await writeSiteSettings(store, before);
+        if (!written) return;
+        input.value = '';
+        renderSites();
+        refreshStats();
+        // UI-06: same as above - the row button reloads, this one did not, so the
+        // page kept running the hooks the toast said were paused.
+        const reloaded = await reloadTabsForOrigin(origin);
+        toast('Paused on ' + origin + ' - ' + reloadSummary(reloaded) + siteSettingsDroppedNote());
+      });
     });
   }
 }
