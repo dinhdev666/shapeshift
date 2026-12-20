@@ -704,13 +704,6 @@ export async function run (h) {
 
     // Genuinely omitted fields take the persona defaults, in both metadata and
     // formatting, and the persona defaults are normalized to gregory/latn.
-    const defaults = runInContext(`(function () {
-      return {
-        nf: new Intl.NumberFormat(),
-        dtf: new Intl.DateTimeFormat(),
-        string: new Intl.DateTimeFormat().format(0)
-      };
-    })()`, realm);
     const defaultsOut = runInContext(`(function () {
       var nf = new Intl.NumberFormat();
       var dtf = new Intl.DateTimeFormat();
