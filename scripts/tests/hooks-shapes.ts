@@ -52,8 +52,9 @@
 // IMP-39 (hooks_fonts): the allowed-family lookup is a Set built at install and
 // `measureText` parses the shorthand once.
 //
-// IMP-55 (hooks_audio): a negative `startInChannel` must reach the native call
-// so the native RangeError stands.
+// BUG-21 (hooks_audio): a negative `startInChannel` wraps to a huge unsigned
+// offset and copies zero samples (Chromium semantics), so it is a no-op rather
+// than a clamped successful copy or a thrown RangeError.
 //
 // IMP-56 (hooks_fonts): `measureText()` with no argument forwards `arguments`
 // verbatim, so the native TypeError stands.
@@ -350,15 +351,14 @@ const NATIVES_E = `(function () {
   }
   AudioBuffer.prototype.getChannelData = function () { return this._data; };
   // The IDL shape: copyFromChannel(destination, channelNumber, startInChannel)
-  // rejects a bad destination and a missing channel with a TypeError, and a
-  // negative startInChannel with a RangeError. IMP-55 is only observable
-  // against a native that rejects.
+  // rejects a bad destination and a missing channel with a TypeError. The hook
+  // owns startInChannel now, so the fixture keeps the native write path for the
+  // non-negative case.
   AudioBuffer.prototype.copyFromChannel = function (destination, channelNumber, startInChannel) {
     if (arguments.length < 2 || !(destination instanceof Float32Array)) {
       throw new TypeError('bad copyFromChannel arguments');
     }
     var start = startInChannel === undefined ? 0 : startInChannel;
-    if (typeof start !== 'number' || start < 0) throw new RangeError('negative offset');
     for (var i = 0; i < destination.length; i++) destination[i] = this._data[start + i];
   };
   AudioBuffer.prototype.copyToChannel = function () { };
@@ -1251,18 +1251,19 @@ export async function run (h) {
       'fill ' + stable.fill + ', set ' + stable.set + ', map ' + stable.map +
       ', join ' + stable.join);
 
-    // IMP-55: a negative `startInChannel` must reach the native call, so the
-    // native RangeError stands instead of a clamped successful copy.
+    // BUG-21: a negative startInChannel is an unsigned wrap (huge), so the
+    // native bound copies zero samples - no throw and no clamped copy from 0.
     const negative = runInContext(`(function () {
       var buffer = new AudioBuffer(8);
-      var name = null;
-      try { buffer.copyFromChannel(new Float32Array(2), 0, -1); }
-      catch (e) { name = e && e.name; }
-      return name;
+      var out = new Float32Array([7, 7]);
+      var threw = null;
+      try { buffer.copyFromChannel(out, 0, -1); }
+      catch (e) { threw = e && e.name; }
+      return { threw: threw, untouched: out[0] === 7 && out[1] === 7 };
     })()`, realm);
-    h.assert('IMP-55: a negative copyFromChannel offset reaches the native call',
-      negative === 'RangeError',
-      'the call answered ' + negative + ' - a negative offset was clamped to 0');
+    h.assert('BUG-21: a negative copyFromChannel offset copies nothing and does not throw',
+      negative.threw === null && negative.untouched === true,
+      JSON.stringify(negative));
     const positive = runInContext(`(function () {
       var buffer = new AudioBuffer(8);
       var view = buffer.getChannelData(0);
@@ -1270,7 +1271,7 @@ export async function run (h) {
       buffer.copyFromChannel(out, 0, 3);
       return Math.abs(out[0] - view[3]) < 1e-6 && Math.abs(out[1] - view[4]) < 1e-6;
     })()`, realm);
-    h.assert('IMP-55: a non-negative offset still copies the noised samples',
+    h.assert('BUG-21: a non-negative offset still copies the noised samples',
       positive === true,
       'copyFromChannel(dest, 0, 3) disagreed with getChannelData');
   }
