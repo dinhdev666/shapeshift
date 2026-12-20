@@ -311,7 +311,10 @@ const NATIVES_C = `(function () {
 const NATIVES_D = `(function () {
   function FontFaceSet () {}
   FontFaceSet.prototype[Symbol.iterator] = function () { return [][Symbol.iterator](); };
-  FontFaceSet.prototype.check = function () { return true; };
+  FontFaceSet.prototype.check = function (font) {
+    if (arguments.length === 0) throw new TypeError('check: 1 argument required');
+    return true;
+  };
   function CanvasRenderingContext2D () {}
   // Chromium's measureText(text) has a REQUIRED argument, so the zero-argument
   // call throws a TypeError. The fixture reproduces that (and reports the text it
@@ -1185,6 +1188,40 @@ export async function run (h) {
     h.assert('IMP-39: a masked family still measures as monospace',
       masked.masked === masked.mono,
       'masked ' + masked.masked + ' vs monospace ' + masked.mono);
+
+    // BUG-32: masking applies only when every named family is unavailable on
+    // the persona OS. A generic or an allowed family anywhere in the stack is a
+    // candidate the real engine resolves, so the request stays native.
+    const stacks = runInContext(`(function () {
+      var fonts = document.fonts;
+      var ctx = document.createElement('canvas').getContext('2d');
+      function width (font, text) {
+        ctx.font = font;
+        return ctx.measureText(text).width;
+      }
+      return {
+        disallowedOnly: fonts.check('12px "Helvetica", "Missing"'),
+        allowedFirst: fonts.check('12px Arial, "Helvetica"'),
+        genericFirst: fonts.check('12px monospace, "Helvetica"'),
+        genericSans: fonts.check('20px Arial, "Helvetica", sans-serif'),
+        measuredDisallowed: width('20px "Helvetica"', 'abc'),
+        measuredAllowedFirst: width('20px Arial, "Helvetica", sans-serif', 'abc'),
+        measuredGenericFirst: width('20px monospace, "Helvetica"', 'abc'),
+        checkZero: (function () { try { fonts.check(); return 'returned'; } catch (e) { return e.name; } })()
+      };
+    })()`, realm);
+    h.assert('BUG-32: check() masks only a stack with no generic or allowed family',
+      stacks.disallowedOnly === false && stacks.allowedFirst === true &&
+      stacks.genericFirst === true && stacks.genericSans === true,
+      'disallowed=' + stacks.disallowedOnly + ' allowedFirst=' + stacks.allowedFirst +
+      ' genericFirst=' + stacks.genericFirst + ' genericSans=' + stacks.genericSans);
+    h.assert('BUG-32: measureText substitutes only a wholly disallowed stack',
+      stacks.measuredDisallowed === stacks.measuredGenericFirst &&
+      stacks.measuredAllowedFirst === 3,
+      'disallowed=' + stacks.measuredDisallowed + ' allowedFirst=' +
+      stacks.measuredAllowedFirst + ' mono=' + stacks.measuredGenericFirst);
+    h.assert('BUG-28: FontFaceSet.check() without its required argument throws',
+      stacks.checkZero === 'TypeError', 'got ' + stacks.checkZero);
   }
 
   // ======================================================================
@@ -1511,8 +1548,10 @@ export async function run (h) {
       fontsSrc.includes('ALLOWED_FONTS.add(');
     const measureBody = extractBlock(fontsSrc,
       'CanvasProto.measureText = function', 'origMeasureText.apply(this, arguments);');
+    // BUG-32: the mask check now returns true only after confirming every
+    // family is disallowed, so its closing statement is `return true;`.
     const maskedBody = extractBlock(fontsSrc, 'function isMaskedFontRequest (',
-      'return false;\n    }');
+      'return true;\n    }');
     h.assert('IMP-39: the allowed-family lookup is a Set built once at install',
       allowedSet && maskedBody !== '' && maskedBody.indexOf('.indexOf(') === -1,
       'set at install ' + allowedSet + ', no per-call indexOf ' +
