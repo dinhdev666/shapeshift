@@ -76,23 +76,21 @@
   // with a zone from ITS OWN list, and a zone is only ever paired with a locale
   // that lists it.
   //
-  // Every zone here is one a machine reporting that locale plausibly sits in:
-  // the locale's own country, plus the regions where that language is the
-  // shipping OS locale. The list is Asia/Africa-aware on purpose - the old
-  // offset table could only ever offer an American or European zone, which is
-  // how `ja-JP@Asia/Bangkok` was possible.
+  // BUG-08: every key is an assigned BCP-47 primary language whose region is
+  // the ZONE_COUNTRY of every zone it lists. The old table carried unassigned
+  // language subtags (mm-MM, ws-WS, ki-KI, ...) and listed zones in countries
+  // whose language the tag did not name (es-AR on Chile, en-US on Greenland),
+  // so a shuffled locale could report a pair no real browser produces. Each
+  // zone now belongs only to locales of its own country; the two bilingual
+  // entries that remain (Toronto en-CA/fr-CA, Kolkata en-IN/hi-IN) name the
+  // same country in both languages.
   const LOCALE_ZONES = {
     'en-US': [
       'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
-      'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak',
-      'America/Godthab', 'America/Scoresbysund', 'Pacific/Midway', 'Pacific/Wake',
-      'Pacific/Pago_Pago', 'America/Juneau', 'America/Nome', 'America/Sitka'
+      'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak', 'America/Juneau',
+      'America/Nome', 'America/Sitka'
     ],
-    'en-GB': [
-      'Europe/London', 'Africa/Accra', 'Africa/Lagos', 'Africa/Nairobi', 'Asia/Dubai',
-      'Asia/Karachi', 'Asia/Dhaka', 'Asia/Bangkok', 'Asia/Singapore', 'Asia/Hong_Kong',
-      'Antarctica/Troll', 'Atlantic/South_Georgia', 'Pacific/Pitcairn', 'Atlantic/Bermuda'
-    ],
+    'en-GB': ['Europe/London'],
     'en-CA': [
       'America/Toronto', 'America/Vancouver', 'America/Edmonton', 'America/Winnipeg',
       'America/Halifax', 'America/St_Johns', 'America/Glace_Bay', 'America/Moncton',
@@ -101,23 +99,25 @@
     'en-AU': [
       'Australia/Sydney', 'Australia/Melbourne', 'Australia/Brisbane', 'Australia/Perth',
       'Australia/Adelaide', 'Australia/Darwin', 'Australia/Eucla', 'Australia/Lord_Howe',
-      'Indian/Cocos', 'Pacific/Norfolk', 'Australia/Broken_Hill'
+      'Australia/Broken_Hill'
     ],
     'en-IN': ['Asia/Kolkata'],
-    'en-NZ': ['Pacific/Auckland', 'Pacific/Chatham', 'Antarctica/McMurdo', 'Pacific/Rarotonga'],
+    'en-NZ': ['Pacific/Auckland', 'Pacific/Chatham'],
     'en-ZA': ['Africa/Johannesburg'],
     'de-DE': ['Europe/Berlin'],
     'de-AT': ['Europe/Vienna'],
-    'fr-FR': ['Europe/Paris', 'Africa/Abidjan', 'Africa/Algiers', 'Africa/Tunis', 'America/Miquelon'],
+    'fr-FR': ['Europe/Paris'],
     'fr-CA': ['America/Toronto'],
     'es-ES': ['Europe/Madrid', 'Atlantic/Canary'],
     'es-MX': [
       'America/Mexico_City', 'America/Monterrey', 'America/Tijuana', 'America/Hermosillo',
       'America/Mazatlan'
     ],
-    'es-AR': ['America/Argentina/Buenos_Aires', 'America/Asuncion', 'America/Coyhaique', 'America/Santiago'],
-    'pt-BR': ['America/Sao_Paulo', 'America/Bahia', 'America/Fortaleza', 'America/Manaus', 'America/Noronha'],
-    'pt-PT': ['Europe/Lisbon', 'Africa/Maputo', 'Atlantic/Azores'],
+    'es-AR': ['America/Argentina/Buenos_Aires'],
+    'pt-BR': [
+      'America/Sao_Paulo', 'America/Bahia', 'America/Fortaleza', 'America/Manaus', 'America/Noronha'
+    ],
+    'pt-PT': ['Europe/Lisbon', 'Atlantic/Azores'],
     'ja-JP': ['Asia/Tokyo'],
     'vi-VN': ['Asia/Ho_Chi_Minh'],
     'th-TH': ['Asia/Bangkok'],
@@ -133,11 +133,11 @@
     'en-NG': ['Africa/Lagos'],
     'en-KE': ['Africa/Nairobi'],
     'en-AE': ['Asia/Dubai'],
-    'en-PK': ['Asia/Karachi', 'Asia/Kabul'],
+    'en-PK': ['Asia/Karachi'],
     'en-BD': ['Asia/Dhaka'],
     'en-LK': ['Asia/Colombo'],
     'hi-IN': ['Asia/Kolkata'],
-    'uz-UZ': ['Asia/Tashkent', 'Asia/Almaty', 'Asia/Qostanay'],
+    'uz-UZ': ['Asia/Tashkent'],
     'az-AZ': ['Asia/Baku'],
     'ru-RU': [
       'Europe/Moscow', 'Asia/Vladivostok', 'Asia/Anadyr', 'Asia/Magadan', 'Asia/Sakhalin',
@@ -158,29 +158,46 @@
     'ky-KG': ['Asia/Bishkek'],
     'es-BO': ['America/La_Paz'],
     'es-VE': ['America/Caracas'],
-    'es-CL': ['America/Santiago', 'Pacific/Easter'],
+    'es-CL': ['America/Coyhaique', 'America/Santiago', 'Pacific/Easter'],
     'fr-PF': ['Pacific/Marquesas', 'Pacific/Gambier', 'Pacific/Tahiti'],
     'pt-CV': ['Atlantic/Cape_Verde'],
     'ne-NP': ['Asia/Katmandu'],
-    'mm-MM': ['Asia/Rangoon'],
     'fa-IR': ['Asia/Tehran'],
-    'ki-KI': ['Pacific/Kiritimati', 'Pacific/Tarawa', 'Pacific/Enderbury'],
-    'fm-FM': ['Pacific/Kosrae', 'Pacific/Ponape'],
     'mh-MH': ['Pacific/Kwajalein', 'Pacific/Majuro'],
-    'to-TO': ['Pacific/Tongatapu', 'Pacific/Fakaofo'],
-    'ws-WS': ['Pacific/Apia'],
-    'pg-PG': ['Pacific/Bougainville'],
-    'vu-VU': ['Pacific/Efate'],
-    'sb-SB': ['Pacific/Guadalcanal'],
-    'nr-NR': ['Pacific/Nauru'],
-    'nu-NU': ['Pacific/Niue'],
-    'nc-NC': ['Pacific/Noumea'],
-    'as-AS': ['Pacific/Pago_Pago'],
+    'to-TO': ['Pacific/Tongatapu'],
     'fj-FJ': ['Pacific/Fiji'],
-    'tv-TV': ['Pacific/Funafuti'],
-    'wf-WF': ['Pacific/Wallis'],
     'kl-GL': ['America/Godthab', 'America/Scoresbysund', 'America/Thule'],
-  
+    'en-UM': ['Pacific/Midway', 'Pacific/Wake'],
+    'sm-AS': ['Pacific/Pago_Pago'],
+    'en-GH': ['Africa/Accra'],
+    'en-AQ': ['Antarctica/McMurdo', 'Antarctica/Troll'],
+    'en-GS': ['Atlantic/South_Georgia'],
+    'en-PN': ['Pacific/Pitcairn'],
+    'en-BM': ['Atlantic/Bermuda'],
+    'en-CC': ['Indian/Cocos'],
+    'en-NF': ['Pacific/Norfolk'],
+    'en-CK': ['Pacific/Rarotonga'],
+    'fr-CI': ['Africa/Abidjan'],
+    'ar-DZ': ['Africa/Algiers'],
+    'ar-TN': ['Africa/Tunis'],
+    'fr-PM': ['America/Miquelon'],
+    'es-PY': ['America/Asuncion'],
+    'pt-MZ': ['Africa/Maputo'],
+    'fa-AF': ['Asia/Kabul'],
+    'kk-KZ': ['Asia/Almaty', 'Asia/Qostanay'],
+    'my-MM': ['Asia/Rangoon'],
+    'en-KI': ['Pacific/Enderbury', 'Pacific/Kiritimati', 'Pacific/Tarawa'],
+    'en-FM': ['Pacific/Kosrae', 'Pacific/Ponape'],
+    'en-TK': ['Pacific/Fakaofo'],
+    'sm-WS': ['Pacific/Apia'],
+    'en-PG': ['Pacific/Bougainville'],
+    'bi-VU': ['Pacific/Efate'],
+    'en-SB': ['Pacific/Guadalcanal'],
+    'na-NR': ['Pacific/Nauru'],
+    'en-NU': ['Pacific/Niue'],
+    'fr-NC': ['Pacific/Noumea'],
+    'en-TV': ['Pacific/Funafuti'],
+    'fr-WF': ['Pacific/Wallis']
   };
 
   // Reverse index, built once. A zone reachable from two locales (Toronto is
@@ -423,6 +440,38 @@
     }
     if (canonical && aliasIndex[canonical]) return aliasIndex[canonical];
     return aliasIndex[zone] || canonical || zone;
+  }
+
+  // BUG-08: locale selection is a function of the zone's COUNTRY, never the
+  // alphabetical first candidate. The old `slice().sort()[0]` gave Chile
+  // es-AR (Argentina), Greenland en-US and American Samoa as-AS because the
+  // wrong-country tag sorted first. Every candidate is filtered to the zone's
+  // ZONE_COUNTRY; bilingual zones use an explicit preferred tag, and any
+  // remaining ambiguity falls back to table order (stable in source, not a
+  // locale-name sort).
+  const ZONE_PREFERRED_LOCALE: Record<string, string> = {
+    'America/Toronto': 'en-CA',
+    'Asia/Kolkata': 'en-IN'
+  };
+  function localeRegion (locale: string): string {
+    const dash = locale.indexOf('-');
+    return dash === -1 ? '' : locale.slice(dash + 1);
+  }
+  function chooseLocaleForZone (zone: string): string | null {
+    const choices = ZONE_LOCALES[zone];
+    if (!choices || choices.length === 0) return null;
+    const country = zoneCountry(zone);
+    const sameCountry = [];
+    if (country) {
+      for (let i = 0; i < choices.length; i++) {
+        if (localeRegion(choices[i]) === country) sameCountry.push(choices[i]);
+      }
+    }
+    const pool = sameCountry.length > 0 ? sameCountry : choices;
+    if (pool.length === 1) return pool[0];
+    const preferred = ZONE_PREFERRED_LOCALE[zone];
+    if (preferred && pool.indexOf(preferred) !== -1) return preferred;
+    return pool[0];
   }
 
   // --- Screen families -----------------------------------------------------
@@ -882,17 +931,10 @@
     let zones = [];
     if (pool.length > 0) {
       zone = pool[(hash ? hash(seedU + ':tz') : 0) % pool.length];
-      // IP-06: the locale is a FUNCTION of the zone, so the seed is NOT
-      // consulted here. `ZONE_LOCALES[zone]` can name more than one locale (a
-      // zone listed by both `en-IN` and `hi-IN`), and picking one with
-      // `hash(seed + ':tz:locale') % length` made one zone answer two different
-      // locales depending on the seed - a per-zone pool that disagreed with
-      // itself, which is the one thing this derivation must never do. Sorted
-      // once and read at index 0, the answer is the same for every seed and
-      // every host, and it does not depend on the order the tables above happen
-      // to be written in.
-      const localeChoices = ZONE_LOCALES[zone].slice().sort();
-      locale = localeChoices[0];
+      // IP-06/BUG-08: the locale is a FUNCTION of the zone, so the seed is NOT
+      // consulted here. The country match + preferred map makes the answer the
+      // same for every seed and every host without an alphabetical sort.
+      locale = chooseLocaleForZone(zone) as string;
       zones = LOCALE_ZONES[locale].slice().sort();
       // ORACLE-22 (canonical spelling): the name this table is keyed by is not
       // always the name the engine reports. `Asia/Ho_Chi_Minh` is a backward

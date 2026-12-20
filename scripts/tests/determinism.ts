@@ -237,7 +237,11 @@ const VECTORS = [
       prng: [0.7257929081097245, 0.13721006596460938, 0.5056693630758673],
       persona: {
         os: 'linux',
-        locale: 'fr-FR',
+        // BUG-08: re-pinned. Africa/Abidjan is in Côte d'Ivoire (CI), which used
+        // to be listed under fr-FR - a wrong-country pair. The corrected table
+        // gives the zone its own region-correct primary language, fr-CI. The
+        // zone, OS, cores, memory and panel are unchanged.
+        locale: 'fr-CI',
         zone: 'Africa/Abidjan',
         cores: 6,
         memory: 4,

@@ -108,7 +108,43 @@ const LOCALE_AREAS = {
   'ro-RO': ['Europe'],
   'ky-KG': ['Asia'],
   'es-BO': ['America'],
-  'es-VE': ['America']
+  'es-VE': ['America'],
+  // BUG-08: zones that formerly borrowed a wrong-country tag now answer a
+  // region-correct primary language for their own country.
+  'es-CL': ['America'],
+  'es-PY': ['America'],
+  'pt-MZ': ['Africa'],
+  'pt-CV': ['Atlantic'],
+  'fr-CI': ['Africa'],
+  'fr-PM': ['America'],
+  'fr-NC': ['Pacific'],
+  'fr-WF': ['Pacific'],
+  'ar-DZ': ['Africa'],
+  'ar-TN': ['Africa'],
+  'fa-AF': ['Asia'],
+  'fa-IR': ['Asia'],
+  'kk-KZ': ['Asia'],
+  'my-MM': ['Asia'],
+  'en-GH': ['Africa'],
+  'en-AQ': ['Antarctica'],
+  'en-GS': ['Atlantic'],
+  'en-BM': ['Atlantic'],
+  'en-PN': ['Pacific'],
+  'en-CC': ['Indian'],
+  'en-NF': ['Pacific'],
+  'en-CK': ['Pacific'],
+  'en-UM': ['Pacific'],
+  'en-KI': ['Pacific'],
+  'en-FM': ['Pacific'],
+  'en-TK': ['Pacific'],
+  'en-PG': ['Pacific'],
+  'en-SB': ['Pacific'],
+  'en-NU': ['Pacific'],
+  'en-TV': ['Pacific'],
+  'sm-AS': ['Pacific'],
+  'sm-WS': ['Pacific'],
+  'bi-VU': ['Pacific'],
+  'na-NR': ['Pacific']
 };
 
 // Host profiles, in the module's convention: minutes EAST of UTC on the two
@@ -641,6 +677,83 @@ export function run (h) {
   h.assert('GAP-94: every signature is backed by a zone the index can map',
     orphanSignatures.length === 0,
     'unreachable signatures: ' + orphanSignatures.slice(0, 5).join(', '));
+
+  // =========================================================================
+  // BUG-08 - every locale tag is an assigned, region-correct BCP-47 tag for
+  // the country of every zone it lists, and selection follows the country.
+  // =========================================================================
+  const countryTable: Record<string, string> = {};
+  {
+    const body = tableBody('const ZONE_COUNTRY');
+    const re = /'([^']+)':\s*'([A-Z]{2})'/g;
+    let m;
+    while ((m = re.exec(body))) countryTable[m[1]] = m[2];
+  }
+  h.assert('BUG-08: the zone-country table parsed from the source',
+    Object.keys(countryTable).length >= 140,
+    'parsed ' + Object.keys(countryTable).length + ' zones');
+  const invalidLocaleTags: string[] = [];
+  const wrongCountryLocales: string[] = [];
+  const unlistedZones: string[] = [];
+  Object.keys(localeZoneTable).forEach((locale) => {
+    let maximized: Intl.Locale | null = null;
+    try {
+      maximized = new Intl.Locale(locale).maximize();
+    } catch (_) {
+      invalidLocaleTags.push(locale + ' (throws)');
+      return;
+    }
+    const region = locale.split('-')[1];
+    if (!maximized.script) invalidLocaleTags.push(locale + ' (unassigned language)');
+    if (maximized.region !== region) invalidLocaleTags.push(locale + ' (maximizes to ' + maximized.region + ')');
+    localeZoneTable[locale].forEach((zone) => {
+      if (!countryTable[zone]) unlistedZones.push(zone);
+      else if (countryTable[zone] !== region) {
+        wrongCountryLocales.push(locale + ' -> ' + zone + ' (' + countryTable[zone] + ')');
+      }
+    });
+  });
+  h.assert('BUG-08: every locale tag is an assigned BCP-47 tag with its own region',
+    invalidLocaleTags.length === 0,
+    invalidLocaleTags.slice(0, 6).join(', '));
+  h.assert('BUG-08: every zone is listed only under locales of its own country',
+    wrongCountryLocales.length === 0 && unlistedZones.length === 0,
+    'mismatched: ' + wrongCountryLocales.slice(0, 5).join(', ') +
+      ' unlisted: ' + unlistedZones.slice(0, 5).join(', '));
+  const retiredLocales = ['mm-MM', 'ws-WS', 'ki-KI', 'nr-NR', 'as-AS', 'pg-PG', 'vu-VU', 'tv-TV',
+    'sb-SB', 'fm-FM', 'nu-NU', 'nc-NC', 'wf-WF'];
+  h.assert('BUG-08: the unassigned and wrong-country tags are gone',
+    retiredLocales.every((tag) => !(tag in localeZoneTable)),
+    'still present: ' + retiredLocales.filter((tag) => tag in localeZoneTable).join(', '));
+  // Drive the real derivation through the zones the old alphabetical pick got
+  // wrong: Chile/Paraguay came out es-AR, Greenland en-US, American Samoa as-AS.
+  const localeExamples: Array<[string, string]> = [
+    ['America/Santiago', 'es-CL'],
+    ['America/Coyhaique', 'es-CL'],
+    ['America/Asuncion', 'es-PY'],
+    ['America/Godthab', 'kl-GL'],
+    ['Pacific/Pago_Pago', 'sm-AS'],
+    ['Asia/Bangkok', 'th-TH'],
+    ['America/Toronto', 'en-CA'],
+    ['Asia/Kolkata', 'en-IN']
+  ];
+  const wrongLocalePicks: string[] = [];
+  for (const [zone, wantLocale] of localeExamples) {
+    const host = {
+      cores: 8, dpr: 2, screenW: 1920, screenH: 1080,
+      zone: zone, offsetA: offsetOf(zone, A), offsetB: offsetOf(zone, B)
+    };
+    for (const seed of [1, 4242, 99991]) {
+      const rec = record(realm, seed, host);
+      if (rec.locale !== wantLocale) {
+        wrongLocalePicks.push(zone + '@' + seed + '=' + rec.locale + ' want ' + wantLocale);
+      }
+    }
+  }
+  h.assert('BUG-08: zone-country selection fixes Chile, Paraguay, Greenland, American Samoa and Thailand',
+    wrongLocalePicks.length === 0,
+    wrongLocalePicks.slice(0, 6).join(' | '));
+
   // And every indexed zone has to be a name the platform can actually resolve,
   // or the offset probe throws and the zone is silently dropped from the pool at
   // runtime. `Intl.supportedValuesOf('timeZone')` is the wrong oracle for this:
@@ -817,8 +930,8 @@ export function run (h) {
   // depending on the seed would be a per-zone pool that disagreed with itself.
   // The MAIN-world copy still drew with `hashString(seedU + ':tz:locale') %
   // localeChoices.length`, so for every zone whose table names more than one
-  // locale (Toronto is both en-CA and fr-CA, Bangkok both en-GB and th-TH - the
-  // fourteen the tables name) the page reported a different locale than the
+  // locale (Toronto is both en-CA and fr-CA, Kolkata both en-IN and hi-IN) the
+  // page reported a different locale than the
   // module. `Intl` in the page and the ISOLATED mirror then described two
   // different machines.
   //
@@ -848,16 +961,19 @@ export function run (h) {
     });
     const multiLocaleZones = Object.keys(zoneLocales)
       .filter((zone) => zoneLocales[zone].length > 1).sort();
-    h.assert('BUG-03: the tables still name zones with more than one locale',
-      multiLocaleZones.length >= 10 && multiLocaleZones.indexOf('America/Toronto') !== -1 &&
-      multiLocaleZones.indexOf('Asia/Bangkok') !== -1,
+    h.assert('BUG-03: the tables still name the bilingual same-country zones',
+      multiLocaleZones.indexOf('America/Toronto') !== -1 &&
+      multiLocaleZones.indexOf('Asia/Kolkata') !== -1,
       'parsed ' + multiLocaleZones.length + ' multi-locale zones from the injector source: ' +
       multiLocaleZones.slice(0, 6).join(', '));
 
     // Zones whose DST signature is shared by several zones, so the pick reaches
     // them, and which name two locales - so the old seeded draw had a real
     // chance of disagreeing with the module.
-    const BUG03_ZONES = ['America/Toronto', 'Asia/Bangkok', 'Asia/Singapore', 'Asia/Dubai'];
+    // BUG-08: the corrected table keeps only zones whose two locales name the
+    // SAME country (Canada, India). Every other zone now has one region-correct
+    // locale, so there is no candidate list to disagree about.
+    const BUG03_ZONES = ['America/Toronto', 'Asia/Kolkata'];
     const mismatch: string[] = [];
     let samples = 0;
     for (const zone of BUG03_ZONES) {
@@ -866,20 +982,26 @@ export function run (h) {
         mismatch.push(zone + ' names only ' + JSON.stringify(zoneLocales[zone]));
         continue;
       }
+      // tzdb spelling: the table key can be a backward alias the engine never
+      // reports (`Asia/Kolkata` answers `Asia/Calcutta` here), so both the
+      // stubbed host and the expected page value use the canonical name.
+      const canonicalZone = new Intl.DateTimeFormat('en-US', { timeZone: zone })
+        .resolvedOptions().timeZone;
       const host = {
         cores: 8, dpr: 2, screenW: 1920, screenH: 1080,
         zone: zone, offsetA: offsetOf(zone, A), offsetB: offsetOf(zone, B)
       };
       for (const seed of [1, 2, 4242, 20260214, 65537]) {
-        const realmForPage = buildInjectorRealm(h.ROOT, CONFIG, host, seed, zone);
+        const realmForPage = buildInjectorRealm(h.ROOT, CONFIG, host, seed, canonicalZone);
         realmForPage.dispatch();
         const page = realmForPage.sandbox;
         const pageZone = runInContext(
           'new Intl.DateTimeFormat().resolvedOptions().timeZone', page);
         const moduleRecord = record(realm, seed, host, CONFIG.persona);
         samples++;
-        if (pageZone !== zone) {
-          mismatch.push(zone + '@' + seed + ': page zone ' + pageZone);
+        if (pageZone !== canonicalZone) {
+          mismatch.push(zone + '@' + seed + ': page zone ' + pageZone +
+            ' want canonical ' + canonicalZone);
           continue;
         }
         if (page.navigator.language !== choices[0]) {
@@ -891,14 +1013,14 @@ export function run (h) {
             ' want ' + choices[0]);
         }
         if (new Intl.DateTimeFormat('en-US', { timeZone: zone })
-          .resolvedOptions().timeZone !== pageZone) {
+          .resolvedOptions().timeZone !== canonicalZone) {
           mismatch.push(zone + '@' + seed + ': page zone ' + pageZone +
-            ' is not the canonical ' + zone);
+            ' is not the canonical ' + canonicalZone);
         }
       }
     }
     h.assert('BUG-03: every multi-locale zone answers the same locale in the page and the module',
-      mismatch.length === 0 && samples >= 20,
+      mismatch.length === 0 && samples >= 10,
       mismatch.slice(0, 5).join(' | ') + ' (samples ' + samples + ')');
     // Scope the source half to comment-free text: the retired expression is
     // NAMED in the comment that explains the fix, and a grep over the raw file
