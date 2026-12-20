@@ -104,6 +104,44 @@
       else if (origPlatform.includes('Linux')) platformCategory = 'linux';
     }
 
+    // BUG-30: architecture/bitness follow the chosen GPU persona exactly as the
+    // WebGL table selects it (same order, same ':gpu' key), so an Apple-silicon
+    // Mac persona reports 'arm' and every other shipped desktop profile x86_64.
+    // Keep this table in the same order as GPU_PERSONAS_ALL in hooks_webgl.js
+    // and page_world_injector.js.
+    const GPU_VENDORS_ALL = [
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)' },
+      { os: 'windows', vendor: 'Google Inc. (Intel)' },
+      { os: 'windows', vendor: 'Google Inc. (Intel)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)' },
+      { os: 'mac', vendor: 'Google Inc. (Intel)' },
+      { os: 'linux', vendor: 'Google Inc. (Intel)' },
+      { os: 'linux', vendor: 'Google Inc. (Intel)' },
+      { os: 'linux', vendor: 'Google Inc. (AMD)' },
+      { os: 'linux', vendor: 'Google Inc. (AMD)' },
+      { os: 'linux', vendor: 'Google Inc. (NVIDIA)' }
+    ];
+    const GPU_VENDORS = GPU_VENDORS_ALL.filter((entry) => entry.os === platformCategory);
+    const gpuVendor = (GPU_VENDORS[
+      uaHash ? uaHash(uaSeed + ':gpu') % GPU_VENDORS.length : 0
+    ] || GPU_VENDORS[0]).vendor;
+    const personaHighEntropyHints = {
+      architecture: gpuVendor.indexOf('Apple') !== -1 ? 'arm' : 'x86',
+      bitness: '64',
+      wow64: false,
+      model: ''
+    };
+
     // Select the platform variant for that family.
     const platformOptions = platforms[platformCategory] || platforms.other;
     // P1: this used to draw from the streaming PRNG, so two loads of the same
@@ -180,6 +218,7 @@
     const uaVersion = (pickVersion ? pickVersion(uaBuildHash, realMajor) : null) || hostRelease;
     const uaBuild = uaVersion.build;
     const uaBuildPatch = uaVersion.patch;
+    const uaVersionString = uaVersion.major + '.' + uaVersion.minor + '.' + uaBuild + '.' + uaBuildPatch;
 
     // Hook navigator.userAgent - rebuild the Chrome version like MAIN does
     safeWrap(() => {
@@ -331,8 +370,10 @@
       if (!navigator.userAgentData) return;
 
       const origUserAgentData = navigator.userAgentData;
-      const majorMatch = /Chrome\/(\d+)/.exec(navigator.userAgent);
-      const major = majorMatch ? majorMatch[1] : '126';
+      // BUG-30: the major is the one the UA string already advertises; the old
+      // regex re-parsed navigator.userAgent here, which was both redundant and a
+      // chance to read a different source than the chosen release.
+      const major = uaVersion && uaVersion.major ? uaVersion.major : '126';
 
       // ORACLE-17: the brand triple used to be a fixed
       // ['Chromium', 'Google Chrome', 'Not-A.Brand'] with the grease entry
@@ -342,7 +383,7 @@
       // and version are derived here exactly as page_world_injector.js derives
       // them, from (seed, ':uagrease'), so both worlds advertise one list.
       const UA_GREASE_LABELS = ['Not A(Brand', 'Not_A Brand', 'Not)A;Brand', 'Not;A=Brand'];
-      const greaseHash = (uaHash || (() => 0))(((env.seed >>> 0) || 0) + ':uagrease');
+      const greaseHash = uaHash ? uaHash(uaSeed + ':uagrease') : 0;
       const greaseLabel = UA_GREASE_LABELS[greaseHash % UA_GREASE_LABELS.length];
       const greaseVersion = ['8', '24', '99'][Number(major) % 3];
       const greaseSlot = (greaseHash >>> 8) % 3;
@@ -369,8 +410,12 @@
         brand: b.brand,
         version: b.version === greaseVersion
           ? greaseVersion + '.0.0.0'
-          : b.version + '.' + uaVersion.minor + '.' + uaBuild + '.' + uaBuildPatch
+          : uaVersionString
       }));
+      // R3-06 / BUG-30: the native arrays are frozen and shared, never mutable
+      // per-call values.
+      Object.freeze(brands);
+      Object.freeze(fullVersionList);
       // OS-derived, like MAIN: a Windows platformVersion string on a macOS or
       // Linux persona is a cross-field contradiction no real Chrome emits.
       const platformVersion = platformCategory === 'windows' ? '10.0.0'
@@ -378,25 +423,44 @@
       const uaChPlatform = platformCategory === 'mac' ? 'macOS'
         : (platformCategory === 'windows' ? 'Windows' : 'Linux');
 
-      // ORACLE-13: the wrapper used to be created inside the `get` trap, so
-      // `getHighEntropyValues === getHighEntropyValues` was false where it is
-      // true natively (methods are stable IDL operations). Built once, with the
-      // native arity of one, so identity and `fn.length` both hold.
-      const getHighEntropyValues = async function getHighEntropyValues (hints) {
+      // ORACLE-13 / BUG-30: one hoisted, native-arity member. The native method
+      // is called first for validation/errors/arity, but the ANSWER is built
+      // from a persona allowlist rather than copied from the host dictionary:
+      // passing the host values through leaked uaFullVersion, model,
+      // architecture and future unclassified hints.
+      const getHighEntropyValues = function getHighEntropyValues (_hints) {
         globalThis.ssJitter();
-
-        const values = await origUserAgentData.getHighEntropyValues(hints);
-        const out = Object.assign({}, values);
-        // Overwrite the whole hint set with the persona's values rather than
-        // perturbing the real ones, so UA-CH can never describe a different
-        // machine than navigator.userAgent / navigator.platform.
-        out.platformVersion = platformVersion;
-        out.fullVersionList = fullVersionList;
-        out.platform = uaChPlatform;
-        out.mobile = false;
-        return out;
+        const nativePromise = origUserAgentData.getHighEntropyValues.apply(origUserAgentData, arguments);
+        let requested = [];
+        try {
+          const list = arguments[0];
+          if (list) {
+            for (let i = 0; i < list.length; i++) requested.push(String(list[i]));
+          }
+        } catch (_) { requested = []; }
+        return nativePromise.then(function () {
+          const out: Record<string, any> = {
+            brands: brands,
+            platform: uaChPlatform
+          };
+          out.mobile = false;
+          for (let i = 0; i < requested.length; i++) {
+            const hint = requested[i];
+            if (hint === 'architecture') out.architecture = personaHighEntropyHints.architecture;
+            else if (hint === 'bitness') out.bitness = personaHighEntropyHints.bitness;
+            else if (hint === 'wow64') out.wow64 = personaHighEntropyHints.wow64;
+            else if (hint === 'model') out.model = personaHighEntropyHints.model;
+            else if (hint === 'platformVersion') out.platformVersion = platformVersion;
+            else if (hint === 'uaFullVersion') out.uaFullVersion = uaVersionString;
+            else if (hint === 'fullVersionList') out.fullVersionList = fullVersionList;
+            // Any other hint is deliberately omitted: an unknown high-entropy
+            // field must not leak the host value.
+          }
+          return out;
+        });
       };
 
+      const uadBoundMembers = new Map();
       const handler = {
         get(target, prop) {
           if (prop === 'brands') return brands;
@@ -405,8 +469,14 @@
 
           if (prop === 'getHighEntropyValues') return getHighEntropyValues;
 
-          const v = target[prop];
-          return typeof v === 'function' ? v.bind(target) : v;
+          const v = Reflect.get(target, prop, target);
+          if (typeof v !== 'function') return v;
+          let bound = uadBoundMembers.get(prop);
+          if (!bound) {
+            bound = v.bind(target);
+            uadBoundMembers.set(prop, bound);
+          }
+          return bound;
         }
       };
 
