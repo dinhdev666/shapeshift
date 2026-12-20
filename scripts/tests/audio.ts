@@ -291,6 +291,11 @@ export function run (h) {
       fresh.getChannelData('0') === view0 && fresh.getChannelData(1.5) === fresh.getChannelData(1) &&
       fresh.getChannelData(-0) === view0,
       'getChannelData("0") was a different object');
+    h.assert('BUG-22: the view keeps the real constructor and the native values/iterator identity',
+      view0.constructor === RealmFloat32 && view0[Symbol.iterator] === view0.values &&
+      view0.values === view0.values,
+      'constructor=' + view0.constructor + ' valuesSame=' +
+      (view0[Symbol.iterator] === view0.values));
     fresh.getChannelData('0')[0] = 0.5;
     h.assert('BUG-21: a write through the string channel key reaches the numeric view',
       fresh.getChannelData(0)[0] === 0.5 && raw0[0] === 0.5,

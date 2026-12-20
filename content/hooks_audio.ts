@@ -130,9 +130,23 @@
       return Math.trunc(number) >>> 0;
     }
 
+    // BUG-21: `instanceof Float32Array` is realm-bound. The %TypedArray%
+    // toStringTag getter performs the real brand check, which a same-origin
+    // iframe view passes; fall back to instanceof/toStringTag only if the
+    // intrinsic getter is unavailable.
+    const typedArrayProto = typeof Float32Array === 'function'
+      ? Object.getPrototypeOf(Float32Array.prototype)
+      : null;
+    const typedArrayTagDesc = typedArrayProto
+      ? Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)
+      : null;
+    const typedArrayTagGetter = typedArrayTagDesc && typedArrayTagDesc.get;
     function isFloat32View (value) {
       if (!value || typeof value !== 'object') return false;
       try {
+        if (typeof typedArrayTagGetter === 'function') {
+          return typedArrayTagGetter.call(value) === 'Float32Array';
+        }
         if (typeof Float32Array === 'function' && value instanceof Float32Array) return true;
         return Object.prototype.toString.call(value) === '[object Float32Array]';
       } catch (_) {
@@ -328,6 +342,9 @@
               // `.buffer` is the whole channel in one call, so it answers the
               // noised snapshot rather than the raw backing store.
               if (prop === 'buffer') return readSnapshot().buffer;
+              // BUG-22: `constructor` is a function; returning it through the
+              // generic snapshot wrapper replaced the real Float32Array.
+              if (prop === 'constructor') return t.constructor;
               if (prop === 'subarray') return subarrayMethod;
               if (LEAF_WRITE_METHODS.indexOf(prop) !== -1) {
                 let wrapper = leafCache.get(prop);
@@ -343,7 +360,19 @@
             }
             const value = Reflect.get(t, prop, t);
             if (typeof value !== 'function') return value;
-            // Every other method (every/forEach/at/join/map/values/...) reads
+            // Native typed arrays return the SAME function for `values` and
+            // `[Symbol.iterator]`; keep that identity.
+            if (prop === Symbol.iterator || prop === 'values') {
+              let valuesFn = methodCache.get('values');
+              if (!valuesFn) {
+                valuesFn = namedMethod('values', 0, function () {
+                  return readSnapshot().values();
+                });
+                methodCache.set('values', valuesFn);
+              }
+              return valuesFn;
+            }
+            // Every other method (every/forEach/at/join/map/...) reads
             // samples, so it runs against the CURRENT noised snapshot. The
             // wrapper closes over the snapshot getter rather than one snapshot,
             // so method identity survives a later write.
@@ -383,10 +412,19 @@
             const defined = Reflect.defineProperty(t, prop, descriptor);
             if (defined && wroteValue) {
               const index = (prop as any) >>> 0;
-              t[index] = descriptor.value;
               markRange(index, index + 1);
             }
             return defined;
+          },
+          // A typed-array element is not deletable, so this is normally false
+          // and nothing was removed; only clear the written flag if the engine
+          // really dropped the element.
+          deleteProperty (t, prop) {
+            const isIndex = typeof prop === 'string' &&
+              String((prop as any) >>> 0) === prop && ((prop as any) >>> 0) < t.length;
+            const deleted = Reflect.deleteProperty(t, prop);
+            if (deleted && isIndex) markRange((prop as any) >>> 0, ((prop as any) >>> 0) + 1);
+            return deleted;
           }
         });
         return view;
