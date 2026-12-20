@@ -661,6 +661,7 @@ export async function run (h) {
         boxedExtension: gl.getExtension(new String('EXT_disjoint_timer_query_webgl2')),
         toStringExtension: gl.getExtension({ toString: function () { return 'EXT_disjoint_timer_query_webgl2'; } }),
         allowedBoxed: gl.getExtension(new String('ANGLE_instanced_arrays')),
+        allowedLower: gl.getExtension('angle_instanced_arrays'),
         symbolExtension: attempt(function () { return gl.getExtension(Symbol('x')); })
       };
     })()`, realm);
@@ -679,6 +680,18 @@ export async function run (h) {
       coerced.allowedBoxed !== null && coerced.allowedBoxed.name === 'ANGLE_instanced_arrays',
       'boxed=' + JSON.stringify(coerced.boxedExtension) + ' toString=' +
       JSON.stringify(coerced.toStringExtension));
+    h.assert('BUG-27: extension allowlist matching is case-insensitive like MAIN',
+      coerced.allowedLower !== null, 'got ' + JSON.stringify(coerced.allowedLower));
+    const singleCoercion = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      var conversions = 0;
+      var pname = { valueOf: function () { conversions++; return 37446; } };
+      var value = gl.getParameter(pname);
+      return { conversions: conversions, masked: value !== 'REAL_RENDERER' };
+    })()`, realm);
+    h.assert('BUG-27: a pname object is coerced exactly once before the native call',
+      singleCoercion.conversions === 1 && singleCoercion.masked === true,
+      JSON.stringify(singleCoercion));
     h.assert('BUG-27: a Symbol extension name still throws the native TypeError',
       coerced.symbolExtension.error === 'TypeError',
       'got ' + JSON.stringify(coerced.symbolExtension));
