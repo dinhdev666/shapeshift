@@ -1272,4 +1272,51 @@ export async function run (h) {
       pure.config !== undefined,
       JSON.stringify(pure));
   }
+
+  // -------------------------------------------------------------------------
+  // BUG-12: the config memo key is canonical and collision-free.
+  // -------------------------------------------------------------------------
+  {
+    let current: Record<string, any> = { a: 'b;c=string:d', canvasNoiseStrength: 2 };
+    const chrome = {
+      runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+      storage: {
+        local: {
+          get: (keys, cb) => { cb({ ssConfig: JSON.parse(JSON.stringify(current)) }); },
+          set: (items, cb) => { if (cb) cb(); }
+        },
+        sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (cb) cb(); }, remove: (keys, cb) => { if (cb) cb(); } },
+        onChanged: { addListener: () => {} }
+      }
+    };
+    const box: any = { location: { protocol: 'chrome-extension:' } };
+    new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+    new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+    let normalizes = 0;
+    const realNormalize = box.ssNormalizeConfig;
+    box.ssNormalizeConfig = function (value) { normalizes += 1; return realNormalize(value); };
+    await box.ssLoadConfig();
+    h.assert('BUG-12: first load normalises once', normalizes === 1, String(normalizes));
+    // Old delimiter-joined revision: {a:'b;c=string:d'} and {a:'b',c:'d'} both
+    // folded to "{a=string:b;c=string:d;}". The canonical key must separate them.
+    current = { a: 'b', c: 'd', canvasNoiseStrength: 4 };
+    const second = await box.ssLoadConfig();
+    h.assert('BUG-12: values containing revision delimiters cannot collide with a different config',
+      normalizes === 2 && second.canvasNoiseStrength === 4,
+      JSON.stringify({ normalizes, strength: second.canvasNoiseStrength }));
+    // Different key insertion order is the same config: canonical sorted keys
+    // must reuse the memo instead of re-normalising.
+    current = { canvasNoiseStrength: 4, c: 'd', a: 'b' };
+    await box.ssLoadConfig();
+    h.assert('BUG-12: key insertion order does not invalidate the canonical memo key',
+      normalizes === 2, JSON.stringify({ normalizes }));
+    // The old depth-capped key collapsed everything below depth 4 to "object".
+    current = { nested: { b: { c: { d: { e: 1 } } } }, canvasNoiseStrength: 6 };
+    await box.ssLoadConfig();
+    current = { nested: { b: { c: { d: { e: 2 } } } }, canvasNoiseStrength: 8 };
+    const deep = await box.ssLoadConfig();
+    h.assert('BUG-12: a change deeper than the old depth cap still invalidates the memo',
+      normalizes === 4 && deep.canvasNoiseStrength === 8,
+      JSON.stringify({ normalizes, strength: deep.canvasNoiseStrength }));
+  }
 }
