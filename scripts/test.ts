@@ -1760,7 +1760,11 @@ assert('a lone mode alias still folds into webrtc.mode',
 // L/M/N: scheduling.
 const bgSrc6 = readFileSync(rt('background/service-worker.js'), 'utf8');
 assert('the rotation alarm arms without the global auto-rotate switch',
-  /let shortestHours = Infinity;/.test(bgSrc6) && /entry\.rotationHours == null/.test(bgSrc6),
+  // IMP-01/BUG-02: the one-shot alarm is derived from the shared schedule
+  // evaluator, which considers per-origin schedules (and the pause predicate)
+  // even when global auto-rotation is off.
+  /function evaluateRotationSchedule/.test(bgSrc6) && /entry\.rotationHours == null/.test(bgSrc6) &&
+  /originEnabled\(entry, now\)/.test(bgSrc6) && /nextAlarmAt/.test(bgSrc6),
   'a per-site rotationHours override is inert while auto-rotate is off');
 // R3-12: a missing timestamp used to be re-anchored to `now` on every tick, so
 // `now - anchor` was 0 forever and the origin never rotated - while the popup's
@@ -1769,7 +1773,9 @@ assert('the rotation alarm arms without the global auto-rotate switch',
 // measures from a timestamp that exists. Pin the anchor write, not a ternary that
 // never fires.
 assert('a rotation schedule with no timestamp is anchored once instead of firing or hanging',
-  bgSrc6.includes('if (!entry.lastRotation || !Number.isFinite(parsedLastRotation))') &&
+  bgSrc6.includes('const needsAnchor = valid && !paused && lastMs === null;') &&
+  bgSrc6.includes('mutateSiteSetting(origin, anchorLastRotation)') &&
+  bgSrc6.includes('if (row.needsAnchor)') &&
   /lastRotation: new Date\(\)\.toISOString\(\)/.test(bgSrc6) &&
   !/Number\.isFinite\(parsedLastRotation\) \? parsedLastRotation : nowMs/.test(bgSrc6),
   'a schedule without a timestamp either rotates immediately or never rotates');
