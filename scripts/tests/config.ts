@@ -1319,4 +1319,89 @@ export async function run (h) {
       normalizes === 4 && deep.canvasNoiseStrength === 8,
       JSON.stringify({ normalizes, strength: deep.canvasNoiseStrength }));
   }
+
+  // -------------------------------------------------------------------------
+  // BUG-10: disabling sync removes the opted-in replica, and adoption cannot
+  // overwrite a local save that landed while the sync read was in flight.
+  // -------------------------------------------------------------------------
+  {
+    /**
+     * Load core/config.js in an extension page with scriptable storage.
+     * @param {{localReads?: Function[], syncSeed?: object|null}} options Recorder.
+     * @returns {object} The loaded sandbox plus what the stub saw.
+     */
+    const syncBox = (options) => {
+      const log = { listeners: [], removed: [], syncWrites: [], localWrites: [], localReads: 0 };
+      let readIndex = 0;
+      const chrome = {
+        runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              const index = readIndex++;
+              log.localReads += 1;
+              const reader = options.localReads && options.localReads[index];
+              cb(reader ? reader() : {});
+            },
+            set: (items, cb) => { log.localWrites.push(items); if (cb) cb(); }
+          },
+          sync: {
+            get: (keys, cb) => { cb(options.syncSeed ? { ssConfig: options.syncSeed } : {}); },
+            set: (items, cb) => { log.syncWrites.push(items); if (cb) cb(); },
+            remove: (keys, cb) => { log.removed.push(keys); if (cb) cb(); }
+          },
+          onChanged: { addListener: (fn) => { log.listeners.push(fn); } }
+        }
+      };
+      const box: any = { location: { protocol: 'chrome-extension:' } };
+      new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+      new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+      return { box, log };
+    };
+
+    const optOut = syncBox({ syncSeed: { syncConfig: true, profile: 'light' } });
+    optOut.log.listeners[0]({
+      ssConfig: {
+        oldValue: { syncConfig: true, profile: 'light' },
+        newValue: { syncConfig: false, profile: 'light' }
+      }
+    }, 'local');
+    h.assert('BUG-10: an explicit sync opt-out removes the synced replica',
+      optOut.log.removed.length === 1 && optOut.log.removed[0] === 'ssConfig' &&
+      optOut.log.syncWrites.length === 0,
+      JSON.stringify(optOut.log));
+    const unrelated = syncBox({ syncSeed: { syncConfig: true } });
+    unrelated.log.listeners[0]({ ssConfig: { oldValue: {}, newValue: { profile: 'maximum' } } }, 'local');
+    h.assert('BUG-10: a change that was never opted in does not touch the synced store',
+      unrelated.log.removed.length === 0 && unrelated.log.syncWrites.length === 0,
+      JSON.stringify(unrelated.log));
+
+    const racedSave = syncBox({
+      syncSeed: { syncConfig: true, profile: 'light' },
+      localReads: [() => ({}), () => ({ ssConfig: { profile: 'maximum', canvasNoiseStrength: 9 } })]
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-10: a local save that lands during the sync read is not overwritten',
+      racedSave.log.localWrites.length === 0,
+      JSON.stringify(racedSave.log.localWrites));
+
+    const racedReset = syncBox({
+      syncSeed: { syncConfig: true, profile: 'light' },
+      localReads: [() => ({}), () => ({ ssConfigResetAt: '2026-01-02T03:04:05.000Z' })]
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-10: a reset marker that lands during the sync read vetoes adoption',
+      racedReset.log.localWrites.length === 0,
+      JSON.stringify(racedReset.log.localWrites));
+
+    const normal = syncBox({
+      syncSeed: { syncConfig: true, profile: 'maximum' },
+      localReads: [() => ({}), () => ({})]
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-10: a fresh device still adopts a replica that opted in',
+      normal.log.localWrites.length === 1 &&
+      normal.log.localWrites[0].ssConfig.profile === 'maximum',
+      JSON.stringify(normal.log.localWrites));
+  }
 }

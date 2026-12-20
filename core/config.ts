@@ -1378,12 +1378,27 @@
       //
       // GAP-24: and only when the user asked for it. `syncConfig` defaults to
       // false, so the mirror is off until it is switched on - which is what
-      // the policy doc claimed while the mirror ran unconditionally. Turning the
-      // switch off stops every future write; the replica already in sync is
-      // left alone (clearing it is Chrome's Sync UI, not ours).
+      // the policy doc claimed while the mirror ran unconditionally.
+      //
+      // BUG-10: turning the switch off used to leave the old replica in
+      // storage.sync with `syncConfig: true`. A fresh device then adopted that
+      // replica and resumed mirroring settings the user had explicitly stopped
+      // sharing. An explicit true -> false transition now removes the replica
+      // at the same moment it stops future writes - this extension owns the
+      // key it wrote, so leaving it was never the safe direction.
       try {
         const wantsMirror = !adoptedEcho && ownsSyncMirror() &&
           syncConfigWanted(changes.ssConfig.newValue) && !!chrome.storage.sync;
+        const turningSyncOff = !adoptedEcho && ownsSyncMirror() &&
+          syncConfigWanted(changes.ssConfig.oldValue) &&
+          !syncConfigWanted(changes.ssConfig.newValue) &&
+          !!chrome.storage.sync && typeof chrome.storage.sync.remove === 'function';
+        if (turningSyncOff) {
+          chrome.storage.sync.remove('ssConfig', function () {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            if (error) reportSyncFailure(error);
+          });
+        }
         if (wantsMirror) {
           chrome.storage.sync.set({ ssConfig: changes.ssConfig.newValue }, function () {
             const error = chrome.runtime && chrome.runtime.lastError;
@@ -1428,12 +1443,23 @@
         if (local && local.ssConfigResetAt) return;
         chrome.storage.sync.get(['ssConfig'], function (synced) {
           if (!synced || !synced.ssConfig) return;
-        // GAP-24: this machine has no local config to ask, so the replica's
-        // own flag is the only witness to whether the user ever opted in.
-        // With the default (false) nothing is adopted anywhere, and a store
-        // that holds a stale replica can no longer hand a new browser
-        // settings the user never agreed to share.
+          // GAP-24: this machine has no local config to ask, so the replica's
+          // own flag is the only witness to whether the user ever opted in.
+          // With the default (false) nothing is adopted anywhere, and a store
+          // that holds a stale replica can no longer hand a new browser
+          // settings the user never agreed to share.
           if (!syncConfigWanted(synced.ssConfig)) return;
+          // BUG-10 (TOCTOU): the "local is absent" decision was made before
+          // this async sync read. A user save (or a deliberate reset) that
+          // landed in that window was overwritten by the late replica. Re-read
+          // local now and abort if this device has a config or a reset marker.
+          chrome.storage.local.get(['ssConfig', 'ssConfigResetAt'], function (confirm) {
+            const confirmError = chrome.runtime && chrome.runtime.lastError;
+            if (confirmError) {
+              reportSyncFailure(confirmError);
+              return;
+            }
+            if (confirm && (confirm.ssConfig || confirm.ssConfigResetAt)) return;
           // P1: the adopted object used to be written verbatim. A config that
           // came from an older build (or a hand-edited sync store) then kept its
           // old schema version and flat legacy keys, so the very next
@@ -1465,6 +1491,7 @@
               suppressSyncMirror = false;
               adoptedRevision = null;
             }
+          });
           });
         });
       });
