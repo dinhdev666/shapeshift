@@ -1137,24 +1137,68 @@
   // and a store that differs in any value produces a different one. A value
   // that cannot be walked (a throwing Proxy, a cycle) answers null, which only
   // means "do not memoise this load".
-  const MAX_REVISION_DEPTH = 4;
+  const MAX_REVISION_DEPTH = 8;
   /**
-   * Build the revision string of a stored config value.
+   * Build the canonical revision string of a stored config value.
+   *
+   * BUG-12: the old key concatenated keys and values with `=`, `:`, `;` and
+   * `}`, so a malformed value could imitate a key/value boundary and make two
+   * different stores produce the same revision - the memo then returned the
+   * previous validated result for a changed config. Values are now type-tagged
+   * and length-prefixed, object keys are sorted, arrays keep their order, and
+   * an unsupported value (function, symbol, cycle, too deep) returns null so
+   * the caller does not memoise at all rather than risk a collision.
    * @param {*} value - Stored value.
    * @param {number} depth - Current recursion depth.
-   * @returns {string} The revision.
+   * @param {Set<object>} seen - Objects on the current recursion path.
+   * @returns {string|null} The revision, or null when it cannot be canonical.
    */
-  const revisionOf = (value: unknown, depth: number): string => {
-    if (!value || typeof value !== 'object') {
-      return typeof value + ':' + String(value);
+  const revisionOf = (value: unknown, depth: number, seen: Set<object>): string | null => {
+    if (value === null) return 'null';
+    const type = typeof value;
+    if (type === 'undefined') return 'u';
+    if (type === 'boolean') return value === true ? 'b1' : 'b0';
+    if (type === 'number') {
+      const n = value as number;
+      if (Number.isNaN(n)) return 'nNaN';
+      if (n === Infinity) return 'nInfinity';
+      if (n === -Infinity) return 'n-Infinity';
+      if (Object.is(n, -0)) return 'n-0';
+      return 'n' + String(n);
     }
-    if (depth >= MAX_REVISION_DEPTH) return 'object';
-    let out = '{';
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i++) {
-      out += keys[i] + '=' + revisionOf(value[keys[i]], depth + 1) + ';';
+    if (type === 'string') {
+      const s = value as string;
+      return 's' + s.length + ':' + s;
     }
-    return out + '}';
+    if (type === 'bigint') return 'i' + String(value);
+    if (type !== 'object') return null;
+    if (depth >= MAX_REVISION_DEPTH) return null;
+    const obj = value as object;
+    if (seen.has(obj)) return null;
+    seen.add(obj);
+    try {
+      if (Array.isArray(value)) {
+        let out = 'a' + value.length + '[';
+        for (let i = 0; i < value.length; i++) {
+          const part = revisionOf(value[i], depth + 1, seen);
+          if (part === null) return null;
+          out += part.length + ':' + part;
+        }
+        return out + ']';
+      }
+      const tag = Object.prototype.toString.call(value);
+      const keys = Object.keys(value as Record<string, unknown>).sort();
+      let out = 'o' + tag.length + ':' + tag + keys.length + '{';
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const part = revisionOf((value as Record<string, unknown>)[key], depth + 1, seen);
+        if (part === null) return null;
+        out += key.length + ':' + key + part.length + ':' + part;
+      }
+      return out + '}';
+    } finally {
+      seen.delete(obj);
+    }
   };
   /**
    * The revision of a stored config, or null when it cannot be computed.
@@ -1163,7 +1207,7 @@
    */
   const configRevision = (value: unknown): string | null => {
     try {
-      return revisionOf(value, 0);
+      return revisionOf(value, 0, new Set());
     } catch (_) {
       return null;
     }
