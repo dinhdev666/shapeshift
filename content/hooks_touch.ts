@@ -220,6 +220,7 @@
             const condition = conditions[c].trim();
             if (!condition) return { supported: false, value: false };
             if (condition === 'all' || condition === 'screen') continue;
+            if (condition === 'print') { alternative = false; continue; }
             const feature = /^\(\s*([a-z-]+)\s*:\s*([a-z0-9-]+)\s*\)$/.exec(condition);
             if (!feature) return { supported: false, value: false };
             const name = feature[1];
@@ -284,6 +285,12 @@
             // {handleEvent} objects never wrapped at all. Build native-shaped
             // members once per proxy; forward every argument verbatim.
             const listenerMap = new WeakMap();
+            const captureOf = (options) =>
+              typeof options === 'boolean' ? options : !!(options && options.capture);
+            const wrappedListenerFor = (listener, capture) => {
+              const perListener = listenerMap.get(listener);
+              return perListener ? perListener.get(capture) : undefined;
+            };
             let proxy = null;
 
             const wrapEvent = (event) => {
@@ -302,46 +309,55 @@
               }
             };
 
-            const wrapListener = (listener) => {
+            const wrapListener = (listener, capture) => {
+              if (typeof listener !== 'function' &&
+                  !(listener && typeof listener === 'object' &&
+                    typeof listener.handleEvent === 'function')) {
+                return listener;
+              }
+              let perListener = listenerMap.get(listener);
+              if (!perListener) {
+                perListener = new Map();
+                listenerMap.set(listener, perListener);
+              }
+              if (perListener.has(capture)) return perListener.get(capture);
+              let wrapped;
               if (typeof listener === 'function') {
-                let wrapped = listenerMap.get(listener);
-                if (wrapped) return wrapped;
                 wrapped = function (event) {
                   return listener.call(proxy, wrapEvent(event));
                 };
-                listenerMap.set(listener, wrapped);
-                return wrapped;
-              }
-              if (listener && typeof listener === 'object' &&
-                  typeof listener.handleEvent === 'function') {
-                let wrapped = listenerMap.get(listener);
-                if (wrapped) return wrapped;
+              } else {
                 wrapped = {
                   handleEvent: function (event) {
                     return listener.handleEvent.call(listener, wrapEvent(event));
                   }
                 };
-                listenerMap.set(listener, wrapped);
-                return wrapped;
               }
-              return listener;
+              perListener.set(capture, wrapped);
+              return wrapped;
             };
 
+            // BUG-23: a listener registered for capture: true and the same
+            // listener registered for capture: false are two native entries;
+            // cache one wrapper per (listener, capture) so removal maps to the
+            // exact registration and options identity is preserved.
             const addEventListener = function addEventListener (type, listener) {
               const args = Array.prototype.slice.call(arguments);
-              if (args.length > 1) args[1] = wrapListener(listener);
+              if (args.length > 1) args[1] = wrapListener(listener, captureOf(args[2]));
               return result.addEventListener.apply(result, args);
             };
             const removeEventListener = function removeEventListener (type, listener) {
               const args = Array.prototype.slice.call(arguments);
-              if (args.length > 1) args[1] = listenerMap.get(listener) || listener;
+              if (args.length > 1) {
+                args[1] = wrappedListenerFor(listener, captureOf(args[2])) || listener;
+              }
               return result.removeEventListener.apply(result, args);
             };
             const addListener = function addListener (listener) {
-              return result.addListener(wrapListener(listener));
+              return result.addListener(wrapListener(listener, false));
             };
             const removeListener = function removeListener (listener) {
-              return result.removeListener(listenerMap.get(listener) || listener);
+              return result.removeListener(wrappedListenerFor(listener, false) || listener);
             };
 
             // IMP-23: the wrapper functions used to be built inside the `get`
