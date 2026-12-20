@@ -35,9 +35,70 @@
       if (real >= 10 * QUOTA_GB) return real;
       return Math.max(real, 10 * QUOTA_GB + (hashString(seed + ':quota:granted') % QUOTA_GB));
     }
-    function normalizeUsage (used) {
+    function normalizeUsage (used, quota) {
       const real = (typeof used === 'number' && isFinite(used) && used >= 0) ? used : 0;
-      return real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+      const candidate = real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+      // BUG-35: the added spread could push usage past a normalised quota (the
+      // quota is left untouched when the host already granted >= 10 GiB, so a
+      // near-full origin ended up with usage > quota). Cap within the granted
+      // headroom; both worlds apply the same cap.
+      return candidate > quota ? quota : candidate;
+    }
+    // BUG-35: usageDetails used to be passed through untouched, so summing its
+    // entries recovered the real usage while the top-level total had been
+    // perturbed - a two-line contradiction. Scale every numeric value by the
+    // same usage ratio and assign the rounding leftover by largest remainder in
+    // key order, so the entries still sum to exactly the reported total.
+    function scaleUsageDetails (details, usage, realUsage) {
+      const out = Object.assign({}, details);
+      const keys = [];
+      let total = 0;
+      const objectKeys = Object.keys(details);
+      for (let i = 0; i < objectKeys.length; i++) {
+        const key = objectKeys[i];
+        const value = details[key];
+        if (typeof value === 'number' && isFinite(value)) {
+          keys.push(key);
+          total += value;
+        }
+      }
+      if (keys.length === 0) return out;
+      if (!(total > 0)) {
+        // No positive real breakdown to scale: park the reported usage in the
+        // first numeric entry so the sum still agrees with the total.
+        for (let i = 0; i < keys.length; i++) out[keys[i]] = i === 0 ? usage : 0;
+        return out;
+      }
+      const ratio = (typeof realUsage === 'number' && isFinite(realUsage) && realUsage > 0)
+        ? usage / realUsage
+        : usage / total;
+      const target = Math.round(usage);
+      const parts = [];
+      let floorSum = 0;
+      for (let i = 0; i < keys.length; i++) {
+        const exact = details[keys[i]] * ratio;
+        const floor = Math.floor(exact);
+        floorSum += floor;
+        parts.push({ key: keys[i], value: floor, frac: exact - floor, index: i });
+      }
+      let residual = target - floorSum;
+      // Deterministic largest-remainder assignment: highest fractional part
+      // first, ties broken by original key order. If a large residual remains
+      // (details sum disagreed with realUsage), keep cycling in that order.
+      const order = parts.slice().sort((a, b) => (b.frac - a.frac) || (a.index - b.index));
+      let step = 1;
+      while (residual !== 0 && order.length > 0) {
+        const pass = residual > 0 ? Math.min(residual, order.length) : Math.max(residual, -order.length);
+        for (let i = 0; i < Math.abs(pass); i++) {
+          const part = residual > 0 ? order[i % order.length] : order[order.length - 1 - (i % order.length)];
+          part.value += residual > 0 ? 1 : -1;
+        }
+        residual -= pass;
+        step++;
+        if (step > 100000) break;
+      }
+      for (let i = 0; i < parts.length; i++) out[parts[i].key] = parts[i].value;
+      return out;
     }
 
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'detection');
@@ -95,7 +156,7 @@
                 // ORACLE-19: same helpers, same keys as the MAIN world, so this
                 // surface and navigator.storage.estimate() report one figure.
                 const normalizedGranted = normalizeQuota(grantedBytes);
-                const normalizedUsed = normalizeUsage(usedBytes);
+                const normalizedUsed = normalizeUsage(usedBytes, normalizedGranted);
 
                 log(`[shapeshift][detection] Normalized quota: ${grantedBytes} → ${normalizedGranted}`);
 
@@ -137,14 +198,23 @@
             // fired below 1 GB, so a browser that granted 2 GB kept its real
             // number here while queryUsageAndQuota() inflated the same value -
             // the two surfaces disagreed above the threshold.
+            let normalizedQuota = 0;
             if (typeof out.quota === 'number') {
-              out.quota = normalizeQuota(out.quota);
+              normalizedQuota = normalizeQuota(out.quota);
+              out.quota = normalizedQuota;
               log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
             }
 
-            // Add a stable amount of usage, from the same key MAIN uses.
+            // Add a stable amount of usage, from the same key MAIN uses, and
+            // keep a usageDetails breakdown consistent with the new total.
             if (out.usage !== undefined) {
-              out.usage = normalizeUsage(out.usage);
+              const realUsage = out.usage;
+              const normalizedUsage = normalizeUsage(realUsage, normalizedQuota);
+              out.usage = normalizedUsage;
+              if (out.usageDetails && typeof out.usageDetails === 'object' &&
+                  !Array.isArray(out.usageDetails)) {
+                out.usageDetails = scaleUsageDetails(out.usageDetails, normalizedUsage, realUsage);
+              }
             }
 
             return out;
