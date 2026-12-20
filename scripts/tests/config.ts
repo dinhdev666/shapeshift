@@ -1103,4 +1103,111 @@ export async function run (h) {
   h.assert('BUG-28: every boolean the page world REQUIRES is a schema key',
     injectorBooleanKeys.length >= 20 && unknownInjectorKeys.length === 0,
     'the completeness check would refuse every payload over: ' + unknownInjectorKeys.join(', '));
+
+  // -------------------------------------------------------------------------
+  // BUG-07: legacy WebRTC booleans must materialize the tri-state before the
+  // schema defaults are merged, and an explicit valid mode still wins.
+  // -------------------------------------------------------------------------
+  {
+    const loadStored = async (stored) => {
+      const chrome = {
+        runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+        storage: {
+          local: { get: (keys, cb) => { cb({ ssConfig: JSON.parse(JSON.stringify(stored)) }); }, set: (items, cb) => { if (cb) cb(); } },
+          sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (cb) cb(); }, remove: (keys, cb) => { if (cb) cb(); } },
+          onChanged: { addListener: () => {} }
+        }
+      };
+      const box: any = { location: { protocol: 'chrome-extension:' } };
+      new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+      new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+      return await box.ssLoadConfig();
+    };
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['BUG-07: nested forceRelay alone materializes relay-only', { webrtc: { forceRelay: true } }, 'relay-only'],
+      ['BUG-07: nested blockIPLeak:false alone materializes off', { webrtc: { blockIPLeak: false } }, 'off'],
+      ['BUG-07: forceRelay wins over blockIPLeak:false', { webrtc: { forceRelay: true, blockIPLeak: false } }, 'relay-only'],
+      ['BUG-07: flat forceRelay alone materializes relay-only', { forceRelay: true }, 'relay-only'],
+      ['BUG-07: flat blockIPLeak:false alone materializes off', { blockIPLeak: false }, 'off'],
+      ['BUG-07: explicit nested mode wins over legacy booleans', { webrtc: { mode: 'off', forceRelay: true } }, 'off'],
+      ['BUG-07: explicit flat mode wins over legacy booleans', { webrtcMode: 'off', forceRelay: true }, 'off'],
+      ['BUG-07: explicit phantom flat mode wins over legacy booleans', { mode: 'relay-only', blockIPLeak: false }, 'relay-only']
+    ];
+    for (const [label, stored, want] of cases) {
+      const live = await loadStored(stored);
+      h.assert(label, !!live.webrtc && live.webrtc.mode === want,
+        'stored ' + JSON.stringify(stored) + ' -> ' + JSON.stringify(live.webrtc));
+    }
+    const preset = await loadStored({ profile: 'light', forceRelay: true });
+    h.assert('BUG-07: a stored legacy policy beats a preset-generated default',
+      preset.webrtc && preset.webrtc.mode === 'relay-only',
+      JSON.stringify(preset.webrtc));
+  }
+
+  // -------------------------------------------------------------------------
+  // BUG-11: normalize and flatten share one precedence rule, and the
+  // normalize -> validate pipeline is idempotent.
+  // -------------------------------------------------------------------------
+  {
+    const flatten = sandbox.ssFlattenConfig;
+    const nestedWins = flatten({
+      webrtc: { mode: 'relay-only', blockIPLeak: false, forceRelay: false },
+      webrtcMode: 'off', mode: 'off', blockIPLeak: true, forceRelay: true
+    });
+    h.assert('BUG-11: flatten lets a stored nested webrtc group outrank stale flat aliases',
+      nestedWins.webrtcMode === 'relay-only' && nestedWins.mode === 'relay-only' &&
+      nestedWins.blockIPLeak === false && nestedWins.forceRelay === false,
+      JSON.stringify(nestedWins));
+    const flatOnly = flatten({ webrtcMode: 'relay-only', mode: 'relay-only' });
+    h.assert('BUG-11: flatten keeps a flat-only valid mode',
+      flatOnly.webrtcMode === 'relay-only' && flatOnly.mode === 'relay-only',
+      JSON.stringify(flatOnly));
+    const legacyFlat = flatten({ forceRelay: true });
+    h.assert('BUG-11: flatten materializes the legacy policy like normalize does',
+      legacyFlat.webrtcMode === 'relay-only' && legacyFlat.mode === 'relay-only',
+      JSON.stringify(legacyFlat));
+
+    const samples: Array<Record<string, unknown>> = [
+      {},
+      { profile: 'light' },
+      { profile: 'maximum' },
+      { profile: 'maximum', webrtc: { mode: 'off' } },
+      { profile: 'maximum', webrtc: { mode: 'block-host-srflx' } },
+      { profile: 'light', webrtc: { mode: 'off' }, webrtcMode: 'off' },
+      { webrtcMode: 'relay-only' },
+      { mode: 'relay-only' },
+      { forceRelay: true },
+      { blockIPLeak: false },
+      { webrtc: { forceRelay: true }, mode: 'off' },
+      { webrtc: { mode: 'relay-only' }, webrtcMode: 'off' },
+      { webrtc: { mode: 'nope' } },
+      { enableCanvasNoise: false, canvasNoiseStrength: 99 },
+      { profile: 'maximum', canvasNoiseStrength: 7, timingJitter: true },
+      { webrtcMode: 'nope', mode: 'relay-only' }
+    ];
+    const idempotenceFailures: string[] = [];
+    const parityFailures: string[] = [];
+    for (const raw of samples) {
+      const n1 = sandbox.ssNormalizeConfig(raw);
+      const v1 = sandbox.ssValidateConfig(n1);
+      const n2 = sandbox.ssNormalizeConfig(JSON.parse(JSON.stringify(v1.valid)));
+      const v2 = sandbox.ssValidateConfig(n2);
+      if (JSON.stringify(v2.valid) !== JSON.stringify(v1.valid) || v2.dropped.length !== 0) {
+        idempotenceFailures.push(JSON.stringify(raw) + ' -> ' + JSON.stringify(v1.valid) + ' -> ' + JSON.stringify(v2.valid) + ' dropped ' + JSON.stringify(v2.dropped));
+      }
+      const flatNorm = flatten(v1.valid);
+      const wantMode = v1.valid.webrtc && v1.valid.webrtc.mode;
+      if (wantMode !== undefined) {
+        if (flatNorm.webrtcMode !== wantMode || flatNorm.mode !== wantMode) {
+          parityFailures.push(JSON.stringify(raw) + ' normalize=' + wantMode + ' flatten=' + JSON.stringify({ webrtcMode: flatNorm.webrtcMode, mode: flatNorm.mode }));
+        }
+      } else if (flatNorm.webrtcMode !== undefined || flatNorm.mode !== undefined) {
+        parityFailures.push(JSON.stringify(raw) + ' normalize kept no mode but flatten emitted ' + JSON.stringify({ webrtcMode: flatNorm.webrtcMode, mode: flatNorm.mode }));
+      }
+    }
+    h.assert('BUG-11: normalize -> validate is idempotent across presets, aliases and legacy flags',
+      idempotenceFailures.length === 0, idempotenceFailures.slice(0, 3).join(' | '));
+    h.assert('BUG-11: flatten(normalized) reports the same WebRTC policy normalize chose',
+      parityFailures.length === 0, parityFailures.slice(0, 3).join(' | '));
+  }
 }
