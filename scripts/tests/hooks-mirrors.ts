@@ -451,4 +451,40 @@ export async function run (h) {
       'zone ' + personaOn.zone + ' (persona ' + personaOn.personaZone + '), ' +
       'navigator.language ' + personaOn.language + ' (persona ' + personaOn.personaLocale + ')');
   }
+  // ======================================================================
+  // BUG-19 - timing helpers tolerate a partial ssTimingUtils
+  // ======================================================================
+  {
+    const timingRealm = buildRealm();
+    loadInto(h, timingRealm, [], NATIVES);
+    const timing = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'ok'; } catch (e) { return e.name; } }
+      var results = {};
+      globalThis.ssTimingUtils = {};
+      results.empty = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      globalThis.ssTimingUtils = { randomDelaySync: function () {} };
+      results.delayOnly = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      globalThis.ssTimingUtils = { executionJitter: function () {} };
+      results.execOnly = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      globalThis.ssTimingUtils = { randomDelaySync: 'not a function', executionJitter: 7 };
+      results.wrongTypes = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      var calls = [];
+      globalThis.ssTimingUtils = {
+        randomDelaySync: function () { calls.push('delay'); },
+        executionJitter: function () { calls.push('exec'); }
+      };
+      ssJitter(); ssJitterExecution(); ssJitterFull();
+      results.calls = calls;
+      return results;
+    })()`, timingRealm);
+    const allOk = (list) => list.every((x) => x === 'ok');
+    h.assert('BUG-19: jitter helpers do nothing on an empty or partial ssTimingUtils',
+      allOk(timing.empty) && allOk(timing.delayOnly) &&
+      allOk(timing.execOnly) && allOk(timing.wrongTypes),
+      JSON.stringify(timing));
+    h.assert('BUG-19: complete timing utils still receive each call in shape order',
+      timing.calls.join(',') === 'delay,exec,delay,exec',
+      JSON.stringify(timing.calls));
+  }
+
 }
