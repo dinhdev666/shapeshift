@@ -941,37 +941,34 @@ assert('stats_tracker declares every counter the MAIN world reports',
   };
   trackerSandbox.window = trackerSandbox;
   trackerSandbox.globalThis = trackerSandbox;
-  new Function('globalThis', 'window', 'chrome', 'location', 'console', 'setTimeout', 'clearTimeout',
+  new Function('globalThis', 'window', 'chrome', 'location', 'console', 'setTimeout', 'clearTimeout', 'MessageChannel',
     readFileSync(rt('content/stats_tracker.js'), 'utf8'))(
-    trackerSandbox, trackerSandbox, trackerSandbox.chrome, trackerSandbox.location, console, setTimeout, clearTimeout);
+    trackerSandbox, trackerSandbox, trackerSandbox.chrome, trackerSandbox.location, console, setTimeout, clearTimeout,
+    FakeChannel);
 
-  const post = handlers.message;
+  trackerSandbox.ssStatsTracker.openMainBridge({
+    type: 'SS_CONFIG', protocol: 1, config: {}, seed: 1
+  });
   for (let i = 0; i < 50; i++) {
-    post({
-      source: trackerSandbox,
-      origin: 'https://stat-window.test',
-      data: { type: 'SS_STAT', protocol: 1, counts: { canvasReads: 10000 } }
-    });
+    remote.postMessage({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 10000 } });
   }
   trackerSandbox.ssStatsTracker.flush();
   const flushed = sentPayloads.length ? sentPayloads[sentPayloads.length - 1].data.canvasReads : -1;
-  assert('the SS_STAT counter is capped per flush window, not per message',
-    flushed === 10000,
-    '50 identical batches inside one window added ' + flushed +
-    ' to a counter whose per-window ceiling is 10000');
-  assert('a legitimate batch still reaches the worker after the cap',
+  assert('trusted port batches are not capped per flush window',
+    flushed === 500000,
+    '50 trusted 10000-count batches added ' + flushed);
+  assert('the tracker no longer registers a page-writable window stats path',
+    handlers.message === undefined,
+    'a window message listener is back');
+  assert('a legitimate batch still reaches the worker after heavy traffic',
     (() => {
       const before = flushed;
-      post({
-        source: trackerSandbox,
-        origin: 'https://stat-window.test',
-        data: { type: 'SS_STAT', protocol: 1, counts: { webglCalls: 3 } }
-      });
+      remote.postMessage({ type: 'SS_STAT', protocol: 1, counts: { webglCalls: 3 } });
       trackerSandbox.ssStatsTracker.flush();
       const last = sentPayloads.length ? sentPayloads[sentPayloads.length - 1].data : {};
-      return last.webglCalls === 3 && before === 10000;
+      return last.webglCalls === 3 && before === 500000;
     })(),
-    'the budget closed the channel for every surface after one saturated category');
+    'the channel stopped delivering after one heavy category');
   trackerSandbox.ssStatsTracker.flush();
 }
 
@@ -1842,8 +1839,8 @@ assert('every suite ran', suiteResult.failed.length === 0, suiteResult.failed.jo
 // list, which is the one place that says what the suite set is.
 const EXPECTED_SUITES = [
   'antibot', 'audio', 'commits', 'config', 'determinism', 'hooks-detection', 'hooks-mirrors',
-  'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'selftest', 'sensors',
-  'stats', 'ui-contract', 'worker-state'
+  'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'round8-content', 'selftest',
+  'sensors', 'stats', 'ui-contract', 'worker-state'
 ];
 const missingSuites = EXPECTED_SUITES.filter((name) => suiteResult.names.indexOf(name) === -1);
 const unregisteredSuites = suiteResult.names.filter((name) => EXPECTED_SUITES.indexOf(name) === -1);
