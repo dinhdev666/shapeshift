@@ -181,6 +181,13 @@
       // .timeZone` answered the persona zone while `.format()` still printed Paris.
       '  var iHost={locale:null,timeZone:null};',
       '  try{iHost.locale=new Intl.DateTimeFormat().resolvedOptions().locale||null;iHost.timeZone=new Intl.DateTimeFormat().resolvedOptions().timeZone||null;}catch(e){}',
+      // BUG-17: "explicit argument equals the host default" is NOT "no
+      // argument". Each instance records whether its locale / timeZone /
+      // calendar / numberingSystem was actually supplied, so resolvedOptions
+      // never rewrites an explicit host-default request while formatting keeps
+      // honouring it. Instances that did not come through the wrappers below
+      // have no record and are left untouched.
+      '  var iMeta=(typeof WeakMap==="function")?new WeakMap():null;',
       '  for(var ci=0;ci<IC.length;ci++){',
       '    var ICtor=(typeof Intl!=="undefined")?Intl[IC[ci]]:null;',
       '    var ipr=ICtor&&ICtor.prototype;',
@@ -189,7 +196,11 @@
       '      var iorig=proto.resolvedOptions;',
       '      var ihold={["resolvedOptions"](){',
       '        var o=iorig.call(this);',
-      '        try{if(P.locale&&(!o.locale||o.locale===iHost.locale))o.locale=P.locale;if(P.timeZone&&"timeZone" in o&&(!o.timeZone||o.timeZone===iHost.timeZone))o.timeZone=P.timeZone;}catch(e){}',
+      '        var m=iMeta&&this!==null&&(typeof this==="object"||typeof this==="function")?iMeta.get(this):undefined;',
+      '        try{',
+      '          if(m&&!m.locale&&P.locale&&(!o.locale||o.locale===iHost.locale))o.locale=P.locale;',
+      '          if(m&&!m.timeZone&&P.timeZone&&"timeZone" in o&&(!o.timeZone||o.timeZone===iHost.timeZone))o.timeZone=P.timeZone;',
+      '        }catch(e){}',
       '        return o;',
       '      }};',
       '      var ires=ihold.resolvedOptions;',
@@ -221,9 +232,27 @@
       '      if(typeof CO!=="function")continue;',
       '      (function(name,orig){',
       '        var cwrap=function(locales,options){',
-      '          var usesDefault=arguments.length===0||locales===undefined||locales===null||(Array.isArray(locales)&&locales.length===0);',
-      '          if(usesDefault)return arguments.length<2?new orig(P.locale):new orig(P.locale,options);',
-      '          return new orig(locales,options);',
+      // BUG-17: `null` is an EXPLICIT (invalid) request, not "no argument" -
+      // the native constructor throws TypeError. Only an omitted/undefined or
+      // empty-list locale asks for the default that is being substituted.
+      '          var usesDefault=arguments.length===0||locales===undefined||(Array.isArray(locales)&&locales.length===0);',
+      // BUG-17: track what the caller actually supplied. Only a genuinely
+      // unspecified locale is replaced with the persona locale; an explicit
+      // locale equal to the host default (e.g. "en-US") is passed through so
+      // formatting and resolvedOptions agree. The same flag is recorded for
+      // options.timeZone/calendar/numberingSystem: explicit choices are never
+      // reported as persona defaults.
+      '          var opts=(options!==null&&typeof options==="object")?options:null;',
+      '          var explicit={locale:!usesDefault,timeZone:!!(opts&&opts.timeZone!==undefined),calendar:!!(opts&&opts.calendar!==undefined),numberingSystem:!!(opts&&opts.numberingSystem!==undefined)};',
+      '          var args=usesDefault?(arguments.length<2?[P.locale]:[P.locale,options]):[locales,options];',
+      // BUG-17: `new orig(...)` dropped new.target, so `class X extends
+      // Intl.NumberFormat {}` returned a base-realm object instead of an X.
+      // Reflect.construct preserves the caller's new.target (or the native
+      // constructor for a plain call without `new`).
+      '          var target=(typeof new.target==="function")?new.target:orig;',
+      '          var inst=Reflect.construct(orig,args,target);',
+      '          if(iMeta){try{iMeta.set(inst,explicit);}catch(e){}}',
+      '          return inst;',
       '        };',
       // IMPROVEMENTS-M3: a native constructor's own `prototype` is non-writable,
       // while a `function`'s is writable, so the assignment above left a one-line
