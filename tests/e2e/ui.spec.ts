@@ -825,3 +825,524 @@ test.describe('settings row alignment', () => {
     ).toEqual([]);
   });
 });
+
+test.describe('round 8 — keyboard, corrupt stores and honest imports', () => {
+  test('the settings tablist keeps focus in the tablist across repeated arrow, Home and End moves', async ({
+    page,
+    extensionId,
+  }) => {
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.locator('[data-panel="overview"]').focus();
+
+    const activePanel = () =>
+      page.evaluate(() => {
+        const active = document.activeElement as HTMLElement | null;
+        return active ? active.getAttribute('data-panel') : null;
+      });
+
+    // BUG-40: every one of these once moved focus to a panel heading and the
+    // next arrow event saw activeElement === heading (index -1) and did nothing.
+    for (const [key, panel] of [
+      ['ArrowRight', 'surfaces'],
+      ['ArrowRight', 'network'],
+      ['ArrowRight', 'identity'],
+      ['ArrowLeft', 'network'],
+      ['End', 'about'],
+      ['ArrowUp', 'advanced'],
+      ['Home', 'overview'],
+      ['ArrowLeft', 'about'],
+    ]) {
+      await page.keyboard.press(key);
+      await expect(
+        page.locator(`#panel-${panel}.active`),
+        `panel ${panel} is not the selected tabpanel after ${key}`
+      ).toHaveCount(1);
+      await expect.poll(activePanel).toBe(panel);
+      await expect(
+        page.locator(`[data-panel="${panel}"]`),
+        `the tab ${panel} is not the only selected tab`
+      ).toHaveAttribute('aria-selected', 'true');
+    }
+
+    // Enter is an activation, not a movement: it is allowed to move focus into
+    // the newly shown panel. The heading carries the visible focus ring.
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Enter');
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const active = document.activeElement as HTMLElement | null;
+          return active ? active.tagName : '';
+        })
+      )
+      .toBe('H2');
+    expect(
+      await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement | null;
+        const panel = active ? active.closest('.panel') : null;
+        return panel ? panel.id : '';
+      })
+    ).toBe('panel-surfaces');
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const active = document.activeElement as HTMLElement | null;
+          return active ? getComputedStyle(active).outlineStyle : '';
+        })
+      )
+      .not.toBe('none');
+
+    // A pointer click also moves to the heading.
+    await page.click('[data-panel="sites"]');
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const active = document.activeElement as HTMLElement | null;
+          const panel = active ? active.closest('.panel') : null;
+          return panel ? panel.id : '';
+        })
+      )
+      .toBe('panel-sites');
+  });
+
+  test('a corrupt site-settings store cannot block the popup or survive a pause', async ({
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://corrupt-popup.test';
+    const worker = await serviceWorker(context);
+    await worker.evaluate(async () => {
+      await chrome.storage.local.set({ ss_site_settings: 'garbage' });
+    });
+
+    const popup = await context.newPage();
+    await stubActiveTab(popup, (target) => target + '/index.html', origin);
+    await popup.goto(popupUrl(extensionId));
+    // The corrupt value is the empty map for display: this origin is protected.
+    await expect(popup.locator('#siteToggle')).toBeChecked();
+    await expect(popup.locator('#moduleCounter')).toHaveText(/\/ 18$/);
+    await expect(popup.locator('#toast')).not.toContainText('Could not read');
+
+    await popup.locator('#siteToggle + .switch-track').click();
+    await expect(popup.locator('#siteToggle')).not.toBeChecked();
+    await expect
+      .poll(async () => {
+        return worker.evaluate(async (target) => {
+          const data = await chrome.storage.local.get('ss_site_settings');
+          const store = data.ss_site_settings;
+          return (
+            !!store &&
+            typeof store === 'object' &&
+            !Array.isArray(store) &&
+            Object.keys(store).every((key) => key.indexOf('http') === 0) &&
+            !!store[target] &&
+            store[target].enabled === false
+          );
+        }, origin);
+      })
+      .toBe(true);
+    await popup.close();
+  });
+
+  test('Reset all removes a corrupt site-settings key instead of claiming success', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const worker = await serviceWorker(context);
+    await worker.evaluate(async () => {
+      await chrome.storage.local.set({ ss_site_settings: ['garbage'] });
+    });
+
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.click('[data-panel="sites"]');
+    await page.waitForSelector('#panel-sites.active', { state: 'visible' });
+    await expect(page.locator('#siteList')).toContainText(
+      'Protection is active on every site.'
+    );
+
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.click('#resetAllBtn');
+    await expect
+      .poll(async () => {
+        return worker.evaluate(async () => {
+          const data = await chrome.storage.local.get('ss_site_settings');
+          return !Object.prototype.hasOwnProperty.call(
+            data,
+            'ss_site_settings'
+          );
+        });
+      })
+      .toBe(true);
+  });
+
+  test('the override form prefills and only submits the touched field', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://override-form.test';
+    const lastRotation = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const worker = await serviceWorker(context);
+    await worker.evaluate(
+      async ({ target, rotatedAt }) => {
+        await chrome.storage.local.set({
+          ss_site_settings: {
+            [target]: {
+              enabled: false,
+              reason: 'Paused by test',
+              pausedUntil: '2099-01-01T00:00:00.000Z',
+              rotationHours: 6,
+              lastRotation: rotatedAt,
+              persona: 'mac',
+              noiseOverrides: {
+                geolocation: { noiseLevel: 0.4 },
+                timingJitter: 3,
+              },
+            },
+          },
+        });
+      },
+      { target: origin, rotatedAt: lastRotation }
+    );
+
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.click('[data-panel="sites"]');
+    await page.waitForSelector('#panel-sites.active', { state: 'visible' });
+
+    const fillOrigin = async (rotation = '6', persona = 'mac') => {
+      await page.fill('#overrideSiteInput', origin);
+      await expect(page.locator('#overrideRotationHours')).toHaveValue(
+        rotation
+      );
+      await expect(page.locator('#overridePersona')).toHaveValue(persona);
+      await expect(page.locator('#overrideNoiseLevel')).toHaveValue('0.4');
+      await expect(page.locator('#overrideTimingJitter')).toHaveValue('3');
+    };
+    const readEntry = async () =>
+      worker.evaluate(async (target) => {
+        const data = await chrome.storage.local.get('ss_site_settings');
+        return (data.ss_site_settings || {})[target] || null;
+      }, origin);
+
+    // BUG-42: edit the schedule only. Every other field is prefilled and
+    // untouched, so the stored pause, persona and noise overrides survive.
+    await fillOrigin('6', 'mac');
+    await page.selectOption('#overrideRotationHours', '72');
+    await page.click('#addOverrideBtn');
+    await expect(page.locator('#toast')).toContainText('Override saved for');
+    await expect.poll(readEntry).toMatchObject({
+      enabled: false,
+      reason: 'Paused by test',
+      rotationHours: 72,
+      lastRotation,
+      persona: 'mac',
+      noiseOverrides: {
+        geolocation: { noiseLevel: 0.4 },
+        timingJitter: 3,
+      },
+    });
+
+    // Clearing a prefilled control is the explicit removal of that field.
+    await fillOrigin('72', 'mac');
+    await page.selectOption('#overridePersona', '');
+    await page.click('#addOverrideBtn');
+    await expect(page.locator('#toast')).toContainText('Override saved for');
+    await expect
+      .poll(async () => {
+        const entry = await readEntry();
+        return (
+          entry &&
+          entry.persona === undefined &&
+          entry.rotationHours === 72 &&
+          entry.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+          entry.noiseOverrides.timingJitter === 3 &&
+          entry.enabled === false
+        );
+      })
+      .toBe(true);
+
+    // Removing the schedule drops its orphaned anchor too.
+    await fillOrigin('72', '');
+    await page.selectOption('#overrideRotationHours', '');
+    await page.click('#addOverrideBtn');
+    await expect(page.locator('#toast')).toContainText('Override saved for');
+    await expect
+      .poll(async () => {
+        const entry = await readEntry();
+        return (
+          entry &&
+          entry.rotationHours === undefined &&
+          entry.lastRotation === undefined &&
+          entry.persona === undefined &&
+          entry.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+          entry.noiseOverrides.timingJitter === 3 &&
+          entry.enabled === false &&
+          entry.reason === 'Paused by test'
+        );
+      })
+      .toBe(true);
+  });
+
+  test('an import review lists site rules and merges them field by field', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://import-merge.test';
+    const lastRotation = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const worker = await serviceWorker(context);
+    await worker.evaluate(
+      async ({ target, rotatedAt }) => {
+        await chrome.storage.local.set({
+          ssConfig: { canvasNoiseStrength: 2, enableCanvasProtection: false },
+          ss_site_settings: {
+            [target]: {
+              enabled: false,
+              reason: 'Paused before import',
+              rotationHours: 6,
+              lastRotation: rotatedAt,
+              noiseOverrides: { geolocation: { noiseLevel: 0.4 } },
+            },
+          },
+        });
+      },
+      { target: origin, rotatedAt: lastRotation }
+    );
+
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.click('[data-panel="advanced"]');
+    await page.waitForSelector('#panel-advanced.active', { state: 'visible' });
+    const envelope = {
+      app: 'ShapeShift',
+      kind: 'ssConfig',
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      config: { persona: 'windows' },
+      siteSettings: { [origin]: { persona: 'windows' } },
+    };
+    await page.locator('#importConfigFile').setInputFiles({
+      name: 'partial-backup.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(envelope)),
+    });
+    const review = page.locator('#importReview');
+    await expect(review).toContainText('Partial backup');
+    await expect(review).toContainText('Site ' + origin);
+    await expect(review).toContainText('persona');
+    await page.locator('#importReview .btn.primary').click();
+    await expect(page.locator('#toast')).toContainText('Import applied');
+
+    await expect
+      .poll(
+        async () => {
+          return worker.evaluate(
+            async ({ target }) => {
+              const data = (await chrome.storage.local.get([
+                'ssConfig',
+                'ss_site_settings',
+              ])) as {
+                ssConfig?: Record<string, any>;
+                ss_site_settings?: Record<string, Record<string, any>>;
+              };
+              const entry = (data.ss_site_settings || {})[target] || {};
+              return {
+                configPersona: (data.ssConfig || {}).persona,
+                strength: (data.ssConfig || {}).canvasNoiseStrength,
+                canvas: (data.ssConfig || {}).enableCanvasProtection,
+                persona: entry.persona,
+                enabled: entry.enabled,
+                reason: entry.reason,
+                rotationHours: entry.rotationHours,
+                lastRotation: entry.lastRotation,
+                noise: entry.noiseOverrides,
+              };
+            },
+            { target: origin }
+          );
+        },
+        { timeout: 15000 }
+      )
+      .toMatchObject({
+        configPersona: 'windows',
+        strength: 2,
+        canvas: false,
+        persona: 'windows',
+        enabled: false,
+        reason: 'Paused before import',
+        rotationHours: 6,
+        lastRotation,
+        noise: { geolocation: { noiseLevel: 0.4 } },
+      });
+  });
+
+  test('the rotation card and popup name a per-origin schedule instead of claiming rotation is off', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const origin = 'https://rotation-status.test';
+    const worker = await serviceWorker(context);
+    const rotatedAt = new Date().toISOString();
+    await worker.evaluate(
+      async ({ target, lastRotation }) => {
+        await chrome.storage.local.set({
+          ssConfig: { autoRotateFingerprint: false },
+          ss_site_settings: {
+            [target]: { rotationHours: 6, lastRotation },
+          },
+        });
+      },
+      { target: origin, lastRotation: rotatedAt }
+    );
+
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.click('[data-panel="identity"]');
+    await page.waitForSelector('#panel-identity.active', { state: 'visible' });
+    const note = page.locator('#nextRotation');
+    await expect(note).toContainText('per site');
+    await expect(note).not.toContainText('Automatic rotation is off');
+    await expect(note).toContainText('next in');
+
+    const popup = await context.newPage();
+    await stubActiveTab(popup, (target) => target + '/index.html', origin);
+    await popup.goto(popupUrl(extensionId));
+    await expect(popup.locator('#rotationSection')).toBeVisible();
+    await expect(popup.locator('#rotationStatus')).toHaveText(
+      'Every 6h per site'
+    );
+    await expect(popup.locator('#nextRotation')).not.toHaveText('-');
+    await expect(popup.locator('#nextRotation')).toHaveText(/h|min/);
+    await popup.close();
+  });
+
+  test('discard restores stored values and a dirty page asks before unloading', async ({
+    page,
+    extensionId,
+  }) => {
+    await page.goto(optionsUrl(extensionId));
+    await page.click('[data-panel="surfaces"]');
+    await page.waitForSelector('#panel-surfaces.active', { state: 'visible' });
+    const canvasSwitch = page.locator('[data-key="enableCanvasProtection"]');
+    const canvasTrack = page.locator(
+      '.switch:has([data-key="enableCanvasProtection"]) .switch-track'
+    );
+    await canvasTrack.click();
+    await expect(canvasSwitch).not.toBeChecked();
+    await expect(page.locator('#sideStatus')).toContainText('Unsaved changes');
+    await expect(page.locator('#discardBtn')).toBeEnabled();
+
+    expect(
+      await page.evaluate(() => {
+        const event = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(event);
+        return event.defaultPrevented;
+      }),
+      'a dirty page lets the tab close without asking'
+    ).toBe(true);
+
+    await page.click('#discardBtn');
+    await expect(canvasSwitch).toBeChecked();
+    await expect(page.locator('#sideStatus')).toHaveText('All changes saved');
+    await expect(page.locator('#discardBtn')).toBeDisabled();
+    expect(
+      await page.evaluate(() => {
+        const event = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(event);
+        return event.defaultPrevented;
+      }),
+      'the guard still fires after every edit was discarded'
+    ).toBe(false);
+
+    // FEAT-04: the per-origin select covers the same 3/7-day options the worker
+    // and the sanitizer accept.
+    await page.click('[data-panel="sites"]');
+    await page.waitForSelector('#panel-sites.active', { state: 'visible' });
+    await expect(
+      page.locator('#overrideRotationHours option[value="72"]')
+    ).toHaveText('Every 3 days');
+    await expect(
+      page.locator('#overrideRotationHours option[value="168"]')
+    ).toHaveText('Every 7 days');
+  });
+
+  test('a pause reloads a tab on a non-default port', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    const origin = 'http://localhost:3000';
+    const site = await context.newPage();
+    await openOrigin(site, origin);
+    await waitForHooks(site);
+    let navigations = 0;
+    site.on('framenavigated', (frame) => {
+      if (frame === site.mainFrame()) navigations += 1;
+    });
+
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.click('[data-panel="sites"]');
+    await page.waitForSelector('#panel-sites.active', { state: 'visible' });
+    await page.fill('#newSiteInput', origin);
+    await page.click('#addSiteBtn');
+    await expect(page.locator('#toast')).toContainText('Paused on ' + origin);
+    await expect.poll(() => navigations, { timeout: 10000 }).toBeGreaterThan(0);
+    await site.close();
+  });
+
+  test('copy diagnostics reports an unresolved scope instead of claiming protection', async ({
+    page,
+    context,
+    extensionId,
+  }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.goto(optionsUrl(extensionId));
+    await page.waitForSelector('#groupSurfaces [data-key]', {
+      state: 'attached',
+    });
+    await page.click('[data-panel="advanced"]');
+    await page.waitForSelector('#panel-advanced.active', { state: 'visible' });
+    await page.click('#copyDiagnosticsBtn');
+    let report: Record<string, any> | null = null;
+    await expect
+      .poll(
+        async () => {
+          const text = await page.evaluate(() =>
+            navigator.clipboard.readText()
+          );
+          try {
+            report = JSON.parse(text);
+          } catch {
+            report = null;
+          }
+          return report && report.kind;
+        },
+        { timeout: 10000 }
+      )
+      .toBe('ssDiagnostics');
+    expect(report && report.scope).toMatchObject({
+      origin: null,
+      protected: null,
+    });
+    expect(typeof report!.scope.perOriginFingerprint).toBe('boolean');
+  });
+});
