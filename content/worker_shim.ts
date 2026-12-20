@@ -521,34 +521,60 @@
     return false;
   }
 
+  // BUG-14: the injector deletes the builder on every successful install, but a
+  // paused site, a failed bootstrap or a challenge that lands after the first
+  // two checks never runs the injector - so the named, non-native global stayed
+  // on `window` for the life of exactly the frames where being invisible
+  // matters most. Bound its lifetime: after this delay an UNCONSUMED builder
+  // removes itself. The TTL must outlast the async salt read + KDF + the
+  // opaque-frame retry window (the last retry fires at 1500 ms), hence 5 s; the
+  // injector still deletes it immediately on consumption, making the timer a
+  // no-op there.
+  var BUILDER_TTL_MS = 5000;
+
+  // Remove the global only if it is still the builder THIS file installed. A
+  // page that overwrote the property, or an injector that already consumed it,
+  // must not lose its own value to our timer.
+  function removeBuilderIfOurs(builder) {
+    try {
+      var desc = Object.getOwnPropertyDescriptor(globalThis, 'ssBuildWorkerShim');
+      if (!desc || desc.value !== builder) return;
+      delete globalThis.ssBuildWorkerShim;
+    } catch (_) { /* non-configurable: nothing else to do */ }
+  }
+
   // Deferred, and idempotent: the first pass covers the common challenge frame,
   // the second catches a challenge whose markup or platform script lands after
   // the MAIN-world injection. Both passes do nothing outside a challenge frame,
   // so a normal page keeps the global until the injector consumes it. Timers are
   // guarded: a sandboxed realm may have no `setTimeout`, and the builder global
   // deleting itself must never be the reason a realm throws.
-  function scheduleChallengeFrameCleanup() {
+  function scheduleChallengeFrameCleanup(builder) {
     var check = function () {
-      if (typeof globalThis.ssBuildWorkerShim !== 'function') return;
       if (!isChallengeDocument()) return;
-      try { delete globalThis.ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
+      removeBuilderIfOurs(builder);
     };
     try { setTimeout(check, 0); } catch (_) { /* no timer in this realm */ }
     try { setTimeout(check, 300); } catch (_) { /* no timer in this realm */ }
   }
-  scheduleChallengeFrameCleanup();
 
   // Expose the builder AND a wrapping entry point that validates before
   // returning source, so callers cannot accidentally skip the guard. The
   // property is defined non-enumerable: an enumerable global leaks the
   // extension's presence into the worker realm's key list.
+  var builder = function (persona) {
+    var source = buildWorkerShim(persona);
+    validateShim(source);
+    return source;
+  };
   Object.defineProperty(globalThis, 'ssBuildWorkerShim', {
-    value: function (persona) {
-      var source = buildWorkerShim(persona);
-      validateShim(source);
-      return source;
-    },
+    value: builder,
     writable: true,
+    enumerable: false,
     configurable: true
   });
+  scheduleChallengeFrameCleanup(builder);
+  try {
+    setTimeout(function () { removeBuilderIfOurs(builder); }, BUILDER_TTL_MS);
+  } catch (_) { /* no timer in this realm */ }
 })();
