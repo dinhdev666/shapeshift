@@ -187,6 +187,85 @@
     // run again. Keep the returned object.
     out = globalThis.ssMigrateConfig(out) || out;
 
+    // BUG-07/BUG-11: resolve the WebRTC policy from the STORED input before a
+    // profile preset or the schema defaults can fill it in. `effectiveWebrtcMode`
+    // only consults the legacy booleans when `webrtc.mode` is absent, but
+    // ssLoadConfig merges the default `mode` into every profile - so a stored
+    // pre-tri-state `{ forceRelay: true }` used to run `block-host-srflx` and
+    // `{ blockIPLeak: false }` still blocked. This pass materializes the stored
+    // policy into `webrtc.mode`, with one precedence rule shared with
+    // ssFlattenConfig: valid nested mode, then valid flat `webrtcMode`, then
+    // valid flat `mode`, then the legacy booleans folded exactly the way the
+    // hooks read them. A value that still equals the schema default stays a
+    // persisted default, so a profile preset may still replace it below; a
+    // non-default stored value is an explicit choice and blocks the preset.
+    const ownsConfigKey = (obj: Record<string, unknown> | null | undefined, key: string): boolean =>
+      !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+    const storesWithDifferentValue = (value: unknown, expected: unknown): boolean =>
+      value !== undefined && value !== expected;
+    const WEBRTC_MODES = ((schema.stringEnums && schema.stringEnums['webrtc.mode']) ||
+      ['off', 'block-host-srflx', 'relay-only']) as string[];
+    const isWebrtcMode = (value: unknown): value is string =>
+      typeof value === 'string' && WEBRTC_MODES.indexOf(value) !== -1;
+    const storedWebrtcGroup = (out.webrtc && typeof out.webrtc === 'object' && !Array.isArray(out.webrtc))
+      ? out.webrtc as Record<string, unknown> : null;
+    const storedNestedMode = ownsConfigKey(storedWebrtcGroup, 'mode') ? storedWebrtcGroup!.mode : undefined;
+    const storedFlatMode = ownsConfigKey(out, 'webrtcMode') ? out.webrtcMode : undefined;
+    const storedFlatAlias = ownsConfigKey(out, 'mode') ? out.mode : undefined;
+    const nestedValidMode = isWebrtcMode(storedNestedMode) ? storedNestedMode : undefined;
+    const flatValidMode = isWebrtcMode(storedFlatMode) ? storedFlatMode : undefined;
+    const aliasValidMode = isWebrtcMode(storedFlatAlias) ? storedFlatAlias : undefined;
+    const nestedForceRelay = ownsConfigKey(storedWebrtcGroup, 'forceRelay')
+      ? storedWebrtcGroup!.forceRelay : undefined;
+    const nestedBlockIPLeak = ownsConfigKey(storedWebrtcGroup, 'blockIPLeak')
+      ? storedWebrtcGroup!.blockIPLeak : undefined;
+    const flatForceRelay = ownsConfigKey(out, 'forceRelay') ? out.forceRelay : undefined;
+    const flatBlockIPLeak = ownsConfigKey(out, 'blockIPLeak') ? out.blockIPLeak : undefined;
+    const legacyForceRelay = nestedForceRelay !== undefined ? nestedForceRelay : flatForceRelay;
+    const legacyBlockIPLeak = nestedBlockIPLeak !== undefined ? nestedBlockIPLeak : flatBlockIPLeak;
+    let storedWebrtcMode: string | undefined =
+      nestedValidMode !== undefined ? nestedValidMode
+        : flatValidMode !== undefined ? flatValidMode
+          : aliasValidMode;
+    if (storedWebrtcMode === undefined &&
+        (legacyForceRelay !== undefined || legacyBlockIPLeak !== undefined)) {
+      storedWebrtcMode = legacyForceRelay === true ? 'relay-only'
+        : (legacyBlockIPLeak === false ? 'off' : 'block-host-srflx');
+    }
+    if (ownsConfigKey(out, 'webrtcMode') || ownsConfigKey(out, 'mode')) {
+      // The alias that lost is named, exactly like the generic fold below; an
+      // alias that repeats the authoritative value is consumed silently.
+      if (nestedValidMode !== undefined) {
+        if (storesWithDifferentValue(storedFlatMode, nestedValidMode)) refuse('webrtcMode');
+        if (storesWithDifferentValue(storedFlatAlias, nestedValidMode)) refuse('mode');
+      } else if (storedFlatMode !== undefined && storedFlatAlias !== undefined &&
+                 storedFlatMode !== storedFlatAlias) {
+        // Round 6 (K): the real flat spelling wins when it is valid; an invalid
+        // webrtcMode must not hide a valid `mode` the user stored.
+        refuse(flatValidMode !== undefined ? 'mode' : 'webrtcMode');
+      }
+      delete out.webrtcMode;
+      delete out.mode;
+    }
+    // Keep the nested group copy safe even when no flat alias remains to make
+    // the generic fold below rebuild it (GAP-37): a JSON-parsed own
+    // "__proto__" must be dropped and reported, never kept as a key.
+    let cleanWebrtcGroup: Record<string, unknown> | null = null;
+    if (storedWebrtcGroup) {
+      cleanWebrtcGroup = {};
+      for (const gk in storedWebrtcGroup) {
+        if (isSafeConfigKey(gk)) cleanWebrtcGroup[gk] = storedWebrtcGroup[gk];
+        else refuse('webrtc.' + gk);
+      }
+    }
+    if (storedWebrtcMode !== undefined) {
+      const group = cleanWebrtcGroup || {};
+      group.mode = storedWebrtcMode;
+      out.webrtc = group;
+    } else if (cleanWebrtcGroup) {
+      out.webrtc = cleanWebrtcGroup;
+    }
+
     // FEAT-2: apply profile preset overrides BEFORE the flat-key fold. A preset
     // key can itself be a legacy flat name (`webrtcMode`), and applying it after
     // the fold left it as an unknown top-level key that ssValidateConfig()
@@ -866,6 +945,62 @@
     return { config: out, applied, dropped };
   };
 
+  // BUG-09: per-origin overrides (persona pin + noiseOverrides) used to be
+  // merged into a CLONE in content/bootstrap.js. publishConfig() and the
+  // storage.onChanged reload then overwrote the live ssConfig with the stored
+  // base, so installed hooks kept reading the stale clone while local config
+  // drifted. These two helpers let a frame register its origin overrides once;
+  // every ssLoadConfig() reload re-applies them to the freshly merged base
+  // before publishing in place. `ssApplySiteOverrides` is the pure half, also
+  // used by tests and a caller that wants the merged report.
+  const SITE_PERSONA_MODES = ((schema.stringEnums && schema.stringEnums.persona) ||
+    ['auto', 'windows', 'mac', 'linux']) as string[];
+  const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+    !!value && typeof value === 'object' && !Array.isArray(value);
+  /** @type {{ persona: string | null, noiseOverrides: Record<string, unknown> | null } | null} */
+  let originOverrideRegistration: { persona: string | null; noiseOverrides: Record<string, unknown> | null } | null = null;
+  const cloneSafeRecord = (value: Record<string, unknown>): Record<string, unknown> => {
+    const out = {} as Record<string, unknown>;
+    for (const k in value) {
+      if (!isSafeConfigKey(k)) continue;
+      const v = value[k];
+      out[k] = isPlainRecord(v) ? cloneSafeRecord(v) : v;
+    }
+    return out;
+  };
+  globalThis.ssApplySiteOverrides = function (base: Record<string, unknown>, entry: unknown): {
+    config: Record<string, unknown>;
+    applied: string[];
+    dropped: string[];
+    persona: string | null;
+  } {
+    /** @type {Record<string, unknown>} */
+    let working = {} as Record<string, unknown>;
+    if (isPlainRecord(base)) {
+      for (const k in base) { if (isSafeConfigKey(k)) working[k] = base[k]; }
+    }
+    let applied: string[] = [];
+    let dropped: string[] = [];
+    let persona: string | null = null;
+    if (isPlainRecord(entry)) {
+      if (typeof entry.persona === 'string' && SITE_PERSONA_MODES.indexOf(entry.persona) !== -1) {
+        persona = entry.persona;
+      }
+      if (isPlainRecord(entry.noiseOverrides)) {
+        const merged = globalThis.ssMergeOriginOverrides(working, entry.noiseOverrides);
+        working = merged.config;
+        applied = merged.applied;
+        dropped = merged.dropped;
+      }
+    }
+    if (persona !== null) working.persona = persona;
+    return { config: working, applied: applied, dropped: dropped, persona: persona };
+  };
+  const applyRegisteredSiteOverrides = (base: Record<string, unknown>): Record<string, unknown> => {
+    if (!originOverrideRegistration) return base;
+    return globalThis.ssApplySiteOverrides(base, originOverrideRegistration).config;
+  };
+
   globalThis.ssConfig = config;
 
   // The numeric bounds table is published so a reader can inspect the same
@@ -957,6 +1092,37 @@
     return live;
   };
 
+  globalThis.ssSetOriginOverrides = function (entry: unknown): {
+    config: Record<string, unknown>;
+    applied: string[];
+    dropped: string[];
+    persona: string | null;
+  } {
+    let next: { persona: string | null; noiseOverrides: Record<string, unknown> | null } | null = null;
+    if (isPlainRecord(entry)) {
+      const persona = typeof entry.persona === 'string' && SITE_PERSONA_MODES.indexOf(entry.persona) !== -1
+        ? entry.persona : null;
+      const noiseOverrides = isPlainRecord(entry.noiseOverrides)
+        ? cloneSafeRecord(entry.noiseOverrides) : null;
+      if (persona !== null || noiseOverrides !== null) {
+        next = { persona: persona, noiseOverrides: noiseOverrides };
+      }
+    }
+    originOverrideRegistration = next;
+    const live = globalThis.ssConfig;
+    if (!isPlainRecord(live)) {
+      return { config: live, applied: [], dropped: [], persona: next ? next.persona : null };
+    }
+    if (!next) return { config: live, applied: [], dropped: [], persona: null };
+    const report = globalThis.ssApplySiteOverrides(live, next);
+    return {
+      config: publishConfig(report.config),
+      applied: report.applied,
+      dropped: report.dropped,
+      persona: report.persona
+    };
+  };
+
   // IMP-50: a cheap deterministic revision for a stored config object.
   //
   // ssLoadConfig() runs on every navigation in every frame and again on every
@@ -971,24 +1137,68 @@
   // and a store that differs in any value produces a different one. A value
   // that cannot be walked (a throwing Proxy, a cycle) answers null, which only
   // means "do not memoise this load".
-  const MAX_REVISION_DEPTH = 4;
+  const MAX_REVISION_DEPTH = 8;
   /**
-   * Build the revision string of a stored config value.
+   * Build the canonical revision string of a stored config value.
+   *
+   * BUG-12: the old key concatenated keys and values with `=`, `:`, `;` and
+   * `}`, so a malformed value could imitate a key/value boundary and make two
+   * different stores produce the same revision - the memo then returned the
+   * previous validated result for a changed config. Values are now type-tagged
+   * and length-prefixed, object keys are sorted, arrays keep their order, and
+   * an unsupported value (function, symbol, cycle, too deep) returns null so
+   * the caller does not memoise at all rather than risk a collision.
    * @param {*} value - Stored value.
    * @param {number} depth - Current recursion depth.
-   * @returns {string} The revision.
+   * @param {Set<object>} seen - Objects on the current recursion path.
+   * @returns {string|null} The revision, or null when it cannot be canonical.
    */
-  const revisionOf = (value: unknown, depth: number): string => {
-    if (!value || typeof value !== 'object') {
-      return typeof value + ':' + String(value);
+  const revisionOf = (value: unknown, depth: number, seen: Set<object>): string | null => {
+    if (value === null) return 'null';
+    const type = typeof value;
+    if (type === 'undefined') return 'u';
+    if (type === 'boolean') return value === true ? 'b1' : 'b0';
+    if (type === 'number') {
+      const n = value as number;
+      if (Number.isNaN(n)) return 'nNaN';
+      if (n === Infinity) return 'nInfinity';
+      if (n === -Infinity) return 'n-Infinity';
+      if (Object.is(n, -0)) return 'n-0';
+      return 'n' + String(n);
     }
-    if (depth >= MAX_REVISION_DEPTH) return 'object';
-    let out = '{';
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i++) {
-      out += keys[i] + '=' + revisionOf(value[keys[i]], depth + 1) + ';';
+    if (type === 'string') {
+      const s = value as string;
+      return 's' + s.length + ':' + s;
     }
-    return out + '}';
+    if (type === 'bigint') return 'i' + String(value);
+    if (type !== 'object') return null;
+    if (depth >= MAX_REVISION_DEPTH) return null;
+    const obj = value as object;
+    if (seen.has(obj)) return null;
+    seen.add(obj);
+    try {
+      if (Array.isArray(value)) {
+        let out = 'a' + value.length + '[';
+        for (let i = 0; i < value.length; i++) {
+          const part = revisionOf(value[i], depth + 1, seen);
+          if (part === null) return null;
+          out += part.length + ':' + part;
+        }
+        return out + ']';
+      }
+      const tag = Object.prototype.toString.call(value);
+      const keys = Object.keys(value as Record<string, unknown>).sort();
+      let out = 'o' + tag.length + ':' + tag + keys.length + '{';
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const part = revisionOf((value as Record<string, unknown>)[key], depth + 1, seen);
+        if (part === null) return null;
+        out += key.length + ':' + key + part.length + ':' + part;
+      }
+      return out + '}';
+    } finally {
+      seen.delete(obj);
+    }
   };
   /**
    * The revision of a stored config, or null when it cannot be computed.
@@ -997,7 +1207,7 @@
    */
   const configRevision = (value: unknown): string | null => {
     try {
-      return revisionOf(value, 0);
+      return revisionOf(value, 0, new Set());
     } catch (_) {
       return null;
     }
@@ -1029,7 +1239,7 @@
     for (const k in pristineDefaults) defaultConfig[k] = cloneGroup(pristineDefaults[k]);
     try {
       const hasStorage = typeof chrome !== "undefined" && !!chrome.storage && !!chrome.storage.local;
-      if (!hasStorage) return publishConfig(defaultConfig);
+      if (!hasStorage) return publishConfig(applyRegisteredSiteOverrides(defaultConfig));
       const result = await new Promise<{ ssConfig?: Record<string, unknown> }>((resolve, reject) => {
         chrome.storage.local.get(['ssConfig'], (r) => {
           if (chrome.runtime && chrome.runtime.lastError) reject(chrome.runtime.lastError);
@@ -1066,7 +1276,11 @@
           merged[key] = v;
         }
       }
-      const live = publishConfig(merged);
+      // BUG-09: re-apply this frame's per-origin overrides after every reload.
+      // The registered entry is applied to the freshly merged stored base, so
+      // an onChanged reload keeps the origin's persona/noiseOverrides instead
+      // of silently replacing them with the global values.
+      const live = publishConfig(applyRegisteredSiteOverrides(merged));
       // Report dropped keys AFTER `merged` exists: reading it here used to hit
       // the temporal dead zone, throw, and hand back bare defaults - so one
       // unknown key reset every stored setting on every page load.
@@ -1082,7 +1296,7 @@
       reportConfigLoadFailure(e);
       // GAP-77: publish in place here too, so a document that fell back to
       // defaults still runs on the same object every installed hook holds.
-      return publishConfig(defaultConfig);
+      return publishConfig(applyRegisteredSiteOverrides(defaultConfig));
     }
   };
 
@@ -1164,12 +1378,27 @@
       //
       // GAP-24: and only when the user asked for it. `syncConfig` defaults to
       // false, so the mirror is off until it is switched on - which is what
-      // the policy doc claimed while the mirror ran unconditionally. Turning the
-      // switch off stops every future write; the replica already in sync is
-      // left alone (clearing it is Chrome's Sync UI, not ours).
+      // the policy doc claimed while the mirror ran unconditionally.
+      //
+      // BUG-10: turning the switch off used to leave the old replica in
+      // storage.sync with `syncConfig: true`. A fresh device then adopted that
+      // replica and resumed mirroring settings the user had explicitly stopped
+      // sharing. An explicit true -> false transition now removes the replica
+      // at the same moment it stops future writes - this extension owns the
+      // key it wrote, so leaving it was never the safe direction.
       try {
         const wantsMirror = !adoptedEcho && ownsSyncMirror() &&
           syncConfigWanted(changes.ssConfig.newValue) && !!chrome.storage.sync;
+        const turningSyncOff = !adoptedEcho && ownsSyncMirror() &&
+          syncConfigWanted(changes.ssConfig.oldValue) &&
+          !syncConfigWanted(changes.ssConfig.newValue) &&
+          !!chrome.storage.sync && typeof chrome.storage.sync.remove === 'function';
+        if (turningSyncOff) {
+          chrome.storage.sync.remove('ssConfig', function () {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            if (error) reportSyncFailure(error);
+          });
+        }
         if (wantsMirror) {
           chrome.storage.sync.set({ ssConfig: changes.ssConfig.newValue }, function () {
             const error = chrome.runtime && chrome.runtime.lastError;
@@ -1214,12 +1443,23 @@
         if (local && local.ssConfigResetAt) return;
         chrome.storage.sync.get(['ssConfig'], function (synced) {
           if (!synced || !synced.ssConfig) return;
-        // GAP-24: this machine has no local config to ask, so the replica's
-        // own flag is the only witness to whether the user ever opted in.
-        // With the default (false) nothing is adopted anywhere, and a store
-        // that holds a stale replica can no longer hand a new browser
-        // settings the user never agreed to share.
+          // GAP-24: this machine has no local config to ask, so the replica's
+          // own flag is the only witness to whether the user ever opted in.
+          // With the default (false) nothing is adopted anywhere, and a store
+          // that holds a stale replica can no longer hand a new browser
+          // settings the user never agreed to share.
           if (!syncConfigWanted(synced.ssConfig)) return;
+          // BUG-10 (TOCTOU): the "local is absent" decision was made before
+          // this async sync read. A user save (or a deliberate reset) that
+          // landed in that window was overwritten by the late replica. Re-read
+          // local now and abort if this device has a config or a reset marker.
+          chrome.storage.local.get(['ssConfig', 'ssConfigResetAt'], function (confirm) {
+            const confirmError = chrome.runtime && chrome.runtime.lastError;
+            if (confirmError) {
+              reportSyncFailure(confirmError);
+              return;
+            }
+            if (confirm && (confirm.ssConfig || confirm.ssConfigResetAt)) return;
           // P1: the adopted object used to be written verbatim. A config that
           // came from an older build (or a hand-edited sync store) then kept its
           // old schema version and flat legacy keys, so the very next
@@ -1251,6 +1491,7 @@
               suppressSyncMirror = false;
               adoptedRevision = null;
             }
+          });
           });
         });
       });

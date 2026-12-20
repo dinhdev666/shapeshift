@@ -129,6 +129,9 @@ declare global {
     // config and the seed never cross the page's own message channel.
     openMainBridge: (payload: unknown) => MessagePort | null;
   };
+  // BUG-15: ISOLATED self-test asks the MAIN world for the page-visible value
+  // of a few surfaces on the private port. Published by content/content_main.js.
+  var ssRequestMainSample: (ids: string[]) => Promise<Record<string, unknown> | null>;
   var ssTestFingerprint: () => Promise<unknown>;
   var ssTestFingerprintReport: () => Promise<unknown>;
   // GAP-78: `Record<string, unknown>` described no member, so every
@@ -148,6 +151,14 @@ declare global {
   var ssValidateConfig: (cfg: Record<string, unknown>) => { valid: Record<string, unknown>; dropped: string[] };
   var ssMergeOriginOverrides: (base: Record<string, unknown>, overrides: unknown) => {
     config: Record<string, unknown>; applied: string[]; dropped: string[]
+  };
+  // BUG-09: per-origin persona/noise overrides are applied to the one live
+  // config object and re-applied by every ssLoadConfig() reload for this frame.
+  var ssApplySiteOverrides: (base: Record<string, unknown>, entry: unknown) => {
+    config: Record<string, unknown>; applied: string[]; dropped: string[]; persona: string | null
+  };
+  var ssSetOriginOverrides: (entry: unknown) => {
+    config: Record<string, unknown>; applied: string[]; dropped: string[]; persona: string | null
   };
   var ssOriginEnabled: (entry: unknown, now?: number) => boolean;
   var ssLoadConfig: () => Promise<Record<string, unknown>>;

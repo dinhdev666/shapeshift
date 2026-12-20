@@ -22,14 +22,31 @@ interface SiteSettingDelta {
 }
 
 /**
+ * Whether a stored map entry is an entry rather than corruption.
+ *
+ * `ss_site_settings` comes from storage, so a hand-edited profile (or a failed
+ * write) can leave a string, an array or null where an origin's entry belongs.
+ * Spreading such a value copies its characters/indexes into the entry instead
+ * of replacing it; every path below treats a non-object as "no entry".
+ * @param {*} value - The stored value.
+ * @returns {boolean} True for a non-array object.
+ */
+function isSiteSettingEntry (value: unknown): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
  * Express one origin's change as the smallest delta the worker's merge accepts.
  * @param {Record<string, any>|null} nextEntry - The entry as the caller wants it.
  * @param {Record<string, any>|null} previousEntry - The entry as it was read.
  * @returns {SiteSettingDelta|null} The delta, or null when nothing moved.
  */
 function siteSettingDelta (nextEntry: Record<string, any> | null, previousEntry: Record<string, any> | null): SiteSettingDelta | null {
-  if (!nextEntry) return previousEntry ? { clear: true } : null;
-  if (!previousEntry) return { patch: Object.assign({}, nextEntry) };
+  // BUG-18: a corrupt stored entry is not state. Treating a string as an entry
+  // spread it character-by-character into `{0:'g',…}`; treating it as absent
+  // lets the caller's next value replace it (or a removed corrupt entry clear).
+  if (!isSiteSettingEntry(nextEntry)) return isSiteSettingEntry(previousEntry) ? { clear: true } : null;
+  if (!isSiteSettingEntry(previousEntry)) return { patch: Object.assign({}, nextEntry) };
   const patch: Record<string, unknown> = {};
   const unset: string[] = [];
   Object.keys(nextEntry).forEach(function (key) {
@@ -58,8 +75,8 @@ function siteSettingDelta (nextEntry: Record<string, any> | null, previousEntry:
  * @returns {Record<string, SiteSettingDelta>} One delta per origin that moved.
  */
 function siteSettingDeltas (next: Record<string, any> | null, previous: Record<string, any> | null): Record<string, SiteSettingDelta> {
-  const after = next || {};
-  const before = previous || null;
+  const after = isSiteSettingEntry(next) ? next : {};
+  const before = isSiteSettingEntry(previous) ? previous : null;
   const origins: Record<string, SiteSettingDelta> = {};
   Object.keys(after).forEach(function (origin) {
     const delta = siteSettingDelta(after[origin], before ? before[origin] : null);
@@ -93,12 +110,18 @@ function siteSettingDeltas (next: Record<string, any> | null, previous: Record<s
  * @returns {Record<string, any>} A new map; the input is not mutated.
  */
 function applySiteSettingDeltas (store: Record<string, any> | null, origins: Record<string, SiteSettingDelta>): Record<string, any> {
-  const next = Object.assign({}, store || {});
+  // BUG-18: the map itself can be corrupt too (a string/array/null), and so can
+  // one origin's entry. Never spread either: a fresh object starts from the
+  // valid entries only, and a corrupt entry is replaced by the delta's patch.
+  const next = Object.assign({}, isSiteSettingEntry(store) ? store : {});
   Object.keys(origins).forEach(function (origin) {
     const delta = origins[origin];
+    if (!delta || typeof delta !== 'object') return;
     if (delta.clear) { delete next[origin]; return; }
-    const entry = Object.assign({}, next[origin] || {}, delta.patch || {});
-    (delta.unset || []).forEach(function (key) { delete entry[key]; });
+    const current = isSiteSettingEntry(next[origin]) ? next[origin] : {};
+    const patch = isSiteSettingEntry(delta.patch) ? delta.patch : {};
+    const entry = Object.assign({}, current, patch);
+    (Array.isArray(delta.unset) ? delta.unset : []).forEach(function (key) { delete entry[key]; });
     const carriesState = Object.keys(entry).some(function (key) {
       return key !== 'enabled' || entry[key] === false;
     });

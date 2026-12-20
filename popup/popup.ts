@@ -85,6 +85,29 @@ function svgIcon (path: string): SVGSVGElement {
 // instead of a generic message. Set by storageSet(), read immediately after.
 let lastStorageError = null;
 
+// BUG-41: a raw storage read is data, not a promise about its shape. A string,
+// number or array stored under ss_site_settings would otherwise be spread into
+// character-indexed origins by Object.assign, and a string entry would be
+// spread into a pause entry's fields. Both readers validate the map and each
+// entry before displaying or merging it; a corrupt value is treated as the
+// empty map it has to be replaced by, never merged into.
+function isPlainObject (value: any): boolean {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validSiteSettings (raw: any): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!isPlainObject(raw)) return out;
+  Object.keys(raw).forEach(function (origin) {
+    if (isPlainObject(raw[origin])) out[origin] = raw[origin];
+  });
+  return out;
+}
+
+function validSiteEntry (raw: any): Record<string, any> | null {
+  return isPlainObject(raw) ? raw : null;
+}
+
 function storageGet (keys: string | string[] | Record<string, unknown> | null): Promise<StorageData> {
   return new Promise<StorageData>(function (resolve) {
     try {
@@ -147,7 +170,26 @@ function storageErrorMessage (): string {
 async function writeSiteSettingsLocally (origins: Record<string, SsSiteSettingDelta>): Promise<boolean> {
   const data = await storageGet(['ss_site_settings']);
   if (lastStorageError) return false;
-  const store = applySiteSettingDeltas(data.ss_site_settings || null, origins);
+  // BUG-41: the shared merge starts from the map it is handed, so the map is
+  // validated first. A corrupt whole value is cleared with one key removal
+  // (never spread), and a corrupt entry is dropped rather than merged.
+  if (data.ss_site_settings !== undefined && !isPlainObject(data.ss_site_settings)) {
+    const cleared = await new Promise<boolean>(function (resolve) {
+      try {
+        chrome.storage.local.remove(['ss_site_settings'], function () {
+          const error = chrome.runtime && chrome.runtime.lastError;
+          if (error) { lastStorageError = error.message || String(error); resolve(false); return; }
+          lastStorageError = null;
+          resolve(true);
+        });
+      } catch (e) {
+        lastStorageError = (e && e.message) || String(e);
+        resolve(false);
+      }
+    });
+    if (!cleared) return false;
+  }
+  const store = applySiteSettingDeltas(validSiteSettings(data.ss_site_settings), origins);
   const saved = await storageSet({ ss_site_settings: store });
   if (!saved) return false;
   return true;
@@ -241,24 +283,42 @@ async function reloadRotationTabs (config: Record<string, any>): Promise<number>
   return reloaded;
 }
 
-// IP-50: the salt keys this popup can name without reading the whole area.
-// `ss_salt` is the install root and every per-origin override is
-// `ss_salt:<origin>`, so the origins the popup already knows (the site-settings
-// map and the protected-origin array) are enough to build the list.
+// BUG-04: the salt keys are every `ss_salt` / `ss_salt:*` key the local area
+// actually holds. A per-origin rotation writes an override even for an origin
+// with no settings row, so a list derived from the site-settings map and the
+// protected-origin array missed exactly those keys and a later global rotation
+// kept serving the stale per-origin salt. Enumerating the area is the only
+// complete answer; the Options fallback already did it.
 async function rotationSaltKeys (): Promise<string[]> {
-  const data = await storageGet(['ss_site_settings', 'ss_stats']);
+  const data = await storageGet(null);
+  if (lastStorageError) return [];
+  // The install root is always in the wipe list (removing an absent key is
+  // harmless); every stored per-origin override is enumerated from the area.
   const keys = ['ss_salt'];
-  if (lastStorageError) return keys;
-  const store = data.ss_site_settings && typeof data.ss_site_settings === 'object' && !Array.isArray(data.ss_site_settings)
-    ? data.ss_site_settings
-    : {};
-  Object.keys(store).forEach(function (origin) { keys.push('ss_salt:' + origin); });
-  const stats = data.ss_stats && typeof data.ss_stats === 'object' ? data.ss_stats : {};
-  const visited = Array.isArray(stats.sitesProtectedArray) ? stats.sitesProtectedArray : [];
-  visited.forEach(function (origin) {
-    if (typeof origin === 'string' && origin && keys.indexOf('ss_salt:' + origin) === -1) keys.push('ss_salt:' + origin);
+  Object.keys(data || {}).forEach(function (key) {
+    if (key.indexOf('ss_salt:') === 0 && keys.indexOf(key) === -1) keys.push(key);
   });
   return keys;
+}
+
+// BUG-05: an explicit answer is never a dead channel. `worker-timeout` means
+// the worker is still working on a rotation that outlived the reply budget, and
+// any other `success: false` is a refusal that the schema owns - neither may
+// trigger the destructive local fallback. Only an absent response (the channel
+// rejected or answered nothing) does.
+function rotationReplyState (response: any): 'done' | 'pending' | 'failed' | 'dead' {
+  if (response && response.success === true) return 'done';
+  if (!response || typeof response !== 'object') return 'dead';
+  const code = typeof response.code === 'string' ? response.code : '';
+  if (response.pending === true || code === 'worker-timeout' || code === 'rotation-in-progress' || code === 'rotation-pending') {
+    return 'pending';
+  }
+  return 'failed';
+}
+
+function rotationFailureMessage (response: any): string {
+  const detail = response && (response.error || response.code);
+  return 'Rotation failed: ' + (detail || 'the background worker refused it');
 }
 
 async function runFallbackRotation (config: Record<string, any>): Promise<{ recorded: boolean; reloaded: number }> {
@@ -273,9 +333,11 @@ async function runFallbackRotation (config: Record<string, any>): Promise<{ reco
   let recorded = true;
   try {
     const saltKeys = await rotationSaltKeys();
-    if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
-  } catch (_) {
+    if (lastStorageError) recorded = false;
+    else if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
+  } catch (e) {
     // The salt wipe is best effort; the reload below still happens.
+    lastStorageError = (e && e.message) || String(e);
     recorded = false;
   }
 
@@ -554,11 +616,17 @@ function renderRotation (): void {
   if (status.source === 'startup') {
     label = 'next start';
     pct = 0;
-  } else if (status.nextRotation) {
-    const diff = Math.max(0, new Date(status.nextRotation).getTime() - Date.now());
+  } else {
+    // BUG-39: an enabled schedule with no stored timestamp counts a full
+    // interval from now, exactly like the worker's own status answer, instead
+    // of printing a frozen "-" for a rotation that is armed.
+    const hours = Math.max(0.5, Number(status.intervalHours) || 24);
+    const intervalMs = hours * 3600000;
+    const parsedNext = status.nextRotation ? new Date(status.nextRotation).getTime() : NaN;
+    const dueAt = Number.isFinite(parsedNext) ? parsedNext : Date.now() + intervalMs;
+    const diff = Math.max(0, dueAt - Date.now());
     const mins = Math.max(0, Math.round(diff / 60000));
     label = mins < 60 ? mins + ' min' : Math.round(mins / 60) + ' h';
-    const intervalMs = (status.intervalHours || 24) * 3600000;
     pct = Math.min(100, Math.max(0, 100 - (diff / intervalMs) * 100));
   }
   if ($('nextRotation')) $('nextRotation').textContent = label;
@@ -626,8 +694,10 @@ async function main (): Promise<void> {
   const readFailed = !!lastStorageError;
   const flatStored = (typeof globalThis.ssFlattenConfig === 'function') ? globalThis.ssFlattenConfig(data.ssConfig || {}) : (data.ssConfig || {});
   const config = Object.assign({}, DEFAULTS, flatStored);
-  const siteSettings = data.ss_site_settings || {};
-  const siteEntry = origin ? siteSettings[origin] : null;
+  // BUG-41: validate the map and the origin's entry before reading either.
+  // A corrupt value is the empty map for display; the write paths heal it.
+  const siteSettings = validSiteSettings(data.ss_site_settings);
+  const siteEntry = origin ? validSiteEntry(siteSettings[origin]) : null;
   // BUG-13: pause-aware. A timed pause that already lapsed is protection ON.
   const enabled = originEnabled(siteEntry);
   // POPUP-07: a real site the user paused - the one state this popup could paint
@@ -658,8 +728,15 @@ async function main (): Promise<void> {
 
   const toggle = $('siteToggle');
   if (toggle) {
+    // BUG-41: one write at a time. The switch stays disabled while a save is
+    // in flight, so a second click cannot build a delta from a stale read.
+    let siteWritePending = false;
     toggle.addEventListener('change', async function () {
       const next = toggle.checked;
+      if (siteWritePending) {
+        toggle.checked = !next;
+        return;
+      }
       // GAP-81: a write on top of a config that never loaded would store a state
       // the user believes is already there, so refuse while the read is broken.
       if (readFailed) {
@@ -676,10 +753,55 @@ async function main (): Promise<void> {
         toggle.checked = !next;
         return;
       }
-      const store = (await storageGet(['ss_site_settings'])).ss_site_settings || {};
+      siteWritePending = true;
+      toggle.disabled = true;
+      try {
+      const rawRead = await storageGet(['ss_site_settings']);
+      // BUG-41: a failed click-time read is not an empty store. Without this
+      // check a Resume read failure looked like "no entry" and toasted success
+      // while the stored pause stayed in place.
+      if (lastStorageError) {
+        toast('Could not read this site: ' + lastStorageError);
+        toggle.checked = !next;
+        return;
+      }
+      const rawMap = rawRead.ss_site_settings;
+      // BUG-41: a corrupt whole map has no entries to merge with and the
+      // worker's delta merge would treat a clear as a no-op on it. Replace the
+      // key with one removal before applying this click's change.
+      if (rawMap !== undefined && !isPlainObject(rawMap)) {
+        const keyCleared = await new Promise<boolean>(function (resolve) {
+          try {
+            chrome.storage.local.remove(['ss_site_settings'], function () {
+              const error = chrome.runtime && chrome.runtime.lastError;
+              if (error) {
+                lastStorageError = error.message || String(error);
+                resolve(false);
+                return;
+              }
+              lastStorageError = null;
+              resolve(true);
+            });
+          } catch (e) {
+            lastStorageError = (e && e.message) || String(e);
+            resolve(false);
+          }
+        });
+        if (!keyCleared) {
+          toast('Could not reset the corrupt site settings: ' + lastStorageError);
+          toggle.checked = !next;
+          return;
+        }
+      }
+      const store = validSiteSettings(rawMap);
       // CORE-02: the map as storage handed it over, so writeSiteSettings() can
       // send a delta naming only the pause fields this switch changed.
       const before = JSON.parse(JSON.stringify(store));
+      // BUG-41: a corrupt entry for this origin is absent from the validated
+      // map. Record it as an empty previous entry so resuming sends an explicit
+      // clear (healing the key) instead of a no-op that leaves garbage behind.
+      const corruptEntry = isPlainObject(rawMap) && Object.prototype.hasOwnProperty.call(rawMap, origin) && !isPlainObject(rawMap[origin]);
+      if (corruptEntry) before[origin] = {};
       // Round 6 (O): both branches used to replace the whole entry, so a user
       // who had set a persona, a rotation schedule or noise overrides for this
       // site lost all of them the first time they touched this switch - with no
@@ -722,6 +844,10 @@ async function main (): Promise<void> {
       const reloaded = await reloadTab(tab && tab.id);
       toast((next ? 'Protection resumed' : 'Protection paused')
         + (reloaded ? ' - tab reloaded' : ' - reload the page to apply it'));
+      } finally {
+        siteWritePending = false;
+        toggle.disabled = readFailed || !protectable;
+      }
     });
   }
 
@@ -736,10 +862,27 @@ async function main (): Promise<void> {
       // so the popup, Options and the scheduled alarm all produce the SAME
       // rotation (notification, rotation info, alarm re-arm).
       let rotated = false;
+      let rotationReply: any = null;
       try {
-        const res = await chrome.runtime.sendMessage({ type: 'ROTATE_NOW' });
-        rotated = !!(res && res.success);
-      } catch (_) { /* fall through to the local path */ }
+        rotationReply = await chrome.runtime.sendMessage({ type: 'ROTATE_NOW' });
+      } catch (_) {
+        // No reply at all: the channel is gone. Only this case falls back.
+        rotationReply = null;
+      }
+      const replyState = rotationReplyState(rotationReply);
+      if (replyState === 'done') rotated = true;
+      if (replyState === 'pending') {
+        // BUG-05: the worker is still rotating. Running the local wipe now
+        // would delete the fresh salt it is about to finish writing.
+        toast('Rotation is still running in the background - check the rotation count in a moment');
+        reset.disabled = false;
+        return;
+      }
+      if (replyState === 'failed') {
+        toast(rotationFailureMessage(rotationReply));
+        reset.disabled = false;
+        return;
+      }
       if (!rotated) {
         // SHAPE-18 / IMP-116: one helper performs the scope-aware reload and the
         // local salt wipe, so the fallback can no longer differ from what the
@@ -849,18 +992,20 @@ async function main (): Promise<void> {
   await loadRotation();
 }
 
+// IP-45 / BUG-44: both readyState paths hand their rejection to the same
+// handler. The DOMContentLoaded path used to register `main` bare, so an early
+// throw left the popup stuck on "Checking..." with only a console error.
+function reportInitFailure (error: unknown): void {
+  console.error('[ShapeShift] popup init failed:', error);
+  const node = $('toast');
+  if (node) {
+    node.textContent = 'The popup could not be loaded';
+    node.classList.add('show');
+  }
+}
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', main);
+  document.addEventListener('DOMContentLoaded', function () { main().catch(reportInitFailure); });
 } else {
-  // IP-45: a throw before the first paint used to leave the static
-  // placeholder document in place with an unhandled rejection in a console
-  // nobody has open. Report it on the page instead.
-  main().catch(function (error) {
-    console.error('[ShapeShift] popup init failed:', error);
-    const toast = $('toast');
-    if (toast) {
-      toast.textContent = 'The popup could not be loaded';
-      toast.classList.add('show');
-    }
-  });
+  main().catch(reportInitFailure);
 }

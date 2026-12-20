@@ -180,6 +180,26 @@
     });
   }
 
+  // BUG-13: a read failure is not evidence that the key is absent. Minting on
+  // a transient error replaced a valid install salt (and every identity derived
+  // from it) with a new one. Retry once, then fail the load; only a SUCCESSFUL
+  // read that returns nothing (or an unusable value) may reach generation.
+  const SALT_READ_ATTEMPTS = 2;
+  let saltReadFailureWarned = false;
+  function saltReadError (cause: unknown): Error {
+    const detail = cause && (cause as { message?: string }).message
+      ? (cause as { message?: string }).message : String(cause);
+    const err = new Error('ShapeShift could not read the stored salt; refusing to mint a replacement: ' + detail);
+    err.name = 'SsSaltReadError';
+    if (!saltReadFailureWarned) {
+      saltReadFailureWarned = true;
+      try {
+        console.warn('[shapeshift][salt] Could not read the stored salt; refusing to mint a replacement:', detail);
+      } catch (_) { /* logging is best-effort */ }
+    }
+    return err;
+  }
+
   // CORE-14b (install salt race): the per-origin salt is derived from the
   // install-wide salt, so the only value two frames can still disagree about is
   // the install salt itself - the first load after a fresh install had two
@@ -388,22 +408,33 @@
       // anything else is treated as absent so the regeneration path below
       // repairs it, and the first bad value per context is reported once.
       let corrupt = null;
-      try {
-        const existing = await readSalt(key);
-        if (existing && isValidSalt(existing)) {
-          cachedSalts.set(key, existing);
-          // CORE-15: every insert trims, not just the change listener's.
-          evictCache();
-          return existing;
+      let existing: string | null = null;
+      let lastReadError: unknown = null;
+      for (let attempt = 1; attempt <= SALT_READ_ATTEMPTS; attempt++) {
+        try {
+          existing = await readSalt(key);
+          lastReadError = null;
+          break;
+        } catch (e) {
+          lastReadError = e;
+          logDebug("salt read failed", attempt, e);
         }
-        if (existing) {
-          corrupt = existing;
-          reportCorruptSalt(existing);
-          logDebug("stored salt is not 32+ hex; repairing");
-        }
-      } catch (e) {
-        logDebug("read failed, generating new salt", e);
-        // Ignore read errors, will generate a fresh salt
+      }
+      if (lastReadError !== null) {
+        // BUG-13: do NOT fall through to createSalt(). A transient storage
+        // error must fail this load rather than rotate the install identity.
+        throw saltReadError(lastReadError);
+      }
+      if (existing && isValidSalt(existing)) {
+        cachedSalts.set(key, existing);
+        // CORE-15: every insert trims, not just the change listener's.
+        evictCache();
+        return existing;
+      }
+      if (existing) {
+        corrupt = existing;
+        reportCorruptSalt(existing);
+        logDebug("stored salt is not 32+ hex; repairing");
       }
       // GAP-79: repairing needs a CSPRNG. A host without one (a unit harness)
       // cannot replace the value, and deriving from nothing would be worse than
@@ -493,6 +524,20 @@
           } else {
             logDebug("stored salt removed", key);
             cachedSalts.delete(key);
+          }
+          touched = true;
+        }
+        // BUG-13: every `ss_salt:<origin>` value is DERIVED from the install
+        // salt, so a global salt change invalidates the whole scoped cache.
+        // Without this a tab that kept an origin cached kept advertising the
+        // previous identity until it reloaded, while a freshly opened tab used
+        // the new fold - one profile, two devices for the same origin.
+        if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY)) {
+          for (const cachedKey of Array.from(cachedSalts.keys())) {
+            if (cachedKey.indexOf(STORAGE_KEY + ':') === 0) cachedSalts.delete(cachedKey);
+          }
+          for (const inflightKey of Array.from(inflightSalts.keys())) {
+            if (inflightKey.indexOf(STORAGE_KEY + ':') === 0) inflightSalts.delete(inflightKey);
           }
           touched = true;
         }

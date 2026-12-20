@@ -14,8 +14,8 @@
 // the compiler). `--out core`, `--out scripts`, `--out .github` and `--out tests`
 // all name a directory that exists, so all four are refused - which is the case
 // the old string list (`''`, `.`, `..`, absolute, drive letter) never saw.
-import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
 
 /**
  * Is this `--out` value a name the tool may resolve at all?
@@ -68,10 +68,11 @@ export function isDeletableOut (out, root, build) {
  *   * a directory that does NOT exist is refused - step 3 would `mkdirSync` it
  *     and step 5 would package an empty tree, which is a green build that ships
  *     nothing (the failure this gate reports as "step 5 would package nothing");
- *   * a directory that exists is accepted only when it is not one of the
- *     repository's source roots - every other existing directory holds
- *     something the build reads, and `node_modules`/`build`/`.git` are the ones
- *     whose loss is not repairable by the step that deleted them.
+ *   * a directory that exists is accepted only when it is a real directory and
+ *     lies outside every protected root and outside `dist/`. Protected roots
+ *     cover their whole subtree, not just the exact root name: `tests/e2e`,
+ *     `ui/shared`, `.git/hooks` and `images/tmp` are all part of the checkout
+ *     the build or the repository needs.
  *
  * The source-root list is spelled out here rather than imported from
  * `scripts/lib/emit.ts` because emit.ts imports this file: the dependency runs
@@ -84,11 +85,13 @@ export function isPackageableOut (out, root) {
   const resolved = resolve(out);
   const base = resolve(root);
   if (resolved === base) return false;
-  if (resolved === resolve(join(base, 'dist'))) return true;
-  if (!existsSync(resolved)) return false;
+  const dist = resolve(join(base, 'dist'));
+  if (resolved === dist) {
+    return !existsSync(resolved) || statSync(resolved).isDirectory();
+  }
   const SOURCE_ROOTS = [
     'core', 'content', 'background', 'popup', 'options',
-    'scripts', 'tests', 'images', '_locales', '.github',
+    'scripts', 'tests', 'images', '_locales', '.github', 'ui',
     'build', 'node_modules',
     // IMPROVEMENTS-T1: `.git` is the one existing directory whose loss the step
     // that deleted it cannot repair and the build never reads, so the old
@@ -97,7 +100,22 @@ export function isPackageableOut (out, root) {
     // repository history before the gate went green over the wreckage.
     '.git'
   ];
-  return !SOURCE_ROOTS.some((name) => resolved === resolve(join(base, name)));
+  // A relative path that does not climb out of `base` tells us whether the
+  // target sits inside a protected subtree. The separator-aware relative form
+  // is what keeps `<root>-old` and `tests-old` legal while refusing every
+  // descendant of `tests`, `images`, `.git` and the rest.
+  const rel = relative(base, resolved);
+  const insideBase = rel !== '' && rel !== '..' && !rel.startsWith('..' + sep);
+  if (insideBase) {
+    const top = rel.split(sep)[0];
+    if (top === 'dist' || SOURCE_ROOTS.indexOf(top) !== -1) return false;
+  }
+  if (!existsSync(resolved)) return false;
+  try {
+    return statSync(resolved).isDirectory();
+  } catch (_) {
+    return false;
+  }
 }
 
 /**

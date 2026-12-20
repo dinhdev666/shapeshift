@@ -140,4 +140,73 @@ export async function run (h) {
     pinnedReport.composite !== liveReport.composite &&
       pinnedReport.parts.canvas !== liveReport.parts.canvas,
     'the override never reached the digest');
+
+  // FEAT-01: the page-check asks for the surfaces that could drift unseen -
+  // navigator, audio, fonts and media - in addition to the original five.
+  const unbound = loadSampler(h);
+  const unboundReport = await unbound.report();
+  const expectedMainIds = [
+    'canvas', 'webgl', 'screen', 'timezone', 'useragent',
+    'navigator', 'audio', 'fonts', 'media'
+  ];
+  h.assert('FEAT-01: the page-check requests nine comparable surfaces',
+    JSON.stringify(Object.keys(unboundReport.mainWorld || {})) === JSON.stringify(expectedMainIds),
+    JSON.stringify(Object.keys(unboundReport.mainWorld || {})));
+  h.assert('BUG-15: no bound sampler reads as unavailable, never match',
+    Object.keys(unboundReport.mainWorld || {}).every(
+      (id) => unboundReport.mainWorld[id] === 'unavailable'),
+    JSON.stringify(unboundReport.mainWorld));
+
+  // BUG-15: identical sentinels on both sides must not hash equal and print as
+  // a match. The MAIN sampler answers exactly the sentinels this ISOLATED world
+  // produced, and every one of those rows has to read `unavailable`.
+  const sentinel = loadSampler(h);
+  runInContext(
+    'globalThis.ssBindMainSampler(function (ids) {' +
+    '  var out = {};' +
+    '  for (var i = 0; i < ids.length; i++) {' +
+    '    var id = ids[i];' +
+    '    out[id] = id === "canvas" ? "noctx"' +
+    '      : id === "webgl" ? "no-webgl"' +
+    '      : id === "audio" ? "no-audio"' +
+    '      : id === "fonts" ? "no-fonts"' +
+    '      : "page-value";' +
+    '  }' +
+    '  return Promise.resolve(out);' +
+    '})', sentinel.sandbox);
+  const sentinelReport = await sentinel.report();
+  h.assert('BUG-15: a shared sentinel sample is unavailable on both sides',
+    ['canvas', 'webgl', 'audio', 'fonts'].every(
+      (id) => sentinelReport.mainWorld[id] === 'unavailable'),
+    JSON.stringify(sentinelReport.mainWorld));
+
+  // And a genuinely identical value still reads as a match: the fix must not
+  // turn every comparison into "unavailable".
+  const agreeing = loadSampler(h);
+  const pinnedSamples = {
+    canvas: 'data:image/png;base64,PINNED',
+    webgl: { vendor: 'v', renderer: 'r', unmaskedVendor: null, unmaskedRenderer: null },
+    screen: { width: 1, height: 2, availWidth: 1, availHeight: 2, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24 },
+    timezone: { timeZone: 'UTC', locale: 'en-US' },
+    useragent: { userAgent: 'ua', appVersion: 'av', platform: 'p', languages: ['en-US'] },
+    navigator: { hardwareConcurrency: 8, deviceMemory: 8, languages: ['en-US'], platform: 'p', userAgent: 'ua', maxTouchPoints: 0 },
+    audio: [0.1, 0.2, 0.3, 0.4, 0.5],
+    fonts: { size: 3, checkArial: true, measureArial: 42 },
+    media: { hasMediaSource: true, mp4: true, webm: false }
+  };
+  agreeing.sandbox.__ssSamples = pinnedSamples;
+  runInContext(
+    'globalThis.ssBindMainSampler(function (ids) {' +
+    '  var out = {};' +
+    '  for (var i = 0; i < ids.length; i++) {' +
+    '    if (Object.prototype.hasOwnProperty.call(globalThis.__ssSamples, ids[i])) ' +
+    '      out[ids[i]] = globalThis.__ssSamples[ids[i]];' +
+    '  }' +
+    '  return Promise.resolve(out);' +
+    '})', agreeing.sandbox);
+  const agreeingReport = await runInContext(
+    'globalThis.ssTestFingerprintReport(globalThis.__ssSamples)', agreeing.sandbox);
+  h.assert('BUG-15: an identical value on both sides still reads as match',
+    expectedMainIds.every((id) => agreeingReport.mainWorld[id] === 'match'),
+    JSON.stringify(agreeingReport.mainWorld));
 }

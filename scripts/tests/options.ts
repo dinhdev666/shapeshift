@@ -211,7 +211,9 @@ export async function run (h) {
     sharedDeltasBlock + '\n' + helpersBlock + '\n' + perOriginBlock + '\n' + writeBlock + '\n' + resetBlock
     + '\nreturn { set: set, remove: remove, resetAllSettings: resetAllSettings,'
     + ' writeSiteSettings: writeSiteSettings, pauseEntry: pauseEntry,'
-    + ' persistConfig: persistConfig };');
+    + ' persistConfig: persistConfig, writeSiteSettingsLocally: writeSiteSettingsLocally,'
+    + ' readSiteSettingsForWrite: readSiteSettingsForWrite, clearAllSiteSettings: clearAllSiteSettings,'
+    + ' lastReadError: function () { return lastReadError; } };');
 
   /**
    * Build one executing copy of the real storage/reset blocks.
@@ -367,7 +369,9 @@ export async function run (h) {
   h.assert('BUG-12 the import envelope parser is executable outside the browser',
     importBlock.length > 0, 'the marked block is missing');
   const importApi = new Function(importBlock
-    + '\nreturn { parseImportEnvelope: parseImportEnvelope, diffConfig: diffConfig };')();
+    + '\nreturn { parseImportEnvelope: parseImportEnvelope, diffConfig: diffConfig,'
+    + ' diffSiteSettings: diffSiteSettings, mergeImportedSiteEntry: mergeImportedSiteEntry,'
+    + ' importConfigIsPartial: importConfigIsPartial };')();
 
   /**
    * Call a function and report whether it threw.
@@ -688,12 +692,13 @@ export async function run (h) {
   });
   const unarmedWrites = functionsWithConfigWrite.filter((entry) => !entry.notified).map((entry) => entry.name);
   h.assert('SHAPE-19 every ssConfig write path re-arms the rotation alarm',
-    functionsWithConfigWrite.length >= 3 && unarmedWrites.length === 0,
+    functionsWithConfigWrite.length >= 2 && unarmedWrites.length === 0,
     'written without notify: ' + unarmedWrites.join(', ') +
       ' | writers: ' + functionsWithConfigWrite.map((entry) => entry.name).join(', '));
   h.assert('SHAPE-19 the import path is one of the re-arming writers',
-    functionsWithConfigWrite.some((entry) => entry.name === 'applyPendingImport' && entry.notified),
-    'an imported auto-rotation schedule stays inert until the browser restarts');
+    /async function applyPendingImport[\s\S]*?persistConfig\(target\)/.test(js) &&
+    /function persistConfig[\s\S]*?notifyRotationConfigChanged\(\)/.test(js),
+    'the import path no longer goes through the re-arming persistConfig()');
   h.assert('SHAPE-19 the sync pull is one of the re-arming writers',
     functionsWithConfigWrite.some((entry) => entry.name === 'pullConfigFromSync' && entry.notified),
     'a pulled schedule looks applied and does nothing');
@@ -1142,9 +1147,9 @@ export async function run (h) {
     lockedSession && lockedSession.ok === false && /session/.test(lockedSession.error) &&
     lockedSessionApi.created.length === 0,
     JSON.stringify({ result: lockedSession, created: lockedSessionApi.created.length }));
-  h.assert('PROP-25 the session failure is what reportReadFailure names',
-    lockedSessionApi.lastReadError() === lockedSession.error &&
-    /session storage/.test(lockedSessionApi.lastReadError()),
+  h.assert('BUG-43 a session read failure is action-scoped, not a config read failure',
+    lockedSession && lockedSession.configRead === false &&
+    lockedSessionApi.lastReadError() === '',
     'the toast would blame the config read: ' + String(lockedSessionApi.lastReadError()));
   const lockedDiagApi = makeReportExportApi({ failLocal: true });
   const lockedDiag = await lockedDiagApi.exportDiagnosticsToFile();
@@ -1166,8 +1171,8 @@ export async function run (h) {
   h.assert('PROP-25 both report handlers branch on the result',
     /const result = await exportStatsToFile\(\);\s*\n\s*if \(!result \|\| !result\.ok\) \{/.test(js) &&
     /const result = await exportDiagnosticsToFile\(\);\s*\n\s*if \(!result \|\| !result\.ok\) \{/.test(js) &&
-    js.indexOf("reportReadFailure('Exporting statistics')") !== -1 &&
-    js.indexOf("reportReadFailure('Exporting diagnostics')") !== -1,
+    js.indexOf("reportActionFailure('Exporting statistics'") !== -1 &&
+    js.indexOf("reportActionFailure('Exporting diagnostics'") !== -1,
     'a report export built from a failed read still toasts a success');
 
   // -------------------------------------------------------------------------
@@ -1559,7 +1564,7 @@ export async function run (h) {
   h.assert('GAP-52 the click handler asks before it reads or writes storage',
     clearHandler.indexOf('if (!confirmClearOverrides(origin)) return;') !== -1 &&
     clearHandler.indexOf('if (!confirmClearOverrides(origin)) return;') <
-      clearHandler.indexOf("const current = (await get(['ss_site_settings'])).ss_site_settings || {};"),
+      clearHandler.indexOf('readSiteSettingsForWrite()'),
     'one click still destroys every override without asking');
 
   const siteStore = {
@@ -1872,7 +1877,7 @@ export async function run (h) {
     ['options/options.js', js],
     ['popup/popup.js', popup]
   ].filter(function (pair) {
-    return pair[1].indexOf('applySiteSettingDeltas(data.ss_site_settings') === -1 ||
+    return pair[1].indexOf('applySiteSettingDeltas(validSiteSettings(data.ss_site_settings)') === -1 ||
       pair[1].indexOf('function writeSiteSettingsLocally') === -1;
   }).map(function (pair) { return pair[0]; });
   h.assert('IMP-94 both controllers merge through the shared function in their fallback',
@@ -1964,8 +1969,10 @@ export async function run (h) {
     'a whole-key write outside the queue is back');
 
   h.assert('IMP-73 a new override entry is not seeded with enabled: true',
-    js.indexOf('if (store[origin] && store[origin].enabled === false) entry.enabled = false;') !== -1 &&
-    js.indexOf('else delete entry.enabled;') !== -1,
+    js.indexOf("const existing = validSiteEntry(store[origin]);") !== -1 &&
+    js.indexOf('const built = buildOverrideEntry(existing, fields, touched);') !== -1 &&
+    !/entry\.enabled = true/.test(js) &&
+    js.indexOf("if (keys.length === 0 || (keys.length === 1 && keys[0] === 'enabled' && entry.enabled !== false)) {") !== -1,
     'the contract says enabled is not state, so a fresh entry must not carry it');
 
   h.assert('IMP-95 the dead webrtcMode alias is gone',
@@ -2094,8 +2101,8 @@ export async function run (h) {
     toggleBody + '\n}\n';
   h.assert('BUG-27 the pause/resume handler is a marked, executable block',
     toggleBody.length > 0 &&
-    toggleBody.indexOf('const before = JSON.parse(JSON.stringify(current));') !== -1 &&
-    toggleBody.indexOf('const wasPaused = !globalThis.ssOriginEnabled(current[origin]);') !== -1,
+    toggleBody.indexOf('const before = read.before;') !== -1 &&
+    toggleBody.indexOf('const wasPaused = !globalThis.ssOriginEnabled(validSiteEntry(current[origin]));') !== -1,
     'the handler moved back inline, so the assertions below would test nothing');
   h.assert('BUG-27 the label keeps coming from the render snapshot',
     toggleBlock.indexOf('wasPaused') !== -1 &&
@@ -2115,6 +2122,9 @@ export async function run (h) {
         lastError: null,
         sendMessage: function (message, callback) {
           state.messages.push(message);
+          if (sharedDeltas && message && message.type === 'SS_UPDATE_SITE_SETTING' && message.updates) {
+            state.local.ss_site_settings = sharedDeltas.applySiteSettingDeltas(state.local.ss_site_settings, message.updates);
+          }
           if (typeof callback === 'function') callback({ success: true });
           return Promise.resolve({ success: true });
         }
@@ -2236,13 +2246,16 @@ export async function run (h) {
   // The same row writes it, through the same bounds lookup the other numeric
   // override uses.
   const overrideHandler = sliceBetween(js, "if ($('addOverrideBtn'))", "if ($('addSiteBtn'))");
+  const overrideFormBlock = sliceBetween(js,
+    '// --- override form (BUG-42) begin ---', '// --- override form (BUG-42) end ---');
   h.assert('FEAT-01 the overrides row writes the jitter field it renders',
     overrideHandler.indexOf("$('overrideTimingJitter')") !== -1 &&
-    /clampNumber\('timingJitter', timingJitterRaw\)/.test(overrideHandler) &&
-    /setSiteTimingJitter\(\{ \[origin\]: entry \}, origin, n\)/.test(overrideHandler),
+    overrideFormBlock.length > 0 &&
+    /clampNumber\('timingJitter', fields\.timingJitter\)/.test(overrideFormBlock) &&
+    /setSiteTimingJitter\(\{ __target: entry \}, '__target', jitterValue\)/.test(overrideFormBlock),
     'the control renders but nothing persists it');
   h.assert('FEAT-01 the overrides row resets the jitter field after a save',
-    overrideHandler.indexOf("$('overrideTimingJitter').value = '';") !== -1,
+    /overrideJitter\.value = '';/.test(overrideHandler),
     'the row keeps a value it already wrote');
   // The import sanitizer is the only path a site entry can take from a file, so a
   // backup has to carry the override and a hand-edited file has to be clamped.
@@ -2282,7 +2295,7 @@ export async function run (h) {
 
   h.assert('IP-45 both controllers handle a main() rejection',
     /main\(\)\.catch\(reportInitFailure\)/.test(js) &&
-    /main\(\)\.catch\(function \(error\)/.test(popup),
+    /main\(\)\.catch\(reportInitFailure\)/.test(popup),
     'a throw before the first paint is an unhandled rejection again');
 
   h.assert('IP-53 the sidebar is a tablist with one tab stop',
@@ -2297,4 +2310,419 @@ export async function run (h) {
     js.indexOf("event.key === 'Home'") !== -1 &&
     js.indexOf('target.focus();') !== -1,
     'a keyboard user has to tab through all seven items');
+
+  // -------------------------------------------------------------------------
+  // Round 8: BUG-38 import review/apply, BUG-39 rotation status, BUG-40 tablist
+  // separation, BUG-41 corrupt site settings, BUG-42 override form, BUG-43 read
+  // failure scope, BUG-48 explicit-port reloads, FEAT-04 unsaved guard.
+  // -------------------------------------------------------------------------
+  const removedConfig = importApi.diffConfig({ noiseLevel: 0.001, hideGamepads: true }, { noiseLevel: 0.001 });
+  h.assert('BUG-38 the review lists a config key the backup removed',
+    removedConfig.length === 1 && removedConfig[0].key === 'hideGamepads' &&
+    removedConfig[0].from === true && Object.prototype.hasOwnProperty.call(removedConfig[0], 'to') &&
+    removedConfig[0].to === undefined,
+    JSON.stringify(removedConfig));
+
+  const storedSite = {
+    enabled: false,
+    reason: 'Paused by user',
+    pausedUntil: '2099-01-01T00:00:00.000Z',
+    rotationHours: 6,
+    lastRotation: '2026-01-01T00:00:00.000Z',
+    persona: 'mac',
+    noiseOverrides: { geolocation: { noiseLevel: 0.4 }, timingJitter: 3 }
+  };
+  const mergedPersona = importApi.mergeImportedSiteEntry(storedSite, { persona: 'windows' });
+  h.assert('BUG-38 an imported persona merges over a stored pause and keeps every other override',
+    mergedPersona.persona === 'windows' && mergedPersona.enabled === false &&
+    mergedPersona.reason === 'Paused by user' && mergedPersona.pausedUntil === storedSite.pausedUntil &&
+    mergedPersona.rotationHours === 6 && mergedPersona.lastRotation === storedSite.lastRotation &&
+    mergedPersona.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+    mergedPersona.noiseOverrides.timingJitter === 3,
+    JSON.stringify(mergedPersona));
+  const mergedJitter = importApi.mergeImportedSiteEntry(storedSite, { noiseOverrides: { timingJitter: 7 } });
+  h.assert('BUG-38 an imported jitter keeps the stored geolocation override and the pause',
+    mergedJitter.enabled === false && mergedJitter.noiseOverrides.timingJitter === 7 &&
+    mergedJitter.noiseOverrides.geolocation.noiseLevel === 0.4 && mergedJitter.persona === 'mac',
+    JSON.stringify(mergedJitter));
+  const mergedResume = importApi.mergeImportedSiteEntry(storedSite, { enabled: true });
+  h.assert('BUG-38 only an explicit enabled:true in the backup lifts the stored pause',
+    mergedResume.enabled === true && mergedResume.reason === undefined &&
+    mergedResume.pausedUntil === undefined && mergedResume.persona === 'mac' &&
+    mergedResume.noiseOverrides.timingJitter === 3,
+    JSON.stringify(mergedResume));
+  const siteReview = importApi.diffSiteSettings(
+    { 'https://a.example': storedSite },
+    { 'https://a.example': { persona: 'windows' }, 'https://b.example': { persona: 'linux' } }
+  );
+  h.assert('BUG-38 the review lists site-settings changes per origin',
+    siteReview.length === 2 &&
+    siteReview[0].origin === 'https://a.example' && siteReview[0].to.persona === 'windows' &&
+    siteReview[0].to.enabled === false && siteReview[1].origin === 'https://b.example' &&
+    siteReview[1].to.persona === 'linux',
+    JSON.stringify(siteReview));
+  h.assert('BUG-38 an import that changes nothing in site settings lists no site row',
+    importApi.diffSiteSettings(
+      { 'https://a.example': { enabled: false, persona: 'mac' } },
+      { 'https://a.example': { persona: 'mac' } }
+    ).length === 0,
+    'an identical site entry was reported as a change');
+  h.assert('BUG-38 a partial config file is recognised and a complete one is not',
+    importApi.importConfigIsPartial({ noiseLevel: 0.1 }, { noiseLevel: 0.1, hideGamepads: true }) === true &&
+    importApi.importConfigIsPartial({ noiseLevel: 0.1, hideGamepads: true }, { noiseLevel: 0.1, hideGamepads: true }) === false,
+    'partial detection disagrees with the schema defaults');
+
+  const readGuardBlock = sliceBetween(js,
+    '// --- config read guard (UI-05) begin ---', '// --- config read guard (UI-05) end ---');
+  const applyImportBody = 'async function applyPendingImport(pending) {'
+    + sliceBetween(js, 'async function applyPendingImport(pending) {', '\n// FEAT-04: the review list shown');
+  h.assert('BUG-38 the reviewed-import applier is executable outside the browser',
+    readGuardBlock.length > 0 && applyImportBody.indexOf('async function applyPendingImport') !== -1,
+    'the apply path cannot be exercised');
+
+  function makeApplyApi (options) {
+    const opts = options || {};
+    const state: any = { local: opts.local || {}, sync: {}, calls: [], messages: [] };
+    const chromeStub: any = {
+      runtime: {
+        lastError: null,
+        sendMessage: function (message, callback) {
+          state.messages.push(message);
+          if (message && message.type === 'SS_UPDATE_SITE_SETTING') {
+            if (opts.failSites) {
+              const refusal = { success: false, error: 'site write refused', code: 'write-failed' };
+              if (typeof callback === 'function') callback(refusal);
+              return Promise.resolve(refusal);
+            }
+            if (sharedDeltas && message.updates) {
+              state.local.ss_site_settings = sharedDeltas.applySiteSettingDeltas(
+                state.local.ss_site_settings, message.updates);
+            }
+          }
+          const reply = { success: true };
+          if (typeof callback === 'function') callback(reply);
+          return Promise.resolve(reply);
+        }
+      },
+      storage: {
+        local: {
+          get: function (keys, cb) { cb(state.local); },
+          set: function (items, cb) {
+            state.calls.push('local:set:' + Object.keys(items).join(','));
+            Object.assign(state.local, items);
+            cb();
+          },
+          remove: function (keys, cb) {
+            (Array.isArray(keys) ? keys : [keys]).forEach(function (key) { delete state.local[key]; });
+            cb();
+          }
+        },
+        sync: {
+          get: function (keys, cb) { cb(state.sync); },
+          set: function (items, cb) { Object.assign(state.sync, items); cb(); },
+          remove: function (keys, cb) { cb(); }
+        }
+      }
+    };
+    let api: any = null;
+    try {
+      api = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
+        sharedDeltasBlock + '\n' + helpersBlock + '\n' + perOriginBlock + '\n' + writeBlock + '\n'
+        + readGuardBlock + '\n' + importBlock + '\n' + applyImportBody
+        + '\nreturn { applyPendingImport: applyPendingImport };')(
+        chromeStub, function () {}, coreSandbox, coreSandbox.ssFlatDefaults || {});
+    } catch (_) {
+      api = { applyPendingImport: async function () { return { ok: false, reason: 'not implemented' }; } };
+    }
+    return { api: api, state: state };
+  }
+
+  const partialApply = makeApplyApi({ local: { ssConfig: { canvasNoiseStrength: 2, enableCanvasProtection: false } } });
+  const partialResult = await partialApply.api.applyPendingImport({
+    config: { canvasNoiseStrength: 5 }, flatIncoming: { canvasNoiseStrength: 5 }, partial: true,
+    siteSettings: null, dropped: []
+  });
+  h.assert('BUG-38 a partial backup merges over the stored config instead of resetting omitted keys',
+    partialResult.ok === true && partialApply.state.local.ssConfig.canvasNoiseStrength === 5 &&
+    partialApply.state.local.ssConfig.enableCanvasProtection === false,
+    JSON.stringify({ result: partialResult, stored: partialApply.state.local.ssConfig }));
+  const completeApply = makeApplyApi({ local: { ssConfig: { canvasNoiseStrength: 2, hideGamepads: true } } });
+  const completeResult = await completeApply.api.applyPendingImport({
+    config: { canvasNoiseStrength: 2 }, partial: false, siteSettings: null, dropped: []
+  });
+  h.assert('BUG-38 a complete backup replaces the config, dropping a key it no longer carries',
+    completeResult.ok === true && completeApply.state.local.ssConfig.canvasNoiseStrength === 2 &&
+    completeApply.state.local.ssConfig.hideGamepads === undefined,
+    JSON.stringify({ result: completeResult, stored: completeApply.state.local.ssConfig }));
+
+  const mergedApply = makeApplyApi({
+    local: {
+      ssConfig: { canvasNoiseStrength: 2 },
+      ss_site_settings: { 'https://a.example': JSON.parse(JSON.stringify(storedSite)) }
+    }
+  });
+  const mergedResult = await mergedApply.api.applyPendingImport({
+    config: { canvasNoiseStrength: 2 }, partial: false, dropped: [],
+    siteSettings: { 'https://a.example': { persona: 'windows' } }
+  });
+  const mergedStored = mergedApply.state.local.ss_site_settings['https://a.example'];
+  h.assert('BUG-38 applying a site import merges field by field and keeps the pause and overrides',
+    mergedResult.ok === true && mergedStored.persona === 'windows' && mergedStored.enabled === false &&
+    mergedStored.reason === 'Paused by user' && mergedStored.rotationHours === 6 &&
+    mergedStored.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+    mergedStored.noiseOverrides.timingJitter === 3,
+    JSON.stringify({ result: mergedResult, entry: mergedStored }));
+
+  const partialFailureApply = makeApplyApi({
+    local: { ssConfig: { canvasNoiseStrength: 2 }, ss_site_settings: {} }, failSites: true
+  });
+  const partialFailure = await partialFailureApply.api.applyPendingImport({
+    config: { canvasNoiseStrength: 4 }, partial: false, dropped: [],
+    siteSettings: { 'https://a.example': { persona: 'mac' } }
+  });
+  h.assert('BUG-38 a failed second write reports partial success after the config already landed',
+    partialFailure.ok === false && partialFailure.partial === true &&
+    partialFailure.configApplied === true && /site write refused/.test(partialFailure.reason) &&
+    partialFailureApply.state.local.ssConfig.canvasNoiseStrength === 4,
+    JSON.stringify({ result: partialFailure, stored: partialFailureApply.state.local.ssConfig }));
+
+  // BUG-41: corrupt maps/entries are never spread, and a failed read is never a
+  // successful write.
+  const corruptMapChrome = makeChrome({ failMessage: true });
+  corruptMapChrome.state.local.ss_site_settings = 'garbage';
+  const corruptMapApi = makeApi(corruptMapChrome.chrome);
+  const corruptMapWrote = await corruptMapApi.writeSiteSettingsLocally({
+    'https://a.example': { patch: { enabled: false, reason: 'Paused in popup' } }
+  });
+  const corruptMapStore = corruptMapChrome.state.local.ss_site_settings;
+  h.assert('BUG-41 a corrupt site-settings string is cleared and replaced by a clean map',
+    corruptMapWrote === true && corruptMapStore && typeof corruptMapStore === 'object' &&
+    !Array.isArray(corruptMapStore) && Object.keys(corruptMapStore).join(',') === 'https://a.example' &&
+    corruptMapStore['https://a.example'].enabled === false &&
+    corruptMapChrome.state.calls.indexOf('local:remove:ss_site_settings') !== -1,
+    JSON.stringify({ wrote: corruptMapWrote, store: corruptMapStore, calls: corruptMapChrome.state.calls }));
+  const corruptEntryChrome = makeChrome({ failMessage: true });
+  corruptEntryChrome.state.local.ss_site_settings = {
+    'https://a.example': 'garbage',
+    'https://b.example': { enabled: false, reason: 'Paused in options' }
+  };
+  const corruptEntryWrote = await makeApi(corruptEntryChrome.chrome).writeSiteSettingsLocally({
+    'https://a.example': { patch: { persona: 'mac' } }
+  });
+  const corruptEntryStore = corruptEntryChrome.state.local.ss_site_settings;
+  h.assert('BUG-41 a corrupt entry is replaced by the delta and never spread into character fields',
+    corruptEntryWrote === true && corruptEntryStore['https://a.example'].persona === 'mac' &&
+    corruptEntryStore['https://a.example']['0'] === undefined &&
+    corruptEntryStore['https://b.example'].enabled === false,
+    JSON.stringify(corruptEntryStore));
+  const failedReadChrome = makeChrome({ failMessage: true });
+  failedReadChrome.state.local.ss_site_settings = 'garbage';
+  failedReadChrome.chrome.storage.local.get = function (keys, cb) {
+    failedReadChrome.chrome.runtime.lastError = { message: 'storage is locked' };
+    cb({});
+    failedReadChrome.chrome.runtime.lastError = null;
+  };
+  const failedReadApi = makeApi(failedReadChrome.chrome);
+  const failedReadWrote = await failedReadApi.writeSiteSettingsLocally({
+    'https://a.example': { patch: { enabled: false } }
+  });
+  h.assert('BUG-41 a failed site-settings read refuses the write instead of reporting success',
+    failedReadWrote === false && failedReadChrome.state.calls.indexOf('local:set:ss_site_settings') === -1 &&
+    /storage is locked/.test(failedReadApi.lastReadError()),
+    JSON.stringify({ wrote: failedReadWrote, calls: failedReadChrome.state.calls, error: failedReadApi.lastReadError() }));
+  const corruptResetChrome = makeChrome({});
+  corruptResetChrome.state.local.ss_site_settings = 'garbage';
+  const corruptReset = await makeApi(corruptResetChrome.chrome).clearAllSiteSettings();
+  h.assert('BUG-41 reset actually removes a corrupt site-settings key',
+    corruptReset === true &&
+    !Object.prototype.hasOwnProperty.call(corruptResetChrome.state.local, 'ss_site_settings') &&
+    corruptResetChrome.state.calls.indexOf('local:remove:ss_site_settings') !== -1,
+    JSON.stringify({ cleared: corruptReset, calls: corruptResetChrome.state.calls, local: corruptResetChrome.state.local }));
+
+  // BUG-42: the override form only submits touched fields.
+  const overrideFormSource = sliceBetween(js,
+    '// --- override form (BUG-42) begin ---', '// --- override form (BUG-42) end ---');
+  h.assert('BUG-42 the override form builder is a marked, executable block',
+    overrideFormSource.length > 0 && overrideFormSource.indexOf('function buildOverrideEntry') !== -1,
+    'the form logic moved back inline and cannot be exercised');
+  const overrideApi = new Function('DEFAULTS', 'globalThis',
+    helpersBlock + '\n' + clampBlock + '\n' + jitterBlock + '\n' + overrideFormSource
+    + '\nreturn { buildOverrideEntry: buildOverrideEntry };')(
+    coreSandbox.ssFlatDefaults || {}, coreSandbox);
+  const formFields = { rotationHours: '', persona: '', noiseLevel: '', timingJitter: '' };
+  const rotationOnly = overrideApi.buildOverrideEntry(
+    storedSite, Object.assign({}, formFields, { rotationHours: '72' }), { rotationHours: true });
+  h.assert('BUG-42 editing only the schedule keeps persona, geolocation, jitter and the pause',
+    rotationOnly.ok === true && rotationOnly.entry.rotationHours === 72 &&
+    rotationOnly.entry.persona === 'mac' && rotationOnly.entry.enabled === false &&
+    rotationOnly.entry.reason === 'Paused by user' &&
+    rotationOnly.entry.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+    rotationOnly.entry.noiseOverrides.timingJitter === 3,
+    JSON.stringify(rotationOnly));
+  const clearedRotation = overrideApi.buildOverrideEntry(
+    storedSite, formFields, { rotationHours: true });
+  h.assert('BUG-42 clearing rotationHours drops the orphaned lastRotation and keeps the rest',
+    clearedRotation.ok === true && clearedRotation.entry.rotationHours === undefined &&
+    clearedRotation.entry.lastRotation === undefined && clearedRotation.entry.persona === 'mac' &&
+    clearedRotation.entry.noiseOverrides.timingJitter === 3,
+    JSON.stringify(clearedRotation));
+  const jitterClearedOverride = overrideApi.buildOverrideEntry(
+    storedSite, formFields, { timingJitter: true });
+  h.assert('BUG-42 clearing timing jitter removes only that override',
+    jitterClearedOverride.ok === true && jitterClearedOverride.entry.noiseOverrides.timingJitter === undefined &&
+    jitterClearedOverride.entry.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+    jitterClearedOverride.entry.persona === 'mac' && jitterClearedOverride.entry.rotationHours === 6,
+    JSON.stringify(jitterClearedOverride));
+  const clearedPersona = overrideApi.buildOverrideEntry(
+    storedSite, formFields, { persona: true });
+  h.assert('BUG-42 clearing the persona keeps the schedule and noise overrides',
+    clearedPersona.ok === true && clearedPersona.entry.persona === undefined &&
+    clearedPersona.entry.rotationHours === 6 &&
+    clearedPersona.entry.noiseOverrides.timingJitter === 3,
+    JSON.stringify(clearedPersona));
+  const untouchedIgnored = overrideApi.buildOverrideEntry(
+    storedSite, { rotationHours: '', persona: 'windows', noiseLevel: '0.9', timingJitter: '19' },
+    { rotationHours: true });
+  h.assert('BUG-42 an untouched control cannot overwrite the stored field',
+    untouchedIgnored.ok === true && untouchedIgnored.entry.persona === 'mac' &&
+    untouchedIgnored.entry.noiseOverrides.geolocation.noiseLevel === 0.4 &&
+    untouchedIgnored.entry.noiseOverrides.timingJitter === 3,
+    JSON.stringify(untouchedIgnored));
+  const freshOverride = overrideApi.buildOverrideEntry(
+    undefined, Object.assign({}, formFields, { persona: 'windows' }), { persona: true });
+  h.assert('BUG-42 a fresh override never carries enabled:true',
+    freshOverride.ok === true && freshOverride.entry.persona === 'windows' &&
+    freshOverride.entry.enabled === undefined,
+    JSON.stringify(freshOverride));
+  h.assert('BUG-42 the form prefills from the stored entry and tracks touched controls',
+    js.indexOf("overrideInput.addEventListener('input', async function ()") !== -1 &&
+    js.indexOf("control.dataset.touched = '1'") !== -1 &&
+    js.indexOf('overridePersona.value = sitePersonaValue(entry);') !== -1 &&
+    js.indexOf('const touchedKeys = Object.keys(touched).filter') !== -1,
+    'the form still submits every blank field as a deletion');
+
+  // BUG-43: stats/session failures are action-scoped.
+  const actionFailureBody = sliceBetween(js, 'function reportActionFailure(action, error) {', '\n}\n');
+  h.assert('BUG-43 an action-scoped read failure never disables Save or adds the config banner',
+    actionFailureBody.length > 0 &&
+    actionFailureBody.indexOf('saveBtn') === -1 &&
+    actionFailureBody.indexOf('configReadError') === -1 &&
+    actionFailureBody.indexOf('sideStatus') === -1 &&
+    actionFailureBody.indexOf("toast(action + ' failed: ' + message)") !== -1,
+    'a failed statistics export still costs the user their unsaved edits');
+  h.assert('BUG-43 only the config half of diagnostics export uses the config read-failure path',
+    js.indexOf("if (result && result.configRead) reportReadFailure('Exporting diagnostics');") !== -1 &&
+    js.indexOf("reportReadFailure('Exporting statistics')") === -1 &&
+    js.indexOf("reportActionFailure('Exporting statistics'") !== -1 &&
+    js.indexOf('configRead: false') !== -1 &&
+    js.indexOf('configRead: true') !== -1,
+    'a session or stats failure is still reported as unreadable config');
+
+  // BUG-44: options diagnostics scope/rows/stats guard.
+  h.assert('BUG-44 the diagnostics pane renders corrupt site-entry rows with their time',
+    /if \(diagnostics\.corruptSiteEntry\) \{[\s\S]{0,500}Corrupt site entry at/.test(js) &&
+    js.indexOf('corruptSiteEntryAt') !== -1,
+    'a replaced corrupt entry stays invisible in Diagnostics');
+  h.assert('BUG-44 refreshStats paints nothing after a failed read',
+    /async function refreshStats\s*\(\) \{[\s\S]{0,600}if \(lastReadError\) return;/.test(js),
+    'a failed stats read overwrites the counters with zeros');
+  h.assert('BUG-44 diagnostics scope checks lastReadError and resolves perOriginFingerprint',
+    /async function resolveDiagnosticsScope[\s\S]*?if \(lastReadError\) \{[\s\S]{0,300}scope\.protected = null;/.test(js) &&
+    /scope\.perOriginFingerprint = typeof resolvedConfig\.perOriginFingerprint === 'boolean'/.test(js) &&
+    js.indexOf('scope.readError = lastReadError;') !== -1,
+    'a failed site-settings read is still reported as a confident scope');
+
+  // BUG-48: explicit-port origins reload by parsed origin, not a match pattern.
+  const reloadOriginBody = sliceBetween(js,
+    'async function reloadTabsForOrigin(origin) {', '\n// UI-07: the worker honours');
+  h.assert('BUG-48 reloadTabsForOrigin is a marked, executable block',
+    reloadOriginBody.length > 0 && reloadOriginBody.indexOf('new URL(tab.url).origin') !== -1,
+    'the explicit-port reload fix is missing');
+  const reloadOriginApi = new Function('chrome', 'reloadTab',
+    helpersBlock + '\n' + 'async function reloadTabsForOrigin(origin) {' + reloadOriginBody
+    + '\nreturn reloadTabsForOrigin;');
+  const reloadQueries = [];
+  const reloadedIds = [];
+  const portTabs = [
+    { id: 1, url: 'https://localhost:3000/a' },
+    { id: 2, url: 'https://localhost:3000.evil.test/a' },
+    { id: 3, url: 'http://localhost:3000/b' },
+    { id: 4, url: 'https://other.test:8443/' }
+  ];
+  const portChrome = {
+    runtime: { lastError: null },
+    tabs: {
+      query: function (query, cb) { reloadQueries.push(query); cb(portTabs); }
+    }
+  };
+  const reloadTabsForOriginApi = reloadOriginApi(
+    portChrome, async function (id) { reloadedIds.push(id); return true; });
+  const portReloaded = await reloadTabsForOriginApi('https://localhost:3000');
+  h.assert('BUG-48 an explicit-port origin reloads only the tabs whose parsed origin matches',
+    portReloaded === 1 && reloadedIds.length === 1 && reloadedIds[0] === 1 &&
+    reloadQueries.length === 1 && Array.isArray(reloadQueries[0].url) &&
+    reloadQueries[0].url.indexOf('http://*/*') !== -1 &&
+    reloadQueries[0].url.indexOf('https://*/*') !== -1,
+    JSON.stringify({ reloaded: portReloaded, ids: reloadedIds, queries: reloadQueries }));
+  const customPortReloaded = await reloadTabsForOriginApi('https://other.test:8443');
+  h.assert('BUG-48 a non-default https port matches its own origin exactly',
+    customPortReloaded === 1 && reloadedIds[reloadedIds.length - 1] === 4,
+    JSON.stringify({ reloaded: customPortReloaded, ids: reloadedIds }));
+  const failedQueryChrome = {
+    runtime: { lastError: null },
+    tabs: {
+      query: function (query, cb) {
+        failedQueryChrome.runtime.lastError = { message: 'tabs query failed' };
+        cb([]);
+        failedQueryChrome.runtime.lastError = null;
+      }
+    }
+  };
+  const failedQueryReloaded = await reloadOriginApi(
+    failedQueryChrome, async function () { return true; })('https://localhost:3000');
+  h.assert('BUG-48 a refused tabs query reloads nothing instead of throwing',
+    failedQueryReloaded === 0, String(failedQueryReloaded));
+
+  // FEAT-04: unsaved-edit guard, discard action and rounded per-origin intervals.
+  h.assert('FEAT-04 per-origin rotation offers every 3 days and every 7 days',
+    /<option value="72">Every 3 days<\/option>/.test(html) &&
+    /<option value="168">Every 7 days<\/option>/.test(html),
+    'the per-origin select still stops at 24 hours');
+  h.assert('FEAT-04 the topbar offers a Discard changes action',
+    /id="discardBtn"[^>]*disabled[^>]*>Discard changes<\/button>/.test(html) &&
+    js.indexOf("$('discardBtn').addEventListener('click'") !== -1 &&
+    js.indexOf("toast('Unsaved changes discarded')") !== -1 &&
+    js.indexOf('if (discard) discard.disabled = pending.length === 0;') !== -1,
+    'there is no way to restore stored values without reloading');
+  h.assert('FEAT-04 beforeunload guards dirty edits but skips the page\'s own reloads',
+    js.indexOf("window.addEventListener('beforeunload'") !== -1 &&
+    js.indexOf('if (internalReloadPending) return;') !== -1 &&
+    js.indexOf('event.preventDefault();') !== -1 &&
+    js.indexOf('function reloadPageInternally') !== -1 &&
+    (js.match(/location\.reload\(\)/g) || []).length === 1,
+    'closing the page still drops unsaved edits, or an internal reload prompts');
+
+  // BUG-39: the rotation card reads the worker status and keeps ticking.
+  h.assert('BUG-39 options renders rotation status from the worker and refreshes it',
+    js.indexOf("type: 'GET_ROTATION_STATUS'") !== -1 &&
+    js.indexOf('async function refreshRotationStatus') !== -1 &&
+    js.indexOf('function startRotationTicker') !== -1 &&
+    js.indexOf("document.addEventListener('visibilitychange'") !== -1 &&
+    js.indexOf('refreshRotationStatus();') !== -1,
+    'the rotation card still derives its own schedule and never refreshes');
+  const rotationCopyBlock = sliceBetween(js,
+    '// --- rotation status copy (P-1) begin ---', '// --- rotation status copy (P-1) end ---');
+  h.assert('BUG-39 the rotation copy no longer branches on the global auto-rotate flag',
+    rotationCopyBlock.indexOf('autoRotateFingerprint') === -1 &&
+    rotationCopyBlock.indexOf('rotationIntervalHours') === -1,
+    'the card can still say rotation is off while a per-origin schedule is armed');
+
+  // BUG-40: arrows move selection without stealing focus to the heading.
+  h.assert('BUG-40 keyboard tab movement is separate from click activation',
+    js.indexOf('function activateTab(btn, moveFocusToPanel)') !== -1 &&
+    js.indexOf('activateTab(target, false);') !== -1 &&
+    js.indexOf('activateTab(btn, true);') !== -1 &&
+    js.indexOf('target.click();') === -1 &&
+    css.indexOf('.panel h2[tabindex="-1"]:focus-visible') !== -1,
+    'the arrow handler still clicks the tab and focus leaves the tablist');
 }

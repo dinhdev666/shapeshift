@@ -197,6 +197,14 @@
     }
     const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
     const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
+    // Extension names are matched case-insensitively (the MAIN world checks the
+    // coerced name uppercased), so the allowlist gets one uppercased mirror.
+    const GL_ALLOWED_EXTENSIONS_UPPER = new Set();
+    GL_ALLOWED_EXTENSIONS.forEach(function (name) { GL_ALLOWED_EXTENSIONS_UPPER.add(String(name).toUpperCase()); });
+    // IMP-03: the vendor parameter set used to be rebuilt from `gl` on every
+    // getParameter call. The four enums are fixed constants; one Set at install
+    // is the same membership test with no per-call allocation.
+    const VENDOR_PARAMS = new Set([0x1F00, 0x1F01, UNMASKED_VENDOR, UNMASKED_RENDERER]);
     const webglPersonaLimit = (p) =>
       Object.prototype.hasOwnProperty.call(GL_FAMILY.limits, p) ? GL_FAMILY.limits[p] : undefined;
 
@@ -270,13 +278,23 @@
       if (globalThis.ssStealth && globalThis.ssStealth.isPatched(proto.getParameter)) return;
       const origGetParameter = proto.getParameter;
 
-      proto.getParameter = function (p) {
+      proto.getParameter = function () {
         // Track statistics
         globalThis.ssHookTrack('webglCalls');
 
         // Add timing resistance
         globalThis.ssJitterFull();
 
+        // BUG-28: forward a zero-argument call so the native required-argument
+        // TypeError stands (an explicit undefined used to satisfy WebIDL).
+        if (arguments.length === 0) return origGetParameter.apply(this, arguments);
+
+        // BUG-27: GLenum is converted to unsigned long by WebIDL ONCE. Comparing
+        // the raw pname let `getParameter("37446")` or a `{valueOf}` box bypass
+        // every branch below and return the real renderer; converting here and
+        // passing the number to the native method keeps the page's valueOf side
+        // effects to a single conversion and preserves Symbol/BigInt throws.
+        const p = (+arguments[0]) >>> 0;
         const value = origGetParameter.call(this, p);
 
         // ORACLE-11: a hardware limit must describe the persona GPU, not the
@@ -311,15 +329,7 @@
           return out > 0 ? out : value;
         }
 
-        const gl = this;
-        const vendorParams = [
-          gl.VENDOR,
-          gl.RENDERER,
-          UNMASKED_VENDOR,
-          UNMASKED_RENDERER
-        ].filter((v) => typeof v === 'number' && v > 0);
-
-        if (maskVendors && vendorParams.includes(p) && typeof value === "string") {
+        if (maskVendors && VENDOR_PARAMS.has(p) && typeof value === "string") {
           // Return a coherent persona string. Appending ' (ss-...)' leaked the
           // extension name into page-readable output and is itself a
           // fingerprint no real GPU emits.
@@ -332,7 +342,7 @@
           // identical rule.
           if (p === 0x1F00) return 'WebKit';
           if (p === 0x1F01) return 'WebKit WebGL';
-          const isRenderer = p === gl.RENDERER || p === UNMASKED_RENDERER;
+          const isRenderer = p === 0x1F01 || p === UNMASKED_RENDERER;
           return isRenderer ? GPU_RENDERER_STRING : GPU_VENDOR_STRING;
         }
 
@@ -346,28 +356,44 @@
         // installed value and the wrapper is marked, so a second ISOLATED
         // injection cannot wrap it again.
         if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(proto.getSupportedExtensions)) {
+          // IMP-03: the filtered + shuffled list is a pure function of the
+          // context's native list and the seed. It used to be rebuilt (and
+          // re-hashed once per extension) on every call; cache it per context
+          // and hand back a fresh slice so one caller's mutation cannot poison
+          // the next read.
+          const extensionCache = new WeakMap();
           proto.getSupportedExtensions = function () {
-            const list = origGetSupportedExtensions.call(this);
+            const list = origGetSupportedExtensions.apply(this, arguments);
             if (!Array.isArray(list)) return list;
-            // ORACLE-11: the SET came from the host, so it named the real GPU
-            // through the family-specific names (PVRTC is Apple, sRGB S3TC is
-            // D3D11). Only names in the persona family's allowlist survive, and
-            // the filter runs whether or not shuffling is on - the order is only
-            // a tell, the contradiction is the leak. getExtension() filters by
-            // the SAME allowlist below, so the two answers cannot disagree.
-            const filtered = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
-            if (!shuffleExt) return filtered;
-            // Seed-keyed Fisher-Yates: the SET is identical to native, only the
-            // order varies. A plain .reverse() produced the same order on every
-            // machine, which no real browser does.
-            const out = filtered.slice();
-            if (!hashString) return out;
-            const s = (seed >>> 0) || 0;
-            for (let i = out.length - 1; i > 0; i--) {
-              const j = hashString(s + ':wglext:' + i + ':' + out[i]) % (i + 1);
-              const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+            let cached = extensionCache.get(this);
+            let same = !!cached && cached.source.length === list.length;
+            if (same) {
+              for (let i = 0; i < list.length; i++) {
+                if (cached.source[i] !== list[i]) { same = false; break; }
+              }
             }
-            return out;
+            if (!same) {
+              // ORACLE-11: the SET came from the host, so it named the real GPU
+              // through the family-specific names (PVRTC is Apple, sRGB S3TC is
+              // D3D11). Only names in the persona family's allowlist survive, and
+              // the filter runs whether or not shuffling is on - the order is only
+              // a tell, the contradiction is the leak. getExtension() filters by
+              // the SAME allowlist below, so the two answers cannot disagree.
+              const out = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
+              if (shuffleExt && hashString) {
+                // Seed-keyed Fisher-Yates: the SET is identical to native, only the
+                // order varies. A plain .reverse() produced the same order on every
+                // machine, which no real browser does.
+                const s = (seed >>> 0) || 0;
+                for (let i = out.length - 1; i > 0; i--) {
+                  const j = hashString(s + ':wglext:' + i + ':' + out[i]) % (i + 1);
+                  const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+                }
+              }
+              cached = { source: list.slice(), value: out };
+              extensionCache.set(this, cached);
+            }
+            return cached.value.slice();
           };
           if (globalThis.ssStealth) globalThis.ssStealth.markPatched(proto.getSupportedExtensions);
         }
@@ -381,9 +407,25 @@
       if (proto.getExtension) {
         const origGetExtension = proto.getExtension;
         if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(proto.getExtension)) {
-          proto.getExtension = function (name) {
-            if (typeof name === 'string' && !GL_ALLOWED_EXTENSIONS.has(name)) return null;
-            return origGetExtension.call(this, name);
+          proto.getExtension = function () {
+            // BUG-28: a zero-argument call must reach the native method and
+            // throw its own TypeError instead of being coerced to "undefined".
+            if (arguments.length === 0) return origGetExtension.apply(this, arguments);
+            const name = arguments[0];
+            // BUG-27: WebIDL converts the name with ToString. A Symbol still
+            // throws (delegate so the native TypeError stands), while strings,
+            // boxed strings and `{toString}` objects are coerced ONCE and the
+            // coerced value decides allowlist membership. `getExtension` and
+            // `getSupportedExtensions` now answer from the same set.
+            if (typeof name === 'symbol') return origGetExtension.apply(this, arguments);
+            let extensionName;
+            try {
+              extensionName = String(name);
+            } catch (_) {
+              return origGetExtension.apply(this, arguments);
+            }
+            if (!GL_ALLOWED_EXTENSIONS_UPPER.has(extensionName.toUpperCase())) return null;
+            return origGetExtension.call(this, extensionName);
           };
           if (globalThis.ssStealth) globalThis.ssStealth.markPatched(proto.getExtension);
         }
@@ -404,7 +446,10 @@
         // GAP-85: same rule as getParameter above.
         if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(proto.getShaderPrecisionFormat)) {
           proto.getShaderPrecisionFormat = function (shaderType, precisionType) {
-            const real = origPrecisionFormat.call(this, shaderType, precisionType);
+            // BUG-28: both arguments are required by the IDL; a short call must
+            // hit the native method and throw its TypeError.
+            if (arguments.length < 2) return origPrecisionFormat.apply(this, arguments);
+            const real = origPrecisionFormat.apply(this, arguments);
             if (!real || typeof real.precision !== 'number' || !hashString) return real;
             const shifted = real.precision > 0 &&
               (hashString(((seed >>> 0) || 0) + ':wglprec:' + shaderType + ':' + precisionType) % 2) === 1

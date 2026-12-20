@@ -118,11 +118,98 @@
         // stable member per name; forwarding against the receiver handed the
         // Proxy to a native accessor, which raises Illegal invocation.
         const batteryBoundMembers = new Map();
-        const spoofedBattery = new Proxy(battery, {
+        // BUG-34: forwarding listeners to the real BatteryManager delivered an
+        // event whose target/currentTarget was the REAL battery, so a
+        // levelchange handler read the real level through `this`/`event.target`.
+        // Wrap every listener shape (function and {handleEvent}) so the event
+        // it sees has this proxy as target/currentTarget and the spoofed
+        // fields; removal maps back to the wrapper actually registered.
+        const batteryListenerMap = new WeakMap();
+        const batteryOnHandlers = new Map();
+        const isBatteryHandler = (prop) => typeof prop === 'string' && /^on[a-z]/.test(prop);
+        const captureOf = (options) =>
+          typeof options === 'boolean' ? options : !!(options && options.capture);
+        const isBatteryListener = (listener) =>
+          typeof listener === 'function' ||
+          !!(listener && typeof listener.handleEvent === 'function');
+        const wrappedBatteryListenerFor = (listener, capture) => {
+          const perListener = batteryListenerMap.get(listener);
+          return perListener ? perListener.get(capture) : undefined;
+        };
+        let spoofedBattery = null;
+
+        // BUG-34 / MAIN parity: the event's target/currentTarget are the proxy;
+        // other event fields are the native ones (a real BatteryManager event
+        // carries no `level` property of its own).
+        const wrapBatteryEvent = (event) => {
+          if (!event || typeof event !== 'object') return event;
+          try {
+            return new Proxy(event, {
+              get (t, prop) {
+                if (prop === 'target' || prop === 'currentTarget') return spoofedBattery;
+                const v = t[prop];
+                return typeof v === 'function' ? v.bind(t) : v;
+              }
+            });
+          } catch (_) {
+            return event;
+          }
+        };
+        const wrapBatteryListener = (listener, capture) => {
+          if (!isBatteryListener(listener)) return listener;
+          let perListener = batteryListenerMap.get(listener);
+          if (!perListener) {
+            perListener = new Map();
+            batteryListenerMap.set(listener, perListener);
+          }
+          if (perListener.has(capture)) return perListener.get(capture);
+          let wrapped;
+          if (typeof listener === 'function') {
+            wrapped = function (event) {
+              return listener.call(spoofedBattery, wrapBatteryEvent(event));
+            };
+          } else {
+            wrapped = {
+              handleEvent: function (event) {
+                return listener.handleEvent.call(listener, wrapBatteryEvent(event));
+              }
+            };
+          }
+          perListener.set(capture, wrapped);
+          return wrapped;
+        };
+        const batteryAddEventListener = function addEventListener (type, listener) {
+          const args = Array.prototype.slice.call(arguments);
+          if (args.length > 1) args[1] = wrapBatteryListener(listener, captureOf(args[2]));
+          return battery.addEventListener.apply(battery, args);
+        };
+        const batteryRemoveEventListener = function removeEventListener (type, listener) {
+          const args = Array.prototype.slice.call(arguments);
+          if (args.length > 1) {
+            args[1] = wrappedBatteryListenerFor(listener, captureOf(args[2])) || listener;
+          }
+          return battery.removeEventListener.apply(battery, args);
+        };
+        const batteryAddListener = function addListener (listener) {
+          return battery.addListener(wrapBatteryListener(listener, false));
+        };
+        const batteryRemoveListener = function removeListener (listener) {
+          return battery.removeListener(wrappedBatteryListenerFor(listener, false) || listener);
+        };
+
+        spoofedBattery = new Proxy(battery, {
           get (target, prop) {
             if (prop === 'level') return spoofedLevel;
             if (prop === 'chargingTime') return spoofedChargingTime;
             if (prop === 'dischargingTime') return spoofedDischargingTime;
+            if (prop === 'addEventListener') return batteryAddEventListener;
+            if (prop === 'removeEventListener') return batteryRemoveEventListener;
+            if (prop === 'addListener') return batteryAddListener;
+            if (prop === 'removeListener') return batteryRemoveListener;
+            if (isBatteryHandler(prop)) {
+              if (batteryOnHandlers.has(prop)) return batteryOnHandlers.get(prop);
+              return Reflect.get(target, prop, target);
+            }
             const value = Reflect.get(target, prop, target);
             if (typeof value !== 'function') return value;
             let bound = batteryBoundMembers.get(prop);
@@ -131,6 +218,24 @@
               batteryBoundMembers.set(prop, bound);
             }
             return bound;
+          },
+          set (target, prop, value) {
+            if (isBatteryHandler(prop)) {
+              // Register a wrapper with the native accessor so a fired event
+              // reaches the page handler with this proxy and the spoofed event.
+              // Reading the property returns the page's own handler, as native.
+              if (typeof value === 'function') {
+                batteryOnHandlers.set(prop, value);
+                try {
+                  return Reflect.set(target, prop, function (event) {
+                    return value.call(spoofedBattery, wrapBatteryEvent(event));
+                  }, target);
+                } catch (_) { return true; }
+              }
+              batteryOnHandlers.delete(prop);
+              return Reflect.set(target, prop, value, target);
+            }
+            return Reflect.set(target, prop, value, target);
           }
         });
 
@@ -247,6 +352,64 @@
       const baseBytes = performance.memory ? (performance.memory.usedJSHeapSize || 10000000) : 10000000;
       const memBytesNoise = Math.floor(baseBytes * 0.1);
 
+      // BUG-35: perturbing only the total left every breakdown.bytes untouched,
+      // so summing the breakdown recovered the real value and contradicted
+      // `bytes`. Scale the whole tree by the same derived ratio; top-level
+      // rounding is distributed so the sum equals the reported total exactly.
+      // Mirrors the MAIN-world rule.
+      function scaleMemoryTree (value, ratio) {
+        if (Array.isArray(value)) return value.map(function (item) { return scaleMemoryTree(item, ratio); });
+        if (value && typeof value === 'object') {
+          const copy: any = {};
+          for (const key in value) {
+            if (key === 'bytes' && typeof value[key] === 'number' &&
+                isFinite(value[key]) && value[key] >= 0) {
+              copy[key] = Math.max(0, Math.round(value[key] * ratio));
+            } else {
+              copy[key] = scaleMemoryTree(value[key], ratio);
+            }
+          }
+          return copy;
+        }
+        return value;
+      }
+      function scaleMemoryBreakdown (entries, targetBytes) {
+        let realTotal = 0;
+        const numeric = [];
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
+              isFinite(entry.bytes) && entry.bytes >= 0) {
+            realTotal += entry.bytes;
+            numeric.push(i);
+          }
+        }
+        const ratio = realTotal > 0 ? targetBytes / realTotal : 0;
+        const scaled = entries.map(function (entry) { return scaleMemoryTree(entry, ratio); });
+        if (numeric.length > 0) {
+          const remainders = [];
+          let summed = 0;
+          for (let n = 0; n < numeric.length; n++) {
+            const index = numeric[n];
+            const exact = entries[index].bytes * ratio;
+            const floor = Math.floor(exact);
+            scaled[index].bytes = floor;
+            summed += floor;
+            remainders.push({ index: index, remainder: exact - floor });
+          }
+          remainders.sort(function (a, b) {
+            return b.remainder - a.remainder || a.index - b.index;
+          });
+          let remaining = targetBytes - summed;
+          for (let r = 0; r < remainders.length && remaining > 0; r++) {
+            scaled[remainders[r].index].bytes += 1;
+            remaining--;
+          }
+          if (remaining > 0) scaled[numeric[0]].bytes += remaining;
+        }
+        return scaled;
+      }
+
       const spoofedMeasureMem = function () {
         globalThis.ssJitter();
         // PROP-18: this was an unguarded `ssStatsTracker.increment()` inside a
@@ -258,12 +421,19 @@
         return origMeasureMem.call(this).then(function (result) {
           if (!result || typeof result !== 'object') return result;
           const noiseHash = hashString ? hashString(sensorSeed + ':membytes:' + baseBytes) : 0;
-          const perturbedBytes = Math.max(0, result.bytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
-          return {
-            bytes: Math.floor(perturbedBytes),
-            breakdown: result.breakdown || [],
-            callable: result.callable
-          };
+          const realBytes = (typeof result.bytes === 'number' && isFinite(result.bytes) && result.bytes >= 0)
+            ? result.bytes : 0;
+          const perturbedBytes = Math.max(0,
+            realBytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
+          const targetBytes = Math.floor(perturbedBytes);
+          // BUG-35: copy the native record, preserve every key it carried, and
+          // scale the breakdown so summing it still gives the total.
+          const out = Object.assign({}, result);
+          out.bytes = targetBytes;
+          if (Array.isArray(result.breakdown)) {
+            out.breakdown = scaleMemoryBreakdown(result.breakdown, targetBytes);
+          }
+          return out;
         });
       };
 

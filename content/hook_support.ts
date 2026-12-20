@@ -100,7 +100,12 @@
    * @returns {void}
    */
   function jitter (): void {
-    if (globalThis.ssTimingUtils) globalThis.ssTimingUtils.randomDelaySync();
+    // BUG-19: existence alone is not enough - a stub or partial realm can
+    // publish `ssTimingUtils` without one of the methods, and calling it threw
+    // from inside every hooked getter. Check each method is callable, the same
+    // guard `hookTrack` applies to `increment`.
+    const t = globalThis.ssTimingUtils;
+    if (t && typeof t.randomDelaySync === 'function') t.randomDelaySync();
   }
   globalThis.ssJitter = jitter;
 
@@ -110,10 +115,10 @@
    * @returns {void}
    */
   function jitterFull (): void {
-    if (globalThis.ssTimingUtils) {
-      globalThis.ssTimingUtils.randomDelaySync();
-      globalThis.ssTimingUtils.executionJitter();
-    }
+    const t = globalThis.ssTimingUtils;
+    if (!t) return;
+    if (typeof t.randomDelaySync === 'function') t.randomDelaySync();
+    if (typeof t.executionJitter === 'function') t.executionJitter();
   }
   globalThis.ssJitterFull = jitterFull;
 
@@ -124,7 +129,8 @@
    * @returns {void}
    */
   function jitterExecution (): void {
-    if (globalThis.ssTimingUtils) globalThis.ssTimingUtils.executionJitter();
+    const t = globalThis.ssTimingUtils;
+    if (t && typeof t.executionJitter === 'function') t.executionJitter();
   }
   globalThis.ssJitterExecution = jitterExecution;
 

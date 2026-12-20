@@ -287,7 +287,7 @@ export async function run (h) {
     /const reloaded = await reloadTabsForOrigin\(origin\);\n\s+toast\('Paused on '/.test(optionsJs),
     'the pause is stored and the open tab keeps running the hooks');
   h.assert('UI-06 saving an override reloads that origin',
-    /const reloaded = await reloadTabsForOrigin\(origin\);\n\s+toast\('Override saved for '/.test(optionsJs),
+    /const reloaded = await reloadTabsForOrigin\(origin\);\n\s+toast\(\(afterEntry \? 'Override saved for '/.test(optionsJs),
     'an override that never reaches the page looks saved and does nothing');
   const rotationCopy = /<p class="muted card-note">([^<]+)<\/p>/.exec(optionsHtml);
   h.assert('UI-07 the manual-rotation copy no longer promises "every open tab"',
@@ -788,6 +788,27 @@ export async function run (h) {
     JSON.stringify(payload.scope));
   h.assert('FEAT-03 the scope declares the per-origin default explicitly',
     payload.scope.default === 'per-origin', String(payload.scope.default));
+  // BUG-44: no web tab is not a protected origin, and the effective per-origin
+  // decision travels with the report.
+  const noTabPayload = pure.buildDiagnosticsPayload({
+    diagnostics: {}, version: '1.4.2',
+    scope: { origin: null, protected: null, persona: 'auto', perOriginFingerprint: false, pausedSites: 0, overrides: 0 }
+  });
+  h.assert('BUG-44 a copied report with no web tab does not claim protection',
+    noTabPayload.scope.origin === null && noTabPayload.scope.protected === null &&
+    noTabPayload.scope.perOriginFingerprint === false,
+    JSON.stringify(noTabPayload.scope));
+  const absentScopePayload = pure.buildDiagnosticsPayload({ scope: {} });
+  h.assert('BUG-44 an unresolved scope stays null instead of defaulting to protected',
+    absentScopePayload.scope.protected === null &&
+    absentScopePayload.scope.perOriginFingerprint === null &&
+    absentScopePayload.scope.pausedSites === null &&
+    absentScopePayload.scope.overrides === null,
+    JSON.stringify(absentScopePayload.scope));
+  const errorScopePayload = pure.buildDiagnosticsPayload({ scope: { origin: 'https://a.example', readError: 'storage is locked' } });
+  h.assert('BUG-44 a failed scope read travels with the report instead of being hidden',
+    errorScopePayload.scope.readError === 'storage is locked' && errorScopePayload.scope.protected === null,
+    JSON.stringify(errorScopePayload.scope));
   h.assert('FEAT-03 the diagnostics themselves are included',
     payload.diagnostics.failedInstallers === 2, JSON.stringify(payload.diagnostics));
   h.assert('FEAT-03 the payload never carries the salt',
@@ -1048,7 +1069,7 @@ export async function run (h) {
   h.assert('GAP-14 the popup storage and delta helpers are a marked, executable block',
     popupStorageBlock.indexOf('async function writeSiteSettings (') !== -1 &&
     popupStorageBlock.indexOf('async function writeSiteSettingsLocally (') !== -1 &&
-    popupStorageBlock.indexOf('applySiteSettingDeltas(data.ss_site_settings') !== -1,
+    popupStorageBlock.indexOf('applySiteSettingDeltas(validSiteSettings(data.ss_site_settings)') !== -1,
     'a marker moved, so the fallback assertions below would test nothing');
   const popupWriteFactory = new Function('chrome', 'toast', sharedDeltaBlock + '\n' + popupStorageBlock
     + '\nreturn { writeSiteSettings: writeSiteSettings };');
@@ -1076,6 +1097,47 @@ export async function run (h) {
     popupJs.indexOf('function applySiteSettingDeltas (') === -1 &&
     popupJs.indexOf('Object.assign({}, next || {})') === -1,
     'the dead-channel path still writes the map it read at click time');
+
+  // BUG-41: corrupt values are never spread into a fallback write.
+  const popupCorruptMap = makeChrome({ throwMessage: true });
+  popupCorruptMap.state.local.ss_site_settings = 'garbage';
+  const popupCorruptMapResult = await popupWriteFactory(popupCorruptMap.chrome, function () {}).writeSiteSettings(
+    { 'https://a.example': { enabled: false, reason: 'Paused in popup' } }, {}
+  );
+  const popupCorruptMapStore = popupCorruptMap.state.local.ss_site_settings;
+  h.assert('BUG-41 the popup fallback replaces a corrupt site-settings string with a clean map',
+    popupCorruptMapResult === true && popupCorruptMapStore && typeof popupCorruptMapStore === 'object' &&
+    !Array.isArray(popupCorruptMapStore) && Object.keys(popupCorruptMapStore).join(',') === 'https://a.example' &&
+    popupCorruptMapStore['https://a.example'].enabled === false &&
+    popupCorruptMap.state.calls.indexOf('local:remove:ss_site_settings') !== -1,
+    JSON.stringify({ result: popupCorruptMapResult, store: popupCorruptMapStore, calls: popupCorruptMap.state.calls }));
+  const popupCorruptEntry = makeChrome({ throwMessage: true });
+  popupCorruptEntry.state.local.ss_site_settings = {
+    'https://a.example': 'garbage',
+    'https://b.example': { enabled: false, reason: 'Paused in options' }
+  };
+  const popupCorruptEntryResult = await popupWriteFactory(popupCorruptEntry.chrome, function () {}).writeSiteSettings(
+    { 'https://a.example': { persona: 'mac' }, 'https://b.example': { enabled: false, reason: 'Paused in options' } },
+    { 'https://a.example': {}, 'https://b.example': { enabled: false, reason: 'Paused in options' } }
+  );
+  const popupCorruptEntryStore = popupCorruptEntry.state.local.ss_site_settings;
+  h.assert('BUG-41 the popup fallback never spreads a corrupt entry into character fields',
+    popupCorruptEntryResult === true &&
+    popupCorruptEntryStore['https://a.example'].persona === 'mac' &&
+    popupCorruptEntryStore['https://a.example']['0'] === undefined &&
+    popupCorruptEntryStore['https://b.example'].enabled === false,
+    JSON.stringify(popupCorruptEntryStore));
+  h.assert('BUG-41 a failed click-time read in the popup is reported, never treated as an empty store',
+    /const rawRead = await storageGet\(\['ss_site_settings'\]\);[\s\S]{0,500}if \(lastStorageError\) \{\s*\n\s*toast\('Could not read this site: ' \+ lastStorageError\);/.test(popupJs) &&
+    /let siteWritePending = false;/.test(popupJs) &&
+    /toggle\.disabled = true;/.test(popupJs) &&
+    popupJs.indexOf('siteWritePending = true;') !== -1,
+    'Resume after a failed read still reports success');
+  h.assert('BUG-44 both popup init paths reject into reportInitFailure',
+    /function reportInitFailure \(error\)/.test(popupJs) &&
+    /if \(document\.readyState === 'loading'\) \{\s*\n\s*document\.addEventListener\('DOMContentLoaded', function \(\) \{ main\(\)\.catch\(reportInitFailure\); \}\);/.test(popupJs) &&
+    /\} else \{\s*\n\s*main\(\)\.catch\(reportInitFailure\);/.test(popupJs),
+    'an early DOMContentLoaded rejection still leaves the popup stuck on Checking');
 
   h.assert('CORE-02 the popup writes through the same message',
     popupJs.indexOf("chrome.runtime.sendMessage({ type: 'SS_UPDATE_SITE_SETTING', updates: origins }") !== -1,
@@ -1158,7 +1220,7 @@ export async function run (h) {
   h.assert('GAP-33 the toggle refuses before it reads storage or messages the worker',
     popupJs.indexOf('if (!protectable) {') !== -1 &&
     popupJs.indexOf('if (!protectable) {') <
-      popupJs.indexOf("const store = (await storageGet(['ss_site_settings'])).ss_site_settings || {};"),
+      popupJs.indexOf("const rawRead = await storageGet(['ss_site_settings']);"),
     'an unprotectable tab still writes a delta the worker throws away');
 
   const allDroppedChrome = makeChrome({
@@ -1205,11 +1267,16 @@ export async function run (h) {
     const toasts = [];
     const reloads = [];
     const writes = [];
-    const store = {};
+    const store = Object.assign({}, opts.seedStore || {});
     const chromeStub = {
       runtime: {
         lastError: null,
-        sendMessage: function () { return Promise.resolve({ success: false, code: 'no-worker' }); }
+        sendMessage: function () {
+          // BUG-05: only a dead channel (no reply at all) reaches the local
+          // fallback now. An explicit reply object is never a dead channel.
+          if (opts.reply !== undefined) return Promise.resolve(opts.reply);
+          return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
+        }
       },
       tabs: {
         query: function () {
@@ -1287,6 +1354,37 @@ export async function run (h) {
     cleanLog.writes.indexOf('ss_salt_generation') === -1,
     JSON.stringify(cleanLog.toasts) + ' writes: ' + JSON.stringify(cleanLog.writes));
 
+  // BUG-04: the fallback collects every stored `ss_salt:*` override, including
+  // an origin with no settings row and no protected-origin entry.
+  const saltLog = await runResetHandler({
+    seedStore: {
+      ss_salt: 'install-salt',
+      'ss_salt:https://unlisted.example': 'override-salt',
+      ss_salt_generation: 4,
+      ssConfig: { canvasNoiseStrength: 2 }
+    }
+  });
+  h.assert('BUG-04 the fallback wipes every stored per-origin salt override',
+    saltLog.store.ss_salt === undefined &&
+    saltLog.store['ss_salt:https://unlisted.example'] === undefined &&
+    saltLog.store.ss_salt_generation === 4 &&
+    saltLog.store.ssConfig && saltLog.store.ssConfig.canvasNoiseStrength === 2 &&
+    saltLog.reloads.length === 2,
+    JSON.stringify({ store: saltLog.store, reloads: saltLog.reloads }));
+
+  // BUG-05: a worker that answers `worker-timeout` (or any explicit failure) is
+  // still alive. The popup must not wipe salts or reload tabs underneath it.
+  const timeoutLog = await runResetHandler({ reply: { success: false, code: 'worker-timeout', error: 'worker timeout' } });
+  h.assert('BUG-05 a worker-timeout reply runs no local fallback rotation',
+    timeoutLog.reloads.length === 0 && timeoutLog.writes.length === 0 &&
+    timeoutLog.toasts.length === 1 && /still running in the background/i.test(timeoutLog.toasts[0]),
+    JSON.stringify({ toasts: timeoutLog.toasts, reloads: timeoutLog.reloads, writes: timeoutLog.writes }));
+  const refusedLog = await runResetHandler({ reply: { success: false, code: 'rotation-failed', error: 'browsing data removal failed' } });
+  h.assert('BUG-05 an explicit rotation failure reports the refusal without a local fallback',
+    refusedLog.reloads.length === 0 && refusedLog.writes.length === 0 &&
+    refusedLog.toasts.length === 1 && /Rotation failed: browsing data removal failed/.test(refusedLog.toasts[0]),
+    JSON.stringify({ toasts: refusedLog.toasts, reloads: refusedLog.reloads, writes: refusedLog.writes }));
+
   // -------------------------------------------------------------------------
   // GAP-53: the shared copy is ONE definition, and both pages load it.
   //
@@ -1362,15 +1460,28 @@ export async function run (h) {
     'the block moved back inline and cannot be exercised');
   const describe = new Function(rotationCopyBlock + '\nreturn describeNextRotation;')();
   const lastRotation = new Date(Date.now() - 3600000).toISOString();
-  const startupCopy = describe({ lastRotation: lastRotation },
-    { autoRotateFingerprint: false, rotateOnStartup: true });
+  const startupCopy = describe({ enabled: true, source: 'startup', rotateOnStartup: true, lastRotation: lastRotation }, Date.now());
   h.assert('P-1 the identity card does not call a startup schedule "off"',
     startupCopy.indexOf('off') === -1 && /start/i.test(startupCopy),
     'describeNextRotation() = ' + startupCopy);
-  const idleCopy = describe({ lastRotation: lastRotation },
-    { autoRotateFingerprint: false, rotateOnStartup: false });
+  const idleCopy = describe({ enabled: false, nextRotation: null, lastRotation: lastRotation }, Date.now());
   h.assert('P-1 a genuinely idle rotation is still reported as off',
     idleCopy === 'Automatic rotation is off', 'describeNextRotation() = ' + idleCopy);
+  // BUG-39: per-origin schedules are named from the worker status, and a
+  // schedule with no stored timestamp counts a full interval from now.
+  const now = Date.parse('2026-01-01T00:00:00.000Z');
+  const perOriginCopy = describe({ enabled: true, source: 'per-origin', intervalHours: 6, nextRotation: '2026-01-01T02:00:00.000Z' }, now);
+  h.assert('BUG-39 a per-origin-only schedule is named instead of reported off',
+    /per site/.test(perOriginCopy) && /next in 2h 0m/.test(perOriginCopy) && perOriginCopy.indexOf(' off') === -1,
+    'describeNextRotation() = ' + perOriginCopy);
+  const unanchoredCopy = describe({ enabled: true, source: 'global', intervalHours: 24, nextRotation: null }, now);
+  h.assert('BUG-39 an enabled schedule with no timestamp counts from now',
+    /next in 24h 0m/.test(unanchoredCopy) && unanchoredCopy.indexOf('No rotation') === -1,
+    'describeNextRotation() = ' + unanchoredCopy);
+  const unavailableCopy = describe(null, now, 'the background worker did not answer');
+  h.assert('BUG-39 an unavailable schedule says so instead of claiming rotation is off',
+    /unavailable/i.test(unavailableCopy) && unavailableCopy.indexOf('is off') === -1,
+    'describeNextRotation() = ' + unavailableCopy);
 
   const rotationStripBlock = sliceFrom(popupJs,
     '// --- rotation strip rendering (P-1) begin ---', '// --- rotation strip rendering (P-1) end ---');
@@ -1404,6 +1515,12 @@ export async function run (h) {
   h.assert('P-1 the global strip still prints its interval and a real countdown',
     globalStrip.status === 'Every 24h' && /h|min/.test(globalStrip.next),
     JSON.stringify(globalStrip));
+  // BUG-39: an enabled schedule with no dated next fire counts a full interval
+  // from now, exactly like the worker's own status answer.
+  const unanchoredStrip = paintStrip({ enabled: true, source: 'global', intervalHours: 24, nextRotation: null });
+  h.assert('BUG-39 the popup counts an enabled schedule with no timestamp from now',
+    unanchoredStrip.next !== '-' && /24 h/.test(unanchoredStrip.next),
+    JSON.stringify(unanchoredStrip));
 
   // -------------------------------------------------------------------------
   // POPUP-06 / IP-55 - the diagnostics row and the palette

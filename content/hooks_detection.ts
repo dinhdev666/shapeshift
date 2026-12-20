@@ -35,9 +35,57 @@
       if (real >= 10 * QUOTA_GB) return real;
       return Math.max(real, 10 * QUOTA_GB + (hashString(seed + ':quota:granted') % QUOTA_GB));
     }
-    function normalizeUsage (used) {
+    function normalizeUsage (used, quota) {
       const real = (typeof used === 'number' && isFinite(used) && used >= 0) ? used : 0;
-      return real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+      let candidate = real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+      // BUG-35: the added spread could push usage past a normalised quota (the
+      // quota is left untouched when the host already granted >= 10 GiB, so a
+      // near-full origin ended up with usage > quota). Cap within the granted
+      // headroom; both worlds apply the same cap.
+      if (typeof quota === 'number' && isFinite(quota) && quota >= 0 && candidate > quota) {
+        candidate = quota;
+      }
+      return candidate;
+    }
+    // BUG-35: usageDetails used to be passed through untouched, so summing its
+    // entries recovered the real usage while the top-level total had been
+    // perturbed. Scale each numeric byte field by the same ratio and distribute
+    // rounding by largest remainder (key order breaks ties), so the entries
+    // still sum to exactly the reported total. Mirrors the MAIN-world rule.
+    function scaleUsageDetails (details, usage) {
+      const scaled = Object.assign({}, details);
+      const keys = [];
+      let realTotal = 0;
+      for (const key in details) {
+        if (!Object.prototype.hasOwnProperty.call(details, key)) continue;
+        const value = details[key];
+        if (typeof value === 'number' && isFinite(value) && value >= 0) {
+          keys.push(key);
+          realTotal += value;
+        }
+      }
+      if (keys.length === 0) return scaled;
+      const ratio = realTotal > 0 ? usage / realTotal : 0;
+      const remainders = [];
+      let summed = 0;
+      for (let k = 0; k < keys.length; k++) {
+        const key = keys[k];
+        const exact = details[key] * ratio;
+        const floor = Math.floor(exact);
+        scaled[key] = floor;
+        summed += floor;
+        remainders.push({ key: key, remainder: exact - floor });
+      }
+      remainders.sort(function (a, b) {
+        return b.remainder - a.remainder || (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0));
+      });
+      let remaining = usage - summed;
+      for (let r = 0; r < remainders.length && remaining > 0; r++) {
+        scaled[remainders[r].key] += 1;
+        remaining--;
+      }
+      if (remaining > 0) scaled[keys[0]] += remaining;
+      return scaled;
     }
 
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, debug, 'detection');
@@ -83,11 +131,16 @@
           // `estimate` below.
           const installedQuery = globalThis.ssDefineInterfaceMethod(
             navigator.webkitTemporaryStorage, 'queryUsageAndQuota',
-            function queryUsageAndQuota (successCallback, errorCallback) {
+            function queryUsageAndQuota () {
               globalThis.ssJitter();
 
               log('[shapeshift][detection] queryUsageAndQuota called');
 
+              const successCallback = arguments[0];
+              const errorCallback = arguments[1];
+              if (typeof successCallback !== 'function') {
+                return origQuery.apply(this, arguments);
+              }
               // Wrap success callback to normalize quota values
               const wrappedSuccess = function(usedBytes, grantedBytes) {
                 // Normalize quota to appear as normal browsing
@@ -95,7 +148,7 @@
                 // ORACLE-19: same helpers, same keys as the MAIN world, so this
                 // surface and navigator.storage.estimate() report one figure.
                 const normalizedGranted = normalizeQuota(grantedBytes);
-                const normalizedUsed = normalizeUsage(usedBytes);
+                const normalizedUsed = normalizeUsage(usedBytes, normalizedGranted);
 
                 log(`[shapeshift][detection] Normalized quota: ${grantedBytes} → ${normalizedGranted}`);
 
@@ -137,14 +190,19 @@
             // fired below 1 GB, so a browser that granted 2 GB kept its real
             // number here while queryUsageAndQuota() inflated the same value -
             // the two surfaces disagreed above the threshold.
-            if (typeof out.quota === 'number') {
-              out.quota = normalizeQuota(out.quota);
-              log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
-            }
+            const normalizedQuota = normalizeQuota(out.quota);
+            out.quota = normalizedQuota;
+            log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
 
-            // Add a stable amount of usage, from the same key MAIN uses.
+            // Add a stable amount of usage, from the same key MAIN uses, and
+            // keep a usageDetails breakdown consistent with the new total.
             if (out.usage !== undefined) {
-              out.usage = normalizeUsage(out.usage);
+              const normalizedUsage = normalizeUsage(out.usage, normalizedQuota);
+              out.usage = normalizedUsage;
+              if (out.usageDetails && typeof out.usageDetails === 'object' &&
+                  !Array.isArray(out.usageDetails)) {
+                out.usageDetails = scaleUsageDetails(out.usageDetails, normalizedUsage);
+              }
             }
 
             return out;

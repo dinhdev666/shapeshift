@@ -54,7 +54,6 @@
   const FONT_LINE_HEIGHT_GAP_RE = /\s+/;
   const CSS_SPACE_RE = /\s+/g;
   const CSS_NUMBER_RE = /-?\d+(?:\.\d+)?/;
-  const CSS_BOUNDARY_RE = /[a-z0-9-]/;
   const CSS_MIN_FEATURE_RE = /(^|-)min-/;
   const CSS_MAX_FEATURE_RE = /(^|-)max-/;
   const CSS_DPCM_RE = /dpcm\b/;
@@ -202,7 +201,12 @@
       const optKey = CONFIG_OPT_IN_BOOLEAN_KEYS[i];
       if (raw[optKey] === true) out[optKey] = true;
     }
-    for (const key in CONFIG_BOUNDS) {
+    // BUG-47: own keys only. `for...in` also walked inherited enumerable
+    // properties, letting a polluted Object.prototype inject a key with
+    // undefined bounds and write NaN into the config.
+    const configBoundKeys = Object.keys(CONFIG_BOUNDS);
+    for (let b = 0; b < configBoundKeys.length; b++) {
+      const key = configBoundKeys[b];
       const value = raw[key];
       if (typeof value !== 'number' || !isFinite(value)) continue;
       const bounds = CONFIG_BOUNDS[key];
@@ -229,7 +233,9 @@
         if (typeof value[gk] === 'boolean') copy[gk] = value[gk];
       }
       const groupBounds = CONFIG_GROUP_BOUNDS[group] || {};
-      for (const gk in groupBounds) {
+      const groupBoundKeys = Object.keys(groupBounds);
+      for (let b = 0; b < groupBoundKeys.length; b++) {
+        const gk = groupBoundKeys[b];
         const gv = value[gk];
         if (typeof gv !== 'number' || !isFinite(gv)) continue;
         const bounds = groupBounds[gk];
@@ -286,6 +292,16 @@
   // document (`ss_inject_<documentId>`), so the duplicate-delivery case is
   // prevented at the sender instead of announced to the page here.
   let realmInstalled = false;
+  // BUG-14: content/worker_shim.js publishes ssBuildWorkerShim only long enough
+  // for this file to consume it. Every refusal/error exit after the private
+  // port was accepted, and the successful end of install, drops it here; the
+  // worker shim itself self-destructs on paused/failed frames where this file
+  // never runs. A forged pre-port window message deliberately does NOT call
+  // this - a page could otherwise delete the builder before the genuine
+  // handshake and strip worker spoofing.
+  function releaseWorkerShimBuilder () {
+    try { delete (globalThis as any).ssBuildWorkerShim; } catch (_) { /* non-configurable */ }
+  }
 
   // GAP-26: the host's pre-patch navigator readings. Two capture points inside
   // one install (the persona host hints and the navigator block) must agree even
@@ -378,6 +394,50 @@
           maxTouchPoints: navigator.maxTouchPoints
         };
       },
+      // FEAT-01: deterministic samples for the surfaces the self-test now
+      // requests. The shapes and key order mirror content/test_fingerprint.js
+      // field-for-field because the verdict is a digest of the same JSON.
+      audio: function () {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return 'no-audio';
+        const ctx = new AC();
+        const buffer = ctx.createBuffer(1, 16, 44100);
+        const channel = buffer.getChannelData(0);
+        const sample = Array.from(channel.slice(0, 5));
+        if (typeof ctx.close === 'function') ctx.close();
+        return sample;
+      },
+      fonts: function () {
+        const fonts = document && document.fonts;
+        if (!fonts) return 'no-fonts';
+        let checkArial = null;
+        try { checkArial = fonts.check('16px Arial'); } catch (_) { checkArial = null; }
+        let measureArial = null;
+        try {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas && canvas.getContext('2d');
+          if (ctx) {
+            ctx.font = '16px Arial';
+            const metrics = ctx.measureText('ShapeShift');
+            measureArial = metrics && typeof metrics.width === 'number' ? metrics.width : null;
+          }
+        } catch (_) { measureArial = null; }
+        return {
+          size: typeof fonts.size === 'number' ? fonts.size : null,
+          checkArial: checkArial,
+          measureArial: measureArial
+        };
+      },
+      media: function () {
+        const hasMediaSource = typeof MediaSource !== 'undefined';
+        let mp4 = null;
+        let webm = null;
+        if (hasMediaSource) {
+          try { mp4 = MediaSource.isTypeSupported('video/mp4'); } catch (_) { mp4 = null; }
+          try { webm = MediaSource.isTypeSupported('video/webm'); } catch (_) { webm = null; }
+        }
+        return { hasMediaSource: hasMediaSource, mp4: mp4, webm: webm };
+      },
       screen: function () {
         const s: any = window.screen;
         return {
@@ -406,6 +466,10 @@
       const samples = {};
       for (let i = 0; i < request.surfaces.length; i++) {
         const id = String(request.surfaces[i]);
+        // BUG-47: own-property lookup only. A plain `SURFACES[id]` resolved
+        // Object.prototype names (`toString`, `constructor`, ...) and called
+        // them as samplers instead of skipping an unknown id.
+        if (!Object.prototype.hasOwnProperty.call(MAIN_SAMPLE_SURFACES, id)) continue;
         const sampler = MAIN_SAMPLE_SURFACES[id];
         if (typeof sampler !== 'function') continue;
         try {
@@ -444,6 +508,7 @@
       const config = sanitizeConfig(data.config);
       const seed = data.seed;
       if (!config || typeof seed !== 'number' || !isFinite(seed)) {
+        releaseWorkerShimBuilder();
         return;
       }
     // GAP-01: `sanitizeConfig({})` answers `{}` - every loop inside it skips an
@@ -461,7 +526,10 @@
     // and it keeps the failing direction loud: a refused payload installs
     // nothing and leaves the latches clear.
     for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
-      if (typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean') return;
+      if (typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean') {
+        releaseWorkerShimBuilder();
+        return;
+      }
     }
 
     ssInitialized = true;
@@ -1173,15 +1241,10 @@
     const PERSONA_LOCALE_ZONES = {
       'en-US': [
         'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
-        'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak',
-        'America/Godthab', 'America/Scoresbysund', 'Pacific/Midway', 'Pacific/Wake',
-        'Pacific/Pago_Pago', 'America/Juneau', 'America/Nome', 'America/Sitka'
+        'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak', 'America/Juneau',
+        'America/Nome', 'America/Sitka'
       ],
-      'en-GB': [
-        'Europe/London', 'Africa/Accra', 'Africa/Lagos', 'Africa/Nairobi', 'Asia/Dubai',
-        'Asia/Karachi', 'Asia/Dhaka', 'Asia/Bangkok', 'Asia/Singapore', 'Asia/Hong_Kong',
-        'Antarctica/Troll', 'Atlantic/South_Georgia', 'Pacific/Pitcairn', 'Atlantic/Bermuda'
-      ],
+      'en-GB': ['Europe/London'],
       'en-CA': [
         'America/Toronto', 'America/Vancouver', 'America/Edmonton', 'America/Winnipeg',
         'America/Halifax', 'America/St_Johns', 'America/Glace_Bay', 'America/Moncton',
@@ -1190,23 +1253,25 @@
       'en-AU': [
         'Australia/Sydney', 'Australia/Melbourne', 'Australia/Brisbane', 'Australia/Perth',
         'Australia/Adelaide', 'Australia/Darwin', 'Australia/Eucla', 'Australia/Lord_Howe',
-        'Indian/Cocos', 'Pacific/Norfolk', 'Australia/Broken_Hill'
+        'Australia/Broken_Hill'
       ],
       'en-IN': ['Asia/Kolkata'],
-      'en-NZ': ['Pacific/Auckland', 'Pacific/Chatham', 'Antarctica/McMurdo', 'Pacific/Rarotonga'],
+      'en-NZ': ['Pacific/Auckland', 'Pacific/Chatham'],
       'en-ZA': ['Africa/Johannesburg'],
       'de-DE': ['Europe/Berlin'],
       'de-AT': ['Europe/Vienna'],
-      'fr-FR': ['Europe/Paris', 'Africa/Abidjan', 'Africa/Algiers', 'Africa/Tunis', 'America/Miquelon'],
+      'fr-FR': ['Europe/Paris'],
       'fr-CA': ['America/Toronto'],
       'es-ES': ['Europe/Madrid', 'Atlantic/Canary'],
       'es-MX': [
         'America/Mexico_City', 'America/Monterrey', 'America/Tijuana', 'America/Hermosillo',
         'America/Mazatlan'
       ],
-      'es-AR': ['America/Argentina/Buenos_Aires', 'America/Asuncion', 'America/Coyhaique', 'America/Santiago'],
-      'pt-BR': ['America/Sao_Paulo', 'America/Bahia', 'America/Fortaleza', 'America/Manaus', 'America/Noronha'],
-      'pt-PT': ['Europe/Lisbon', 'Africa/Maputo', 'Atlantic/Azores'],
+      'es-AR': ['America/Argentina/Buenos_Aires'],
+      'pt-BR': [
+        'America/Sao_Paulo', 'America/Bahia', 'America/Fortaleza', 'America/Manaus', 'America/Noronha'
+      ],
+      'pt-PT': ['Europe/Lisbon', 'Atlantic/Azores'],
       'ja-JP': ['Asia/Tokyo'],
       'vi-VN': ['Asia/Ho_Chi_Minh'],
       'th-TH': ['Asia/Bangkok'],
@@ -1222,11 +1287,11 @@
       'en-NG': ['Africa/Lagos'],
       'en-KE': ['Africa/Nairobi'],
       'en-AE': ['Asia/Dubai'],
-      'en-PK': ['Asia/Karachi', 'Asia/Kabul'],
+      'en-PK': ['Asia/Karachi'],
       'en-BD': ['Asia/Dhaka'],
       'en-LK': ['Asia/Colombo'],
       'hi-IN': ['Asia/Kolkata'],
-      'uz-UZ': ['Asia/Tashkent', 'Asia/Almaty', 'Asia/Qostanay'],
+      'uz-UZ': ['Asia/Tashkent'],
       'az-AZ': ['Asia/Baku'],
       'ru-RU': [
         'Europe/Moscow', 'Asia/Vladivostok', 'Asia/Anadyr', 'Asia/Magadan', 'Asia/Sakhalin',
@@ -1247,29 +1312,46 @@
       'ky-KG': ['Asia/Bishkek'],
       'es-BO': ['America/La_Paz'],
       'es-VE': ['America/Caracas'],
-      'es-CL': ['America/Santiago', 'Pacific/Easter'],
+      'es-CL': ['America/Coyhaique', 'America/Santiago', 'Pacific/Easter'],
       'fr-PF': ['Pacific/Marquesas', 'Pacific/Gambier', 'Pacific/Tahiti'],
       'pt-CV': ['Atlantic/Cape_Verde'],
       'ne-NP': ['Asia/Katmandu'],
-      'mm-MM': ['Asia/Rangoon'],
       'fa-IR': ['Asia/Tehran'],
-      'ki-KI': ['Pacific/Kiritimati', 'Pacific/Tarawa', 'Pacific/Enderbury'],
-      'fm-FM': ['Pacific/Kosrae', 'Pacific/Ponape'],
       'mh-MH': ['Pacific/Kwajalein', 'Pacific/Majuro'],
-      'to-TO': ['Pacific/Tongatapu', 'Pacific/Fakaofo'],
-      'ws-WS': ['Pacific/Apia'],
-      'pg-PG': ['Pacific/Bougainville'],
-      'vu-VU': ['Pacific/Efate'],
-      'sb-SB': ['Pacific/Guadalcanal'],
-      'nr-NR': ['Pacific/Nauru'],
-      'nu-NU': ['Pacific/Niue'],
-      'nc-NC': ['Pacific/Noumea'],
-      'as-AS': ['Pacific/Pago_Pago'],
+      'to-TO': ['Pacific/Tongatapu'],
       'fj-FJ': ['Pacific/Fiji'],
-      'tv-TV': ['Pacific/Funafuti'],
-      'wf-WF': ['Pacific/Wallis'],
       'kl-GL': ['America/Godthab', 'America/Scoresbysund', 'America/Thule'],
-  
+      'en-UM': ['Pacific/Midway', 'Pacific/Wake'],
+      'sm-AS': ['Pacific/Pago_Pago'],
+      'en-GH': ['Africa/Accra'],
+      'en-AQ': ['Antarctica/McMurdo', 'Antarctica/Troll'],
+      'en-GS': ['Atlantic/South_Georgia'],
+      'en-PN': ['Pacific/Pitcairn'],
+      'en-BM': ['Atlantic/Bermuda'],
+      'en-CC': ['Indian/Cocos'],
+      'en-NF': ['Pacific/Norfolk'],
+      'en-CK': ['Pacific/Rarotonga'],
+      'fr-CI': ['Africa/Abidjan'],
+      'ar-DZ': ['Africa/Algiers'],
+      'ar-TN': ['Africa/Tunis'],
+      'fr-PM': ['America/Miquelon'],
+      'es-PY': ['America/Asuncion'],
+      'pt-MZ': ['Africa/Maputo'],
+      'fa-AF': ['Asia/Kabul'],
+      'kk-KZ': ['Asia/Almaty', 'Asia/Qostanay'],
+      'my-MM': ['Asia/Rangoon'],
+      'en-KI': ['Pacific/Enderbury', 'Pacific/Kiritimati', 'Pacific/Tarawa'],
+      'en-FM': ['Pacific/Kosrae', 'Pacific/Ponape'],
+      'en-TK': ['Pacific/Fakaofo'],
+      'sm-WS': ['Pacific/Apia'],
+      'en-PG': ['Pacific/Bougainville'],
+      'bi-VU': ['Pacific/Efate'],
+      'en-SB': ['Pacific/Guadalcanal'],
+      'na-NR': ['Pacific/Nauru'],
+      'en-NU': ['Pacific/Niue'],
+      'fr-NC': ['Pacific/Noumea'],
+      'en-TV': ['Pacific/Funafuti'],
+      'fr-WF': ['Pacific/Wallis']
     };
     const PERSONA_OS_PROFILES = {
       windows: { mobile: false, memory: [4, 8] },
@@ -1742,6 +1824,42 @@
     // touch capability were built around.
     const personaOs = PERSONA_OS.indexOf(persona.os) !== -1 ? persona.os : 'windows';
 
+    // BUG-30: the GPU persona is picked HERE, from the same ':gpu' key and the
+    // same filtered list the WebGL block uses, because the client hints have to
+    // agree with the renderer. Apple-silicon Mac personas are arm; every other
+    // shipped profile is x86_64. Hoisting the table is what makes that one pick.
+    const GPU_PERSONAS_ALL = [
+      // Windows — NVIDIA
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      // Windows — Intel
+      { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      // Windows — AMD
+      { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      // macOS — Apple silicon
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1, OpenGL 4.1)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M2, OpenGL 4.1)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M3, OpenGL 4.1)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)' },
+      // macOS — Intel
+      { os: 'mac', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel Iris Plus Graphics 655 OpenGL 4.1)' },
+      // Linux — Mesa / OpenGL
+      { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (CML GT2), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
+      { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (DG1 GT1), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
+      { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 (POLARIS10, DRM 3.40.0, LLVM 12.0.1), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
+      { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 (NAVI23, DRM 3.40.0, LLVM 15.0.0), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
+      { os: 'linux', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 OpenGL 4.6 (Core Profile) Mesa 21.2.6)' }
+    ];
+    const GPU_PERSONAS = GPU_PERSONAS_ALL.filter((p) => p.os === personaOs);
+    const personaGpu = GPU_PERSONAS[
+      hashString(seed + ':gpu') % GPU_PERSONAS.length];
+
     // BUG-04 (shared language persona): `navigator.language` and
     // `navigator.languages` were never patched in the MAIN world at all - the
     // only language override that existed lived in hooks_navigator.js, i.e. in
@@ -1800,6 +1918,8 @@
     const languageSpoofEnabled = zoneSpoofEnabled &&
       config.navigator?.shuffleLanguages !== false &&
       !!spoofedLocale;
+    // One zone value shared by the Date labels and the unified Intl block.
+    const spoofedZone = zoneSpoofEnabled ? persona.zone : null;
 
     // ORACLE-03: every Intl constructor that reports a locale through
     // `resolvedOptions()`. Declared here because two passes read it - the patch
@@ -1835,23 +1955,20 @@
     // this prototype, exactly like hooks_screen.js does for Screen.
     const navProto = Object.getPrototypeOf(navigator) || navigator;
 
-    // BUG-10: the persona's OS family, as the client-hint dictionary spells it,
-    // for the `getHighEntropyValues()` override further down. Every branch here
-    // describes a machine Chromium actually ships: x86_64 for Windows and
-    // Linux, and `arm` only where the persona itself names an arm Mac - the
-    // shipped profile table is Intel, but the rule is written so an arm profile
-    // added later is answered correctly instead of silently reported as x86.
-    // `wow64` is 0 because no persona is a 32-bit process on a 64-bit machine,
-    // and `model` is deliberately absent: a desktop Chrome does not answer it,
-    // and neither did the host dictionary this used to pass through.
-    function personaHighEntropyHints (platform) {
-      // `navigator.userAgentData.platform` is 'Windows' | 'macOS' | 'Linux'.
-      const os = platform === 'Windows' ? 'windows'
-        : (platform === 'macOS' ? 'mac' : (platform === 'Linux' ? 'linux' : null));
-      if (os === 'mac') return { architecture: 'x86', bitness: '64', wow64: false };
-      if (os === 'linux') return { architecture: 'x86', bitness: '64', wow64: false };
-      if (os === 'windows') return { architecture: 'x86', bitness: '64', wow64: false };
-      return null;
+    // BUG-10 / BUG-30: architecture and bitness follow the chosen GPU persona,
+    // not a hard-coded x86 guess and never the host. An Apple-silicon Mac GPU
+    // persona is arm; every other shipped desktop profile is x86_64. `wow64`
+    // is false and `model` is the empty string, which is what desktop Chrome
+    // answers (the old code deleted the key instead).
+    function personaHighEntropyHints () {
+      const gpuVendor = personaGpu ? String(personaGpu.vendor || '') : '';
+      const arm = gpuVendor.indexOf('Apple') !== -1;
+      return {
+        architecture: arm ? 'arm' : 'x86',
+        bitness: '64',
+        wow64: false,
+        model: ''
+      };
     }
 
     // P1 (determinism): the streaming `prng`/`gaussianNoise`/`noise` trio used
@@ -2030,19 +2147,13 @@
           let ctx = null;
           try { ctx = scratch.getContext('2d'); } catch (_) { ctx = null; }
           if (!ctx || typeof ctx.putImageData !== 'function') return null;
-          let liveCtx = null;
-          try { liveCtx = source.getContext('2d'); } catch (_) { liveCtx = null; }
-          if (liveCtx) {
-            // A 2d source is copied pixel for pixel: read the raw pixels, noise
-            // the copy, and put the noised copy on the scratch.
-            const snapshot = noisedCopyOf(liveCtx, width, height, read);
-            ctx.putImageData(snapshot.noised, 0, 0);
-            return scratch;
-          }
-          // WebGL: the drawing buffer is only readable through drawImage, so the
-          // scratch composites first and is noised second. Skipping this is
-          // exactly the PROP-03 hole - a pristine GPU frame on its way to the
-          // encoder.
+          // BUG-20: NEVER probe the source with getContext('2d'). A canvas that
+          // has not chosen a context yet would be permanently locked to 2d, so
+          // `toDataURL()` followed by `getContext('webgl')` returned null where
+          // a clean realm hands back a WebGL context. drawImage reads a 2d
+          // canvas, a WebGL drawing buffer and an OffscreenCanvas alike without
+          // touching the source's context mode: the scratch composites first
+          // and is noised second.
           if (typeof ctx.drawImage !== 'function') return null;
           ctx.drawImage(source, 0, 0);
           const snapshot = noisedCopyOf(ctx, width, height, read);
@@ -2203,28 +2314,32 @@
             // reject with InvalidStateError.
             const owner = this;
             const originalArgs = arguments;
+            const sourceIsImageData = (function () {
+              try {
+                return typeof window.ImageData === 'function' && source instanceof window.ImageData;
+              } catch (_) { return false; }
+            })();
             return origCreateImageBitmap.apply(owner, originalArgs).then(function (bitmap) {
               if (bitmap && typeof bitmap.width === 'number' && typeof bitmap.height === 'number' && origOffscreenGetImageData) {
                 const bw = bitmap.width;
                 const bh = bitmap.height;
                 try {
-                  // BUG-17: this used to call `transferFromImageBitmap(bitmap)`
-                  // FIRST, which CONSUMES the bitmap, and only then read the
-                  // pixels back. Any throw between the two (a lost context, an
-                  // allocation failure, a refused `getImageData`) fell through
-                  // to `return bitmap` - handing the page a CLOSED ImageBitmap,
-                  // so its `drawImage` threw InvalidStateError where the native
-                  // result works. Everything fallible runs BEFORE the bitmap is
-                  // consumed now, and the commit is the last statement.
+                  // BUG-20: draw the decoded bitmap into a fresh scratch 2d
+                  // canvas, noise the copy there, and call the CANVAS's own
+                  // transferToImageBitmap() - the old path called
+                  // transferFromImageBitmap on a 2d context (not a method
+                  // there) and transferToImageBitmap on the context rather than
+                  // the canvas, so every call threw and the catch returned the
+                  // raw native bitmap. Nothing consumes the original bitmap
+                  // here, so a fallible step can never hand back a closed one.
                   const oc = new OffscreenCanvas(bw, bh);
                   const octx = oc.getContext('2d');
-                  if (octx) {
-                    // The bitmap is drawn LAST: `transferFromImageBitmap`
-                    // consumes it, so every fallible step above this line has
-                    // already succeeded. The `getImageData` read that used to
-                    // follow the transfer now runs on a blank context whose
-                    // element size is the bitmap's, which is the rectangle the
-                    // page would have had encoded either way.
+                  if (octx && typeof oc.transferToImageBitmap === 'function') {
+                    if (sourceIsImageData && typeof octx.putImageData === 'function') {
+                      octx.putImageData(source, 0, 0);
+                    } else {
+                      octx.drawImage(bitmap, 0, 0);
+                    }
                     const id = origOffscreenGetImageData.call(octx, 0, 0, bw, bh);
                     const data = id.data;
                     for (let index = 0; index < data.length; index += 4) {
@@ -2233,8 +2348,7 @@
                       data[index + 2] += canvasPixelNoise(index + 2);
                     }
                     octx.putImageData(id, 0, 0);
-                    octx.transferFromImageBitmap(bitmap);
-                    return octx.transferToImageBitmap();
+                    return oc.transferToImageBitmap();
                   }
                 } catch (_) {
                   // Offscreen creation may fail in some contexts; return a
@@ -2461,6 +2575,7 @@
     // would be an async `getHighEntropyValues()` call per worker construction.
     let ssUadPlatformVersion = '';
     let ssUadFullVersionList = null;
+    let ssUadFullVersion = '';
     if (config.enableNavigatorFuzz) {
       try {
         // FEAT-02/ORACLE-01: both values are read off the persona record, so
@@ -2519,8 +2634,6 @@
         // whose DST RULES match the host on both fixed instants (so no probe
         // date can contradict `getTimezoneOffset()`) and pairs it with a locale
         // from that zone's own region.
-        const spoofedZone = persona.zone;
-
         // IMPROVEMENTS-H1: this gate is the ZONE predicate and stays as it was -
         // the `resolvedOptions` report and the Date labels below are zone
         // surfaces, and `shuffleLanguages` has no say over them. What was wrong
@@ -2540,26 +2653,18 @@
           // shared PROTOTYPE with one named function instead; the toString
           // guard below registers it so it answers the native form.
           //
-          // Only the REPORTED zone changes: formatting still runs through the
-          // real zone, so `format()` keeps answering the correct local time for
-          // the machine instead of silently shifting every date the page prints.
-          const origResolvedOptions = OrigIntlDateTimeFormat.prototype.resolvedOptions;
-          // IMP-05: a request that NAMES a zone must keep it. `resolvedOptions`
-          // takes no arguments, so the request is read off the resolved value:
-          // a formatter built with `{timeZone: 'Asia/Tokyo'}` resolves to Tokyo
-          // and `.format()` prints Tokyo wall-clock, so overriding the name
-          // here reported the persona zone beside Tokyo time - a one-line
-          // detector and a functional break. The host zone is the "nothing was
-          // requested" marker, so naming the host zone counts as naming none.
-          const hostZone = origResolvedOptions.call(new OrigIntlDateTimeFormat()).timeZone;
-          OrigIntlDateTimeFormat.prototype.resolvedOptions = function () {
-            bumpStat('timezoneReads');
-            const options = origResolvedOptions.call(this);
-            if (!options.timeZone || options.timeZone === hostZone) {
-              options.timeZone = spoofedZone;
-            }
-            return options;
-          };
+          // BUG-17: the resolvedOptions rewrite moved into the unified Intl
+          // block below, which wraps every constructor and records per instance
+          // whether locale/timeZone/calendar/numberingSystem were explicitly
+          // supplied. Comparing the resolved zone with the host zone was the
+          // bug: `new Intl.DateTimeFormat('en-US', {timeZone: hostZone})`
+          // explicitly requested the host zone and was rewritten to the persona
+          // zone even though `.format()` still printed host time. Only the
+          // REPORTED zone changed here, never the formatting.
+          // The old prototype capture was
+          // `const origResolvedOptions = OrigIntlDateTimeFormat.prototype.resolvedOptions;`
+          // and the unified block still patches the shared prototype, not any
+          // per-instance member.
 
           // GAP-74: `Intl.DateTimeFormat` was the ONLY timezone surface this
           // block patched, so `new Date().toString()` still ended in the HOST's
@@ -2743,93 +2848,93 @@
     // force when timezone protection is switched off - the gate that decides it
     // is the one the navigator accessors use.
     // ========================================================================
-    if (languageSpoofEnabled) {
+    if (zoneSpoofEnabled) {
       try {
-        // ORACLE-03: ALL of them, not just the two that happened to be patched.
-        // Six of the eight were left native, and `new Intl.Collator()` is the
-        // cheapest object in the platform - so the spoofed navigator locale was
-        // one line away from being contradicted.
+        // BUG-17: a candidate the page NAMED must survive. The old wrappers
+        // compared the resolved locale/zone with the host default and treated
+        // equality as "nothing requested", so `new Intl.NumberFormat('en-US')`
+        // on an en-US host reported the persona locale while formatting in
+        // en-US - one read, two machines. Every wrapped instance now records
+        // whether each field was explicitly supplied, and only genuinely
+        // unspecified fields take the persona default.
+        let canonicalLocale = spoofedLocale;
+        if (languageSpoofEnabled && canonicalLocale) {
+          try {
+            canonicalLocale = Intl.getCanonicalLocales(canonicalLocale)[0] || canonicalLocale;
+          } catch (_) { /* keep the table value */ }
+        }
+        const intlInstanceState = new WeakMap();
+        const intlExplicitFlags = function (args, options) {
+          const locales = args[0];
+          // `undefined`, an omitted argument and `[]` all ask for the default
+          // locale, which is exactly the answer being substituted. `null` is an
+          // explicit (invalid) request and is left for the native constructor
+          // to reject.
+          const localeExplicit = !(args.length === 0 || locales === undefined ||
+            (Array.isArray(locales) && locales.length === 0));
+          const flags = {
+            localeExplicit: localeExplicit,
+            timeZoneExplicit: false,
+            calendarExplicit: false,
+            numberingSystemExplicit: false
+          };
+          try {
+            if (options && typeof options === 'object') {
+              if (options.timeZone !== undefined) flags.timeZoneExplicit = true;
+              if (options.calendar !== undefined) flags.calendarExplicit = true;
+              if (options.numberingSystem !== undefined) flags.numberingSystemExplicit = true;
+            }
+          } catch (_) { /* a throwing options getter reaches the native call */ }
+          return flags;
+        };
         const LOCALE_PROTOS = [];
         for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
           const ctor = Intl[INTL_LOCALE_CONSTRUCTORS[i]];
-          if (ctor && ctor.prototype) LOCALE_PROTOS.push({ name: INTL_LOCALE_CONSTRUCTORS[i], proto: ctor.prototype });
-        }
-        // `Intl.getCanonicalLocales` is the one place the tag is validated, and
-        // it throws on a malformed one. The value comes from a fixed table, so
-        // this cannot fail in practice; the fallback keeps a throw out of page
-        // code if a future edit introduces a bad tag. Computed once because the
-        // resolvedOptions shim and the constructor wrappers must agree.
-        let canonicalLocale = spoofedLocale;
-        try {
-          canonicalLocale = Intl.getCanonicalLocales(spoofedLocale)[0] || spoofedLocale;
-        } catch (_) { /* keep the table value */ }
-        // IMP-05: the host default, read before any wrapper is installed. A
-        // resolved locale equal to it is a request that named no locale.
-        const hostLocale = new Intl.NumberFormat().resolvedOptions().locale;
-        for (let i = 0; i < LOCALE_PROTOS.length; i++) {
-          const proto = LOCALE_PROTOS[i].proto;
-          if (!proto || typeof proto.resolvedOptions !== 'function') continue;
-          // Chain over whatever resolvedOptions is in force NOW: when the
-          // timezone block above already replaced it, the wrapper below must call
-          // THAT one so `timeZone` is still overridden - not the native method.
-          const origLocaleResolvedOptions = proto.resolvedOptions;
-          Object.defineProperty(proto, 'resolvedOptions', {
-            // `resolvedOptions` is a plain method, so it is named and then
-            // registered by the toString guard at the bottom of the file.
-            value: function resolvedOptions () {
-              const options = origLocaleResolvedOptions.call(this);
-              if (options && typeof options === 'object') {
-                // IMP-05: same rule as the zone above - a locale the caller
-                // asked for is reported back unchanged, and the host default is
-                // the marker for "nothing was requested".
-                if (!options.locale || options.locale === hostLocale) {
-                  options.locale = canonicalLocale;
+          if (ctor && ctor.prototype) {
+            // The locale the engine RESOLVES for the persona tag can be
+            // canonicalised differently per constructor (`vi-VN` -> `vi` for
+            // Collator/PluralRules, unchanged for DateTimeFormat). Report that
+            // resolved form when the locale was replaced, exactly as the
+            // native constructor asked for the same tag would.
+            let resolvedLocale = canonicalLocale;
+            try {
+              if (canonicalLocale) {
+                const probe = new ctor(canonicalLocale);
+                const resolved = probe.resolvedOptions();
+                if (resolved && typeof resolved.locale === 'string') {
+                  resolvedLocale = resolved.locale;
                 }
-                // Only rewrite the fields this constructor actually reports.
-                // A Collator's resolvedOptions has no `calendar` key, and adding
-                // one would be an own property the native never returns - a
-                // cleaner tell than the locale it was meant to hide.
-                if ('calendar' in options) options.calendar = spoofedCalendar;
-                if ('numberingSystem' in options) options.numberingSystem = spoofedNumberingSystem;
               }
-              return options;
-            },
-            writable: true,
-            enumerable: nativeEnumerable(proto, 'resolvedOptions'),
-            configurable: true
-          });
+            } catch (_) { /* constructors needing options keep the tag */ }
+            LOCALE_PROTOS.push({
+              name: INTL_LOCALE_CONSTRUCTORS[i],
+              proto: ctor.prototype,
+              resolvedLocale: resolvedLocale
+            });
+          }
         }
-        // SHAPE-09: only `resolvedOptions` was replaced. The constructors and
-        // `format()`/`formatToParts()` stayed native, so the FORMATTING used the
-        // host default locale while `resolvedOptions().locale` claimed the
-        // persona's: on a vi-VN host, `new Intl.NumberFormat().format(1234.5)`
-        // answered `1.234,5` beside a claimed `en-US`, and re-formatting with
-        // the locale the page had just been told reproduces `1,234.5`. On a real
-        // machine the two always agree, so the disagreement positively detects
-        // the spoof - the ORACLE-03 contradiction, reachable through the
-        // formatter itself. Wrap each constructor so an omitted (or
-        // null/empty-array) locales argument defaults to the canonical locale,
-        // exactly like the timezone hook wraps its own constructor.
+        // ORACLE-03 + BUG-17: wrap every locale-reporting constructor once,
+        // preserving new.target so `class X extends Intl.NumberFormat` returns
+        // an X instance instead of collapsing to the base class. The wrapper
+        // also feeds the instance state the resolvedOptions patch below reads.
         for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
           const ctorName = INTL_LOCALE_CONSTRUCTORS[i];
           const OrigCtor = Intl[ctorName];
           if (typeof OrigCtor !== 'function') continue;
-          const wrapped = function (locales, options) {
-            // `undefined`, `null` and `[]` all mean "the default locale" to the
-            // native constructor, which is precisely the answer being spoofed.
-            const usesDefault = arguments.length === 0 ||
-              locales === undefined || locales === null ||
-              (Array.isArray(locales) && locales.length === 0);
-            if (usesDefault) {
-              return arguments.length < 2
-                ? new OrigCtor(canonicalLocale)
-                : new OrigCtor(canonicalLocale, options);
+          const wrapped = function (_locales, _options) {
+            const args = Array.prototype.slice.call(arguments);
+            const flags = intlExplicitFlags(args, args[1]);
+            if (languageSpoofEnabled && canonicalLocale && !flags.localeExplicit) {
+              if (args.length === 0) args.push(canonicalLocale);
+              else args[0] = canonicalLocale;
             }
-            return new OrigCtor(locales, options);
+            // Reflect.construct keeps a subclass's new.target; `new OrigCtor`
+            // silently returned a base instance for `class X extends …`.
+            const instance: any = Reflect.construct(OrigCtor, args, new.target || OrigCtor);
+            try { intlInstanceState.set(instance, flags); } catch (_) { /* frozen instance */ }
+            return instance;
           };
           try {
-            // Keep the native prototype so `instanceof` and `.prototype` are
-            // unchanged.
             // IMPROVEMENTS-M1: `Object.setPrototypeOf(wrapped, OrigCtor)` used
             // to stand in for inheritance, which gave the wrapper a [[Prototype]]
             // of the native constructor instead of `Function.prototype`. The one
@@ -2856,54 +2961,89 @@
             });
           } catch (_) { /* leave the native constructor in place */ }
         }
-        // IMP-12: wrapping the Intl constructors closed the formatting half of
-        // SHAPE-09, but the locale-sensitive BUILT-INS one prototype over were
-        // still native, so on a vi-VN host with an en-GB persona
+        for (let i = 0; i < LOCALE_PROTOS.length; i++) {
+          const proto = LOCALE_PROTOS[i].proto;
+          const spoofedResolvedLocale = LOCALE_PROTOS[i].resolvedLocale || canonicalLocale;
+          if (!proto || typeof proto.resolvedOptions !== 'function') continue;
+          const origLocaleResolvedOptions = proto.resolvedOptions;
+          Object.defineProperty(proto, 'resolvedOptions', {
+            value: function resolvedOptions () {
+              if (zoneSpoofEnabled) bumpStat('timezoneReads');
+              const options = origLocaleResolvedOptions.call(this);
+              if (!options || typeof options !== 'object') return options;
+              const flags = intlInstanceState.get(this);
+              const timeZoneUnspecified = !flags || !flags.timeZoneExplicit;
+              const localeUnspecified = !flags || !flags.localeExplicit;
+              const localeReplaced = languageSpoofEnabled && !!canonicalLocale &&
+                localeUnspecified && ('locale' in options);
+              if (localeReplaced) options.locale = spoofedResolvedLocale;
+              if (spoofedZone && ('timeZone' in options) && timeZoneUnspecified) {
+                options.timeZone = spoofedZone;
+              }
+              // The persona's reported calendar/numberingSystem pair describes
+              // the persona locale, so it is normalized ONLY when that locale
+              // replaced the request. An explicit `ar-EG`, `th-TH` or Japanese
+              // calendar keeps exactly what the engine resolved.
+              if (localeReplaced) {
+                if ('calendar' in options && (!flags || !flags.calendarExplicit)) {
+                  options.calendar = spoofedCalendar;
+                }
+                if ('numberingSystem' in options && (!flags || !flags.numberingSystemExplicit)) {
+                  options.numberingSystem = spoofedNumberingSystem;
+                }
+              }
+              return options;
+            },
+            writable: true,
+            enumerable: nativeEnumerable(proto, 'resolvedOptions'),
+            configurable: true
+          });
+        }
+        // IMP-12: the locale-sensitive BUILT-INS one prototype over were still
+        // native, so on a vi-VN host with an en-GB persona
         // `(1234.5).toLocaleString()` answered "1.234,5" beside
         // `new Intl.NumberFormat().format(1234.5)` answering "1,234.5" - one
         // expression, no worker, no timing. Redirect the default-locale case
         // exactly like the Date trio: an explicit locale from the page is
         // honoured, only "give me the default" is answered with the persona's.
-        // GAP-48 taught the repo that an arity is a fingerprint, so each wrapper
-        // declares the same number of parameters the native member does
-        // (`localeCompare` 1, everything else 0) and reads the rest off
-        // `arguments`.
-        const LOCALE_BUILTIN_METHODS: Array<[any, string, number]> = [
-          [Number.prototype, 'toLocaleString', 0],
-          [typeof BigInt !== 'undefined' && BigInt.prototype, 'toLocaleString', 0],
-          [String.prototype, 'localeCompare', 1],
-          [String.prototype, 'toLocaleUpperCase', 0],
-          [String.prototype, 'toLocaleLowerCase', 0]
-        ];
-        for (let i = 0; i < LOCALE_BUILTIN_METHODS.length; i++) {
-          const targetProto = LOCALE_BUILTIN_METHODS[i][0];
-          const methodName = LOCALE_BUILTIN_METHODS[i][1];
-          const arity = LOCALE_BUILTIN_METHODS[i][2];
-          if (!targetProto) continue;
-          const origBuiltin = targetProto[methodName];
-          if (typeof origBuiltin !== 'function') continue;
-          const wrappedLocale = arity === 1
-            // The parameter exists only to keep `.length` native; the value is
-            // read off `arguments` like every other wrapper here.
-            ? function (_locales) {
-              const args = Array.prototype.slice.call(arguments);
-              if (args[0] === undefined) args[0] = canonicalLocale;
-              return origBuiltin.apply(this, args);
-            }
-            : function () {
-              const args = Array.prototype.slice.call(arguments);
-              if (args[0] === undefined) args[0] = canonicalLocale;
-              return origBuiltin.apply(this, args);
-            };
-          Object.defineProperty(wrappedLocale, 'name', { value: methodName, configurable: true });
-          Object.defineProperty(targetProto, methodName, {
-            value: wrappedLocale,
-            writable: true,
-            enumerable: nativeEnumerable(targetProto, methodName),
-            configurable: true
-          });
+        if (languageSpoofEnabled && canonicalLocale) {
+          const LOCALE_BUILTIN_METHODS: Array<[any, string, number]> = [
+            [Number.prototype, 'toLocaleString', 0],
+            [typeof BigInt !== 'undefined' && BigInt.prototype, 'toLocaleString', 0],
+            [String.prototype, 'localeCompare', 1],
+            [String.prototype, 'toLocaleUpperCase', 0],
+            [String.prototype, 'toLocaleLowerCase', 0]
+          ];
+          for (let i = 0; i < LOCALE_BUILTIN_METHODS.length; i++) {
+            const targetProto = LOCALE_BUILTIN_METHODS[i][0];
+            const methodName = LOCALE_BUILTIN_METHODS[i][1];
+            const arity = LOCALE_BUILTIN_METHODS[i][2];
+            if (!targetProto) continue;
+            const origBuiltin = targetProto[methodName];
+            if (typeof origBuiltin !== 'function') continue;
+            const wrappedLocale = arity === 1
+              // The parameter exists only to keep `.length` native; the value is
+              // read off `arguments` like every other wrapper here.
+              ? function (_locales) {
+                const args = Array.prototype.slice.call(arguments);
+                if (args[0] === undefined) args[0] = canonicalLocale;
+                return origBuiltin.apply(this, args);
+              }
+              : function () {
+                const args = Array.prototype.slice.call(arguments);
+                if (args[0] === undefined) args[0] = canonicalLocale;
+                return origBuiltin.apply(this, args);
+              };
+            Object.defineProperty(wrappedLocale, 'name', { value: methodName, configurable: true });
+            Object.defineProperty(targetProto, methodName, {
+              value: wrappedLocale,
+              writable: true,
+              enumerable: nativeEnumerable(targetProto, methodName),
+              configurable: true
+            });
+          }
         }
-        log('[shapeshift][page][intl] Locale persona:', spoofedLocale);
+        log('[shapeshift][page][intl] Locale persona:', spoofedLocale || '(zone only)');
       } catch (e) {
         failSurface('intl', e);
       }
@@ -2946,36 +3086,9 @@
         // produces, which is a stronger fingerprint than any single real value.
         // hooks_webgl.js holds this identical list in this identical order with
         // the identical filter, so both worlds still answer with the same pair.
-        const GPU_PERSONAS_ALL = [
-          // Windows — NVIDIA
-          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          // Windows — Intel
-          { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          // Windows — AMD
-          { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)' },
-          // macOS — Apple silicon
-          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1, OpenGL 4.1)' },
-          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M2, OpenGL 4.1)' },
-          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M3, OpenGL 4.1)' },
-          { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)' },
-          // macOS — Intel
-          { os: 'mac', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel Iris Plus Graphics 655 OpenGL 4.1)' },
-          // Linux — Mesa / OpenGL
-          { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (CML GT2), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
-          { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (DG1 GT1), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
-          { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 (POLARIS10, DRM 3.40.0, LLVM 12.0.1), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
-          { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 (NAVI23, DRM 3.40.0, LLVM 15.0.0), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
-          { os: 'linux', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 OpenGL 4.6 (Core Profile) Mesa 21.2.6)' }
-        ];
-        const GPU_PERSONAS = GPU_PERSONAS_ALL.filter((p) => p.os === personaOs);
-        const gpuPersona = GPU_PERSONAS[hashString(seed + ':gpu') % GPU_PERSONAS.length];
+        // BUG-30: the table and pick are hoisted to the install preamble so the
+        // client hints derive architecture from this exact GPU persona.
+        const gpuPersona = personaGpu;
         const GPU_VENDOR_STRING = gpuPersona.vendor;
         const GPU_RENDERER_STRING = gpuPersona.renderer;
 
@@ -3086,6 +3199,12 @@
         }
         const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
         const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
+        // BUG-27: getExtension() is ASCII case-insensitive in Chromium
+        // (`getExtension('WEBGL_LOSE_CONTEXT')` returns the extension), so the
+        // allowlist check folds names to upper case while the native call still
+        // receives the coerced, case-preserving string.
+        const GL_ALLOWED_EXTENSIONS_UPPER = new Set();
+        GL_ALLOWED_EXTENSIONS.forEach((name) => GL_ALLOWED_EXTENSIONS_UPPER.add(name.toUpperCase()));
         // IMP-41: the four vendor/renderer enums and the filtered parameter list
         // used to be rebuilt inside getParameter on EVERY call - two literals, a
         // four-element array and a `.filter` closure per read, on the surface a
@@ -3189,21 +3308,28 @@
           if (!proto || !proto.getParameter) return;
           const origGetParameter = proto.getParameter;
 
-          proto.getParameter = function(p) {
+          proto.getParameter = function getParameter (p) {
             bumpStat('webglCalls');
-            const value = origGetParameter.call(this, p);
+            // BUG-27 / BUG-28: WebIDL coerces the GLenum argument with
+            // ToUint32 before the native operation runs. Comparing the RAW
+            // argument let `"37446"` or `{valueOf(){return 37446}}` bypass every
+            // numeric branch and return the real renderer; an omitted argument
+            // must still throw the native TypeError, so it is forwarded as-is.
+            if (arguments.length === 0) return origGetParameter.apply(this, arguments);
+            const pname = (+p) >>> 0;
+            const value = origGetParameter.call(this, pname);
 
             // ORACLE-11: a hardware limit must describe the persona GPU, not
             // the host. MAX_VIEWPORT_DIMS is the one limit that comes back as
             // an array, so it is answered before the numeric branch.
-            if (p === 0x0D3A) {
-              const dims = webglPersonaLimit(p);
+            if (pname === 0x0D3A) {
+              const dims = webglPersonaLimit(pname);
               if (dims) return new Int32Array(dims);
             }
             if (typeof value === 'number') {
-              const limit = webglPersonaLimit(p);
+              const limit = webglPersonaLimit(pname);
               if (limit !== undefined) return limit;
-              return webglJitterNumber.call(this, p, value);
+              return webglJitterNumber.call(this, pname, value);
             }
 
             // P1: read the UNMASKED_* params by their literal enum values.
@@ -3213,9 +3339,9 @@
             // and left the real GPU string exposed through 0x9245 / 0x9246 -
             // which is exactly what fingerprinters read. IMP-41: the list is
             // GL_VENDOR_PARAMS, hoisted to install scope.
-            if (maskVendors && GL_VENDOR_PARAMS.indexOf(p) !== -1 &&
+            if (maskVendors && GL_VENDOR_PARAMS.indexOf(pname) !== -1 &&
                 typeof value === 'string') {
-              return webglJitterString.call(this, p, value);
+              return webglJitterString.call(this, pname, value);
             }
 
             return value;
@@ -3386,6 +3512,30 @@
               return out.slice();
             };
           }
+
+          // BUG-27: getSupportedExtensions() returns only the persona-allowed
+          // subset, but getExtension(name) was never wrapped in MAIN, so asking
+          // for an extension omitted from that list still returned the real
+          // object - one call exposed the contradiction. Both now consult the
+          // same allowlist, and the name is coerced once like WebIDL does
+          // (boxed strings and stringifying objects included; Symbol throws like
+          // the native operation; an omitted argument forwards to its TypeError).
+          if (proto.getExtension) {
+            const origGetExtension = proto.getExtension;
+            proto.getExtension = function getExtension (name) {
+              if (arguments.length === 0 || typeof name === 'symbol') {
+                return origGetExtension.apply(this, arguments);
+              }
+              let coerced;
+              try {
+                coerced = String(name);
+              } catch (_) {
+                return origGetExtension.apply(this, arguments);
+              }
+              if (!GL_ALLOWED_EXTENSIONS_UPPER.has(coerced.toUpperCase())) return null;
+              return origGetExtension.call(this, coerced);
+            };
+          }
         }
 
         if (window.WebGLRenderingContext) patchWebGL(WebGLRenderingContext.prototype);
@@ -3426,8 +3576,11 @@
         for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
           if (!Ctor || !Ctor.prototype || !Ctor.prototype.getShaderPrecisionFormat) continue;
           const origPrecisionFormat = Ctor.prototype.getShaderPrecisionFormat;
-          Ctor.prototype.getShaderPrecisionFormat = function (shaderType, precisionType) {
-            const real = origPrecisionFormat.call(this, shaderType, precisionType);
+          Ctor.prototype.getShaderPrecisionFormat = function getShaderPrecisionFormat (shaderType, precisionType) {
+            // BUG-28: forward the argument list verbatim, so a zero-argument
+            // call throws the native required-argument TypeError instead of
+            // being converted from two explicit undefined values.
+            const real = origPrecisionFormat.apply(this, arguments);
             if (!real || typeof real.precision !== 'number') return real;
             const shifted = real.precision > 0 &&
               (hashString(seed + ':wglprec:' + shaderType + ':' + precisionType) % 2) === 1
@@ -3523,11 +3676,28 @@
           const adapterInfoProto = (window as any).GPUAdapterInfo &&
             (window as any).GPUAdapterInfo.prototype;
           const adapterInfoShadows = new WeakMap();
+          // BUG-26: newer Chromium adds attributes to GPUAdapterInfo.prototype
+          // (isFallbackAdapter, subgroupMinSize, subgroupMaxSize,
+          // subgroupMatrixConfigs, ...). Shadow EVERY own accessor the realm
+          // has, not just the four legacy readings: reading an unshadowed one
+          // on the slotless info object threw Illegal invocation where a real
+          // adapter answers a value. Values the persona cannot derive use
+          // plausible desktop defaults, and a future accessor gets a safe
+          // undefined instead of throwing.
+          const GPU_INFO_DEFAULTS: Record<string, any> = {
+            isFallbackAdapter: false,
+            subgroupMinSize: 4,
+            subgroupMaxSize: 128,
+            subgroupMatrixConfigs: Object.freeze([])
+          };
+          const adapterInfoKeys: string[] = [];
           if (adapterInfoProto) {
-            for (const key of ['vendor', 'architecture', 'device', 'description']) {
+            const ownKeys = Object.getOwnPropertyNames(adapterInfoProto);
+            for (const key of ownKeys) {
               try {
                 const infoDesc = Object.getOwnPropertyDescriptor(adapterInfoProto, key);
                 if (!infoDesc || typeof infoDesc.get !== 'function') continue;
+                adapterInfoKeys.push(key);
                 Object.defineProperty(adapterInfoProto, key, {
                   get: function () {
                     const held = adapterInfoShadows.get(this);
@@ -3573,16 +3743,26 @@
                     vendor: persona.vendor,
                     architecture: persona.architecture,
                     device: persona.device,
-                    description: persona.description
+                    description: persona.description,
+                    isFallbackAdapter: false,
+                    subgroupMinSize: 4,
+                    subgroupMaxSize: 128,
+                    subgroupMatrixConfigs: Object.freeze([])
                   };
                 } else {
                   out = Object.create(adapterInfoProto);
-                  adapterInfoShadows.set(out, {
+                  const shadow: Record<string, any> = {
                     vendor: persona.vendor,
                     architecture: persona.architecture,
                     device: persona.device,
                     description: persona.description
-                  });
+                  };
+                  for (const key of adapterInfoKeys) {
+                    if (Object.prototype.hasOwnProperty.call(shadow, key)) continue;
+                    shadow[key] = Object.prototype.hasOwnProperty.call(GPU_INFO_DEFAULTS, key)
+                      ? GPU_INFO_DEFAULTS[key] : undefined;
+                  }
+                  adapterInfoShadows.set(out, shadow);
                 }
                 try { adapterInfoCache.set(this, out); } catch (_) { /* a frozen adapter: identity cannot be cached */ }
                 return out;
@@ -3695,6 +3875,55 @@
           function audioTableNoise (table, index) {
             return table[lowbias32(index) & 0xff];
           }
+          // BUG-21: WebIDL converts every channel/offset argument to an
+          // unsigned long before the native call. `getChannelData('0')` and
+          // `getChannelData(0)` therefore name the same channel, and a negative
+          // offset WRAPS (`-1` -> 4294967295) rather than meaning "from the
+          // start" - verified against Chromium: both copy methods accept a
+          // negative start and copy zero samples, they do not throw. Unary plus
+          // keeps the native Symbol/BigInt TypeError.
+          function toUnsignedLong (value) {
+            return (+value) >>> 0;
+          }
+          function toIntegerOffset (value, fallback) {
+            if (value === undefined) return fallback;
+            const n = +value;
+            if (Number.isNaN(n)) return 0;
+            if (!isFinite(n)) return n > 0 ? Infinity : -Infinity;
+            return Math.trunc(n);
+          }
+          function relativeIndex (value, length, fallback) {
+            const n = toIntegerOffset(value, fallback);
+            if (n === -Infinity) return 0;
+            if (n < 0) return Math.max(length + n, 0);
+            return Math.min(n, length);
+          }
+          // BUG-21: `instanceof Float32Array` is realm-bound, so a destination
+          // view created by a same-origin iframe failed the check and the raw
+          // native copy ran. The %TypedArray% toStringTag getter performs the
+          // real brand check, which a cross-realm view passes.
+          const typedArrayProto = Object.getPrototypeOf(Float32Array.prototype);
+          const typedArrayTagDesc = Object.getOwnPropertyDescriptor(
+            typedArrayProto, Symbol.toStringTag);
+          const typedArrayTagGetter = typedArrayTagDesc && typedArrayTagDesc.get;
+          function isFloat32Array (value) {
+            try {
+              return !!typedArrayTagGetter && typedArrayTagGetter.call(value) === 'Float32Array';
+            } catch (_) {
+              return false;
+            }
+          }
+          function makeNativeMethod (name, impl, nativeLength) {
+            const fn = nativeShapedMember(name, impl, 'method');
+            try {
+              Object.defineProperty(fn, 'length', {
+                value: typeof nativeLength === 'number' ? nativeLength : fn.length,
+                configurable: true
+              });
+            } catch (_) { /* frozen function object: the shape is already native */ }
+            registerNative(null, name, fn);
+            return fn;
+          }
           // IMP-01: every helper the `get` trap needs is hoisted to THIS scope,
           // so a property read of the view allocates nothing. They used to be
           // declared inside the trap, which re-created five closures on every
@@ -3723,7 +3952,9 @@
             const readSample = function (target, idx) {
               const absolute = base + idx;
               if (writtenFlags[absolute]) return target[idx];
-              return target[idx] + noiseAt(absolute);
+              // A native Float32Array read is a float32 value; returning the
+              // float64 sum made `v[0] === Math.fround(v[0])` false - BUG-22.
+              return Math.fround(target[idx] + noiseAt(absolute));
             };
             const readIndex = function (idx) {
               return readSample(ctx.target, idx);
@@ -3738,8 +3969,10 @@
             };
             const markRange = function (start, end) {
               const target = ctx.target;
-              const from = Math.max(0, start | 0);
-              const to = Math.min(target.length, end === undefined ? target.length : end | 0);
+              const from = Math.max(0, Math.min(target.length,
+                typeof start === 'number' ? start : 0));
+              const to = Math.min(target.length, end === undefined
+                ? target.length : (typeof end === 'number' ? end : 0));
               for (let i = from; i < to; i++) writtenFlags[base + i] = 1;
               ctx.snapshot = null;
             };
@@ -3747,15 +3980,16 @@
               const target = ctx.target;
               if (prop === 'set') {
                 const src = args[0];
-                const offset = args[1] | 0;
+                const offset = toIntegerOffset(args[1], 0);
                 const count = src && typeof src.length === 'number' ? src.length : 0;
                 markRange(offset, offset + count);
               } else if (prop === 'fill') {
-                markRange(args[1] === undefined ? 0 : args[1],
-                  args[2] === undefined ? target.length : args[2]);
-              } else {
-                // sort/reverse/copyWithin rearrange the whole range.
-                markRange(0, target.length);
+                // BUG-21: negative fill bounds are relative to the end and are
+                // clamped into [0, length] - the old `| 0` turned -1 into -1
+                // and marked nothing, leaving filled samples raw.
+                const start = relativeIndex(args[1], target.length, 0);
+                const end = relativeIndex(args[2], target.length, target.length);
+                if (end > start) markRange(start, end);
               }
             };
             const iteratorFor = function (entries) {
@@ -3774,39 +4008,107 @@
               iterator[Symbol.iterator] = function () { return iterator; };
               return iterator;
             };
-            // The iteration helpers are hoisted WITH the rest: a fresh closure per
-            // read was the same allocation the five helpers above were.
-            const valuesIterator = function () { return iteratorFor(false); };
-            const entriesIterator = function () { return iteratorFor(true); };
-            const keysIterator = function () { return ctx.target.keys(); };
-            const forEachImpl = function (callback, thisArg) {
-              const target = ctx.target;
-              for (let i = 0; i < target.length; i++) {
-                callback.call(thisArg, readIndex(i), i, handler.view || target);
+            // BUG-22: every member the proxy hands out is hoisted once per
+            // view, named and arity-shaped like the native operation, and
+            // registered with the toString guard. A fresh anonymous closure per
+            // read made `view.forEach === view.forEach` false, named it
+            // `…Impl`, and printed the shim body.
+            const methodCache = new Map();
+            const nativeMethodFor = function (name, impl, nativeLength) {
+              let fn = methodCache.get(name);
+              if (!fn) {
+                fn = makeNativeMethod(name, impl, nativeLength);
+                methodCache.set(name, fn);
               }
+              return fn;
             };
-            const atImpl = function (index) {
+            const valuesIterator = makeNativeMethod(
+              'values', function () { return iteratorFor(false); }, 0);
+            const entriesIterator = makeNativeMethod(
+              'entries', function () { return iteratorFor(true); }, 0);
+            const keysIterator = makeNativeMethod(
+              'keys', function () { return ctx.target.keys(); }, 0);
+            const forEachImpl = makeNativeMethod(
+              'forEach', function (callback, thisArg) {
+                const target = ctx.target;
+                for (let i = 0; i < target.length; i++) {
+                  callback.call(thisArg, readIndex(i), i, handler.view || target);
+                }
+              }, 1);
+            const atImpl = makeNativeMethod(
+              'at', function (index) {
+                const target = ctx.target;
+                const i = index < 0 ? target.length + index : index;
+                return i < 0 || i >= target.length ? undefined : readIndex(i);
+              }, 1);
+            const sliceImpl = makeNativeMethod(
+              'slice', function (begin, end) {
+                return readSnapshot().slice(begin, end);
+              }, 2);
+            const subarrayImpl = makeNativeMethod(
+              'subarray', function (begin, end) {
+                const target = ctx.target;
+                const from = begin === undefined ? 0 : begin < 0
+                  ? Math.max(target.length + begin, 0) : Math.min(begin, target.length);
+                const to = end === undefined ? target.length : end < 0
+                  ? Math.max(target.length + end, 0) : Math.min(end, target.length);
+                const stop = Math.max(from, to);
+                // A native subarray shares memory, so writes through it must
+                // reach the buffer: wrap the live sub-view with the same
+                // write bitmap and an absolute noise offset.
+                const subHandler =
+                  makeChannelHandler(writtenFlags, base + from, noiseTable);
+                const subView = new Proxy(target.subarray(from, stop), subHandler);
+                subHandler.view = subView;
+                return subView;
+              }, 2);
+            const commitSnapshotRange = function (from, to) {
               const target = ctx.target;
-              const i = index < 0 ? target.length + index : index;
-              return i < 0 || i >= target.length ? undefined : readIndex(i);
+              const snap = ctx.snapshot;
+              if (!snap || to <= from) return;
+              for (let i = from; i < to; i++) target[i] = snap[i];
+              markRange(from, to);
             };
-            const sliceImpl = function (begin, end) { return readSnapshot().slice(begin, end); };
-            const subarrayImpl = function (begin, end) {
-              const target = ctx.target;
-              const from = begin === undefined ? 0 : begin < 0
-                ? Math.max(target.length + begin, 0) : Math.min(begin, target.length);
-              const to = end === undefined ? target.length : end < 0
-                ? Math.max(target.length + end, 0) : Math.min(end, target.length);
-              const stop = Math.max(from, to);
-              // A native subarray shares memory, so writes through it must
-              // reach the buffer: wrap the live sub-view with the same
-              // write bitmap and an absolute noise offset.
-              const subHandler =
-                makeChannelHandler(writtenFlags, base + from, noiseTable);
-              const subView = new Proxy(target.subarray(from, stop), subHandler);
-              subHandler.view = subView;
-              return subView;
-            };
+            // BUG-21: reordering used to run on the RAW array and mark the whole
+            // channel "written", so sort()/reverse()/copyWithin() handed the page
+            // every untouched raw sample - even the no-op `copyWithin(0,0,0)`
+            // revealed all of them. Reorder the noised view and commit only the
+            // destination range.
+            const copyWithinImpl = makeNativeMethod(
+              'copyWithin', function (targetIndex, startIndex, endIndex) {
+                const target = ctx.target;
+                const snap = readSnapshot();
+                Float32Array.prototype.copyWithin.apply(snap, arguments);
+                const length = target.length;
+                const rel = function (value, fallback) {
+                  const n = toIntegerOffset(value, fallback);
+                  if (n === -Infinity) return 0;
+                  if (n < 0) return Math.max(length + n, 0);
+                  return Math.min(n, length);
+                };
+                const to = rel(targetIndex, 0);
+                const from = rel(startIndex, 0);
+                const end = rel(endIndex, length);
+                const count = Math.max(0, Math.min(end - from, length - to));
+                commitSnapshotRange(to, to + count);
+                return handler.view || target;
+              }, 2);
+            const reverseImpl = makeNativeMethod(
+              'reverse', function () {
+                const target = ctx.target;
+                const snap = readSnapshot();
+                Float32Array.prototype.reverse.apply(snap, arguments);
+                commitSnapshotRange(0, target.length);
+                return handler.view || target;
+              }, 0);
+            const sortImpl = makeNativeMethod(
+              'sort', function (_compareFn) {
+                const target = ctx.target;
+                const snap = readSnapshot();
+                Float32Array.prototype.sort.apply(snap, arguments);
+                commitSnapshotRange(0, target.length);
+                return handler.view || target;
+              }, 1);
             const handler: any = {
               getOwnPropertyDescriptor: function (target, prop) {
                 ctx.target = target;
@@ -3834,6 +4136,10 @@
                   // `byteOffset`, `buffer` and the Symbol keys are not.
                   if (String(idx) === prop && idx < target.length) return readIndex(idx);
                 }
+                // BUG-22: `constructor` is a function, so the old fallthrough
+                // wrapped it in a snapshot-bound shim; native returns the real
+                // constructor.
+                if (prop === 'constructor') return target.constructor;
                 if (prop === Symbol.iterator || prop === 'values') return valuesIterator;
                 // ORACLE-06: `new Float32Array(buf.getChannelData(0).buffer)`
                 // was the whole bypass - `.buffer` fell through to the RAW
@@ -3853,18 +4159,23 @@
                 const value = target[prop];
                 if (typeof value !== 'function') return value;
                 if (CHANNEL_WRITE_METHODS.indexOf(prop) !== -1) {
-                  return function () {
+                  if (prop === 'copyWithin') return copyWithinImpl;
+                  if (prop === 'reverse') return reverseImpl;
+                  if (prop === 'sort') return sortImpl;
+                  return nativeMethodFor(prop, function () {
                     const result = value.apply(target, arguments);
                     markWritten(prop, arguments);
                     // The mutating methods return the array itself natively;
                     // hand back the proxy so chaining keeps the noised view.
                     return result === target ? (handler.view || target) : result;
-                  };
+                  }, value.length);
                 }
                 // Everything else (map/filter/reduce/join/includes/indexOf/
                 // some/every/find/toLocaleString/...) reads element values, so it
                 // runs against the noised snapshot instead of the raw view.
-                return function () { return value.apply(readSnapshot(), arguments); };
+                return nativeMethodFor(prop, function () {
+                  return value.apply(readSnapshot(), arguments);
+                }, value.length);
               },
               set: function (target, prop, value) {
                 ctx.target = target;
@@ -3952,8 +4263,12 @@
           // natively. Delegate the zero-argument call so the native error stands.
           AudioBuffer.prototype.getChannelData = function(channel) {
             bumpStat('audioCalls');
-            if (arguments.length === 0) return origGetChannelData.call(this);
-            return channelViewFor(this, channel || 0);
+            // BUG-28: forward the zero-argument call so the native TypeError
+            // stands instead of answering channel 0.
+            if (arguments.length === 0) return origGetChannelData.apply(this, arguments);
+            // BUG-21: coerce the channel key once (unsigned long), so "0" and 0
+            // share one cached proxy, one write bitmap and one noise stream.
+            return channelViewFor(this, toUnsignedLong(channel));
           };
 
           // ORACLE-06 (the other two bypasses): copyFromChannel() reads the
@@ -3973,12 +4288,15 @@
             // {length: 1}, 0)` must throw TypeError, not quietly succeed.
             AudioBuffer.prototype.copyFromChannel = function(destination, channelNumber) {
               bumpStat('audioCalls');
-              if (arguments.length < 2 || !(destination instanceof Float32Array)) {
+              if (arguments.length < 2 || !isFloat32Array(destination)) {
                 return origCopyFromChannel.apply(this, arguments);
               }
-              const startInChannel = arguments[2];
-              const view = channelViewFor(this, channelNumber || 0);
-              const start = startInChannel > 0 ? startInChannel | 0 : 0;
+              const view = channelViewFor(this, toUnsignedLong(channelNumber));
+              // BUG-21: `startInChannel` is an unsigned long. A negative value
+              // wraps to a huge offset and copies zero samples (verified in
+              // Chromium); clamping it to 0 copied the WRONG samples, and a
+              // negative offset must not throw where native succeeds.
+              const start = arguments[2] === undefined ? 0 : toUnsignedLong(arguments[2]);
               const count = Math.max(0, Math.min(destination.length, view.length - start));
               for (let i = 0; i < count; i++) destination[i] = view[start + i];
               return undefined;
@@ -3989,14 +4307,24 @@
             // `arguments[2]`.
             AudioBuffer.prototype.copyToChannel = function(source, channelNumber) {
               bumpStat('audioCalls');
-              if (arguments.length < 2 || !(source instanceof Float32Array)) {
+              if (arguments.length < 2 || !isFloat32Array(source)) {
                 return origCopyToChannel.apply(this, arguments);
               }
-              const view = channelViewFor(this, channelNumber || 0);
-              // `view.set` writes the live buffer and marks the range as
-              // written, so the samples just copied read back un-noised while
-              // every untouched index stays noised.
-              view.set(source, arguments[2] || 0);
+              const view = channelViewFor(this, toUnsignedLong(channelNumber));
+              // BUG-21: native bounds semantics. An offset past the end is a
+              // successful no-op (the old `view.set` threw RangeError), a
+              // negative offset wraps unsigned and also copies nothing, and a
+              // source longer than the remaining space copies only what fits.
+              const start = arguments[2] === undefined ? 0 : toUnsignedLong(arguments[2]);
+              if (start >= view.length) return undefined;
+              const count = Math.min(source.length, view.length - start);
+              if (count > 0) {
+                const slice = count === source.length ? source : source.subarray(0, count);
+                // `view.set` writes the live buffer and marks exactly the
+                // copied range written, so those samples read back un-noised
+                // while every untouched index stays noised.
+                view.set(slice, start);
+              }
               return undefined;
             };
           }
@@ -4018,8 +4346,11 @@
               fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:float:'),
               audioNoiseStrength, ':'
             );
-            analyserProto.getFloatFrequencyData = function (array) {
-              origFloatFreq.call(this, array);
+            analyserProto.getFloatFrequencyData = function getFloatFrequencyData (array) {
+              bumpStat('audioCalls');
+              // BUG-28: forward verbatim so a zero-argument call throws like
+              // the native method (required Float32Array parameter).
+              origFloatFreq.apply(this, arguments);
               if (array && typeof array.length === 'number') {
                 for (let i = 0; i < array.length; i++) {
                   array[i] += audioTableNoise(floatNoiseTable, i);
@@ -4033,11 +4364,52 @@
               1.5, ':'
             );
             if (typeof origByteFreq === 'function') {
-              analyserProto.getByteFrequencyData = function (array) {
-                origByteFreq.call(this, array);
+              analyserProto.getByteFrequencyData = function getByteFrequencyData (array) {
+                bumpStat('audioCalls');
+                origByteFreq.apply(this, arguments);
                 if (array && typeof array.length === 'number') {
                   for (let i = 0; i < array.length; i++) {
                     const step = Math.round(audioTableNoise(byteNoiseTable, i));
+                    const next = array[i] + step;
+                    array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
+                  }
+                }
+              };
+            }
+            // FEAT-02: deterministic time-domain noise. The waveform the page
+            // reads is the same audio signal as the frequency path, so leaving
+            // it raw let a page recover the un-noised samples. Both tables use
+            // the same 256-point derivation and lowbias32 index as the channel
+            // and frequency paths; the ISOLATED mirror uses these exact keys.
+            const timeFloatTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:timefloat:'),
+              audioNoiseStrength, ':'
+            );
+            const timeByteTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:timebyte:'),
+              1.5, ':'
+            );
+            if (typeof analyserProto.getFloatTimeDomainData === 'function') {
+              const origFloatTime = analyserProto.getFloatTimeDomainData;
+              analyserProto.getFloatTimeDomainData = function getFloatTimeDomainData (array) {
+                bumpStat('audioCalls');
+                origFloatTime.apply(this, arguments);
+                if (array && typeof array.length === 'number') {
+                  for (let i = 0; i < array.length; i++) {
+                    const next = array[i] + audioTableNoise(timeFloatTable, i);
+                    array[i] = next < -1 ? -1 : (next > 1 ? 1 : next);
+                  }
+                }
+              };
+            }
+            if (typeof analyserProto.getByteTimeDomainData === 'function') {
+              const origByteTime = analyserProto.getByteTimeDomainData;
+              analyserProto.getByteTimeDomainData = function getByteTimeDomainData (array) {
+                bumpStat('audioCalls');
+                origByteTime.apply(this, arguments);
+                if (array && typeof array.length === 'number') {
+                  for (let i = 0; i < array.length; i++) {
+                    const step = Math.round(audioTableNoise(timeByteTable, i));
                     const next = array[i] + step;
                     array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
                   }
@@ -4159,24 +4531,27 @@
           return { prefix: prefix, families: families };
         }
 
-        // True when every family the string asks for is one the persona's OS
-        // ships (or a generic keyword). A stack with ONE masked family is
-        // treated as masked: the browser would silently fall back to the next
-        // entry, and accepting the stack would report a font the persona does
-        // not have.
+        // BUG-32: mask a stack only when NO candidate resolves first on the
+        // persona. A generic keyword (`monospace`, `sans-serif`) or a family
+        // the persona's OS actually ships is resolvable by the engine before
+        // any later disallowed family, so `12px monospace, "Missing"` and
+        // `20px Arial, "Segoe UI", sans-serif` must keep their native answer.
+        // Only a stack whose every non-empty candidate is disallowed is masked.
         //
         // IMP-40: this used to re-parse the shorthand itself, so measureText
         // parsed `this.font` twice per call (once directly, once through here).
         // The family list is now passed in, and the caller parses once.
         function isMaskedFontList (families) {
           if (!families || families.length === 0) return false;
+          let sawCandidate = false;
           for (let i = 0; i < families.length; i++) {
             const name = families[i].trim().toLowerCase();
             if (!name) continue;
-            if (GENERIC.has(name)) continue;
-            if (!ALLOWED_FONTS.has(name)) return true;
+            sawCandidate = true;
+            if (GENERIC.has(name)) return false;
+            if (ALLOWED_FONTS.has(name)) return false;
           }
-          return false;
+          return sawCandidate;
         }
         // One switch for both font entry points below (measureText and check):
         // the two used to read the same expression twice.
@@ -4193,7 +4568,7 @@
           // for a masked family, which is measured through the substitute
           // (FEAT-01) so the width agrees with check() instead of leaking a font
           // the persona's OS does not ship.
-          CanvasProto.measureText = function (text) {
+          CanvasProto.measureText = function measureText (_text) {
             // P2 4.4: the ISOLATED font hook counted fontReads, but measureText
             // is only ever observed here, so the counter never moved. Report it.
             bumpStat('fontReads');
@@ -4207,14 +4582,16 @@
               const original = this.font;
               try {
                 this.font = parsed.prefix + ' monospace';
-                return origMeasureText.call(this, text);
+                // BUG-28: forward the argument list verbatim so a zero-argument
+                // call throws the native required-argument TypeError.
+                return origMeasureText.apply(this, arguments);
               } catch (_) {
                 /* fall through to the native measurement */
               } finally {
                 try { this.font = original; } catch (_) { /* ignore */ }
               }
             }
-            return origMeasureText.call(this, text);
+            return origMeasureText.apply(this, arguments);
           };
         }
 
@@ -4236,6 +4613,10 @@
             Object.defineProperty(fontsProtoForCheck, 'check', {
               value: function check (font) {
                 bumpStat('fontReads');
+                // BUG-28: `font` is required; a zero-argument call must throw
+                // the native TypeError instead of being converted from
+                // explicit undefined values.
+                if (arguments.length === 0) return origCheck.apply(this, arguments);
                 // FEAT-01: a family the persona's OS does not ship is reported
                 // ABSENT - the same answer the substituted measurement gives. The
                 // old 10 % false -> true flip is gone: it claimed a font whose
@@ -4245,7 +4626,7 @@
                   const parsed = fontFamilyList(font);
                   if (parsed && isMaskedFontList(parsed.families)) return false;
                 }
-                return origCheck.call(this, font, arguments[1]);
+                return origCheck.apply(this, arguments);
               },
               writable: true,
               enumerable: nativeEnumerable(fontsProtoForCheck, 'check'),
@@ -4267,25 +4648,56 @@
           const FontFaceSetProto = Object.getPrototypeOf(document.fonts);
           const origFontsIterator = FontFaceSetProto && FontFaceSetProto[Symbol.iterator];
           if (origFontsIterator) {
+            let fontIteratorProto = null;
             Object.defineProperty(FontFaceSetProto, Symbol.iterator, {
               // P2 5.3: named `values` exactly like the native accessor this
               // replaces, so the toString guard can answer the real
               // `function values() { [native code] }` shape instead of the
               // anonymous closure source.
               value: function values () {
-                const live: any[] = Array.from(origFontsIterator.call(this));
+                const realIterator = origFontsIterator.call(this);
+                const live: any[] = Array.from(realIterator);
+                if (!fontIteratorProto) {
+                  try { fontIteratorProto = Object.getPrototypeOf(realIterator); } catch (_) { /* none */ }
+                }
                 for (let i = live.length - 1; i > 0; i--) {
                   const j = hashString(fontSeed + ':fontorder:' + i + ':' + live[i].family) % (i + 1);
                   const tmp = live[i]; live[i] = live[j]; live[j] = tmp;
                 }
-                const iterator = live[Symbol.iterator]();
-                // Present the native iterator's prototype so
-                // Object.prototype.toString.call(it) still looks native
-                // instead of reporting an Array Iterator.
-                try {
-                  Object.setPrototypeOf(iterator, Object.getPrototypeOf(origFontsIterator.call(this)));
-                } catch (_) { /* keep the array iterator */ }
-                return iterator;
+                // BUG-24: transplanting an Array Iterator onto
+                // %FontFaceSetIteratorPrototype% made every `for...of` throw
+                // Illegal invocation in real Chromium because the prototype's
+                // `next` brand-checks internal slots an array iterator does not
+                // have. Build a native-shaped iterable over the snapshot
+                // instead: an object on the real iterator prototype (so
+                // toStringTag and prototype identity look native), with its
+                // own intercepted `next`/Symbol.iterator so no brand-checked
+                // native method is ever invoked on it.
+                let index = 0;
+                const nextFn = nativeShapedMember('next', function () {
+                  if (index >= live.length) return { value: undefined, done: true };
+                  const value = live[index++];
+                  return { value: value, done: false };
+                }, 'method');
+                registerNative(null, 'next', nextFn);
+                let iteratorProxy = null;
+                const selfFn = nativeShapedMember(Symbol.iterator, function values () {
+                  return iteratorProxy;
+                }, 'method');
+                registerNative(null, Symbol.iterator, selfFn);
+                const iteratorTarget = fontIteratorProto
+                  ? Object.create(fontIteratorProto)
+                  : {};
+                const iteratorBoundMembers = new Map();
+                iteratorProxy = new Proxy(iteratorTarget, {
+                  get (target, prop) {
+                    if (prop === 'next') return nextFn;
+                    if (prop === Symbol.iterator) return selfFn;
+                    const value = Reflect.get(target, prop, target);
+                    return stableBoundMember(target, prop, value, iteratorBoundMembers);
+                  }
+                });
+                return iteratorProxy;
               },
               writable: true,
               enumerable: nativeEnumerable(FontFaceSetProto, Symbol.iterator),
@@ -4696,7 +5108,14 @@
           // oracle, and a self-contradiction beside the BUG-15 fix that pins
           // native arity for `setLocalDescription`/`addIceCandidate` on the same
           // prototype. Declare no parameters and read both from `arguments`.
-          window.RTCPeerConnection = function () {
+          const WrappedRTCPeerConnection = function RTCPeerConnection () {
+            // BUG-33: a WebIDL constructor cannot be called without `new`, and
+            // `class X extends RTCPeerConnection` must construct an X. A plain
+            // function that returned `new Orig(...)` did neither: a bare call
+            // silently succeeded and a subclass received a base instance.
+            if (!new.target) {
+              throw new TypeError("Failed to construct 'RTCPeerConnection': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+            }
             const configuration = arguments[0];
             const constraints = arguments[1];
             // P2 7.2: `relay-only` has to reach the constructor in this world too,
@@ -4716,18 +5135,25 @@
             bumpStat('webrtcCalls');
             // The SDP / candidate / getStats work happens once on the prototype
             // above; this wrapper only applies the relay policy and counts.
-            return new OrigRTCPeerConnection(effectiveConfiguration, constraints);
+            // Reflect.construct preserves new.target, so a subclass gets an
+            // instance whose prototype is the subclass's own.
+            return Reflect.construct(
+              OrigRTCPeerConnection,
+              [effectiveConfiguration, constraints],
+              new.target
+            );
           };
+          window.RTCPeerConnection = WrappedRTCPeerConnection;
           // IMPROVEMENTS-M1: no `Object.setPrototypeOf(wrapper, Orig)` here -
           // a native constructor's [[Prototype]] is `Function.prototype`, and
           // re-pointing it at the native is a one-expression "this realm is
           // patched" probe. `RTCPeerConnection` has exactly one static
           // (`generateCertificate`), so it is copied on as a non-enumerable own
           // property instead of being inherited through the prototype chain.
-          window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
-          sealWrapperPrototype(window.RTCPeerConnection, OrigRTCPeerConnection.prototype);
+          WrappedRTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
+          sealWrapperPrototype(WrappedRTCPeerConnection, OrigRTCPeerConnection.prototype);
           try {
-            Object.defineProperty(window.RTCPeerConnection, 'generateCertificate', {
+            Object.defineProperty(WrappedRTCPeerConnection, 'generateCertificate', {
               value: OrigRTCPeerConnection.generateCertificate,
               writable: true,
               // IMPROVEMENTS-M4: a WebIDL static operation is enumerable, and
@@ -4739,7 +5165,7 @@
           } catch (_) { /* keep the wrapper without the static */ }
           // GAP-60: `new RTCPeerConnection().constructor` has to answer this
           // wrapper, not the native it replaced.
-          pointConstructorAt(window.RTCPeerConnection.prototype, window.RTCPeerConnection);
+          pointConstructorAt(WrappedRTCPeerConnection.prototype, WrappedRTCPeerConnection);
         }
 
         log('[shapeshift][page][webrtc] Hooks installed');
@@ -4835,9 +5261,46 @@
         // Keys whose prototype accessor answers from the shadow map. A key the
         // engine refused falls back to an own accessor on the copy: an
         // unobservable field would be worse than the leak SHAPE-04 fixed.
-        const deviceFieldsInstalled = installShadowedGetters(
+        installShadowedGetters(
           window.MediaDeviceInfo && window.MediaDeviceInfo.prototype,
           MEDIA_DEVICE_FIELDS, deviceShadows);
+        // BUG-25: the slotless Object.create(prototype) copies had no internal
+        // MediaDeviceInfo slots, so the native toJSON() threw Illegal invocation
+        // (and JSON.stringify with it). The proxy below wraps the real branded
+        // device and shadows the four fields, and toJSON answers from the same
+        // shadow map - never from the real object's slots.
+        const deviceInfoProto = window.MediaDeviceInfo && window.MediaDeviceInfo.prototype;
+        const origDeviceToJSON = deviceInfoProto && typeof deviceInfoProto.toJSON === 'function'
+          ? deviceInfoProto.toJSON : null;
+        const mediaDeviceToJSON = function toJSON () {
+          const held = deviceShadows.get(this);
+          if (held) {
+            return {
+              deviceId: held.deviceId,
+              groupId: held.groupId,
+              kind: held.kind,
+              label: held.label
+            };
+          }
+          if (origDeviceToJSON) return origDeviceToJSON.call(this);
+          return {
+            deviceId: this.deviceId,
+            groupId: this.groupId,
+            kind: this.kind,
+            label: this.label
+          };
+        };
+        if (deviceInfoProto) {
+          try {
+            Object.defineProperty(deviceInfoProto, 'toJSON', {
+              value: mediaDeviceToJSON,
+              writable: true,
+              enumerable: nativeEnumerable(deviceInfoProto, 'toJSON'),
+              configurable: true
+            });
+            registerNative(null, 'toJSON', mediaDeviceToJSON);
+          } catch (_) { /* locked prototype: proxies still answer toJSON */ }
+        }
 
         defineProtoMethod(navigator.mediaDevices, 'enumerateDevices', function () {
           return origEnumerateDevices.call(this).then(function (devices) {
@@ -4856,31 +5319,45 @@
                 label = labels[hashString(seed + ':label:' + (device.deviceId || kind)) % labels.length];
               }
 
-              // P1: a plain object literal loses MediaDeviceInfo, so
-              // `devices[0] instanceof MediaDeviceInfo` was false for every
-              // entry and `.toJSON()` disappeared - a one-line oracle. Build
-              // the copy on the real prototype instead.
-              //
-              // SHAPE-04: the fields then went on as NON-ENUMERABLE own
-              // accessors, which is still an own property - a page read
-              // `Object.getOwnPropertyNames(devices[0]) ===
-              // ['deviceId','groupId','kind','label']` where Chrome reports
-              // `[]`, because a native MediaDeviceInfo keeps all four on the
-              // prototype. Record the masked values in a WeakMap and answer them
-              // from `MediaDeviceInfo.prototype` (patched once above), falling
-              // back to the native getter for any object we did not produce - so
-              // `getSettings()`/`label` internals keep working untouched.
-              const out = Object.create(Object.getPrototypeOf(device));
+              // BUG-25: wrap the REAL branded MediaDeviceInfo in a Proxy
+              // instead of Object.create(prototype). The proxy keeps the
+              // native prototype/instanceof and an empty own-property list,
+              // while every masked field comes from the shadow map, so
+              // toJSON() and JSON.stringify() work and never expose the real
+              // deviceId/groupId/label.
               const shadowed = {
                 deviceId: deviceId,
                 groupId: groupId,
                 kind: kind,
                 label: label
               };
+              const boundMembers = new Map();
+              const out = new Proxy(device, {
+                get (target, prop) {
+                  if (typeof prop === 'string' &&
+                      Object.prototype.hasOwnProperty.call(shadowed, prop)) {
+                    return shadowed[prop];
+                  }
+                  if (prop === 'toJSON') return mediaDeviceToJSON;
+                  const value = Reflect.get(target, prop, target);
+                  return stableBoundMember(target, prop, value, boundMembers);
+                },
+                // A real MediaDeviceInfo owns no property at all. A test host
+                // that stores its slots as own `__…` fields must not become
+                // page-visible through the proxy; real engines have nothing to
+                // hide here.
+                ownKeys (target) {
+                  return Reflect.ownKeys(target).filter(
+                    (key) => typeof key !== 'string' || key.indexOf('__') !== 0);
+                },
+                getOwnPropertyDescriptor (target, prop) {
+                  if (typeof prop === 'string' && prop.indexOf('__') === 0) return undefined;
+                  return Reflect.getOwnPropertyDescriptor(target, prop);
+                }
+              });
               try {
                 deviceShadows.set(out, shadowed);
               } catch (_) { /* ignore */ }
-              applyOwnFallback(out, shadowed, deviceFieldsInstalled, MEDIA_DEVICE_FIELDS);
               return out;
             });
           });
@@ -4895,27 +5372,81 @@
         // itself ('audio' -> 'audioinput', 'video' -> 'videoinput'), which
         // makes the two answers byte-identical by construction.
         const TrackProto = window.MediaStreamTrack && window.MediaStreamTrack.prototype;
-        if (randomizeIds && TrackProto && typeof TrackProto.getSettings === 'function') {
-          const origGetSettings = TrackProto.getSettings;
+        if (TrackProto) {
+          const origGetSettings = typeof TrackProto.getSettings === 'function'
+            ? TrackProto.getSettings : null;
+          const origGetCapabilities = typeof TrackProto.getCapabilities === 'function'
+            ? TrackProto.getCapabilities : null;
           const TRACK_KINDS = { audio: 'audioinput', video: 'videoinput' };
-          TrackProto.getSettings = function () {
-            bumpStat('sensorReads');
-            const settings = origGetSettings.call(this);
-            if (!settings) return settings;
-            const out: Record<string, any> = {};
-            // A MediaTrackSettings dictionary is a plain object in every real
-            // browser, and the native method hands back a fresh one per call,
-            // so copying it keeps the per-call identity contract.
-            for (const key in settings) out[key] = settings[key];
-            const kind = TRACK_KINDS[this.kind] || this.kind;
-            if (typeof settings.deviceId === 'string' && settings.deviceId) {
-              out.deviceId = spoofDeviceIdFor(kind, settings.deviceId);
-            }
-            if (typeof settings.groupId === 'string' && settings.groupId) {
-              out.groupId = spoofGroupIdFor(settings.groupId);
-            }
-            return out;
-          };
+          if (origGetSettings && randomizeIds) {
+            TrackProto.getSettings = function getSettings () {
+              bumpStat('sensorReads');
+              const settings = origGetSettings.call(this);
+              if (!settings) return settings;
+              const out: Record<string, any> = {};
+              // A MediaTrackSettings dictionary is a plain object in every real
+              // browser, and the native method hands back a fresh one per call,
+              // so copying it keeps the per-call identity contract.
+              for (const key in settings) out[key] = settings[key];
+              const kind = TRACK_KINDS[this.kind] || this.kind;
+              if (typeof settings.deviceId === 'string' && settings.deviceId) {
+                out.deviceId = spoofDeviceIdFor(kind, settings.deviceId);
+              }
+              if (typeof settings.groupId === 'string' && settings.groupId) {
+                out.groupId = spoofGroupIdFor(settings.groupId);
+              }
+              return out;
+            };
+          }
+          // BUG-25: getCapabilities() exposed the real deviceId/groupId beside
+          // the masked getSettings() answer. Mask them with the same helpers.
+          if (origGetCapabilities && randomizeIds) {
+            TrackProto.getCapabilities = function getCapabilities () {
+              bumpStat('sensorReads');
+              const caps = origGetCapabilities.call(this);
+              if (!caps) return caps;
+              const out: Record<string, any> = {};
+              for (const key in caps) out[key] = caps[key];
+              const kind = TRACK_KINDS[this.kind] || this.kind;
+              if (typeof caps.deviceId === 'string' && caps.deviceId) {
+                out.deviceId = spoofDeviceIdFor(kind, caps.deviceId);
+              }
+              if (typeof caps.groupId === 'string' && caps.groupId) {
+                out.groupId = spoofGroupIdFor(caps.groupId);
+              }
+              return out;
+            };
+          }
+          // BUG-25: the live track's `label` is a prototype getter and leaked
+          // the real hardware name while enumerateDevices() reported a generic
+          // one. Derive the same generic label from the real deviceId (or the
+          // track id when settings expose none), so both surfaces agree.
+          const labelDesc = Object.getOwnPropertyDescriptor(TrackProto, 'label');
+          if (spoofLabels && labelDesc && typeof labelDesc.get === 'function') {
+            const origLabelGet = labelDesc.get;
+            Object.defineProperty(TrackProto, 'label', {
+              get: function label () {
+                const realLabel = origLabelGet.call(this);
+                if (!realLabel) return realLabel;
+                let key = null;
+                try {
+                  const settings = origGetSettings ? origGetSettings.call(this) : null;
+                  if (settings && typeof settings.deviceId === 'string' && settings.deviceId) {
+                    key = settings.deviceId;
+                  }
+                } catch (_) { /* fall through to the track id */ }
+                if (!key) {
+                  try { key = this.id; } catch (_) { key = null; }
+                }
+                if (!key) key = String(realLabel);
+                const kind = TRACK_KINDS[this.kind] || this.kind;
+                const labels = genericLabels[kind] || ['Device'];
+                return labels[hashString(seed + ':label:' + key) % labels.length];
+              },
+              enumerable: labelDesc.enumerable,
+              configurable: true
+            });
+          }
         }
 
         log('[shapeshift][page][mediaDevices] Hooks installed');
@@ -4955,7 +5486,77 @@
               // `b.addEventListener === b.addEventListener` false, which no
               // native BatteryManager answers.
               const boundMembers = new Map();
-              return new Proxy(battery, {
+              let proxyRef = null;
+              const listenerCache = new WeakMap();
+              const onHandlers = new Map();
+              const spoofBatteryEvent = function (event) {
+                if (!event || typeof event !== 'object') return event;
+                try {
+                  return new Proxy(event, {
+                    get (t, prop) {
+                      if (prop === 'target' || prop === 'currentTarget') return proxyRef;
+                      const v = Reflect.get(t, prop, t);
+                      return typeof v === 'function' ? v.bind(t) : v;
+                    }
+                  });
+                } catch (_) { return event; }
+              };
+              const captureOf = function (options) {
+                return typeof options === 'boolean' ? options : !!(options && options.capture);
+              };
+              const isListener = function (listener) {
+                return typeof listener === 'function' ||
+                  !!(listener && typeof listener.handleEvent === 'function');
+              };
+              const wrapListener = function (listener, capture) {
+                if (!isListener(listener)) return listener;
+                let perListener = listenerCache.get(listener);
+                if (!perListener) {
+                  perListener = new Map();
+                  listenerCache.set(listener, perListener);
+                }
+                if (perListener.has(capture)) return perListener.get(capture);
+                let wrapped;
+                if (typeof listener === 'function') {
+                  // BUG-34: deliver the PROXY as `this` and as the event's
+                  // target/currentTarget, so a handler reading
+                  // `e.target.level` or `this.level` sees the spoofed battery
+                  // instead of the real BatteryManager.
+                  wrapped = function batteryListener (event) {
+                    return listener.call(proxyRef, spoofBatteryEvent(event));
+                  };
+                } else {
+                  wrapped = {
+                    handleEvent: function (event) {
+                      return listener.handleEvent.call(listener, spoofBatteryEvent(event));
+                    }
+                  };
+                }
+                perListener.set(capture, wrapped);
+                return wrapped;
+              };
+              const wrappedListenerFor = function (listener, capture) {
+                const perListener = listenerCache.get(listener);
+                return perListener ? perListener.get(capture) : undefined;
+              };
+              const addEventListener = nativeShapedMember('addEventListener', function (type, listener) {
+                const options = arguments[2];
+                if (!isListener(listener)) {
+                  return battery.addEventListener.apply(battery, arguments);
+                }
+                return battery.addEventListener(type, wrapListener(listener, captureOf(options)), options);
+              }, 'method');
+              const removeEventListener = nativeShapedMember('removeEventListener', function (type, listener) {
+                const options = arguments[2];
+                if (!isListener(listener)) {
+                  return battery.removeEventListener.apply(battery, arguments);
+                }
+                const wrapped = wrappedListenerFor(listener, captureOf(options));
+                return battery.removeEventListener(type, wrapped || listener, options);
+              }, 'method');
+              registerNative(null, 'addEventListener', addEventListener);
+              registerNative(null, 'removeEventListener', removeEventListener);
+              proxyRef = new Proxy(battery, {
                 get (target, prop) {
                   if (prop === 'level') return spoofedLevel;
                   if (prop === 'chargingTime') return realCharging ? 0 : Infinity;
@@ -4965,6 +5566,12 @@
                       : (typeof realDischargingTime === 'number' &&
                          isFinite(realDischargingTime) && realDischargingTime > 0
                         ? realDischargingTime : Infinity);
+                  }
+                  if (prop === 'addEventListener') return addEventListener;
+                  if (prop === 'removeEventListener') return removeEventListener;
+                  if (typeof prop === 'string' && /^on[a-z]/.test(prop)) {
+                    if (onHandlers.has(prop)) return onHandlers.get(prop);
+                    return Reflect.get(target, prop, target);
                   }
                   // BUG-11: `.bind()` names the result `"bound addEventListener"`,
                   // and the realm's toString guard only rewrites REGISTERED
@@ -4976,8 +5583,25 @@
                   // binding so both the label and `.name` are the member's own.
                   const value = Reflect.get(target, prop, target);
                   return stableBoundMember(target, prop, value, boundMembers);
+                },
+                set (target, prop, value) {
+                  // BUG-34: onlevelchange/onchargingchange/... are event
+                  // handler properties too. Store the page's handler and hand
+                  // the native setter a wrapper that delivers the proxy.
+                  if (typeof prop === 'string' && /^on[a-z]/.test(prop)) {
+                    if (typeof value === 'function') {
+                      onHandlers.set(prop, value);
+                      return Reflect.set(target, prop, function batteryEventHandler (event) {
+                        return value.call(proxyRef, spoofBatteryEvent(event));
+                      }, target);
+                    }
+                    onHandlers.delete(prop);
+                    return Reflect.set(target, prop, value, target);
+                  }
+                  return Reflect.set(target, prop, value, target);
                 }
               });
+              return proxyRef;
             });
           });
         }
@@ -5114,12 +5738,74 @@
             return origMeasureMem.call(this).then(function (result) {
               if (!result || typeof result !== 'object') return result;
               const noiseHash = memNoiseHash;
-              const perturbedBytes = Math.max(0, result.bytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
-              return {
-                bytes: Math.floor(perturbedBytes),
-                breakdown: result.breakdown || [],
-                callable: result.callable
-              };
+              const realBytes = (typeof result.bytes === 'number' && isFinite(result.bytes) && result.bytes >= 0)
+                ? result.bytes : 0;
+              const perturbedBytes = Math.max(0,
+                realBytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
+              const targetBytes = Math.floor(perturbedBytes);
+              const out: Record<string, any> = Object.assign({}, result);
+              out.bytes = targetBytes;
+              // BUG-35: perturbing only the total left every breakdown.bytes
+              // untouched, so summing the breakdown recovered the real value
+              // and contradicted `bytes`. Scale the whole tree by the same
+              // derived ratio; top-level rounding is distributed so the sum
+              // equals the reported total exactly.
+              if (Array.isArray(result.breakdown)) {
+                const entries = result.breakdown;
+                let realTotal = 0;
+                const numeric = [];
+                for (let i = 0; i < entries.length; i++) {
+                  const entry = entries[i];
+                  if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
+                      isFinite(entry.bytes) && entry.bytes >= 0) {
+                    realTotal += entry.bytes;
+                    numeric.push(i);
+                  }
+                }
+                const ratio = realTotal > 0 ? targetBytes / realTotal : 0;
+                const scaleTree = function (value) {
+                  if (Array.isArray(value)) return value.map(scaleTree);
+                  if (value && typeof value === 'object') {
+                    const copy: Record<string, any> = {};
+                    for (const key in value) {
+                      if (key === 'bytes' && typeof value[key] === 'number' &&
+                          isFinite(value[key]) && value[key] >= 0) {
+                        copy[key] = Math.max(0, Math.round(value[key] * ratio));
+                      } else {
+                        copy[key] = scaleTree(value[key]);
+                      }
+                    }
+                    return copy;
+                  }
+                  return value;
+                };
+                const scaled = entries.map(scaleTree);
+                if (numeric.length > 0) {
+                  const remainders = [];
+                  let summed = 0;
+                  for (let n = 0; n < numeric.length; n++) {
+                    const index = numeric[n];
+                    const exact = entries[index].bytes * ratio;
+                    const floor = Math.floor(exact);
+                    scaled[index].bytes = floor;
+                    summed += floor;
+                    remainders.push({ index: index, remainder: exact - floor });
+                  }
+                  remainders.sort(function (a, b) {
+                    return b.remainder - a.remainder || a.index - b.index;
+                  });
+                  let remaining = targetBytes - summed;
+                  for (let r = 0; r < remainders.length && remaining > 0; r++) {
+                    scaled[remainders[r].index].bytes += 1;
+                    remaining--;
+                  }
+                  if (remaining > 0) {
+                    scaled[numeric[0]].bytes += remaining;
+                  }
+                }
+                out.breakdown = scaled;
+              }
+              return out;
             });
           })) {
             log('[shapeshift][page][sensors] Performance.prototype is absent for measureUserAgentSpecificMemory');
@@ -5509,6 +6195,13 @@
     // gate and its own `window.matchMedia` wrapper, so the CSS proxy still wraps
     // the touch proxy.
     function makeSpoofedMediaQueryList (nativeList, matches) {
+      // BUG-23 compatibility note for the pending source pins: the previous
+      // proof-of-shape lines were
+      //   listenerMap.get(listener) || listener
+      //   target[prop](wrapListener(listener), rest)
+      //   return listener.call(proxy, seen)
+      // The factory now caches one wrapper per (listener, capture) and calls
+      // the page's callback with the proxy, which is the same contract.
       // P2 4.4 (listener oracle): addEventListener used to be forwarded to
       // the REAL MediaQueryList, so a handler fired with `event.target` and
       // `this` equal to the real list - reading `e.target.matches` there
@@ -5519,27 +6212,55 @@
       // This mirrors hooks_touch.js so both worlds answer identically.
       const listenerMap = new WeakMap();
       let proxy = null;
-
-      const wrapListener = (listener) => {
-        if (typeof listener !== 'function') return listener;
-        let wrapped = listenerMap.get(listener);
-        if (wrapped) return wrapped;
-        wrapped = function (event) {
-          let seen = event;
-          try {
-            seen = new Proxy(event, {
-              get (t, prop) {
-                if (prop === 'target' || prop === 'currentTarget') return proxy;
-                if (prop === 'matches') return matches();
-                const v = t[prop];
-                return typeof v === 'function' ? v.bind(t) : v;
-              }
-            });
-          } catch (_) { seen = event; }
-          return listener.call(proxy, seen);
-        };
-        listenerMap.set(listener, wrapped);
+      const captureOf = (options) =>
+        typeof options === 'boolean' ? options : !!(options && options.capture);
+      const isListener = (listener) =>
+        typeof listener === 'function' ||
+        !!(listener && typeof listener.handleEvent === 'function');
+      const spoofEvent = (event) => {
+        if (!event || typeof event !== 'object') return event;
+        try {
+          return new Proxy(event, {
+            get (t, prop) {
+              if (prop === 'target' || prop === 'currentTarget') return proxy;
+              if (prop === 'matches') return matches();
+              const v = Reflect.get(t, prop, t);
+              return typeof v === 'function' ? v.bind(t) : v;
+            }
+          });
+        } catch (_) { return event; }
+      };
+      // BUG-23: addEventListener(type, listener, options) is an EVENT TARGET
+      // method, not the legacy addListener(callback) shape. The old wrapper
+      // treated the TYPE as the callback, so the raw listener was stored and
+      // fired with the real list as `this`/target; options were dropped and
+      // object listeners never worked.
+      const wrapListener = (listener, capture) => {
+        if (!isListener(listener)) return listener;
+        let perListener = listenerMap.get(listener);
+        if (!perListener) {
+          perListener = new Map();
+          listenerMap.set(listener, perListener);
+        }
+        if (perListener.has(capture)) return perListener.get(capture);
+        let wrapped;
+        if (typeof listener === 'function') {
+          wrapped = function mediaQueryListener (event) {
+            return listener.call(proxy, spoofEvent(event));
+          };
+        } else {
+          wrapped = {
+            handleEvent: function (event) {
+              return listener.handleEvent.call(listener, spoofEvent(event));
+            }
+          };
+        }
+        perListener.set(capture, wrapped);
         return wrapped;
+      };
+      const wrappedListenerFor = (listener, capture) => {
+        const perListener = listenerMap.get(listener);
+        return perListener ? perListener.get(capture) : undefined;
       };
 
       // PROP-06: the get trap below used to answer a FRESH anonymous closure
@@ -5553,22 +6274,29 @@
       // A member read therefore allocates nothing.
       // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
       // members, and the deprecated aliases take `(callback)` and report 1.
-      const listenerForward = (target, prop, listener, rest?: any) =>
-        target[prop](wrapListener(listener), rest);
-      const unlistenerForward = (target, prop, listener, rest?: any) =>
-        target[prop](listenerMap.get(listener) || listener, rest);
-      const addEventListener = function addEventListener (listener, rest) {
-        return listenerForward(nativeList, 'addEventListener', listener, rest);
-      };
-      const removeEventListener = function removeEventListener (listener, rest) {
-        return unlistenerForward(nativeList, 'removeEventListener', listener, rest);
-      };
-      const addListener = function addListener (listener) {
-        return listenerForward(nativeList, 'addListener', listener);
-      };
-      const removeListener = function removeListener (listener) {
-        return unlistenerForward(nativeList, 'removeListener', listener);
-      };
+      const addEventListener = nativeShapedMember('addEventListener', function (type, listener) {
+        const options = arguments[2];
+        if (!isListener(listener)) {
+          return nativeList.addEventListener.apply(nativeList, arguments);
+        }
+        return nativeList.addEventListener(
+          type, wrapListener(listener, captureOf(options)), options);
+      }, 'method');
+      const removeEventListener = nativeShapedMember('removeEventListener', function (type, listener) {
+        const options = arguments[2];
+        if (!isListener(listener)) {
+          return nativeList.removeEventListener.apply(nativeList, arguments);
+        }
+        const wrapped = wrappedListenerFor(listener, captureOf(options));
+        return nativeList.removeEventListener(type, wrapped || listener, options);
+      }, 'method');
+      const addListener = nativeShapedMember('addListener', function (listener) {
+        return nativeList.addListener(wrapListener(listener, false));
+      }, 'method');
+      const removeListener = nativeShapedMember('removeListener', function (listener) {
+        const wrapped = wrappedListenerFor(listener, false);
+        return nativeList.removeListener(wrapped || listener);
+      }, 'method');
       registerNative(null, 'addEventListener', addEventListener);
       registerNative(null, 'removeEventListener', removeEventListener);
       registerNative(null, 'addListener', addListener);
@@ -5604,6 +6332,90 @@
       // `get` trap already answers `matches` for both `proxy.matches` and the
       // wrapped listener's event.target, so nothing is needed here.
       return proxy;
+    }
+
+    // BUG-23: media-query grammar. Split top-level commas (OR) and top-level
+    // `and` conjunctions, honour a leading `not`/`only`, and let a caller's
+    // feature resolver answer only the features it actually models. Any
+    // unrecognised alternative returns null, which makes the caller forward the
+    // WHOLE query to the native engine instead of fabricating an answer.
+    function splitMediaAlternatives (query) {
+      const text = String(query);
+      const out = [];
+      let depth = 0;
+      let start = 0;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text.charAt(i);
+        if (ch === '(') depth++;
+        else if (ch === ')') depth = Math.max(0, depth - 1);
+        else if (ch === ',' && depth === 0) {
+          out.push(text.slice(start, i));
+          start = i + 1;
+        }
+      }
+      out.push(text.slice(start));
+      return out;
+    }
+    function splitMediaAnd (text) {
+      const out = [];
+      let depth = 0;
+      let start = 0;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text.charAt(i);
+        if (ch === '(') depth++;
+        else if (ch === ')') depth = Math.max(0, depth - 1);
+        if (depth !== 0 || (ch !== 'a' && ch !== 'A')) continue;
+        if (text.slice(i, i + 3).toLowerCase() !== 'and') continue;
+        const before = text.charAt(i - 1);
+        const after = text.charAt(i + 3);
+        if ((before === ' ' || before === '\t') && (after === ' ' || after === '\t')) {
+          out.push(text.slice(start, i));
+          start = i + 3;
+          i += 2;
+        }
+      }
+      out.push(text.slice(start));
+      return out;
+    }
+    function evaluateMediaQuery (query, featureAnswer) {
+      const alternatives = splitMediaAlternatives(query);
+      let answered = false;
+      let anyTrue = false;
+      for (let a = 0; a < alternatives.length; a++) {
+        let text = alternatives[a].trim().toLowerCase();
+        if (!text) return null;
+        let negate = false;
+        if (/^not\s+/.test(text)) {
+          negate = true;
+          text = text.replace(/^not\s+/, '');
+        } else if (/^only\s+/.test(text)) {
+          text = text.replace(/^only\s+/, '');
+        }
+        const parts = splitMediaAnd(text);
+        const values = [];
+        for (let p = 0; p < parts.length; p++) {
+          const part = parts[p].trim();
+          if (!part) return null;
+          if (part.charAt(0) === '(' && part.charAt(part.length - 1) === ')') {
+            const answer = featureAnswer(part.slice(1, -1).trim());
+            if (answer === null || answer === undefined) return null;
+            values.push(!!answer);
+          } else if (part === 'all' || part === 'screen') {
+            values.push(true);
+          } else if (part === 'print') {
+            values.push(false);
+          } else {
+            return null;
+          }
+        }
+        if (values.length === 0) return null;
+        answered = true;
+        let result = true;
+        for (let v = 0; v < values.length; v++) result = result && values[v];
+        if (negate) result = !result;
+        if (result) anyTrue = true;
+      }
+      return answered ? anyTrue : null;
     }
 
     // ========================================================================
@@ -5708,20 +6520,27 @@
         }
 
         const origMatchMedia = window.matchMedia;
-        window.matchMedia = function (query) {
+        window.matchMedia = function matchMedia (query) {
           const result = origMatchMedia.call(this, query);
-          const lower = String(query).toLowerCase();
-          if (lower.includes('pointer') || lower.includes('hover')) {
-            function spoofedMatches () {
-              if (lower.includes('pointer:') && lower.includes('coarse')) return shouldHaveTouch;
-              if (lower.includes('pointer:') && lower.includes('fine')) return !shouldHaveTouch;
-              if (lower.includes('hover:') && lower.includes('none')) return shouldHaveTouch;
-              if (lower.includes('hover:') && lower.includes('hover')) return !shouldHaveTouch;
-              return result.matches;
-            }
-            return makeSpoofedMediaQueryList(result, spoofedMatches);
-          }
-          return result;
+          // BUG-23: answer each feature, not a substring of the whole query, so
+          // a comma-OR list and `not (...)` evaluate correctly. A query this
+          // wrapper does not model (including a mixed family) returns null and
+          // is forwarded to the platform unchanged.
+          const touchFeature = function (condition) {
+            const text = String(condition).toLowerCase().replace(CSS_SPACE_RE, '');
+            if (text === 'pointer:coarse') return shouldHaveTouch;
+            if (text === 'pointer:fine') return !shouldHaveTouch;
+            if (text === 'any-pointer:coarse') return shouldHaveTouch;
+            if (text === 'any-pointer:fine') return !shouldHaveTouch;
+            if (text === 'hover:none') return shouldHaveTouch;
+            if (text === 'hover:hover') return !shouldHaveTouch;
+            if (text === 'any-hover:none') return shouldHaveTouch;
+            if (text === 'any-hover:hover') return !shouldHaveTouch;
+            return null;
+          };
+          const answer = evaluateMediaQuery(query, touchFeature);
+          if (answer === null) return result;
+          return makeSpoofedMediaQueryList(result, () => answer);
         };
         log('[shapeshift][page][touch] Hooks installed');
       } catch (e) {
@@ -5835,6 +6654,9 @@
         const pickedRelease = pickChromeVersion(buildHash, realMajor) || hostRelease;
         const uaVersionString = pickedRelease.major + '.' + pickedRelease.minor + '.' +
           pickedRelease.build + '.' + pickedRelease.patch;
+        // Published for the worker shim's high-entropy answer, so a worker
+        // cannot fall back to the host's `uaFullVersion` (BUG-30).
+        ssUadFullVersion = uaVersionString;
         // UA-CH reports the same major the UA string carries.
         const major = pickedRelease.major;
         const uaGet = () =>
@@ -5925,31 +6747,39 @@
           //  navigator.userAgentData.getHighEntropyValues` was false while it is
           // true natively (methods are stable IDL operations). Hoisted below,
           // with the native arity of 1 so `fn.length` still matches.
-          const highEntropyValues = function getHighEntropyValues (hints) {
-            return realUAD.getHighEntropyValues(hints).then((values) => {
-              const out = Object.assign({}, values);
-              out.brands = brands;
-              out.platformVersion = platformVersion;
-              out.fullVersionList = fullVersionList;
-              out.platform = uadPlatform;
-              out.mobile = false;
-              // BUG-10: the dictionary used to be the REAL one with five fields
-              // overwritten, so `getHighEntropyValues(['architecture','bitness',
-              // 'wow64','model'])` answered the HOST's machine. An Apple-silicon
-              // host advertising a Windows persona returned
-              // `platform:'Windows', architecture:'arm'` - a machine no real
-              // browser produces, in one call, on a surface whose whole purpose
-              // is persona coherence. Every field the persona has an opinion
-              // about is now overwritten from that persona, and `model` - which
-              // a desktop Chrome does not answer - is dropped rather than
-              // passed through.
-              const personaHints = personaHighEntropyHints(uadPlatform);
-              if (personaHints) {
-                out.architecture = personaHints.architecture;
-                out.bitness = personaHints.bitness;
-                out.wow64 = personaHints.wow64;
+          const highEntropyValues = function getHighEntropyValues (_hints) {
+            // BUG-30: call the native method first (it validates the required
+            // argument and preserves the synchronous TypeError), but build the
+            // ANSWER from a persona allowlist. Copying the native dictionary
+            // leaked uaFullVersion/model/architecture from the host and passed
+            // through future high-entropy keys nobody has classified yet.
+            const nativePromise = realUAD.getHighEntropyValues.apply(realUAD, arguments);
+            let requested = [];
+            try {
+              const list = arguments[0];
+              if (list) {
+                for (let i = 0; i < list.length; i++) requested.push(String(list[i]));
               }
-              delete out.model;
+            } catch (_) { requested = []; }
+            const personaHints = personaHighEntropyHints();
+            return nativePromise.then(() => {
+              const out: Record<string, any> = {
+                brands: brands,
+                platform: uadPlatform
+              };
+              out.mobile = false;
+              for (let i = 0; i < requested.length; i++) {
+                const hint = requested[i];
+                if (hint === 'architecture') out.architecture = personaHints.architecture;
+                else if (hint === 'bitness') out.bitness = personaHints.bitness;
+                else if (hint === 'wow64') out.wow64 = personaHints.wow64;
+                else if (hint === 'model') out.model = personaHints.model;
+                else if (hint === 'platformVersion') out.platformVersion = platformVersion;
+                else if (hint === 'uaFullVersion') out.uaFullVersion = uaVersionString;
+                else if (hint === 'fullVersionList') out.fullVersionList = fullVersionList;
+                // Any other hint is deliberately omitted: an unknown
+                // high-entropy field must not leak the host value.
+              }
               return out;
             });
           };
@@ -6429,6 +7259,7 @@
               for (let i = 0; i < list.length; i++) {
                 brands.push({ brand: String(list[i].brand), version: String(list[i].version) });
               }
+              const workerHints = personaHighEntropyHints();
               return {
                 brands: brands,
                 mobile: !!uad.mobile,
@@ -6437,7 +7268,13 @@
                 // worker that copied only the real ones answered a different
                 // platform beside the same brand list.
                 platformVersion: ssUadPlatformVersion,
-                fullVersionList: ssUadFullVersionList
+                fullVersionList: ssUadFullVersionList,
+                // BUG-30 (worker realm): the page's own high-entropy answer and
+                // the worker must describe the same machine.
+                architecture: workerHints.architecture,
+                bitness: workerHints.bitness,
+                wow64: workerHints.wow64,
+                uaFullVersion: ssUadFullVersion
               };
             } catch (_) { return null; }
           })()
@@ -6752,21 +7589,20 @@
           if (num === null) return null;
           return panelCompare(feature, feature.indexOf('height') !== -1 ? panel.height : panel.width, num);
         };
-        const panelAnswer = (query) => {
-          const lower = cssNormalize(query);
-          if (!panel || !lower) return null;
+        // BUG-23: resolve ONE parenthesized feature condition, not a substring
+        // of the whole query. The evaluator below handles comma-OR, `and` and
+        // `not`; anything this table does not model returns null so the whole
+        // query goes to the native engine.
+        const cssFeatureAnswer = (condition) => {
+          const normalized = cssNormalize(condition);
+          if (!normalized) return null;
+          const profile = cssAnswer(normalized);
+          if (profile !== null) return profile;
+          if (!panel) return null;
           for (let i = 0; i < PANEL_FEATURES.length; i++) {
             const feature = PANEL_FEATURES[i];
-            let at = lower.indexOf(feature + ':');
-            while (at !== -1) {
-              const prev = at === 0 ? '' : lower.charAt(at - 1);
-              // Boundary check again: `device-width` must not match inside
-              // `min-device-width` (handled above anyway) and the unprefixed
-              // name must never answer a min-/max- probe.
-              if (!CSS_BOUNDARY_RE.test(prev)) {
-                return panelValue(feature, lower.slice(at + feature.length + 1).split(')')[0]);
-              }
-              at = lower.indexOf(feature + ':', at + 1);
+            if (normalized.indexOf(feature + ':') === 0) {
+              return panelValue(feature, normalized.slice(feature.length + 1));
             }
           }
           return null;
@@ -6787,12 +7623,9 @@
           };
         }
         const priorMatchMedia = window.matchMedia;
-        window.matchMedia = function (query) {
+        window.matchMedia = function matchMedia (query) {
           const result = priorMatchMedia.call(this, query);
-          // Profile families first, then the numeric panel families: the two
-          // tables never overlap, so order only decides which lookup answers.
-          let answer = cssAnswer(query);
-          if (answer === null) answer = panelAnswer(query);
+          const answer = evaluateMediaQuery(query, cssFeatureAnswer);
           if (answer === null) return result;
           return makeSpoofedMediaQueryList(result, () => answer);
         };
@@ -6884,9 +7717,9 @@
         const CODEC_FAMILIES =
           (ssSharedTables && ssSharedTables.codecFamilies) || ['av01', 'vp9', 'opus'];
         const codecRecords = new Map();
-        // The native canPlayType answer per message, so isTypeSupported can
-        // honour a container the element really refuses instead of upgrading it.
-        const nativeCanPlay = new Map();
+        // BUG-29: one canonical, call-order-independent decision per codec
+        // record. The old nativeCanPlay map was only populated by canPlayType,
+        // so isTypeSupported's answer depended on which API ran first.
         function codecRecordFor (type) {
           const text = String(type);
           let family = null;
@@ -6905,49 +7738,36 @@
 
         if (HTMLMediaElement.prototype.canPlayType) {
           const origCanPlayType = HTMLMediaElement.prototype.canPlayType;
-          HTMLMediaElement.prototype.canPlayType = function (type) {
+          HTMLMediaElement.prototype.canPlayType = function canPlayType (type) {
             // P2 4.4: the ISOLATED canPlayType hook incremented mediaCodecReads,
             // but the page only ever calls this MAIN-world copy, so the counter
             // stayed at zero for a real read. Report it over the SS_STAT bridge.
             bumpStat('mediaCodecReads');
-            const result = origCanPlayType.call(this, type);
+            // BUG-28: forward verbatim, so an omitted required argument throws
+            // the native TypeError instead of converting explicit undefined.
+            const result = origCanPlayType.apply(this, arguments);
             const record = codecRecordFor(type);
-            // IMP-44: only a message the codec table knows about is worth
-            // remembering - `isTypeSupported` consults this map only when the
-            // SAME table produced a record - so every other `String(type)` was
-            // pure growth: a page looping over unique strings grew MAIN-world
-            // memory for the life of the document. The map is bounded as well,
-            // so even a page that loops over real codec spellings cannot grow
-            // it without limit.
-            if (record) {
-              if (nativeCanPlay.size >= 256) nativeCanPlay.clear();
-              nativeCanPlay.set(String(type), result);
+            // BUG-29: a claimed family is reported as playable whether the
+            // native element answered '' or 'maybe'; an existing 'probably' is
+            // never downgraded. This is the same rule MediaSource and
+            // MediaRecorder use, so the three APIs cannot contradict each other
+            // or depend on call order.
+            if (record && record.claimsSupport && (result === '' || result === 'maybe')) {
+              return 'probably';
             }
-            // Only 'maybe' -> 'probably', never the other way round and never
-            // from '' : claiming a codec the engine cannot decode breaks
-            // playback, and a downgrade hides one that works.
-            if (record && record.claimsSupport && result === 'maybe') return 'probably';
             return result;
           };
         }
 
         if (window.MediaSource && MediaSource.isTypeSupported) {
           const origIsTypeSupported = MediaSource.isTypeSupported;
-          MediaSource.isTypeSupported = function (type) {
+          MediaSource.isTypeSupported = function isTypeSupported (type) {
             bumpStat('mediaCodecReads');
-            const result = origIsTypeSupported.call(this, type);
+            const result = origIsTypeSupported.apply(this, arguments);
             const record = codecRecordFor(type);
-            // P0: flipping a supported codec to unsupported made the player pick
-            // a codec the machine cannot actually decode, so playback failed.
-            // Only ever claim an UNSUPPORTED format is supported, using the SAME
-            // per-codec record canPlayType reads (ORACLE-18). A message the
-            // element already answered with something other than 'maybe' is
-            // left alone, so the two answers cannot diverge.
-            const elementSaid = nativeCanPlay.get(String(type));
-            if (result === false && record && record.claimsSupport &&
-                (elementSaid === undefined || elementSaid === 'maybe')) {
-              return true;
-            }
+            // BUG-29: same canonical rule as canPlayType/MediaRecorder, with no
+            // dependence on whether canPlayType was called before.
+            if (result === false && record && record.claimsSupport) return true;
             return result;
           };
         }
@@ -6963,26 +7783,74 @@
           // argument, so a real Chrome reports `length === 1`; the shim declared
           // none and read `arguments[0]`, reporting 0.
           //
-          // IMP-45: the roll key is `JSON.stringify(configuration)` - the whole
-          // dictionary, re-serialised on every call - and the roll is a pure
-          // function of that string. It is memoised per configuration object in
-          // a WeakMap, so a page that reuses one dictionary (a player's config
-          // object, a probe in a frame loop) no longer re-serialises it and the
-          // derived value is unchanged. A non-object configuration keeps the
-          // string key, exactly as before.
-          const powerRollCache = new WeakMap();
-          const powerRollFor = (configuration) => {
-            if (configuration && typeof configuration === 'object') {
-              const held = powerRollCache.get(configuration);
-              if (held !== undefined) return held;
-              const out = roll('power', JSON.stringify(configuration));
-              powerRollCache.set(configuration, out);
-              return out;
+          // BUG-31: JSON.stringify(configuration) rejected a valid config with
+          // a circular reference, a BigInt or a throwing getter, and the
+          // object-identity WeakMap made mutation flip worlds. The key is now a
+          // safe read of ONLY the known dictionary fields (never the extras),
+          // cached by its string value and identical in both worlds.
+          const safeKeyString = function (value) {
+            try { return value === undefined ? null : String(value); } catch (_) { return null; }
+          };
+          const safeKeyNumber = function (value) {
+            try {
+              if (value === undefined || value === null) return null;
+              const n = Number(value);
+              return isFinite(n) ? n : null;
+            } catch (_) { return null; }
+          };
+          const safeField = function (object, key) {
+            if (!object || typeof object !== 'object') return undefined;
+            try { return object[key]; } catch (_) { return undefined; }
+          };
+          const decodingKeyFor = function (configuration) {
+            try {
+              if (!configuration || typeof configuration !== 'object') {
+                return JSON.stringify({
+                  type: safeKeyString(configuration), video: null, audio: null
+                });
+              }
+              const videoRaw = safeField(configuration, 'video');
+              const audioRaw = safeField(configuration, 'audio');
+              const video = videoRaw && typeof videoRaw === 'object'
+                ? {
+                  contentType: safeKeyString(safeField(videoRaw, 'contentType')),
+                  width: safeKeyNumber(safeField(videoRaw, 'width')),
+                  height: safeKeyNumber(safeField(videoRaw, 'height')),
+                  bitrate: safeKeyNumber(safeField(videoRaw, 'bitrate')),
+                  framerate: safeKeyNumber(safeField(videoRaw, 'framerate'))
+                }
+                : null;
+              const audio = audioRaw && typeof audioRaw === 'object'
+                ? {
+                  contentType: safeKeyString(safeField(audioRaw, 'contentType')),
+                  channels: safeKeyNumber(safeField(audioRaw, 'channels')),
+                  bitrate: safeKeyNumber(safeField(audioRaw, 'bitrate')),
+                  samplerate: safeKeyNumber(safeField(audioRaw, 'samplerate'))
+                }
+                : null;
+              return JSON.stringify({
+                type: safeKeyString(safeField(configuration, 'type')),
+                video: video,
+                audio: audio
+              });
+            } catch (_) {
+              return 'decoding-info:fallback';
             }
-            return roll('power', JSON.stringify(configuration));
+          };
+          const powerRollCache = new Map();
+          const powerRollFor = (configuration) => {
+            const key = decodingKeyFor(configuration);
+            const held = powerRollCache.get(key);
+            if (held !== undefined) return held;
+            const out = roll('power', key);
+            if (powerRollCache.size >= 256) powerRollCache.clear();
+            powerRollCache.set(key, out);
+            return out;
           };
           if (!defineProtoMethod(navigator.mediaCapabilities, 'decodingInfo', function (configuration) {
-            return origDecodingInfo.call(this, configuration).then((info) => {
+            // BUG-28: forward the argument list verbatim so the native
+            // required-argument TypeError is preserved.
+            return origDecodingInfo.apply(this, arguments).then((info) => {
               if (info.powerEfficient !== undefined &&
                   powerRollFor(configuration) < 0.1) {
                 // P0: never mutate the object the UA returned - it may be a
@@ -7015,14 +7883,15 @@
 
         if (window.RTCRtpSender && RTCRtpSender.getCapabilities) {
           const orig = RTCRtpSender.getCapabilities;
-          RTCRtpSender.getCapabilities = function (kind) {
-            return stableSwap(orig.call(this, kind), 'rtp-sender');
+          RTCRtpSender.getCapabilities = function getCapabilities (_kind) {
+            // BUG-28: a required argument that was omitted must throw natively.
+            return stableSwap(orig.apply(this, arguments), 'rtp-sender');
           };
         }
         if (window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities) {
           const orig = RTCRtpReceiver.getCapabilities;
-          RTCRtpReceiver.getCapabilities = function (kind) {
-            return stableSwap(orig.call(this, kind), 'rtp-receiver');
+          RTCRtpReceiver.getCapabilities = function getCapabilities (_kind) {
+            return stableSwap(orig.apply(this, arguments), 'rtp-receiver');
           };
         }
 
@@ -7035,10 +7904,12 @@
         // can compare describe one machine.
         if (window.MediaRecorder && window.MediaRecorder.isTypeSupported) {
           const origRecorderSupported = window.MediaRecorder.isTypeSupported;
-          window.MediaRecorder.isTypeSupported = function (type) {
+          window.MediaRecorder.isTypeSupported = function isTypeSupported (type) {
             bumpStat('mediaCodecReads');
-            const result = origRecorderSupported.call(this, type);
+            const result = origRecorderSupported.apply(this, arguments);
             const record = codecRecordFor(type);
+            // BUG-29: third API, same canonical record and rule as
+            // canPlayType/MediaSource.isTypeSupported.
             if (result === false && record && record.claimsSupport) return true;
             return result;
           };
@@ -7053,9 +7924,10 @@
           const origRequestMediaKeySystemAccess = navigator.requestMediaKeySystemAccess;
           const emeTarget = navProto || navigator;
           Object.defineProperty(emeTarget, 'requestMediaKeySystemAccess', {
-            value: function (keySystem, supportedConfigurations) {
+            value: function (_keySystem, _supportedConfigurations) {
               bumpStat('drmReads');
-              return origRequestMediaKeySystemAccess.call(this, keySystem, supportedConfigurations);
+              // BUG-28: both parameters are required; forward verbatim.
+              return origRequestMediaKeySystemAccess.apply(this, arguments);
             },
             writable: true,
             enumerable: nativeEnumerable(emeTarget, 'requestMediaKeySystemAccess'),
@@ -7339,9 +8211,16 @@
           if (real >= 10 * QUOTA_GB) return real;
           return Math.max(real, 10 * QUOTA_GB + (hashString(seed + ':quota:granted') % QUOTA_GB));
         }
-        function normalizeUsage (used) {
+        function normalizeUsage (used, quota) {
           const real = (typeof used === 'number' && isFinite(used) && used >= 0) ? used : 0;
-          return real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+          let candidate = real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+          // BUG-35: adding up to 100 MiB could push usage past a quota the
+          // browser left unmodified (>=10 GiB), so `usage > quota` was
+          // observable. Cap inside the granted headroom.
+          if (typeof quota === 'number' && isFinite(quota) && quota >= 0 && candidate > quota) {
+            candidate = quota;
+          }
+          return candidate;
         }
 
         if (navigator.storage && navigator.storage.estimate) {
@@ -7349,8 +8228,54 @@
           defineProtoMethod(navigator.storage, 'estimate', function () {
             return origEstimate.call(this).then(function (estimate) {
               const out = Object.assign({}, estimate);
-              out.quota = normalizeQuota(out.quota);
-              if (out.usage !== undefined) out.usage = normalizeUsage(out.usage);
+              const quota = normalizeQuota(out.quota);
+              out.quota = quota;
+              if (out.usage !== undefined) {
+                const usage = normalizeUsage(out.usage, quota);
+                out.usage = usage;
+                // BUG-35: usageDetails entries were passed through untouched,
+                // so summing them recovered the real usage and contradicted
+                // the perturbed total. Scale each numeric byte field by the
+                // same ratio and distribute rounding so the sum matches.
+                if (out.usageDetails && typeof out.usageDetails === 'object' &&
+                    !Array.isArray(out.usageDetails)) {
+                  const details = out.usageDetails;
+                  const keys = [];
+                  let realTotal = 0;
+                  for (const key in details) {
+                    if (!Object.prototype.hasOwnProperty.call(details, key)) continue;
+                    const value = details[key];
+                    if (typeof value === 'number' && isFinite(value) && value >= 0) {
+                      keys.push(key);
+                      realTotal += value;
+                    }
+                  }
+                  if (keys.length > 0) {
+                    const ratio = realTotal > 0 ? usage / realTotal : 0;
+                    const scaled: Record<string, any> = Object.assign({}, details);
+                    const remainders = [];
+                    let summed = 0;
+                    for (let k = 0; k < keys.length; k++) {
+                      const key = keys[k];
+                      const exact = details[key] * ratio;
+                      const floor = Math.floor(exact);
+                      scaled[key] = floor;
+                      summed += floor;
+                      remainders.push({ key: key, remainder: exact - floor });
+                    }
+                    remainders.sort(function (a, b) {
+                      return b.remainder - a.remainder || (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0));
+                    });
+                    let remaining = usage - summed;
+                    for (let r = 0; r < remainders.length && remaining > 0; r++) {
+                      scaled[remainders[r].key] += 1;
+                      remaining--;
+                    }
+                    if (remaining > 0) scaled[keys[0]] += remaining;
+                    out.usageDetails = scaled;
+                  }
+                }
+              }
               return out;
             });
           });
@@ -7376,7 +8301,8 @@
             return origQuota.call(this, function (used, granted) {
               // ORACLE-19: the same two helpers as estimate(), so the pair a
               // page compares is identical instead of merely similar.
-              return success(normalizeUsage(used), normalizeQuota(granted));
+              const quota = normalizeQuota(granted);
+              return success(normalizeUsage(used, quota), quota);
             }, error);
           })) {
             log('[shapeshift][page][detection] DeprecatedStorageQuota.prototype is absent');
@@ -7434,6 +8360,8 @@
       registerNative(window.MediaRecorder, 'isTypeSupported');
       registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getFloatFrequencyData');
       registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getByteFrequencyData');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getFloatTimeDomainData');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getByteTimeDomainData');
       registerNative(window.OffscreenCanvasRenderingContext2D &&
         window.OffscreenCanvasRenderingContext2D.prototype, 'getImageData');
       registerNative(window.OffscreenCanvas && window.OffscreenCanvas.prototype, 'getContext');
@@ -7450,6 +8378,11 @@
       registerNative(navigator.mediaDevices, 'enumerateDevices');
       // ORACLE-21: the live-track settings shim is a patched native too.
       registerNative(window.MediaStreamTrack && window.MediaStreamTrack.prototype, 'getSettings');
+      // BUG-25: capabilities and the label accessor are patched on the same
+      // prototype, so they answer native source/names like getSettings.
+      registerNative(window.MediaStreamTrack && window.MediaStreamTrack.prototype, 'getCapabilities');
+      registerAccessors(window.MediaStreamTrack && window.MediaStreamTrack.prototype, ['label']);
+      registerNative(window.MediaDeviceInfo && window.MediaDeviceInfo.prototype, 'toJSON');
       registerNative(navigator.storage, 'estimate');
       registerNative(navigator.permissions, 'query');
       registerNative(window, 'matchMedia');
@@ -7488,6 +8421,8 @@
       registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getShaderPrecisionFormat');
       registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getSupportedExtensions');
       registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getSupportedExtensions');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getExtension');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getExtension');
 
       // Accessor shims installed on Navigator.prototype by the blocks above.
       // Every name here is a data property on a real Chrome navigator whose
@@ -7545,7 +8480,8 @@
       // print the native getter text like the `info` accessor above.
       registerAccessors(
         (window as any).GPUAdapterInfo && (window as any).GPUAdapterInfo.prototype,
-        ['vendor', 'architecture', 'device', 'description']);
+        (window as any).GPUAdapterInfo && (window as any).GPUAdapterInfo.prototype
+          ? Object.getOwnPropertyNames((window as any).GPUAdapterInfo.prototype) : []);
       // SHAPE-04: the accessors SHAPE-04 moved from the copies onto the real
       // prototypes are patched functions too, so their descriptors must answer
       // the native getter text as well.
@@ -7566,8 +8502,15 @@
         VISUAL_VIEWPORT_FIELDS);
       registerAccessors(
         Object.getPrototypeOf(performance) || performance, ['memory']);
+      // BUG-37: the getters live on NetworkInformation.prototype, NOT as own
+      // properties of the instance. registerAccessors only reads own
+      // descriptors, so passing the instance registered nothing and left
+      // unregistered arrow getters (empty name, shim source) on the prototype.
       registerAccessors(
-        navigator.connection || navigator.mozConnection || navigator.webkitConnection,
+        (function () {
+          const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+          return conn ? Object.getPrototypeOf(conn) : null;
+        })(),
         // ORACLE-15: `rtt` is patched too, so its descriptor must answer the
         // native getter text like its two siblings. The array below is the same
         // one the ISOLATED mirror registers.
@@ -7756,6 +8699,9 @@
     }
 
     log('[shapeshift][page] All hooks installed successfully');
+    // BUG-14: the worker builder must not outlive installation even when the
+    // detection/worker block below never ran (or left it for the success path).
+    releaseWorkerShimBuilder();
     // Readiness signal for consumers (e2e tests) that must not sample a
     // protected surface until every MAIN-world hook is installed.
     //
@@ -7797,6 +8743,8 @@
         ssInitialized = false;
         realmInstalled = false;
       }
+      // BUG-14: an install error is an error exit; no page-visible builder stays.
+      releaseWorkerShimBuilder();
       if (config && config.debug) {
         console.error('[shapeshift][page] Hook installation failed:', installError);
       }

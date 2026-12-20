@@ -1103,4 +1103,410 @@ export async function run (h) {
   h.assert('BUG-28: every boolean the page world REQUIRES is a schema key',
     injectorBooleanKeys.length >= 20 && unknownInjectorKeys.length === 0,
     'the completeness check would refuse every payload over: ' + unknownInjectorKeys.join(', '));
+
+  // -------------------------------------------------------------------------
+  // BUG-07: legacy WebRTC booleans must materialize the tri-state before the
+  // schema defaults are merged, and an explicit valid mode still wins.
+  // -------------------------------------------------------------------------
+  {
+    const loadStored = async (stored) => {
+      const chrome = {
+        runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+        storage: {
+          local: { get: (keys, cb) => { cb({ ssConfig: JSON.parse(JSON.stringify(stored)) }); }, set: (items, cb) => { if (cb) cb(); } },
+          sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (cb) cb(); }, remove: (keys, cb) => { if (cb) cb(); } },
+          onChanged: { addListener: () => {} }
+        }
+      };
+      const box: any = { location: { protocol: 'chrome-extension:' } };
+      new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+      new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+      return await box.ssLoadConfig();
+    };
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['BUG-07: nested forceRelay alone materializes relay-only', { webrtc: { forceRelay: true } }, 'relay-only'],
+      ['BUG-07: nested blockIPLeak:false alone materializes off', { webrtc: { blockIPLeak: false } }, 'off'],
+      ['BUG-07: forceRelay wins over blockIPLeak:false', { webrtc: { forceRelay: true, blockIPLeak: false } }, 'relay-only'],
+      ['BUG-07: flat forceRelay alone materializes relay-only', { forceRelay: true }, 'relay-only'],
+      ['BUG-07: flat blockIPLeak:false alone materializes off', { blockIPLeak: false }, 'off'],
+      ['BUG-07: explicit nested mode wins over legacy booleans', { webrtc: { mode: 'off', forceRelay: true } }, 'off'],
+      ['BUG-07: explicit flat mode wins over legacy booleans', { webrtcMode: 'off', forceRelay: true }, 'off'],
+      ['BUG-07: explicit phantom flat mode wins over legacy booleans', { mode: 'relay-only', blockIPLeak: false }, 'relay-only']
+    ];
+    for (const [label, stored, want] of cases) {
+      const live = await loadStored(stored);
+      h.assert(label, !!live.webrtc && live.webrtc.mode === want,
+        'stored ' + JSON.stringify(stored) + ' -> ' + JSON.stringify(live.webrtc));
+    }
+    const preset = await loadStored({ profile: 'light', forceRelay: true });
+    h.assert('BUG-07: a stored legacy policy beats a preset-generated default',
+      preset.webrtc && preset.webrtc.mode === 'relay-only',
+      JSON.stringify(preset.webrtc));
+  }
+
+  // -------------------------------------------------------------------------
+  // BUG-11: normalize and flatten share one precedence rule, and the
+  // normalize -> validate pipeline is idempotent.
+  // -------------------------------------------------------------------------
+  {
+    const flatten = sandbox.ssFlattenConfig;
+    const nestedWins = flatten({
+      webrtc: { mode: 'relay-only', blockIPLeak: false, forceRelay: false },
+      webrtcMode: 'off', mode: 'off', blockIPLeak: true, forceRelay: true
+    });
+    h.assert('BUG-11: flatten lets a stored nested webrtc group outrank stale flat aliases',
+      nestedWins.webrtcMode === 'relay-only' && nestedWins.mode === 'relay-only' &&
+      nestedWins.blockIPLeak === false && nestedWins.forceRelay === false,
+      JSON.stringify(nestedWins));
+    const flatOnly = flatten({ webrtcMode: 'relay-only', mode: 'relay-only' });
+    h.assert('BUG-11: flatten keeps a flat-only valid mode',
+      flatOnly.webrtcMode === 'relay-only' && flatOnly.mode === 'relay-only',
+      JSON.stringify(flatOnly));
+    const legacyFlat = flatten({ forceRelay: true });
+    h.assert('BUG-11: flatten materializes the legacy policy like normalize does',
+      legacyFlat.webrtcMode === 'relay-only' && legacyFlat.mode === 'relay-only',
+      JSON.stringify(legacyFlat));
+
+    const samples: Array<Record<string, unknown>> = [
+      {},
+      { profile: 'light' },
+      { profile: 'maximum' },
+      { profile: 'maximum', webrtc: { mode: 'off' } },
+      { profile: 'maximum', webrtc: { mode: 'block-host-srflx' } },
+      { profile: 'light', webrtc: { mode: 'off' }, webrtcMode: 'off' },
+      { webrtcMode: 'relay-only' },
+      { mode: 'relay-only' },
+      { forceRelay: true },
+      { blockIPLeak: false },
+      { webrtc: { forceRelay: true }, mode: 'off' },
+      { webrtc: { mode: 'relay-only' }, webrtcMode: 'off' },
+      { webrtc: { mode: 'nope' } },
+      { enableCanvasNoise: false, canvasNoiseStrength: 99 },
+      { profile: 'maximum', canvasNoiseStrength: 7, timingJitter: true },
+      { webrtcMode: 'nope', mode: 'relay-only' }
+    ];
+    const idempotenceFailures: string[] = [];
+    const parityFailures: string[] = [];
+    for (const raw of samples) {
+      const n1 = sandbox.ssNormalizeConfig(raw);
+      const v1 = sandbox.ssValidateConfig(n1);
+      const n2 = sandbox.ssNormalizeConfig(JSON.parse(JSON.stringify(v1.valid)));
+      const v2 = sandbox.ssValidateConfig(n2);
+      if (JSON.stringify(v2.valid) !== JSON.stringify(v1.valid) || v2.dropped.length !== 0) {
+        idempotenceFailures.push(JSON.stringify(raw) + ' -> ' + JSON.stringify(v1.valid) + ' -> ' + JSON.stringify(v2.valid) + ' dropped ' + JSON.stringify(v2.dropped));
+      }
+      const flatNorm = flatten(v1.valid);
+      const wantMode = v1.valid.webrtc && v1.valid.webrtc.mode;
+      if (wantMode !== undefined) {
+        if (flatNorm.webrtcMode !== wantMode || flatNorm.mode !== wantMode) {
+          parityFailures.push(JSON.stringify(raw) + ' normalize=' + wantMode + ' flatten=' + JSON.stringify({ webrtcMode: flatNorm.webrtcMode, mode: flatNorm.mode }));
+        }
+      } else if (flatNorm.webrtcMode !== undefined || flatNorm.mode !== undefined) {
+        parityFailures.push(JSON.stringify(raw) + ' normalize kept no mode but flatten emitted ' + JSON.stringify({ webrtcMode: flatNorm.webrtcMode, mode: flatNorm.mode }));
+      }
+    }
+    h.assert('BUG-11: normalize -> validate is idempotent across presets, aliases and legacy flags',
+      idempotenceFailures.length === 0, idempotenceFailures.slice(0, 3).join(' | '));
+    h.assert('BUG-11: flatten(normalized) reports the same WebRTC policy normalize chose',
+      parityFailures.length === 0, parityFailures.slice(0, 3).join(' | '));
+  }
+
+  // -------------------------------------------------------------------------
+  // BUG-09: a frame's per-origin overrides live on the one ssConfig object and
+  // are re-applied when a global config change reloads it.
+  // -------------------------------------------------------------------------
+  {
+    const stored: Record<string, any> = {
+      persona: 'mac', canvasNoiseStrength: 2, webrtc: { mode: 'off', blockIPLeak: true, forceRelay: false }
+    };
+    let listener = null;
+    const chrome = {
+      runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+      storage: {
+        local: {
+          get: (keys, cb) => { cb({ ssConfig: JSON.parse(JSON.stringify(stored)) }); },
+          set: (items, cb) => { if (items.ssConfig) Object.assign(stored, items.ssConfig); if (cb) cb(); }
+        },
+        sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (cb) cb(); }, remove: (keys, cb) => { if (cb) cb(); } },
+        onChanged: { addListener: (fn) => { listener = fn; } }
+      }
+    };
+    const box: any = { location: { protocol: 'chrome-extension:' } };
+    new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+    new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+    const live = await box.ssLoadConfig();
+    h.assert('BUG-09: the live ssConfig identity survives the first load',
+      live === box.ssConfig && live.persona === 'mac' && live.canvasNoiseStrength === 2,
+      JSON.stringify({ same: live === box.ssConfig, persona: live.persona, strength: live.canvasNoiseStrength }));
+    const report = box.ssSetOriginOverrides({
+      persona: 'windows',
+      noiseOverrides: { canvasNoiseStrength: 7, webrtc: { mode: 'relay-only' }, bogusOverride: 1 }
+    });
+    h.assert('BUG-09: ssSetOriginOverrides applies persona and noise overrides to the live object',
+      report.config === live && live.persona === 'windows' && live.canvasNoiseStrength === 7 &&
+      live.webrtc.mode === 'relay-only' &&
+      report.applied.indexOf('canvasNoiseStrength') !== -1 && report.applied.indexOf('webrtc') !== -1 &&
+      report.dropped.indexOf('bogusOverride') !== -1 && report.persona === 'windows',
+      JSON.stringify({ report: report, live: { persona: live.persona, strength: live.canvasNoiseStrength, mode: live.webrtc.mode } }));
+    // Simulate a global Options save landing while this frame is open: core's
+    // storage.onChanged listener calls ssLoadConfig(), which must re-apply the
+    // registered origin overrides before publishing in place.
+    stored.persona = 'linux';
+    stored.canvasNoiseStrength = 5;
+    stored.webrtc = { mode: 'block-host-srflx', blockIPLeak: true, forceRelay: false };
+    listener({ ssConfig: { oldValue: {}, newValue: JSON.parse(JSON.stringify(stored)) } }, 'local');
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-09: a global config change keeps the frame’s overrides on the same live object',
+      box.ssConfig === live && live.persona === 'windows' && live.canvasNoiseStrength === 7 &&
+      live.webrtc.mode === 'relay-only',
+      JSON.stringify({ persona: live.persona, strength: live.canvasNoiseStrength, mode: live.webrtc.mode }));
+    box.ssSetOriginOverrides(null);
+    await box.ssLoadConfig();
+    h.assert('BUG-09: clearing the registration returns the frame to the stored global config',
+      box.ssConfig === live && live.persona === 'linux' && live.canvasNoiseStrength === 5 &&
+      live.webrtc.mode === 'block-host-srflx',
+      JSON.stringify({ persona: live.persona, strength: live.canvasNoiseStrength, mode: live.webrtc.mode }));
+    const pure = box.ssApplySiteOverrides({ persona: 'mac', canvasNoiseStrength: 2 }, { persona: 'nope', noiseOverrides: { canvasNoiseStrength: 99 } });
+    h.assert('BUG-09: ssApplySiteOverrides validates the pin and clamps the override without mutating its base',
+      pure.persona === null && pure.config.persona === 'mac' && pure.config.canvasNoiseStrength === 10 &&
+      pure.config !== undefined,
+      JSON.stringify(pure));
+  }
+
+  // -------------------------------------------------------------------------
+  // BUG-12: the config memo key is canonical and collision-free.
+  // -------------------------------------------------------------------------
+  {
+    let current: Record<string, any> = { a: 'b;c=string:d', canvasNoiseStrength: 2 };
+    const chrome = {
+      runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+      storage: {
+        local: {
+          get: (keys, cb) => { cb({ ssConfig: JSON.parse(JSON.stringify(current)) }); },
+          set: (items, cb) => { if (cb) cb(); }
+        },
+        sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (cb) cb(); }, remove: (keys, cb) => { if (cb) cb(); } },
+        onChanged: { addListener: () => {} }
+      }
+    };
+    const box: any = { location: { protocol: 'chrome-extension:' } };
+    new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+    new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+    let normalizes = 0;
+    const realNormalize = box.ssNormalizeConfig;
+    box.ssNormalizeConfig = function (value) { normalizes += 1; return realNormalize(value); };
+    await box.ssLoadConfig();
+    h.assert('BUG-12: first load normalises once', normalizes === 1, String(normalizes));
+    // Old delimiter-joined revision: {a:'b;c=string:d'} and {a:'b',c:'d'} both
+    // folded to "{a=string:b;c=string:d;}". The canonical key must separate them.
+    current = { a: 'b', c: 'd', canvasNoiseStrength: 4 };
+    const second = await box.ssLoadConfig();
+    h.assert('BUG-12: values containing revision delimiters cannot collide with a different config',
+      normalizes === 2 && second.canvasNoiseStrength === 4,
+      JSON.stringify({ normalizes, strength: second.canvasNoiseStrength }));
+    // Different key insertion order is the same config: canonical sorted keys
+    // must reuse the memo instead of re-normalising.
+    current = { canvasNoiseStrength: 4, c: 'd', a: 'b' };
+    await box.ssLoadConfig();
+    h.assert('BUG-12: key insertion order does not invalidate the canonical memo key',
+      normalizes === 2, JSON.stringify({ normalizes }));
+    // The old depth-capped key collapsed everything below depth 4 to "object".
+    current = { nested: { b: { c: { d: { e: 1 } } } }, canvasNoiseStrength: 6 };
+    await box.ssLoadConfig();
+    current = { nested: { b: { c: { d: { e: 2 } } } }, canvasNoiseStrength: 8 };
+    const deep = await box.ssLoadConfig();
+    h.assert('BUG-12: a change deeper than the old depth cap still invalidates the memo',
+      normalizes === 4 && deep.canvasNoiseStrength === 8,
+      JSON.stringify({ normalizes, strength: deep.canvasNoiseStrength }));
+  }
+
+  // -------------------------------------------------------------------------
+  // BUG-10: disabling sync removes the opted-in replica, and adoption cannot
+  // overwrite a local save that landed while the sync read was in flight.
+  // -------------------------------------------------------------------------
+  {
+    /**
+     * Load core/config.js in an extension page with scriptable storage.
+     * @param {{localReads?: Function[], syncSeed?: object|null}} options Recorder.
+     * @returns {object} The loaded sandbox plus what the stub saw.
+     */
+    const syncBox = (options) => {
+      const log = { listeners: [], removed: [], syncWrites: [], localWrites: [], localReads: 0 };
+      let readIndex = 0;
+      const chrome = {
+        runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              const index = readIndex++;
+              log.localReads += 1;
+              const reader = options.localReads && options.localReads[index];
+              cb(reader ? reader() : {});
+            },
+            set: (items, cb) => { log.localWrites.push(items); if (cb) cb(); }
+          },
+          sync: {
+            get: (keys, cb) => { cb(options.syncSeed ? { ssConfig: options.syncSeed } : {}); },
+            set: (items, cb) => { log.syncWrites.push(items); if (cb) cb(); },
+            remove: (keys, cb) => { log.removed.push(keys); if (cb) cb(); }
+          },
+          onChanged: { addListener: (fn) => { log.listeners.push(fn); } }
+        }
+      };
+      const box: any = { location: { protocol: 'chrome-extension:' } };
+      new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+      new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+      return { box, log };
+    };
+
+    const optOut = syncBox({ syncSeed: { syncConfig: true, profile: 'light' } });
+    optOut.log.listeners[0]({
+      ssConfig: {
+        oldValue: { syncConfig: true, profile: 'light' },
+        newValue: { syncConfig: false, profile: 'light' }
+      }
+    }, 'local');
+    h.assert('BUG-10: an explicit sync opt-out removes the synced replica',
+      optOut.log.removed.length === 1 && optOut.log.removed[0] === 'ssConfig' &&
+      optOut.log.syncWrites.length === 0,
+      JSON.stringify(optOut.log));
+    const unrelated = syncBox({ syncSeed: { syncConfig: true } });
+    unrelated.log.listeners[0]({ ssConfig: { oldValue: {}, newValue: { profile: 'maximum' } } }, 'local');
+    h.assert('BUG-10: a change that was never opted in does not touch the synced store',
+      unrelated.log.removed.length === 0 && unrelated.log.syncWrites.length === 0,
+      JSON.stringify(unrelated.log));
+
+    const racedSave = syncBox({
+      syncSeed: { syncConfig: true, profile: 'light' },
+      localReads: [() => ({}), () => ({ ssConfig: { profile: 'maximum', canvasNoiseStrength: 9 } })]
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-10: a local save that lands during the sync read is not overwritten',
+      racedSave.log.localWrites.length === 0,
+      JSON.stringify(racedSave.log.localWrites));
+
+    const racedReset = syncBox({
+      syncSeed: { syncConfig: true, profile: 'light' },
+      localReads: [() => ({}), () => ({ ssConfigResetAt: '2026-01-02T03:04:05.000Z' })]
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-10: a reset marker that lands during the sync read vetoes adoption',
+      racedReset.log.localWrites.length === 0,
+      JSON.stringify(racedReset.log.localWrites));
+
+    const normal = syncBox({
+      syncSeed: { syncConfig: true, profile: 'maximum' },
+      localReads: [() => ({}), () => ({})]
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-10: a fresh device still adopts a replica that opted in',
+      normal.log.localWrites.length === 1 &&
+      normal.log.localWrites[0].ssConfig.profile === 'maximum',
+      JSON.stringify(normal.log.localWrites));
+  }
+
+  // -------------------------------------------------------------------------
+  // BUG-13: a transient salt read error never mints or overwrites a salt, and
+  // a global salt change evicts cached derived scoped salts.
+  // -------------------------------------------------------------------------
+  {
+    const validSalt = 'a'.repeat(32);
+    const makeSaltRealm = (options) => {
+      const store: Record<string, string> = Object.assign({}, options.store || {});
+      const writes: Array<Record<string, string>> = [];
+      const listeners: Function[] = [];
+      const warns: string[] = [];
+      let reads = 0;
+      let randomCalls = 0;
+      const stub: any = {
+        runtime: {
+          lastError: undefined,
+          sendMessage: (msg, cb) => { if (typeof cb === 'function') cb(undefined); }
+        },
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              reads += 1;
+              const behavior = options.read ? options.read(reads) : null;
+              if (behavior && behavior.error) {
+                stub.runtime.lastError = { message: behavior.error };
+                cb({});
+                stub.runtime.lastError = undefined;
+                return;
+              }
+              const out: Record<string, string> = {};
+              (keys || []).forEach((k) => { if (store[k] !== undefined) out[k] = store[k]; });
+              cb(out);
+            },
+            set: (obj, cb) => { writes.push(obj); Object.assign(store, obj); if (cb) cb(); }
+          },
+          onChanged: { addListener: (fn) => { listeners.push(fn); } }
+        }
+      };
+      const box: any = {
+        ssBumpSeedEpoch: () => { box.__bumps = (box.__bumps || 0) + 1; },
+        crypto: {
+          getRandomValues: (arr) => {
+            randomCalls += 1;
+            for (let i = 0; i < arr.length; i++) arr[i] = 0x11111111 + i;
+            return arr;
+          }
+        }
+      };
+      const quietConsole = { log: () => {}, warn: (...args) => { warns.push(args.map(String).join(' ')); }, error: () => {} };
+      new Function('globalThis', 'chrome', 'console', h.read('core/salts.js'))(box, stub, quietConsole);
+      return { box, store, writes, listeners, warns, randomCalls: () => randomCalls, reads: () => reads };
+    };
+
+    const retried = makeSaltRealm({
+      store: { ss_salt: validSalt },
+      read: (n) => (n === 1 ? { error: 'storage busy' } : null)
+    });
+    const retriedSalt = await retried.box.ssGetSalt();
+    h.assert('BUG-13: one transient read error is retried, not treated as an absent salt',
+      retriedSalt === validSalt && retried.writes.length === 0 && retried.randomCalls() === 0 &&
+      retried.reads() >= 2,
+      JSON.stringify({ salt: retriedSalt, writes: retried.writes.length, random: retried.randomCalls(), reads: retried.reads() }));
+
+    const failing = makeSaltRealm({
+      store: { ss_salt: validSalt },
+      read: () => ({ error: 'storage busy' })
+    });
+    let failure: any = null;
+    let minted: any = null;
+    try {
+      minted = await failing.box.ssGetSalt();
+    } catch (e) {
+      failure = e;
+    }
+    h.assert('BUG-13: a persistent read error fails the load without minting or overwriting the salt',
+      minted === null && failure && failure.name === 'SsSaltReadError' &&
+      failing.writes.length === 0 && failing.randomCalls() === 0 && failing.store.ss_salt === validSalt,
+      JSON.stringify({ minted, error: failure && String(failure), writes: failing.writes.length, random: failing.randomCalls(), stored: failing.store.ss_salt }));
+    h.assert('BUG-13: the read failure is reported once on the console',
+      failing.warns.some((line) => line.indexOf('refusing to mint') !== -1),
+      JSON.stringify(failing.warns));
+
+    const scopedFailing = makeSaltRealm({
+      store: { ss_salt: validSalt },
+      read: () => ({ error: 'storage busy' })
+    });
+    let scopedFailure: any = null;
+    try { await scopedFailing.box.ssGetSalt('https://a.test'); } catch (e) { scopedFailure = e; }
+    h.assert('BUG-13: a scoped salt request also fails rather than minting on a read error',
+      !!scopedFailure && scopedFailing.writes.length === 0 && scopedFailing.randomCalls() === 0 &&
+      Object.keys(scopedFailing.store).length === 1,
+      JSON.stringify({ error: scopedFailure && String(scopedFailure), writes: scopedFailing.writes.length, store: scopedFailing.store }));
+
+    const globalChange = makeSaltRealm({ store: { ss_salt: validSalt } });
+    const before = await globalChange.box.ssGetSalt('https://a.test');
+    const nextGlobal = 'b'.repeat(32);
+    globalChange.store.ss_salt = nextGlobal;
+    globalChange.listeners[0]({ ss_salt: { oldValue: validSalt, newValue: nextGlobal } }, 'local');
+    const after = await globalChange.box.ssGetSalt('https://a.test');
+    const fresh = await makeSaltRealm({ store: { ss_salt: nextGlobal } }).box.ssGetSalt('https://a.test');
+    h.assert('BUG-13: a global salt change evicts cached derived scoped salts',
+      before !== after && after === fresh && (globalChange.box.__bumps || 0) >= 1,
+      JSON.stringify({ before, after, fresh, bumps: globalChange.box.__bumps }));
+  }
 }

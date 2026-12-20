@@ -44,7 +44,17 @@ function buildRealm () {
   // `performance` instance, which is what the shim used to add.
   Object.defineProperty(Performance.prototype, 'measureUserAgentSpecificMemory', {
     value: function () {
-      return Promise.resolve({ bytes: 12345678, breakdown: [], callable: false });
+      // BUG-35: a breakdown plus an extra native key, so the hook's scaling and
+      // key preservation are observable.
+      return Promise.resolve({
+        bytes: 12345678,
+        breakdown: [
+          { bytes: 10000000, types: ['JavaScript'], attribution: [{ url: '', scope: 'Window' }] },
+          { bytes: 2345678, types: ['DOM'], attribution: [{ url: '', scope: 'Window', nested: { bytes: 500000 } }] }
+        ],
+        callable: false,
+        extraNativeKey: 'kept'
+      });
     },
     writable: true, enumerable: true, configurable: true
   });
@@ -64,11 +74,42 @@ function buildRealm () {
   });
   Object.defineProperty(Navigator.prototype, 'getBattery', {
     value: function () {
-      return Promise.resolve({
+      // BUG-34: a real BatteryManager is an EventTarget. The fixture keeps the
+      // listener list and can fire an event, so the hook's wrapped target and
+      // on* delivery are observable instead of assumed.
+      var listeners = [];
+      var manager = {
         charging: true, chargingTime: 0, dischargingTime: Infinity, level: 0.98,
-        addEventListener () {}, removeEventListener () {}, onchargingchange: null,
-        onlevelchange: null, onchargingtimechange: null, ondischargingtimechange: null
-      });
+        onchargingchange: null, onlevelchange: null,
+        onchargingtimechange: null, ondischargingtimechange: null,
+        __listeners: listeners,
+        addEventListener (type, listener, options) { listeners.push([type, listener, options]); },
+        removeEventListener (type, listener) {
+          for (var i = 0; i < listeners.length; i++) {
+            if (listeners[i][0] === type && listeners[i][1] === listener) { listeners.splice(i, 1); return; }
+          }
+        },
+        addListener (listener) { listeners.push(['change', listener, undefined]); },
+        removeListener (listener) {
+          for (var i = 0; i < listeners.length; i++) {
+            if (listeners[i][1] === listener) { listeners.splice(i, 1); return; }
+          }
+        },
+        __fire (type) {
+          var event = { type: type, target: this, currentTarget: this, level: 0.98 };
+          listeners.slice().forEach(function (entry) {
+            if (entry[0] !== type) return;
+            var listener = entry[1];
+            if (typeof listener === 'function') listener.call(this, event);
+            else if (listener && typeof listener.handleEvent === 'function') {
+              listener.handleEvent.call(listener, event);
+            }
+          }, this);
+          var handler = this['on' + type];
+          if (typeof handler === 'function') handler.call(this, event);
+        }
+      };
+      return Promise.resolve(manager);
     },
     writable: true, enumerable: true, configurable: true
   });
@@ -273,6 +314,84 @@ export async function run (h) {
     !!battery && typeof battery.level === 'number' && battery.level !== 0.98,
     'level was ' + (battery && battery.level));
 
+  // BUG-34: listeners and on* handlers observe THIS proxy, not the real
+  // BatteryManager, and the event's level is the spoofed one.
+  const batteryEvents = await runInContext(`(function () {
+    return navigator.getBattery().then(function (b) {
+      var seen = null;
+      var objectSeen = null;
+      var handlerSeen = null;
+      var options = { once: true };
+      function listener (event) {
+        seen = {
+          self: this === b,
+          target: event.target === b,
+          currentTarget: event.currentTarget === b,
+          level: event.target.level,
+          eventLevel: event.level
+        };
+      }
+      b.addEventListener('levelchange', listener, options);
+      var stored = b.__listeners[b.__listeners.length - 1];
+      b.__fire('levelchange');
+      b.removeEventListener('levelchange', listener, options);
+      var objectListener = { handleEvent: function (event) {
+        objectSeen = {
+          self: this === objectListener,
+          target: event.target === b,
+          level: event.target.level
+        };
+      } };
+      b.addEventListener('levelchange', objectListener);
+      b.__fire('levelchange');
+      b.removeEventListener('levelchange', objectListener);
+      b.onlevelchange = function (event) {
+        handlerSeen = {
+          self: this === b,
+          target: event.target === b,
+          level: event.target.level,
+          reading: b.level
+        };
+      };
+      var readBack = b.onlevelchange;
+      b.__fire('levelchange');
+      b.onlevelchange = null;
+      return {
+        seen: seen,
+        objectSeen: objectSeen,
+        handlerSeen: handlerSeen,
+        optionsSame: stored[2] === options,
+        storedType: stored[0],
+        remaining: b.__listeners.length,
+        readBack: typeof readBack === 'function',
+        level: b.level
+      };
+    });
+  })()`, sandbox);
+  h.assert('BUG-34: a battery listener observes the proxy as this/target/currentTarget',
+    batteryEvents.seen && batteryEvents.seen.self && batteryEvents.seen.target &&
+    batteryEvents.seen.currentTarget &&
+    batteryEvents.seen.level === batteryEvents.level &&
+    batteryEvents.seen.level !== 0.98 &&
+    batteryEvents.seen.eventLevel === 0.98,
+    JSON.stringify(batteryEvents.seen));
+  h.assert('BUG-34: addEventListener keeps the options object verbatim and remove unmaps it',
+    batteryEvents.optionsSame === true && batteryEvents.storedType === 'levelchange' &&
+    batteryEvents.remaining === 0,
+    JSON.stringify(batteryEvents));
+  h.assert('BUG-34: {handleEvent} listeners are wrapped and receive the spoofed target',
+    batteryEvents.objectSeen && batteryEvents.objectSeen.self &&
+    batteryEvents.objectSeen.target &&
+    batteryEvents.objectSeen.level === batteryEvents.level,
+    JSON.stringify(batteryEvents.objectSeen));
+  h.assert('BUG-34: on* handler properties deliver the proxy and read back the handler',
+    batteryEvents.handlerSeen && batteryEvents.handlerSeen.self &&
+    batteryEvents.handlerSeen.target &&
+    batteryEvents.handlerSeen.level === batteryEvents.level &&
+    batteryEvents.handlerSeen.reading === batteryEvents.level &&
+    batteryEvents.readBack === true,
+    JSON.stringify(batteryEvents.handlerSeen));
+
   // --- PROP-14: getModifierState is left native ----------------------------
   // The keyboard block used to replace `KeyboardEvent.prototype.getModifierState`
   // with a jitter-only wrapper - in the ISOLATED world, where page script reads
@@ -308,6 +427,22 @@ export async function run (h) {
   h.assert('PROP-18: the shim still noises the reported bytes',
     !!measured && typeof measured.bytes === 'number' && measured.bytes !== 12345678,
     'bytes=' + (measured && measured.bytes));
+
+  // BUG-35: the breakdown is scaled with the total, so summing it still agrees
+  // and the nested byte counts no longer recover the real values.
+  const breakdownBytes = Array.isArray(measured.breakdown)
+    ? measured.breakdown.reduce((sum, entry) => sum + entry.bytes, 0)
+    : -1;
+  const ratio = measured.bytes / 12345678;
+  h.assert('BUG-35: the memory breakdown sums to the perturbed total',
+    breakdownBytes === measured.bytes && measured.breakdown.length === 2 &&
+    measured.breakdown.every((entry) => Number.isInteger(entry.bytes)),
+    'sum=' + breakdownBytes + ' total=' + measured.bytes);
+  h.assert('BUG-35: nested breakdown bytes are scaled by the same ratio and native keys survive',
+    measured.breakdown[1].attribution[0].nested.bytes === Math.round(500000 * ratio) &&
+    measured.extraNativeKey === 'kept' && measured.callable === false,
+    'nested=' + measured.breakdown[1].attribution[0].nested.bytes + ' ratio=' + ratio +
+    ' extra=' + measured.extraNativeKey);
 
   // The increment inside the patched function used to be unguarded, so a realm
   // without the tracker (an early bootstrap return, the diagnostic page) threw a
