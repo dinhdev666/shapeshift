@@ -16,11 +16,12 @@
 // from this suite.
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, parse, resolve } from 'node:path';
+import { join, parse, relative, resolve, sep } from 'node:path';
 import { validateMessage } from '../commit-msg.ts';
 import { zipBuffer } from '../lib/zip.ts';
 import { RUNTIME_DIRS } from '../lib/emit.ts';
 import { forEachAliasPair } from '../lib/source-scan.ts';
+import { createRebuildQueue, RUNTIME_WATCH_DIRS } from '../lib/watch-queue.ts';
 
 export const name = 'project gates (WS-E)';
 
@@ -85,7 +86,7 @@ function loadVerifyHelpers (h, names) {
   return { missing: [], helpers: factory() };
 }
 
-export function run (h) {
+export async function run (h) {
   h.section(name);
 
   const wanted = [
@@ -964,9 +965,9 @@ export function run (h) {
     // The lifted text calls existsSync/statSync/join/resolve/parse, so the real
     // implementations are passed in rather than stubbed: a stubbed statSync would
     // make every "does this directory exist" answer whatever the test wanted.
-    const bg = new Function('existsSync', 'statSync', 'join', 'resolve', 'parse',
+    const bg = new Function('existsSync', 'statSync', 'join', 'resolve', 'parse', 'relative', 'sep',
       guardParts.join(EOL) + EOL + 'return {' + guardNames.join(', ') + '};')(
-      existsSync, statSync, join, resolve, parse);
+      existsSync, statSync, join, resolve, parse, relative, sep);
     const refusedOuts = ['.', './', '', '..', '../x', '/abs', '\\abs', 'C:\\x'];
     const acceptedOuts = ['dist', 'dist2', 'out/x'];
     const stillAccepted = refusedOuts.filter((n) => bg.isSafeOutName(n));
@@ -1038,6 +1039,14 @@ export function run (h) {
       !bg.isPackageableOut(resolve(join(h.ROOT, '.git')), root) &&
         !bg.isPackageableOut(resolve(join(h.ROOT, '.github')), root),
       '--out .git names an existing directory and was packageable');
+    // BUG-45: protecting only the exact root name left every descendant of a
+    // source root deletable - `--out tests/e2e` or `--out scripts/lib` passed.
+    h.assert('BUG-45 an --out path inside a protected root is refused',
+      !bg.isPackageableOut(resolve(join(h.ROOT, 'tests', 'e2e')), root) &&
+        !bg.isPackageableOut(resolve(join(h.ROOT, 'scripts', 'lib')), root) &&
+        !bg.isPackageableOut(resolve(join(h.ROOT, 'ui')), root) &&
+        !bg.isPackageableOut(resolve(join(h.ROOT, 'tests-old')), root),
+      'a descendant of a source root or a missing directory was packageable');
     h.assert('IP-57 the emit step only accepts build/ or a missing directory',
       bg.isCompilableOut(resolve(h.BUILD), root) &&
         !bg.isCompilableOut(root, root) &&
@@ -1055,6 +1064,42 @@ export function run (h) {
     h.assert('IP-56 the package guard runs before the gate is invoked',
       packageGuardAt !== -1,
       'scripts/build.ts never calls isPackageableOut');
+  }
+
+  // ---------------------------------------------------------------------
+  // BUG-46 - the dev watcher covers ui/ and runs one build at a time.
+  // ---------------------------------------------------------------------
+  h.assert('BUG-46 the dev watcher includes the shared ui/ runtime directory',
+    RUNTIME_WATCH_DIRS.indexOf('ui') !== -1,
+    'editing a ui/ helper would not rebuild dist/');
+  {
+    const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+    let releaseFirst;
+    const firstBuild = new Promise((resolveFirst) => { releaseFirst = resolveFirst; });
+    let calls = 0;
+    let active = 0;
+    let maxActive = 0;
+    const queue = createRebuildQueue(async () => {
+      calls++;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      if (calls === 1) await firstBuild;
+      active--;
+      return 0;
+    }, { debounceMs: 1 });
+    queue.schedule();
+    await wait(15);
+    h.assert('BUG-46 the first build starts once',
+      calls === 1 && queue.state.running === true,
+      JSON.stringify({ calls, state: queue.state }));
+    queue.schedule();
+    queue.schedule();
+    releaseFirst();
+    await wait(30);
+    queue.close();
+    h.assert('BUG-46 edits during a build collapse into one follow-up build',
+      calls === 2 && maxActive === 1 && queue.state.running === false,
+      JSON.stringify({ calls, maxActive, state: queue.state }));
   }
 
   // ---------------------------------------------------------------------
