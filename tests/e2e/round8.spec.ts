@@ -360,17 +360,23 @@ test.describe('round 8 real-Chromium seams', () => {
       'handleEvent this is the listener object'
     ).toBe(true);
 
-    // Remove only the function listener: the next native change must reach the
-    // object listener alone, proving the function wrapper was mapped back.
+    // Remove only the function listener: the next change delivered by the
+    // native list must reach the object listener alone, proving the function
+    // wrapper was mapped back.
     await page.evaluate(() => {
       const state = (window as Round8Window).__ssRound8MatchMedia!;
       state.changingList.removeEventListener('change', state.functionListener);
       state.events.length = 0;
     });
-    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
-    await expect
-      .poll(() => pointerMarkerColour(page), { timeout: 5000 })
-      .not.toBe('rgb(1, 2, 3)');
+    // Removing the function wrapper has to leave the object wrapper mapped to
+    // its native registration. Dispatch through the native MediaQueryList
+    // rather than relying on a second CDP touch transition: Chromium on Linux
+    // updates the CSS media state when touch emulation is disabled but does not
+    // reliably emit a change event for this comma-OR list.
+    await page.evaluate(() => {
+      const state = (window as Round8Window).__ssRound8MatchMedia!;
+      state.changingList.dispatchEvent(new Event('change'));
+    });
     await expect
       .poll(
         () =>
@@ -394,20 +400,14 @@ test.describe('round 8 real-Chromium seams', () => {
     expect(afterFunctionRemoval[0].currentMatches).toBe(false);
     expect(afterFunctionRemoval[0].eventMatches).toBe(false);
 
-    // Remove the object listener too: a further native transition must deliver
+    // Remove the object listener too: a further native dispatch must deliver
     // nothing to either registration.
     await page.evaluate(() => {
       const state = (window as Round8Window).__ssRound8MatchMedia!;
       state.changingList.removeEventListener('change', state.objectListener);
       state.events.length = 0;
+      state.changingList.dispatchEvent(new Event('change'));
     });
-    await cdp.send('Emulation.setTouchEmulationEnabled', {
-      enabled: true,
-      maxTouchPoints: 5,
-    });
-    await expect
-      .poll(() => pointerMarkerColour(page), { timeout: 5000 })
-      .toBe('rgb(1, 2, 3)');
     await page.waitForTimeout(150);
     const afterObjectRemoval = await page.evaluate(
       () => (window as Round8Window).__ssRound8MatchMedia!.events.length
