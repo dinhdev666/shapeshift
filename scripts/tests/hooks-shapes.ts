@@ -389,8 +389,11 @@ const NATIVES_F = `(function () {
   };
   MediaQueryList.prototype.removeEventListener = function (type, listener, options) {
     this._calls.push([type, listener, options, arguments.length]);
+    var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
     for (var i = 0; i < this._listeners.length; i++) {
-      if (this._listeners[i][0] === type && this._listeners[i][1] === listener) {
+      var entry = this._listeners[i];
+      var entryCapture = typeof entry[2] === 'boolean' ? entry[2] : !!(entry[2] && entry[2].capture);
+      if (entry[0] === type && entry[1] === listener && entryCapture === capture) {
         this._listeners.splice(i, 1);
         return;
       }
@@ -1463,6 +1466,25 @@ export async function run (h) {
     h.assert('BUG-23: an object listener is removed by its original identity',
       handleEvent.remaining === 0,
       handleEvent.remaining + ' listener(s) still registered');
+
+    const capturePair = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: coarse)');
+      function listener () {}
+      list.addEventListener('change', listener, true);
+      list.addEventListener('change', listener, false);
+      var first = list._listeners[0][1];
+      var second = list._listeners[1][1];
+      list.removeEventListener('change', listener, false);
+      return {
+        distinctWrappers: first !== second,
+        remaining: list._listeners.length,
+        keptFirst: list._listeners[0][1] === first
+      };
+    })()`, realm);
+    h.assert('BUG-23: capture:true and capture:false get distinct wrappers and remove maps to the right one',
+      capturePair.distinctWrappers === true && capturePair.remaining === 1 &&
+      capturePair.keptFirst === true,
+      JSON.stringify(capturePair));
 
     const legacy = runInContext(`(function () {
       var list = window.matchMedia('(pointer: fine)');
