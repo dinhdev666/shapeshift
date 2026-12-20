@@ -131,11 +131,16 @@
           // `estimate` below.
           const installedQuery = globalThis.ssDefineInterfaceMethod(
             navigator.webkitTemporaryStorage, 'queryUsageAndQuota',
-            function queryUsageAndQuota (successCallback, errorCallback) {
+            function queryUsageAndQuota () {
               globalThis.ssJitter();
 
               log('[shapeshift][detection] queryUsageAndQuota called');
 
+              const successCallback = arguments[0];
+              const errorCallback = arguments[1];
+              if (typeof successCallback !== 'function') {
+                return origQuery.apply(this, arguments);
+              }
               // Wrap success callback to normalize quota values
               const wrappedSuccess = function(usedBytes, grantedBytes) {
                 // Normalize quota to appear as normal browsing
@@ -185,12 +190,9 @@
             // fired below 1 GB, so a browser that granted 2 GB kept its real
             // number here while queryUsageAndQuota() inflated the same value -
             // the two surfaces disagreed above the threshold.
-            let normalizedQuota = 0;
-            if (typeof out.quota === 'number') {
-              normalizedQuota = normalizeQuota(out.quota);
-              out.quota = normalizedQuota;
-              log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
-            }
+            const normalizedQuota = normalizeQuota(out.quota);
+            out.quota = normalizedQuota;
+            log(`[shapeshift][detection] Normalized storage quota to ${(out.quota / QUOTA_GB).toFixed(2)} GB`);
 
             // Add a stable amount of usage, from the same key MAIN uses, and
             // keep a usageDetails breakdown consistent with the new total.
