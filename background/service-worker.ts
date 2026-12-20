@@ -2827,38 +2827,34 @@ function enqueueRotation(task: () => Promise<any>): Promise<any> {
   return rotationQueue(task);
 }
 
-// IMP-46: the salt keys a rotation has to drop, without reading the whole of
-// chrome.storage.local. `get(null)` came back with the config, every counter and
-// every salt so the caller could pick out a few key names; the set is derivable
-// from the origins the profile itself records:
-//
-//   * `ss_salt` - the install-wide salt, always present;
-//   * one `ss_salt:<origin>` per entry of ss_site_settings (a pause or an
-//     override is written for an origin the user has touched);
-//   * one per origin in ss_stats.sitesProtectedArray - the record of origins
-//     that reported reads, which is where a per-origin salt exists for a site
-//     that has no settings row.
-//
-// The trade-off is explicit: a salt whose origin is in NEITHER list is left
-// alone. Reaching it needs the full read this replaces, and an origin the
-// profile has no record of is one it never recorded a visit from - the same
-// union getProtectedOrigins() scopes a wipe by.
+// BUG-04: the salt keys a rotation has to drop are the keys that ACTUALLY exist,
+// not the ones derivable from ss_site_settings + ss_stats.sitesProtectedArray.
+// A per-origin rotation writes `ss_salt:<origin>` for an origin that may have no
+// settings row and may never have reported a read, so the old derived list left
+// that override behind and core/salts.js kept serving it after a global
+// rotation. `storage.local.getKeys()` names the whole area without reading its
+// values; hosts that predate it fall back to `get(null)`. Both see every salt,
+// including the ones the profile has no record of.
 async function collectSaltKeys () {
-  const saltKeys = ['ss_salt'];
-  const known = { ss_salt: true };
-  const addOrigin = function (origin) {
-    if (typeof origin !== 'string' || origin === '') return;
-    const key = 'ss_salt:' + origin;
-    if (known[key]) return;
-    known[key] = true;
-    saltKeys.push(key);
-  };
-  const settings = await readSiteSettingsMap();
-  Object.keys(settings).forEach(addOrigin);
-  const statsResult = await chrome.storage.local.get(['ss_stats']);
-  const stats: Record<string, any> = statsResult.ss_stats || {};
-  const visited = Array.isArray(stats.sitesProtectedArray) ? stats.sitesProtectedArray : [];
-  visited.forEach(addOrigin);
+  let localKeys = null;
+  if (chrome.storage.local && typeof chrome.storage.local.getKeys === 'function') {
+    const keys = await chrome.storage.local.getKeys();
+    if (Array.isArray(keys)) localKeys = keys;
+  }
+  if (localKeys === null) {
+    const all = await chrome.storage.local.get(null);
+    localKeys = all && typeof all === 'object' ? Object.keys(all) : [];
+  }
+  const saltKeys = [];
+  localKeys.forEach(function (key) {
+    if (typeof key !== 'string') return;
+    if (key !== 'ss_salt' && key.indexOf('ss_salt:') !== 0) return;
+    if (saltKeys.indexOf(key) === -1) saltKeys.push(key);
+  });
+  // The rotation always mints a replacement install salt after removing the
+  // old ones; including the key unconditionally keeps that contract explicit
+  // even on a profile that never stored one.
+  if (saltKeys.indexOf('ss_salt') === -1) saltKeys.push('ss_salt');
   return saltKeys;
 }
 
