@@ -238,7 +238,21 @@ async function initializeStorageInner() {
     });
   }
 
-  if (!result.ss_rotation_info) {
+  const storedRotationInfo = result.ss_rotation_info;
+  if (storedRotationInfo === undefined || storedRotationInfo === null) {
+    await chrome.storage.local.set({
+      ss_rotation_info: {
+        lastRotation: new Date().toISOString(),
+        rotationCount: 0
+      }
+    });
+  } else if (!isPlainObject(storedRotationInfo)) {
+    // BUG-06: `ss_rotation_info` is a record, but a hand-edited or partially
+    // restored profile can hold a string or an array there. Every rotation used
+    // to `Object.assign({}, value)` it straight into index keys ("0", "1", ...)
+    // and write that shape back, so the corruption became permanent. Replace it
+    // with a clean record and record the first corrupt read for Diagnostics.
+    reportCorruptRotationInfo(storedRotationInfo);
     await chrome.storage.local.set({
       ss_rotation_info: {
         lastRotation: new Date().toISOString(),
@@ -990,7 +1004,12 @@ function writeRotationInfo (rotationInfo, updates) {
   // the arguments of a storage call, and a nested object spread over several
   // lines puts the record's own field names inside that window as if they were
   // storage keys. One line keeps the shape the gate already reads.
-  const next = Object.assign({}, rotationInfo, { rotationCount: rotationCountValue(rotationInfo, 'rotationCount'), perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'), lastOriginRotation: reportedOriginRotation(rotationInfo) }, updates);
+  //
+  // BUG-06: a non-plain-object value is never spread into the record. Callers
+  // hand over a validated record; the guard here makes the writer safe even if
+  // a future caller forgets.
+  const base = isPlainObject(rotationInfo) ? rotationInfo : {};
+  const next = Object.assign({}, base, { rotationCount: rotationCountValue(base, 'rotationCount'), perOriginRotationCount: rotationCountValue(base, 'perOriginRotationCount'), lastOriginRotation: reportedOriginRotation(base) }, updates);
   return chrome.storage.local.set({ ss_rotation_info: next });
 }
 function reportCorruptRotationInfo (raw) {
@@ -1007,6 +1026,16 @@ function reportCorruptRotationInfo (raw) {
   }).then(function (record) {
     if (diagnosticsStored(record)) corruptRotationReported = true;
   }).catch(function () { /* a diagnostic is best-effort */ });
+}
+
+// BUG-06: the validated read the rotation writers use. A corrupt stored record
+// is reported once and read as empty, so the rotation that follows replaces it
+// with a clean object instead of smearing its characters into index keys.
+async function readRotationInfo (): Promise<Record<string, any>> {
+  const result = await chrome.storage.local.get(['ss_rotation_info']);
+  const checked = rotationInfoValue(result.ss_rotation_info);
+  if (checked.corrupt) reportCorruptRotationInfo(result.ss_rotation_info);
+  return checked.rotationInfo;
 }
 
 // The reply every diagnostics-mutating handler sends. `success` now answers the
@@ -1043,18 +1072,31 @@ function diagnosticsShape (record) {
   });
 }
 
-function updateDiagnostics (mutator) {
+/**
+ * Merge one diagnostics patch under the single diagnostics queue.
+ * @param {Function} mutator - Receives a copy of the current record.
+ * @param {object} [options] - `{ badge: true }` repaints the toolbar badge from
+ *   the merged record INSIDE the same critical section (BUG-06), so an older
+ *   failure write can never finish after a newer clean one and leave `!` on a
+ *   diagnostics record that says zero failures.
+ * @returns {Promise<object>} The merged record.
+ */
+function updateDiagnostics (mutator, options?) {
   return enqueueDiagnostics(async function () {
     const current = await getDiagnostics();
     const next = mutator(Object.assign({}, current));
     const written = Object.assign({}, current, next);
-    if (diagnosticsShape(current) === diagnosticsShape(written)) return current;
-    try {
-      return await writeSessionDiagnostics(written);
-    } catch (_) {
-      Object.defineProperty(written, DIAGNOSTICS_NOT_STORED, { value: true, enumerable: false });
-      return written;
+    let result = current;
+    if (diagnosticsShape(current) !== diagnosticsShape(written)) {
+      try {
+        result = await writeSessionDiagnostics(written);
+      } catch (_) {
+        Object.defineProperty(written, DIAGNOSTICS_NOT_STORED, { value: true, enumerable: false });
+        result = written;
+      }
     }
+    if (options && options.badge === true) await updateFailureBadge(result);
+    return result;
   });
 }
 
@@ -1306,7 +1348,9 @@ function reportWorkerError (where, error) {
 }
 
 // IMP-02: the last badge state this worker pushed. `updateFailureBadge` is
-// called by every hook report and every bootstrap failure, so a 50-iframe page
+// called inside the diagnostics queue for every hook report and every bootstrap
+// failure (BUG-06: serialised after the merge, so an older paint cannot land
+// after a newer clean one), so a 50-iframe page
 // issued ~100 `chrome.action` IPC calls for one page load, almost all of them
 // re-applying the state the toolbar already showed. The worker remembers what it
 // last set and calls the API only on a change.
@@ -1315,7 +1359,7 @@ let badgeShown = null;
 let badgeColored = null;
 
 async function updateFailureBadge (diagnostics) {
-  const failed = Number(diagnostics && diagnostics.failedInstallers) > 0;
+  const failed = diagnosticCount(diagnostics && diagnostics.failedInstallers) > 0;
   if (failed === badgeShown) return;
   try {
     if (failed) {
@@ -1333,6 +1377,19 @@ async function updateFailureBadge (diagnostics) {
   } catch (_) {
     // Badge updates are best-effort (no window may be open).
   }
+}
+
+// BUG-06: installer counts in the diagnostics record are finite non-negative
+// integers. A report of `Infinity`, `NaN`, `-3`, `1.5` or `1e12` used to be
+// stored as typed (`Number(failed) > 0` let Infinity through), so the pane and
+// the badge could show a number no page could have produced. One clamp, applied
+// to both the incoming report and the previous stored value.
+const MAX_DIAGNOSTIC_COUNT = 1000;
+function diagnosticCount (value) {
+  const n = Number(value);
+  if (Number.isNaN(n) || n <= 0) return 0;
+  if (!Number.isFinite(n)) return MAX_DIAGNOSTIC_COUNT;
+  return Math.min(Math.floor(n), MAX_DIAGNOSTIC_COUNT);
 }
 
 /**
@@ -1363,8 +1420,8 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
   // PROP-10: a page-derived report contributes no count of its own - the count
   // is derived below from the labels it actually carries, so a bare `failed: 18`
   // moves nothing.
-  const failedCount = fromPageBridge ? 0 : (Number(failed) > 0 ? Number(failed) : 0);
-  const reportedTotal = fromPageBridge ? 0 : (Number(total) > 0 ? Number(total) : 0);
+  const failedCount = fromPageBridge ? 0 : diagnosticCount(failed);
+  const reportedTotal = fromPageBridge ? 0 : diagnosticCount(total);
   // PROP-10: and it has no say in the installed-surface list either (a MAIN
   // report used to put its FAILURE labels into that field, so Diagnostics could
   // list a broken surface as installed).
@@ -1396,7 +1453,7 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
         if (storedPageFailed.length > MAX_SURFACE_IDS) storedPageFailed.length = MAX_SURFACE_IDS;
         current.failedSurfaces = storedPageFailed;
         current.failedSurfaceCount = storedPageFailed.length;
-        const previousPage = Number(current.failedInstallers) > 0 ? Number(current.failedInstallers) : 0;
+        const previousPage = diagnosticCount(current.failedInstallers);
         // The count is the number of failures this report NAMED, never the number
         // it typed, and it can only go up. The page's worst case is therefore one
         // extra failure per surface it names - capped by the label budget - and
@@ -1416,14 +1473,23 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
     // top frame that lost an installer reported 0 as soon as any subframe loaded
     // cleanly, and Diagnostics/the badge described a state no frame had. A
     // subframe may only RAISE the count; only a clean TOP-frame report clears it.
-    const previous = Number(current.failedInstallers) > 0 ? Number(current.failedInstallers) : 0;
+    const previous = diagnosticCount(current.failedInstallers);
     const fromTop = isTop !== false; // an older content script sends no flag
     if (fromTop) {
       current.failedInstallers = failedCount;
     } else {
       current.failedInstallers = Math.max(previous, failedCount);
     }
-    current.totalInstallers = reportedTotal > 0 ? reportedTotal : current.totalInstallers;
+    // BUG-06: a subframe report used to overwrite totalInstallers, so a
+    // one-installer iframe replaced the top frame's full count. A subframe may
+    // only raise the total; only a top-frame report replaces it (and a report
+    // with no positive count keeps the stored one, as before).
+    const previousTotal = diagnosticCount(current.totalInstallers);
+    if (fromTop) {
+      current.totalInstallers = reportedTotal > 0 ? reportedTotal : previousTotal;
+    } else {
+      current.totalInstallers = Math.max(previousTotal, reportedTotal);
+    }
     // GAP-25: the installed list follows the same frame rule as the count - the
     // top frame describes the tab's own document, so it REPLACES the list; a
     // subframe may only fill in when nothing is stored yet, because a clean
@@ -1451,8 +1517,7 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
       current.lastFailureOrigin = originLabel;
     }
     return current;
-  });
-  await updateFailureBadge(diagnostics);
+  }, { badge: true });
   return diagnostics;
 }
 
@@ -1513,7 +1578,7 @@ async function reportBootstrapFailure(reason, origin, fromTab?) {
     // toolbar badge carried the understated number. Same rule as
     // reportHookStatus: a frame may only raise the count; only a clean
     // top-frame report clears it.
-    const failedCount = Math.max(Number(current.failedInstallers) || 0, 1);
+    const failedCount = Math.max(diagnosticCount(current.failedInstallers), 1);
     const now = new Date().toISOString();
     current.failedInstallers = failedCount;
     current.lastFailureAt = now;
@@ -1521,8 +1586,7 @@ async function reportBootstrapFailure(reason, origin, fromTab?) {
     current.bootstrapFailureReason = label;
     current.bootstrapFailureAt = now;
     return current;
-  });
-  await updateFailureBadge(diagnostics);
+  }, { badge: true });
   return diagnostics;
 }
 
@@ -2907,8 +2971,9 @@ async function rotateFingerprintNowInner(context?) {
     // Update rotation info. BUG-21: the count is coerced to a number before it
     // is incremented; FEAT-02: the per-origin fields ride along through the one
     // writer, which also keeps the fields this build does not know about.
-    const result = await chrome.storage.local.get(['ss_rotation_info']);
-    const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+    // BUG-06: validated read, so a string/array stored at this key is reported
+    // and replaced by the write below instead of being spread into index keys.
+    const rotationInfo = await readRotationInfo();
 
     await writeRotationInfo(rotationInfo, {
       lastRotation: new Date().toISOString(),
@@ -3088,8 +3153,9 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
   // the last per-origin rotation. This runs inside the rotation queue and does
   // not await between the read and the write, so it cannot lose the pair with a
   // concurrent global rotation.
-  const rotationResult = await chrome.storage.local.get(['ss_rotation_info']);
-  const rotationInfo: Record<string, any> = rotationResult.ss_rotation_info || {};
+  // BUG-06: validated read; a corrupt record is reported and replaced by the
+  // write below rather than spread into index keys.
+  const rotationInfo = await readRotationInfo();
   await writeRotationInfo(rotationInfo, {
     perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount') + 1,
     lastOriginRotation: new Date().toISOString()
