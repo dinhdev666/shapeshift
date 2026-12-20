@@ -1820,10 +1820,13 @@ function flushStatistics () {
     statsFlushTimer = null;
   }
   if (!pending) return Promise.resolve();
-  // BUG-18: the generation this window was accumulated under travels with it, so
-  // a reset that ran in the meantime invalidates the whole window instead of
-  // having it applied on top of the zeroed store.
-  return enqueueStats(() => applyStatistics(pending.deltas, pending.origins, statsGeneration));
+  // BUG-18/BUG-03: the generation this window was accumulated under is captured
+  // HERE, when the window is taken, and travels with it. It used to be read
+  // inside the queued task - so a reset that ran between capture and execution
+  // bumped the generation, the stale window read the NEW number, passed the
+  // guard and was applied on top of the zeroed store.
+  const generation = statsGeneration;
+  return enqueueStats(() => applyStatistics(pending.deltas, pending.origins, generation));
 }
 
 async function applyStatistics(deltas, origins, generation?) {
