@@ -1941,7 +1941,8 @@ if (existsSync(join(ROOT, 'core/global-types.d.ts'))) {
   // The globals the ISOLATED world and the MAIN world publish but that live
   // outside core/, so core/ has nothing to assign them from.
   const PUBLISHED_ELSEWHERE = ['ssEnv', 'ssPRNG', 'ssNoise', 'ssReady', 'ssHookInstallers',
-    'ssStatsTracker', 'ssTestFingerprint', 'ssTestFingerprintReport', 'ssBuildWorkerShim', 'ssConfig'];
+    'ssStatsTracker', 'ssRequestMainSample', 'ssTestFingerprint', 'ssTestFingerprintReport',
+    'ssBuildWorkerShim', 'ssConfig'];
   const surface = globalSurfaceDiff(declared, assigned, PUBLISHED_ELSEWHERE);
   const phantom = surface.phantom;
   const undeclared = surface.undeclared;
