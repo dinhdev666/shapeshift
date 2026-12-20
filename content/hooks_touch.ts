@@ -209,9 +209,6 @@
           if (text.slice(0, 4) === 'not ') {
             negate = true;
             text = text.slice(4).trim();
-          } else if (text.slice(0, 4) === 'not(') {
-            negate = true;
-            text = text.slice(3).trim();
           }
           if (text.slice(0, 5) === 'only ') text = text.slice(5).trim();
           const conditions = splitTopLevel(text, 'and');
