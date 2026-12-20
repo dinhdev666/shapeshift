@@ -94,6 +94,9 @@ The salt never travels through `chrome.storage.sync`. Only `ssConfig` is ever
 mirrored there, and only while the **Sync settings** switch (`syncConfig`) is
 on — it ships `false`, so by default nothing is written to sync and nothing is
 adopted from it. When sync is on, a local config always wins over a synced one.
+Turning the switch off removes this extension's synced replica, and adoption
+re-checks local storage after the sync read so a first local save cannot be
+overwritten by a late replica.
 
 Removing the extension removes all of it.
 
@@ -111,9 +114,12 @@ Removing the extension removes all of it.
   one-shot latch. The completeness check below still runs on the port payload,
   because a truncated or corrupt config must not install a half-spoofed realm.
   - The residual window message is the handshake alone: no config, no seed, no
-    counters, no surface names. The `message` listener in the tracker that used
-    to accept page-posted `SS_STAT` counters is disarmed once the port exists,
-    so the page can neither inject counters nor forge a hook-failure report.
+    counters, no surface names. The tracker accepts `SS_STAT`, `HOOK_STATUS`
+    and `SS_MAIN_SAMPLE` traffic only on that transferred port; the old
+    page-writable `window` message fallback has been removed, so a page cannot
+    inject counters or forge a hook-failure report even before the bridge opens.
+    Counts are floored and clamped, trusted port traffic is not throttled by an
+    anti-forgery budget, and a page-triggered `pagehide` cannot reset anything.
   - What the injector *does* enforce (`page_world_injector.js`, message
     listener) is documented below and includes a **strict completeness check**:
     a payload is only accepted when every top-level boolean key of the real

@@ -130,6 +130,11 @@ next increment into a concatenation.
 used at all. It ships `false`: nothing is written to `.sync` and nothing is
 adopted from it, so settings stay on this device. With it on, `ssConfig` is
 mirrored and a local copy still wins; the salt never travels through sync.
+Turning it off removes this extension's synced replica, and the adoption path
+re-reads local `ssConfig`/`ssConfigResetAt` after `sync.get` so a save made
+during that read is never overwritten. The per-origin override helpers
+`ssApplySiteOverrides` / `ssSetOriginOverrides` keep the one live config object
+in step across reloads for sites with a persona or noise override.
 
 Absence of an origin in `ss_site_settings` means **protection is ON** for that origin. A pause is recorded explicitly as `{ enabled: false }`, and `ssOriginEnabled(entry, now)` in `core/config.ts` is the single definition of "is this origin protected?" — a pause whose `pausedUntil` has lapsed counts as resumed.
 
