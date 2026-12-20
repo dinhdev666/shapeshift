@@ -24,7 +24,13 @@
     const seed = (env.seed >>> 0) || 0;
     const hashString = globalThis.ssHashString;
     function stableRoll (label, input) {
-      if (!hashString) return 1; // never flip when the hash is unavailable
+      // IMP-03: the fallback used to be 1, which made the RTP codec swap index
+      // `floor(1 * length)` - one past the end, so `getCapabilities()` could
+      // answer an array with `undefined` entries when the hash was absent. A
+      // mid-range value keeps every derived index inside the array; callers
+      // that must NOT flip without a hash (decodingInfo) gate on hashString
+      // themselves.
+      if (!hashString) return 0.5;
       return hashString(seed + ':' + label + ':' + String(input)) / 4294967296;
     }
 
@@ -86,16 +92,19 @@
 
           globalThis.ssJitterFull();
 
-          const result = origCanPlayType.call(this, type);
+          // BUG-28: forward the argument list verbatim so a zero-argument call
+          // reaches the native method and throws its own TypeError.
+          const result = origCanPlayType.apply(this, arguments);
 
-          // ORACLE-18: upgrade-only, from the SHARED per-codec record the
-          // isTypeSupported hook below reads. The old 10 % maybe<->probably flip
-          // could also DOWNGRADE a codec the engine really plays, and it used a
-          // different key than isTypeSupported, so the two APIs contradicted
-          // each other.
+          // ORACLE-18 / BUG-29: one canonical, call-order-independent answer.
+          // A record that claims support is reported as 'probably' for both ''
+          // and 'maybe'; a native 'probably' is never downgraded. MediaSource
+          // and MediaRecorder read the SAME record below, so the three APIs can
+          // only agree.
           const record = codecRecordFor(type);
-          if (record && record.claimsSupport && result === 'maybe') {
-            log(`[shapeshift][media] canPlayType: Changed "maybe" to "probably" for ${type}`);
+          if (record && record.claimsSupport &&
+              (result === '' || result === 'maybe')) {
+            log(`[shapeshift][media] canPlayType: Changed "${result}" to "probably" for ${type}`);
             return 'probably';
           }
 
@@ -115,9 +124,12 @@
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(MediaSource.isTypeSupported)) {
         MediaSource.isTypeSupported = function(type) {
+          globalThis.ssHookTrack('mediaCodecReads');
+
           globalThis.ssJitterFull();
 
-          const result = origIsTypeSupported.call(this, type);
+          // BUG-28: a zero-argument call must throw like the native method.
+          const result = origIsTypeSupported.apply(this, arguments);
 
           // P0: `type` is caller-controlled and may be a Symbol or an object with
           // a throwing toString; calling .includes() on it threw TypeError where
@@ -150,23 +162,82 @@
       if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return;
 
       const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
+      // BUG-31: the roll key is a safe read of the KNOWN dictionary fields.
+      // `JSON.stringify(configuration)` after the native promise resolved threw
+      // on a circular reference, a BigInt extra or a throwing getter, turning a
+      // valid native resolution into a hook rejection.
+      const readable = (value, coerce) => {
+        try {
+          if (value === undefined) return null;
+          const out = coerce(value);
+          if (typeof out === 'number') return isFinite(out) ? out : null;
+          return out;
+        } catch (_) { return null; }
+      };
+      const readableField = (holder, key, coerce) => {
+        try {
+          if (!holder || (typeof holder !== 'object' && typeof holder !== 'function')) return null;
+          return readable(holder[key], coerce);
+        } catch (_) { return null; }
+      };
+      function decodingKey (configuration) {
+        try {
+          const video = readableField(configuration, 'video', (v) => v);
+          const audio = readableField(configuration, 'audio', (v) => v);
+          return JSON.stringify({
+            type: readableField(configuration, 'type', String),
+            video: {
+              contentType: readableField(video, 'contentType', String),
+              width: readableField(video, 'width', Number),
+              height: readableField(video, 'height', Number),
+              bitrate: readableField(video, 'bitrate', Number),
+              framerate: readableField(video, 'framerate', Number)
+            },
+            audio: {
+              contentType: readableField(audio, 'contentType', String),
+              channels: readableField(audio, 'channels', Number),
+              bitrate: readableField(audio, 'bitrate', Number),
+              samplerate: readableField(audio, 'samplerate', Number)
+            }
+          });
+        } catch (_) {
+          return 'decoding-info:fallback';
+        }
+      }
+      // Value-keyed, per the MAIN rule: mutating and reusing one configuration
+      // object answers the new values, and a cached Map means a reused
+      // dictionary string never re-hashes.
+      const powerRolls = new Map();
+      function powerRollForKey (key) {
+        let roll = powerRolls.get(key);
+        if (roll === undefined) {
+          roll = hashString ? hashString(seed + ':power:' + key) / 4294967296 : 1;
+          powerRolls.set(key, roll);
+        }
+        return roll;
+      }
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(navigator.mediaCapabilities.decodingInfo)) {
         const installedDecodingInfo = globalThis.ssDefineInterfaceMethod(
           navigator.mediaCapabilities, 'decodingInfo', async function (configuration) {
             globalThis.ssJitter();
 
-            const info = await origDecodingInfo.call(this, configuration);
+            // BUG-28: required argument; let the native method answer a short
+            // call (including its own TypeError/rejection).
+            if (arguments.length === 0) return origDecodingInfo.apply(this, arguments);
+            const info = await origDecodingInfo.apply(this, arguments);
 
             // Add subtle variations to the results.
             // Deterministic per configuration so two decodingInfo() calls for the
-            // same input agree (10% of inputs flip).
+            // same input agree (10% of inputs flip). The key is value-based, so a
+            // mutated/reused dictionary cannot disagree with a fresh one.
             //
             // P1: `info` is the object the UA handed back and may be a cached or
             // shared instance, so flipping a field on it leaked the change into
             // every later caller (and into the page's own reads of the same
             // configuration). Copy it first, exactly like the MAIN-world hook.
-            if (stableRoll('power', JSON.stringify(configuration)) < 0.1 && info.powerEfficient !== undefined) {
+            const roll = powerRollForKey(decodingKey(configuration));
+            if (roll < 0.1 && info.powerEfficient !== undefined) {
               const copy = Object.assign({}, info);
               copy.powerEfficient = !copy.powerEfficient;
               log('[shapeshift][media] decodingInfo: Flipped powerEfficient');
@@ -203,7 +274,7 @@
 
             // Don't modify behavior, just add timing resistance and logging
             // Modifying DRM can break video playback
-            return origRequestMediaKeySystemAccess.call(this, keySystem, supportedConfigurations);
+            return origRequestMediaKeySystemAccess.apply(this, arguments);
           });
         if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedRequestMediaKeySystemAccess);
 
@@ -238,22 +309,25 @@
       const origIsTypeSupported = MediaRecorder.isTypeSupported;
       // GAP-85: guard and mark the installed wrapper, not the captured native.
       if (!globalThis.ssStealth || !globalThis.ssStealth.isPatched(MediaRecorder.isTypeSupported)) {
+        // BUG-29: MediaRecorder used to roll its own ':rectype:' stream, so the
+        // same type could be supported here and not in MediaSource (or the
+        // reverse). It now reads the same per-codec record as both other APIs.
         MediaRecorder.isTypeSupported = function(type) {
+          globalThis.ssHookTrack('mediaCodecReads');
+
           globalThis.ssJitter();
 
           // P0: `type` is caller-controlled and may be a Symbol or an object with
           // a throwing toString; calling .includes() on it threw TypeError where
           // the native method would simply return false. Coerce defensively.
           const typeStr = typeof type === 'string' ? type : String(type);
-          const result = origIsTypeSupported.call(this, type);
+          // BUG-28: forward arguments verbatim (zero-argument call must throw).
+          const result = origIsTypeSupported.apply(this, arguments);
 
-          // Add very rare flips for uncommon formats (5% chance)
-          const uncommonFormats = ['video/av1', 'audio/opus'];
           // P1: same rule as MediaSource - only upgrade absence to presence, so
           // a format the recorder really supports is never hidden.
-          if (result === false &&
-              uncommonFormats.some(fmt => typeStr.includes(fmt)) &&
-              stableRoll('rectype', typeStr) < 0.05) {
+          const record = codecRecordFor(typeStr);
+          if (result === false && record && record.claimsSupport) {
             log(`[shapeshift][media] MediaRecorder.isTypeSupported: reported supported for ${typeStr}`);
             return true;
           }
@@ -276,7 +350,10 @@
         ctor.getCapabilities = function(kind) {
           globalThis.ssJitter();
 
-          const capabilities = origGetCapabilities.call(this, kind);
+          // BUG-28: `kind` is required; delegate a short call so the native
+          // method throws its own TypeError.
+          if (arguments.length === 0) return origGetCapabilities.apply(this, arguments);
+          const capabilities = origGetCapabilities.apply(this, arguments);
 
           if (capabilities && capabilities.codecs && capabilities.codecs.length > 1) {
             const codecs = capabilities.codecs.slice();

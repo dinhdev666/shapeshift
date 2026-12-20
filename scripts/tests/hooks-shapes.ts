@@ -183,8 +183,34 @@ const NATIVES_B = `(function () {
   };
   function MediaCapabilities () {}
   MediaCapabilities.prototype.decodingInfo = function () {
+    if (arguments.length === 0) throw new TypeError('decodingInfo: 1 argument required');
     return Promise.resolve({ supported: true, smooth: true, powerEfficient: true });
   };
+  function HTMLMediaElement () {}
+  HTMLMediaElement.prototype.canPlayType = function (type) {
+    if (arguments.length === 0) throw new TypeError('canPlayType: 1 argument required');
+    var text = String(type);
+    if (text.indexOf('probably') !== -1) return 'probably';
+    if (text.indexOf('maybe') !== -1) return 'maybe';
+    return '';
+  };
+  function MediaSource () {}
+  MediaSource.isTypeSupported = function (type) {
+    if (arguments.length === 0) throw new TypeError('isTypeSupported: 1 argument required');
+    return false;
+  };
+  function MediaRecorder () {}
+  MediaRecorder.isTypeSupported = function (type) {
+    if (arguments.length === 0) throw new TypeError('isTypeSupported: 1 argument required');
+    return false;
+  };
+  function RTCRtpSender () {}
+  RTCRtpSender.getCapabilities = function (kind) {
+    if (arguments.length === 0) throw new TypeError('getCapabilities: 1 argument required');
+    return { codecs: [{ mimeType: 'a/1' }, { mimeType: 'b/2' }, { mimeType: 'c/3' }] };
+  };
+  function RTCRtpReceiver () {}
+  RTCRtpReceiver.getCapabilities = RTCRtpSender.getCapabilities;
   function Performance () {}
   // Native arity 1, so the IMP-87 assertion can tell the native method from a
   // wrapper that re-declared the parameter.
@@ -204,6 +230,11 @@ const NATIVES_B = `(function () {
   g.Permissions = Permissions;
   g.MediaCapabilities = MediaCapabilities;
   g.Performance = Performance;
+  g.HTMLMediaElement = HTMLMediaElement;
+  g.MediaSource = MediaSource;
+  g.MediaRecorder = MediaRecorder;
+  g.RTCRtpSender = RTCRtpSender;
+  g.RTCRtpReceiver = RTCRtpReceiver;
   // Chromium carries these as ENUMERABLE prototype accessors and the instance
   // owns nothing, so that is the shape the realm reproduces.
   var holders = {
@@ -869,6 +900,191 @@ export async function run (h) {
       runInContext('Atomics.wait', realm) === nativeWait,
       'length ' + atomics.length + ', enumerable ' + atomics.enumerable +
       ', marked ' + atomics.marked);
+  }
+
+  // ======================================================================
+  // Realm B2 - BUG-28 / BUG-29 / BUG-31 / IMP-03 (media)
+  // ======================================================================
+  {
+    // Pick seeds from the realm's own hash: one where the av01 codec record
+    // claims support and one where it does not.
+    const probe = buildRealm();
+    loadInto(h, probe, ['core/hash.js'], NATIVES_B);
+    let supportSeed = null;
+    let noSupportSeed = null;
+    for (let seed = 1; seed < 500 && (supportSeed === null || noSupportSeed === null); seed++) {
+      const claims = runInContext('ssHashString(' + seed + " + ':codec:av01') % 5 === 0", probe);
+      if (claims && supportSeed === null) supportSeed = seed;
+      if (!claims && noSupportSeed === null) noSupportSeed = seed;
+    }
+    h.assert('BUG-29: the probe finds a supporting and a non-supporting seed',
+      supportSeed !== null && noSupportSeed !== null,
+      'support=' + supportSeed + ' noSupport=' + noSupportSeed);
+
+    const mediaRealm = (seed) => {
+      const r = buildRealm();
+      loadInto(h, r, ['core/hash.js', 'content/hooks_media.js'], NATIVES_B);
+      runInContext('globalThis.__counts = []; globalThis.ssStatsTracker = ' +
+        '{ increment: function (name) { globalThis.__counts.push(name); } };', r);
+      install(r, '{ seed: ' + seed + ', config: { debug: false, ' +
+        'enableMediaProtection: true } }', 1);
+      return r;
+    };
+
+    const message = 'video/mp4; codecs="av01.0.04M.08"';
+    for (const order of ['forward', 'reverse']) {
+      const claimsRealm = mediaRealm(supportSeed);
+      const answers = runInContext(`(function () {
+        var message = ${JSON.stringify(message)};
+        var el = Object.create(HTMLMediaElement.prototype);
+        var mse = MediaSource.isTypeSupported(message);
+        var rec = MediaRecorder.isTypeSupported(message);
+        var can = HTMLMediaElement.prototype.canPlayType.call(el, message);
+        return { mse: mse, rec: rec, can: can, counts: __counts.slice() };
+      })()`, claimsRealm);
+      // Both call orders are the same stateless decision; the reverse run is
+      // verified by evaluating in the opposite textual order.
+      const reverseAnswers = order === 'reverse'
+        ? runInContext(`(function () {
+            var message = ${JSON.stringify(message)};
+            var el = Object.create(HTMLMediaElement.prototype);
+            var can = HTMLMediaElement.prototype.canPlayType.call(el, message);
+            var mse = MediaSource.isTypeSupported(message);
+            var rec = MediaRecorder.isTypeSupported(message);
+            return { mse: mse, rec: rec, can: can, counts: __counts.slice(-3) };
+          })()`, mediaRealm(supportSeed))
+        : null;
+      const chosen = order === 'reverse' ? reverseAnswers : answers;
+      h.assert('BUG-29 (' + order + '): a claiming codec is probably/true/true in all three APIs',
+        chosen.can === 'probably' && chosen.mse === true && chosen.rec === true,
+        JSON.stringify(chosen));
+      if (order === 'forward') {
+        h.assert('BUG-29: MediaRecorder.isTypeSupported counts mediaCodecReads',
+          answers.counts.filter((c) => c === 'mediaCodecReads').length === 3,
+          JSON.stringify(answers.counts));
+      }
+    }
+
+    const noClaims = mediaRealm(noSupportSeed);
+    const negatives = runInContext(`(function () {
+      var message = ${JSON.stringify(message)};
+      var el = Object.create(HTMLMediaElement.prototype);
+      return {
+        can: HTMLMediaElement.prototype.canPlayType.call(el, message),
+        mse: MediaSource.isTypeSupported(message),
+        rec: MediaRecorder.isTypeSupported(message),
+        maybe: HTMLMediaElement.prototype.canPlayType.call(el, 'maybe ' + message),
+        probably: HTMLMediaElement.prototype.canPlayType.call(el, 'probably ' + message)
+      };
+    })()`, noClaims);
+    h.assert('BUG-29: a non-claiming codec never upgrades and a native probably is never downgraded',
+      negatives.can === '' && negatives.mse === false && negatives.rec === false &&
+      negatives.maybe === 'maybe' && negatives.probably === 'probably',
+      JSON.stringify(negatives));
+
+    const claimMaybe = runInContext(`(function () {
+      var el = Object.create(HTMLMediaElement.prototype);
+      return HTMLMediaElement.prototype.canPlayType.call(el, 'maybe ${message}');
+    })()`, mediaRealm(supportSeed));
+    h.assert('BUG-29: a claiming codec upgrades native maybe to probably',
+      claimMaybe === 'probably', 'got ' + claimMaybe);
+
+    const shortCalls = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      var el = Object.create(HTMLMediaElement.prototype);
+      return {
+        can: attempt(function () { return HTMLMediaElement.prototype.canPlayType.call(el); }),
+        mse: attempt(function () { return MediaSource.isTypeSupported(); }),
+        rec: attempt(function () { return MediaRecorder.isTypeSupported(); })
+      };
+    })()`, mediaRealm(supportSeed));
+    h.assert('BUG-28: media codec methods throw on zero arguments like the native',
+      shortCalls.can === 'TypeError' && shortCalls.mse === 'TypeError' &&
+      shortCalls.rec === 'TypeError',
+      JSON.stringify(shortCalls));
+
+    // BUG-31: decodingInfo must resolve despite unserializable extras and key
+    // the roll by VALUES (a mutated dictionary answers its new values).
+    const decodeRealm = mediaRealm(SEED);
+    const decodeKey = (video, audio, type) => JSON.stringify({
+      type: type,
+      video: {
+        contentType: video.contentType, width: video.width, height: video.height,
+        bitrate: video.bitrate, framerate: video.framerate
+      },
+      audio: {
+        contentType: audio.contentType, channels: audio.channels,
+        bitrate: audio.bitrate, samplerate: audio.samplerate
+      }
+    });
+    const flipSeed = (() => {
+      for (let seed = 1; seed < 5000; seed++) {
+        const video = { contentType: 'video/mp4; codecs="av01.0.04M.08"', width: 1920, height: 1080, bitrate: 2000000, framerate: 30 };
+        const audio = { contentType: 'audio/mp4; codecs="opus"', channels: 2, bitrate: 128000, samplerate: 48000 };
+        const key = decodeKey(video, audio, 'file');
+        if (runInContext('ssHashString(' + seed + ' + ' + JSON.stringify(':power:' + key) + ') / 4294967296 < 0.1', probe)) {
+          return { seed, video, audio, key };
+        }
+      }
+      return null;
+    })();
+    h.assert('BUG-31: a seed with a flipping decodingInfo key exists', flipSeed !== null);
+    if (flipSeed) {
+      const rollRealm = mediaRealm(flipSeed.seed);
+      const flip = await runInContext(`(async function () {
+        var video = ${JSON.stringify(flipSeed.video)};
+        var audio = ${JSON.stringify(flipSeed.audio)};
+        var configuration = { type: 'file', video: video, audio: audio };
+        var circular = {}; circular.self = circular;
+        configuration.extra = circular;
+        configuration.extraBig = BigInt(42);
+        Object.defineProperty(configuration, 'throwing', {
+          enumerable: true, get: function () { throw new Error('boom'); }
+        });
+        var first = await navigator.mediaCapabilities.decodingInfo(configuration);
+        // Mutate the SAME object to values whose key does not flip.
+        video.contentType = 'video/webm; codecs="vp9"';
+        var second = await navigator.mediaCapabilities.decodingInfo(configuration);
+        var third = await navigator.mediaCapabilities.decodingInfo({
+          type: 'file', video: video, audio: audio
+        });
+        return { first: first.powerEfficient, second: second.powerEfficient,
+          third: third.powerEfficient };
+      })()`, rollRealm);
+      h.assert('BUG-31: circular/BigInt/throwing extras do not reject decodingInfo',
+        flip.first === false && flip.third === flip.second,
+        JSON.stringify(flip));
+      h.assert('BUG-31: the power roll is value-keyed, so mutating one config changes the answer',
+        flip.first !== flip.second,
+        'same object reuse answered ' + flip.first + ' twice');
+    }
+    const zeroDecode = await runInContext(`navigator.mediaCapabilities.decodingInfo()
+      .then(function () { return 'resolved'; }, function (e) { return e.name; })`, decodeRealm);
+    h.assert('BUG-28: decodingInfo without its required argument rejects like the native',
+      zeroDecode === 'TypeError', 'got ' + zeroDecode);
+
+    // IMP-03: with no hash available, stableRoll's old fallback of 1 put the RTP
+    // codec swap index one past the end and produced an undefined entry. The
+    // bounded fallback keeps every entry defined, and a zero-argument
+    // getCapabilities still throws the native TypeError.
+    const noHashRealm = buildRealm();
+    loadInto(h, noHashRealm, ['content/hooks_media.js'], NATIVES_B);
+    install(noHashRealm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableMediaProtection: true } }', 1);
+    const rtp = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      var caps = RTCRtpSender.getCapabilities('audio');
+      return {
+        length: caps.codecs.length,
+        allDefined: caps.codecs.every(function (c) { return !!c && typeof c.mimeType === 'string'; }),
+        zero: attempt(function () { return RTCRtpSender.getCapabilities(); })
+      };
+    })()`, noHashRealm);
+    h.assert('IMP-03: the missing-hash RTP fallback never produces undefined codec entries',
+      rtp.length === 3 && rtp.allDefined === true,
+      JSON.stringify(rtp));
+    h.assert('BUG-28: getCapabilities throws on a missing required kind',
+      rtp.zero === 'TypeError', 'got ' + rtp.zero);
   }
 
   // ======================================================================
