@@ -299,7 +299,11 @@
       // reported a different platform. Derived from the persona platform
       // instead, and `model` is dropped: a desktop Chrome does not answer it.
       // This mirrors the same rule in content/page_world_injector.js.
-      '    var uPersonaHints=function(out){var pl=String(P.userAgentData.platform);if(pl==="Windows"||pl==="macOS"||pl==="Linux"){out.architecture="x86";out.bitness="64";out.wow64=false;}delete out.model;};',
+      // BUG-30: the worker realm derives the architecture and full version from
+      // the same persona record the page uses. A blanket x86 answer contradicted
+      // an Apple-silicon GPU persona, and leaving the host `uaFullVersion` in
+      // the copied dictionary leaked the real browser build through a worker.
+      '    var uPersonaHints=function(out,hints){out.architecture=String(P.userAgentData.architecture||"x86");out.bitness=String(P.userAgentData.bitness||"64");out.wow64=false;out.model="";var want=false;if(hints)for(var hi=0;hi<hints.length;hi++)if(String(hints[hi])==="uaFullVersion")want=true;if(want)out.uaFullVersion=P.userAgentData.uaFullVersion?String(P.userAgentData.uaFullVersion):"";};',
       '    var ub=Object.freeze(P.userAgentData.brands.map(function(b){return{brand:String(b.brand),version:String(b.version)};}));',
       '    var ureal=null;',
       '    try{ureal=navigator.userAgentData;}catch(e){}',
@@ -307,7 +311,7 @@
       '      var base=(ureal&&typeof ureal.getHighEntropyValues==="function")?ureal.getHighEntropyValues(hints):Promise.resolve({});',
       '      return base.then(function(v){',
       '        var out={};for(var k in v)out[k]=v[k];',
-      '        uPersonaHints(out);',
+      '        uPersonaHints(out,hints);',
       '        out.brands=ub;',
       '        out.platform=String(P.userAgentData.platform);',
       '        out.mobile=!!P.userAgentData.mobile;',
