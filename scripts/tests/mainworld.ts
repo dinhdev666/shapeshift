@@ -4398,9 +4398,17 @@ export async function run (h) {
     const divergent = await reportFn();
     const divergentVerdicts = Object.keys(divergent.mainWorld || {})
       .map((id) => id + '=' + divergent.mainWorld[id]).sort();
+    // BUG-15: a surface whose ISOLATED sampler answered a sentinel (this VM's
+    // canvas/WebGL fixtures have no 2D/WebGL context) is `unavailable`, never
+    // `match`. Every surface both sides could actually sample has to report a
+    // mismatch, and at least five do here.
+    const divergentValues = Object.keys(divergent.mainWorld || {})
+      .map((id) => divergent.mainWorld[id]);
+    const divergentMismatches = divergentValues.filter((value) => value === 'mismatch').length;
     h.assert('FEAT-03: a MAIN world that disagrees with the self-test reads as mismatch',
       Object.keys(divergent.mainWorld || {}).length === expectedIds.length &&
-      Object.keys(divergent.mainWorld).every((id) => divergent.mainWorld[id] === 'mismatch') &&
+      divergentValues.every((value) => value === 'mismatch' || value === 'unavailable') &&
+      divergentMismatches >= 5 &&
       Array.isArray(divergent.mainWorldOnly) && divergent.mainWorldOnly.length > 0,
       JSON.stringify(divergentVerdicts));
     h.assert('FEAT-03: the sample travelled on the private port, not on the window',
