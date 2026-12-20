@@ -754,6 +754,80 @@ export function run (h) {
     wrongLocalePicks.length === 0,
     wrongLocalePicks.slice(0, 6).join(' | '));
 
+  // =========================================================================
+  // IMP-02 - the derivation and the canonical zone name are cached per realm,
+  // and an alias host no longer pays for a linear probe of every table zone.
+  // =========================================================================
+  {
+    const makeCountingRealm = () => {
+      let constructions = 0;
+      function CountingDateTimeFormat (...args) {
+        constructions += 1;
+        return new Intl.DateTimeFormat(...(args as [any]));
+      }
+      CountingDateTimeFormat.prototype = Intl.DateTimeFormat.prototype;
+      const countingIntl = Object.create(Intl);
+      countingIntl.DateTimeFormat = CountingDateTimeFormat;
+      const box = loadPersonaRealm(h, { Intl: countingIntl });
+      return { box, count: () => constructions };
+    };
+    const cached = makeCountingRealm();
+    cached.box.__seed = 20260301;
+    const first = runInContext('JSON.stringify(ssCreatePersona(__seed))', cached.box);
+    const coldCount = cached.count();
+    const second = runInContext('JSON.stringify(ssCreatePersona(__seed))', cached.box);
+    cached.box.__same = runInContext(
+      '(function(){var a=ssCreatePersona(__seed);var b=ssCreatePersona(__seed);return a===b;})()',
+      cached.box);
+    h.assert('IMP-02: a repeated host-free derivation is served from the per-realm cache',
+      second === first && cached.box.__same === true && cached.count() === coldCount,
+      JSON.stringify({ cold: coldCount, warm: cached.count(), same: cached.box.__same }));
+
+    // A synthetic host is caller data, not the realm's captured host: the same
+    // (seed, pin) may describe different machines, so those calls are not
+    // memoised under the host-free key.
+    const hostKeys = runInContext(`(function () {
+      var a = ssCreatePersona(7, { host: __a });
+      var b = ssCreatePersona(7, { host: __b });
+      return { same: a === b, equal: JSON.stringify(a) === JSON.stringify(b), a: a.cores, b: b.cores };
+    })()`, Object.assign(cached.box, { __a: HOSTS.berlin, __b: HOSTS.newYork }));
+    h.assert('IMP-02: host-keyed derivations bypass the host-free cache',
+      hostKeys.same === false && hostKeys.equal === false,
+      JSON.stringify(hostKeys));
+
+    // Alias hosts: the static canonical map resolves the host's country, and
+    // the report name is the canonical spelling the engine itself answers.
+    const canonicalOf = (zone) => new Intl.DateTimeFormat('en-US', { timeZone: zone })
+      .resolvedOptions().timeZone;
+    const aliasCases: Array<[string, string, string, number, number]> = [
+      ['Asia/Saigon', 'Asia/Ho_Chi_Minh', 'vi-VN', 420, 420],
+      ['Asia/Calcutta', 'Asia/Kolkata', 'en-IN', 330, 330],
+      ['America/Buenos_Aires', 'America/Argentina/Buenos_Aires', 'es-AR', -180, -180]
+    ];
+    const aliasFailures: string[] = [];
+    for (const [hostZone, tableZone, wantLocale, offsetA, offsetB] of aliasCases) {
+      const host = { cores: 8, dpr: 2, screenW: 1920, screenH: 1080,
+        zone: hostZone, offsetA: offsetA, offsetB: offsetB };
+      for (const seed of [1, 4242]) {
+        const rec = record(realm, seed, host);
+        if (rec.locale !== wantLocale || rec.zone !== canonicalOf(tableZone)) {
+          aliasFailures.push(hostZone + '@' + seed + '=' + rec.locale + '@' + rec.zone +
+            ' want ' + wantLocale + '@' + canonicalOf(tableZone));
+        }
+      }
+    }
+    h.assert('IMP-02: canonical alias hosts resolve to their table country and report the canonical name',
+      aliasFailures.length === 0, aliasFailures.slice(0, 4).join(' | '));
+
+    const aliasCold = makeCountingRealm();
+    const aliasHost = { cores: 8, dpr: 2, screenW: 1920, screenH: 1080,
+      zone: 'Asia/Saigon', offsetA: 420, offsetB: 420 };
+    aliasCold.box.__host = aliasHost;
+    runInContext('ssCreatePersona(4242, { host: __host })', aliasCold.box);
+    h.assert('IMP-02: an alias host does not sweep every table zone on the cold path',
+      aliasCold.count() <= 3, 'built ' + aliasCold.count() + ' formatters for an alias host');
+  }
+
   // And every indexed zone has to be a name the platform can actually resolve,
   // or the offset probe throws and the zone is silently dropped from the pool at
   // runtime. `Intl.supportedValuesOf('timeZone')` is the wrong oracle for this:

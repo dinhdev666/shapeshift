@@ -417,16 +417,37 @@
     }
   }
 
+  // IMP-02: zoneReportName is called for the chosen zone and every companion
+  // zone on each derivation, so an uncached call built one Intl.DateTimeFormat
+  // per name. The mapping is a pure property of the realm's tz database; cache
+  // it per realm.
+  const zoneReportNameCache = new Map<string, string>();
   // The name to REPORT for a zone: the one the engine resolves it to. Only zones
   // a browser would itself answer are legal answers to
   // `resolvedOptions().timeZone`, and the tzdb keeps backward aliases
   // (`Asia/Ho_Chi_Minh`, `Asia/Calcutta`, `Europe/Kiev`) that it never reports.
   function zoneReportName (zone: string): string {
-    return canonicalName(zone) || zone;
+    const cached = zoneReportNameCache.get(zone);
+    if (cached !== undefined) return cached;
+    const reported = canonicalName(zone) || zone;
+    zoneReportNameCache.set(zone, reported);
+    return reported;
   }
+  // IMP-02: the cold alias probe used to canonicalise all 146 table zones just
+  // to map one host alias onto its table key. These are the canonical names
+  // this table's zone set resolves to that are not themselves table keys (the
+  // tzdb's backward aliases). A static hit is the same answer with no Intl
+  // sweep; an unknown host spelling still falls back to the dynamic index.
+  const ZONE_CANONICAL_ALIASES: Record<string, string> = {
+    'America/Buenos_Aires': 'America/Argentina/Buenos_Aires',
+    'Asia/Saigon': 'Asia/Ho_Chi_Minh',
+    'Asia/Calcutta': 'Asia/Kolkata'
+  };
   function zoneKey (zone: string | null | undefined): string | null {
     if (!zone) return null;
     if (ZONE_LOCALES[zone]) return zone;
+    const staticAlias = ZONE_CANONICAL_ALIASES[zone];
+    if (staticAlias && ZONE_LOCALES[staticAlias]) return staticAlias;
     const canonical = canonicalName(zone);
     if (canonical && ZONE_LOCALES[canonical]) return canonical;
     if (!aliasIndex) {
@@ -849,7 +870,7 @@
    *   (and tests) can supply a synthetic machine.
    * @returns {object} Frozen persona record.
    */
-  function createPersona (seed: number, options?: { pin?: string; host?: ssPersonaHostHints }): Record<string, unknown> {
+  function derivePersona (seed: number, options?: { pin?: string; host?: ssPersonaHostHints }): Record<string, unknown> {
     const opts = options || {};
     const host = opts.host || readHost();
     const seedU = (seed >>> 0) || 0;
@@ -982,6 +1003,36 @@
       cores: cores,
       memory: memory
     });
+  }
+
+  // IMP-02: four ISOLATED hooks derive the same record for one frame, and the
+  // derivation rebuilds locale/zone candidate lists and Intl formatters each
+  // time. A host-free call is a pure function of (seed, pin) because readHost()
+  // is captured once per realm, so memoise it. A caller that supplies synthetic
+  // host hints (tests) bypasses the cache: the same (seed, pin) can describe
+  // different machines, and those paths must stay host-keyed.
+  const PERSONA_CACHE_MAX = 32;
+  const personaCache = new Map<string, Record<string, unknown>>();
+  function createPersona (seed: number, options?: { pin?: string; host?: ssPersonaHostHints }): Record<string, unknown> {
+    const opts = options || {};
+    if (opts.host) return derivePersona(seed, options);
+    const seedU = (seed >>> 0) || 0;
+    const pin = typeof opts.pin === 'string' ? opts.pin : '';
+    const cacheKey = seedU + '\u0000' + pin;
+    const cached = personaCache.get(cacheKey);
+    if (cached) {
+      // LRU: a revisited identity stays at the newest position.
+      personaCache.delete(cacheKey);
+      personaCache.set(cacheKey, cached);
+      return cached;
+    }
+    const record = derivePersona(seed, options);
+    personaCache.set(cacheKey, record);
+    while (personaCache.size > PERSONA_CACHE_MAX) {
+      const oldest = personaCache.keys().next().value as string;
+      personaCache.delete(oldest);
+    }
+    return record;
   }
 
   globalThis.ssCreatePersona = createPersona;
