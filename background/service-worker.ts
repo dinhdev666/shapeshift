@@ -90,29 +90,43 @@ function errorText (error) {
  * @returns {undefined} The caller keeps its own `return true`.
  */
 const RESPOND_TIMEOUT_MS = 5000;
+// BUG-05: a global rotation can legitimately outlive the shared 5 s reply timer
+// (an opted-in browsingData wipe plus a serial tab reload). Timing it out made
+// the popup and Options treat a healthy worker as a dead channel and run their
+// own fallback rotation, which removed the salt the worker had just minted. The
+// rotation branch gets a budget that fits the work it was asked to do; every
+// other branch keeps the short timeout that makes a genuinely hung handler
+// visible.
+const ROTATE_RESPOND_TIMEOUT_MS = 5 * 60 * 1000;
 
-function respond (promise, sendResponse, label, ok) {
+function respond (promise, sendResponse, label, ok, timeoutMs?) {
   // IP-48: a promise that never settles used to leave the caller awaiting
   // forever - the popup's control stayed disabled and the only symptom was a
   // spinner nobody could dismiss. The reply is raced against a timer, so the
-  // worst case is a 5 s wait and a machine-readable `worker-timeout` the UI can
-  // name. `settled` makes the first answer the only one: a late resolution can
-  // no longer double-answer a channel that already timed out.
+  // worst case is a bounded wait and a machine-readable `worker-timeout` the UI
+  // can name. `settled` makes the first answer the only one: a late resolution
+  // can no longer double-answer a channel that already timed out.
+  const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+    ? timeoutMs
+    : RESPOND_TIMEOUT_MS;
   let settled = false;
-  const timer = setTimeout(function () {
-    if (settled) return;
-    settled = true;
-    sendResponse({ success: false, error: 'worker timeout', code: 'worker-timeout' });
-  }, RESPOND_TIMEOUT_MS);
+  let timer = null;
+  if (budget > 0) {
+    timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      sendResponse({ success: false, error: 'worker timeout', code: 'worker-timeout' });
+    }, budget);
+  }
   promise.then(function (value) {
     if (settled) return;
     settled = true;
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
     sendResponse(ok(value));
   }).catch(function (error) {
     if (settled) return;
     settled = true;
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
     if (label) console.error(label, error);
     sendResponse({ success: false, error: errorText(error) });
   });
@@ -550,7 +564,7 @@ function handleMessage (message, sender, sendResponse) {
       return refuseMessage(sendResponse, 'extension-page-only');
     }
     respond(rotateFingerprintNow(), sendResponse, 'Failed to rotate fingerprint:',
-      function () { return { success: true }; });
+      function () { return { success: true }; }, ROTATE_RESPOND_TIMEOUT_MS);
     return true;
   }
 
