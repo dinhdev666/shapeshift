@@ -93,7 +93,24 @@ const NATIVES = `(function () {
         brands: [{ brand: 'Chromium', version: '120' }],
         mobile: false,
         platform: 'macOS',
-        getHighEntropyValues: function () { return Promise.resolve({}); }
+        getHighEntropyValues: function () {
+          if (arguments.length === 0) throw new TypeError('getHighEntropyValues: 1 argument required');
+          // Host values that must never leak into the persona's answer.
+          return Promise.resolve({
+            brands: [{ brand: 'HostBrand', version: '1' }],
+            mobile: true,
+            platform: 'HostOS',
+            architecture: 'host-arch',
+            bitness: '32',
+            wow64: true,
+            model: 'HostModel',
+            platformVersion: '0.0.0',
+            uaFullVersion: '1.2.3.4',
+            fullVersionList: [{ brand: 'HostBrand', version: '1.2.3.4' }],
+            futureHint: 'host-future'
+          });
+        },
+        toJSON: function () { return { host: true }; }
       };
     },
     enumerable: true, configurable: true
@@ -143,7 +160,7 @@ async function uaChRead (h, seed) {
   return {
     brands: runInContext('navigator.userAgentData.brands', realm),
     fullVersionList: await runInContext(
-      'navigator.userAgentData.getHighEntropyValues([]).then(function (v) {' +
+      'navigator.userAgentData.getHighEntropyValues(["fullVersionList"]).then(function (v) {' +
       ' return v.fullVersionList; })', realm),
     ua: runInContext('navigator.userAgent', realm)
   };
@@ -485,6 +502,125 @@ export async function run (h) {
     h.assert('BUG-19: complete timing utils still receive each call in shape order',
       timing.calls.join(',') === 'delay,exec,delay,exec',
       JSON.stringify(timing.calls));
+  }
+
+  // ======================================================================
+  // BUG-30 - ISOLATED getHighEntropyValues mirrors the MAIN persona allowlist
+  // ======================================================================
+  {
+    const probe = buildRealm();
+    loadInto(h, probe, ['core/hash.js'], NATIVES);
+    let macArmSeed = null;
+    let macIntelSeed = null;
+    let winSeed = null;
+    for (let seed = 1; seed < 5000 && (macArmSeed === null || macIntelSeed === null || winSeed === null); seed++) {
+      const os = runInContext('ssHashString(' + seed + " + ':persona') % 3", probe);
+      const gpu = runInContext('ssHashString(' + seed + " + ':gpu') % 5", probe);
+      if (os === 1 && gpu < 4 && macArmSeed === null) macArmSeed = seed;
+      if (os === 1 && gpu === 4 && macIntelSeed === null) macIntelSeed = seed;
+      if (os === 0 && winSeed === null) winSeed = seed;
+    }
+    h.assert('BUG-30: probe finds ARM-Mac, Intel-Mac and Windows persona seeds',
+      macArmSeed !== null && macIntelSeed !== null && winSeed !== null,
+      'arm=' + macArmSeed + ' intel=' + macIntelSeed + ' win=' + winSeed);
+
+    const readHints = async (seed, hints) => {
+      const realm = buildRealm();
+      loadInto(h, realm, ['core/hash.js', 'content/hooks_useragent.js'], NATIVES);
+      install(realm, '{ seed: ' + seed + ', config: { debug: false, enableUserAgentProtection: true } }', 1);
+      const literal = JSON.stringify(hints);
+      return runInContext(`navigator.userAgentData.getHighEntropyValues(${literal})
+        .then(function (v) {
+          return {
+            out: v,
+            keys: Object.keys(v).sort(),
+            ua: navigator.userAgent,
+            brandsSame: v.brands === navigator.userAgentData.brands,
+            brandsFrozen: Object.isFrozen(navigator.userAgentData.brands),
+            listFrozen: v.fullVersionList ? Object.isFrozen(v.fullVersionList) : null
+          };
+        }).then(function (first) {
+          return navigator.userAgentData.getHighEntropyValues(${literal}).then(function (w) {
+            first.secondCall = {
+              listSame: w.fullVersionList ? w.fullVersionList === first.out.fullVersionList : null,
+              brandsSame: w.brands === first.out.brands
+            };
+            return first;
+          });
+        })`, realm);
+    };
+
+    const allHints = ['architecture', 'bitness', 'wow64', 'model', 'platformVersion',
+      'uaFullVersion', 'fullVersionList', 'futureHint'];
+    const arm = await readHints(macArmSeed, allHints);
+    const armRelease = /Chrome\/(\d+\.\d+\.\d+\.\d+)/.exec(arm.ua);
+    h.assert('BUG-30: an Apple-silicon Mac persona answers arm/64/false and model ""',
+      arm.out.architecture === 'arm' && arm.out.bitness === '64' &&
+      arm.out.wow64 === false && arm.out.model === '' &&
+      arm.out.platform === 'macOS' && arm.out.mobile === false &&
+      arm.out.platformVersion === '10.15.7',
+      JSON.stringify(arm.out));
+    h.assert('BUG-30: the high-entropy answer never leaks the host dictionary values',
+      arm.out.uaFullVersion !== '1.2.3.4' &&
+      !!armRelease && arm.out.uaFullVersion === armRelease[1] &&
+      arm.out.brands.every((b) => b.brand !== 'HostBrand') &&
+      arm.out.fullVersionList.every((b) => b.brand !== 'HostBrand') &&
+      !Object.prototype.hasOwnProperty.call(arm.out, 'futureHint'),
+      JSON.stringify(arm.out));
+    h.assert('BUG-30: brands/fullVersionList are the frozen shared arrays and stable across calls',
+      arm.brandsSame === true && arm.brandsFrozen === true && arm.listFrozen === true &&
+      arm.secondCall.brandsSame === true && arm.secondCall.listSame === true,
+      JSON.stringify({ brandsSame: arm.brandsSame, frozen: arm.brandsFrozen,
+        listFrozen: arm.listFrozen, second: arm.secondCall }));
+
+    const intel = await readHints(macIntelSeed, ['architecture', 'bitness', 'wow64']);
+    h.assert('BUG-30: an Intel-Mac persona answers x86 while keeping the same bitness/wow64',
+      intel.out.architecture === 'x86' && intel.out.bitness === '64' &&
+      intel.out.wow64 === false && intel.out.platform === 'macOS',
+      JSON.stringify(intel.out));
+    const win = await readHints(winSeed, ['architecture', 'model', 'platformVersion']);
+    h.assert('BUG-30: a Windows persona answers x86, empty model and 10.0.0 platformVersion',
+      win.out.architecture === 'x86' && win.out.model === '' &&
+      win.out.platformVersion === '10.0.0' && win.out.platform === 'Windows',
+      JSON.stringify(win.out));
+
+    const allowed = await readHints(winSeed, ['architecture', 'unknownFutureHint']);
+    h.assert('BUG-30: only requested known hints are added to the base persona dictionary',
+      allowed.keys.join(',') === 'architecture,brands,mobile,platform' &&
+      allowed.out.architecture === 'x86' &&
+      !Object.prototype.hasOwnProperty.call(allowed.out, 'uaFullVersion') &&
+      !Object.prototype.hasOwnProperty.call(allowed.out, 'fullVersionList') &&
+      !Object.prototype.hasOwnProperty.call(allowed.out, 'unknownFutureHint'),
+      JSON.stringify(allowed.out));
+    const empty = await readHints(winSeed, []);
+    h.assert('BUG-30: an empty hint list returns only brands, mobile and platform',
+      empty.keys.join(',') === 'brands,mobile,platform',
+      empty.keys.join(','));
+
+    const bound = runInContext(`(function () {
+      var uad = navigator.userAgentData;
+      var zero = 'returned';
+      try { uad.getHighEntropyValues(); } catch (e) { zero = e.name; }
+      return {
+        toJSONStable: uad.toJSON === uad.toJSON,
+        getHighEntropyStable: uad.getHighEntropyValues === uad.getHighEntropyValues,
+        getHighEntropyLength: uad.getHighEntropyValues.length,
+        zeroArgs: zero,
+        frozenPush: (function () { try { uad.brands.push({ brand: 'x', version: '1' }); return 'returned'; }
+          catch (e) { return e.name; } })()
+      };
+    })()`, (() => {
+      const r = buildRealm();
+      loadInto(h, r, ['core/hash.js', 'content/hooks_useragent.js'], NATIVES);
+      install(r, '{ seed: ' + winSeed + ', config: { debug: false, enableUserAgentProtection: true } }', 1);
+      return r;
+    })());
+    h.assert('BUG-30: bound fallback members are cached, the method keeps arity 1 and zero args throw',
+      bound.toJSONStable === true && bound.getHighEntropyStable === true &&
+      bound.getHighEntropyLength === 1 && bound.zeroArgs === 'TypeError',
+      JSON.stringify(bound));
+    h.assert('BUG-30: the frozen brands array rejects in-place mutation',
+      bound.frozenPush === 'TypeError', 'push answered ' + bound.frozenPush);
   }
 
 }
