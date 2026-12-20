@@ -224,6 +224,11 @@ body::-webkit-scrollbar-track { background: transparent; }
 }
 .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
 .card-head h2 { font-size: 13px; font-weight: 620; letter-spacing: 0.6px; text-transform: uppercase; color: var(--text-dim); }
+/* BUG-40: keyboard/pointer activation moves focus to the shown panel's heading
+   (tabindex="-1"). It is programmatically focusable, so the browser paints no
+   ring by default; :focus-visible makes the destination visible for the
+   keyboard path without adding a ring to every mouse click's heading focus. */
+.panel h2[tabindex="-1"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
 /* UI-17: the About card's title was an h3 with no rule; as an h2 it is a card
    head, so it is sized deliberately instead of inheriting the UA default. */
 .card.about h2 { font-size: 16px; font-weight: 620; letter-spacing: -0.2px; margin-bottom: 6px; }
