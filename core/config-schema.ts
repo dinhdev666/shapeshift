@@ -347,17 +347,59 @@
   globalThis.ssFlattenConfig = function (stored: Record<string, unknown>): Record<string, unknown> {
     if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
     const out = {} as Record<string, unknown>;
+    // BUG-11: flatten scalars first and nested groups second, so a stored
+    // nested group always outranks a stale flat alias that targets it - the
+    // same precedence ssNormalizeConfig applies. The old single pass copied
+    // whatever came last in key order, so a stale flat `webrtcMode`/`mode`
+    // could survive beside the authoritative `webrtc` group and Options showed
+    // (and later saved) the wrong policy.
     for (const k in stored) {
       const v = stored[k];
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
-        for (const gk in v) out[gk] = v[gk];
-      } else {
-        out[k] = v;
+      if (v && typeof v === 'object' && !Array.isArray(v)) continue;
+      out[k] = v;
+    }
+    for (const k in stored) {
+      const v = stored[k];
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      for (const gk in v) out[gk] = (v as Record<string, unknown>)[gk];
+    }
+    // BUG-07/BUG-11: the WebRTC policy has two flat spellings (`webrtcMode`
+    // and the phantom `mode`) plus the legacy booleans. Resolve them with the
+    // one precedence rule: a valid nested `webrtc.mode`, then a valid flat
+    // `webrtcMode`, then a valid flat `mode`, then the legacy booleans folded
+    // the way `effectiveWebrtcMode` reads them. Both flat spellings are then
+    // emitted as that one authoritative value.
+    const hasOwn = (obj: Record<string, unknown>, key: string): boolean =>
+      Object.prototype.hasOwnProperty.call(obj, key);
+    const modes = (stringEnums['webrtc.mode'] || []) as string[];
+    const validMode = (value: unknown): string | undefined =>
+      (typeof value === 'string' && modes.indexOf(value) !== -1) ? value : undefined;
+    const nested = (stored.webrtc && typeof stored.webrtc === 'object' && !Array.isArray(stored.webrtc))
+      ? stored.webrtc as Record<string, unknown> : null;
+    let mode: string | undefined;
+    if (nested) mode = validMode(nested.mode);
+    if (mode === undefined) mode = validMode(stored.webrtcMode);
+    if (mode === undefined) mode = validMode(stored.mode);
+    if (mode === undefined) {
+      const forceRelay = nested && hasOwn(nested, 'forceRelay')
+        ? nested.forceRelay : (hasOwn(stored, 'forceRelay') ? stored.forceRelay : undefined);
+      const blockIPLeak = nested && hasOwn(nested, 'blockIPLeak')
+        ? nested.blockIPLeak : (hasOwn(stored, 'blockIPLeak') ? stored.blockIPLeak : undefined);
+      if (forceRelay !== undefined || blockIPLeak !== undefined) {
+        if (forceRelay === true) mode = 'relay-only';
+        else if (blockIPLeak === false) mode = 'off';
+        else mode = 'block-host-srflx';
       }
     }
-    // Alias: schema flattens webrtc.mode to `mode`; the UI uses `webrtcMode`.
-    if (out.mode !== undefined && out.webrtcMode === undefined) out.webrtcMode = out.mode;
-    if (out.webrtcMode !== undefined && out.mode === undefined) out.mode = out.webrtcMode;
+    if (mode !== undefined) {
+      out.mode = mode;
+      out.webrtcMode = mode;
+    } else {
+      // An invalid stored mode is not a value Options should render as saved;
+      // validation drops it and the defaults supply the effective policy.
+      delete out.mode;
+      delete out.webrtcMode;
+    }
     return out;
   };
 

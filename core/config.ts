@@ -187,6 +187,85 @@
     // run again. Keep the returned object.
     out = globalThis.ssMigrateConfig(out) || out;
 
+    // BUG-07/BUG-11: resolve the WebRTC policy from the STORED input before a
+    // profile preset or the schema defaults can fill it in. `effectiveWebrtcMode`
+    // only consults the legacy booleans when `webrtc.mode` is absent, but
+    // ssLoadConfig merges the default `mode` into every profile - so a stored
+    // pre-tri-state `{ forceRelay: true }` used to run `block-host-srflx` and
+    // `{ blockIPLeak: false }` still blocked. This pass materializes the stored
+    // policy into `webrtc.mode`, with one precedence rule shared with
+    // ssFlattenConfig: valid nested mode, then valid flat `webrtcMode`, then
+    // valid flat `mode`, then the legacy booleans folded exactly the way the
+    // hooks read them. A value that still equals the schema default stays a
+    // persisted default, so a profile preset may still replace it below; a
+    // non-default stored value is an explicit choice and blocks the preset.
+    const ownsConfigKey = (obj: Record<string, unknown> | null | undefined, key: string): boolean =>
+      !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+    const storesWithDifferentValue = (value: unknown, expected: unknown): boolean =>
+      value !== undefined && value !== expected;
+    const WEBRTC_MODES = ((schema.stringEnums && schema.stringEnums['webrtc.mode']) ||
+      ['off', 'block-host-srflx', 'relay-only']) as string[];
+    const isWebrtcMode = (value: unknown): value is string =>
+      typeof value === 'string' && WEBRTC_MODES.indexOf(value) !== -1;
+    const storedWebrtcGroup = (out.webrtc && typeof out.webrtc === 'object' && !Array.isArray(out.webrtc))
+      ? out.webrtc as Record<string, unknown> : null;
+    const storedNestedMode = ownsConfigKey(storedWebrtcGroup, 'mode') ? storedWebrtcGroup!.mode : undefined;
+    const storedFlatMode = ownsConfigKey(out, 'webrtcMode') ? out.webrtcMode : undefined;
+    const storedFlatAlias = ownsConfigKey(out, 'mode') ? out.mode : undefined;
+    const nestedValidMode = isWebrtcMode(storedNestedMode) ? storedNestedMode : undefined;
+    const flatValidMode = isWebrtcMode(storedFlatMode) ? storedFlatMode : undefined;
+    const aliasValidMode = isWebrtcMode(storedFlatAlias) ? storedFlatAlias : undefined;
+    const nestedForceRelay = ownsConfigKey(storedWebrtcGroup, 'forceRelay')
+      ? storedWebrtcGroup!.forceRelay : undefined;
+    const nestedBlockIPLeak = ownsConfigKey(storedWebrtcGroup, 'blockIPLeak')
+      ? storedWebrtcGroup!.blockIPLeak : undefined;
+    const flatForceRelay = ownsConfigKey(out, 'forceRelay') ? out.forceRelay : undefined;
+    const flatBlockIPLeak = ownsConfigKey(out, 'blockIPLeak') ? out.blockIPLeak : undefined;
+    const legacyForceRelay = nestedForceRelay !== undefined ? nestedForceRelay : flatForceRelay;
+    const legacyBlockIPLeak = nestedBlockIPLeak !== undefined ? nestedBlockIPLeak : flatBlockIPLeak;
+    let storedWebrtcMode: string | undefined =
+      nestedValidMode !== undefined ? nestedValidMode
+        : flatValidMode !== undefined ? flatValidMode
+          : aliasValidMode;
+    if (storedWebrtcMode === undefined &&
+        (legacyForceRelay !== undefined || legacyBlockIPLeak !== undefined)) {
+      storedWebrtcMode = legacyForceRelay === true ? 'relay-only'
+        : (legacyBlockIPLeak === false ? 'off' : 'block-host-srflx');
+    }
+    if (ownsConfigKey(out, 'webrtcMode') || ownsConfigKey(out, 'mode')) {
+      // The alias that lost is named, exactly like the generic fold below; an
+      // alias that repeats the authoritative value is consumed silently.
+      if (nestedValidMode !== undefined) {
+        if (storesWithDifferentValue(storedFlatMode, nestedValidMode)) refuse('webrtcMode');
+        if (storesWithDifferentValue(storedFlatAlias, nestedValidMode)) refuse('mode');
+      } else if (storedFlatMode !== undefined && storedFlatAlias !== undefined &&
+                 storedFlatMode !== storedFlatAlias) {
+        // Round 6 (K): the real flat spelling wins when it is valid; an invalid
+        // webrtcMode must not hide a valid `mode` the user stored.
+        refuse(flatValidMode !== undefined ? 'mode' : 'webrtcMode');
+      }
+      delete out.webrtcMode;
+      delete out.mode;
+    }
+    // Keep the nested group copy safe even when no flat alias remains to make
+    // the generic fold below rebuild it (GAP-37): a JSON-parsed own
+    // "__proto__" must be dropped and reported, never kept as a key.
+    let cleanWebrtcGroup: Record<string, unknown> | null = null;
+    if (storedWebrtcGroup) {
+      cleanWebrtcGroup = {};
+      for (const gk in storedWebrtcGroup) {
+        if (isSafeConfigKey(gk)) cleanWebrtcGroup[gk] = storedWebrtcGroup[gk];
+        else refuse('webrtc.' + gk);
+      }
+    }
+    if (storedWebrtcMode !== undefined) {
+      const group = cleanWebrtcGroup || {};
+      group.mode = storedWebrtcMode;
+      out.webrtc = group;
+    } else if (cleanWebrtcGroup) {
+      out.webrtc = cleanWebrtcGroup;
+    }
+
     // FEAT-2: apply profile preset overrides BEFORE the flat-key fold. A preset
     // key can itself be a legacy flat name (`webrtcMode`), and applying it after
     // the fold left it as an unknown top-level key that ssValidateConfig()
