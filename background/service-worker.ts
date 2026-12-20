@@ -99,6 +99,12 @@ const RESPOND_TIMEOUT_MS = 5000;
 // visible.
 const ROTATE_RESPOND_TIMEOUT_MS = 5 * 60 * 1000;
 
+// FEAT-03: stable ids for the two notifications the worker raises. Clicking
+// either one opens the Options page and clears it (see the onClicked listener
+// below the command handler).
+const ROTATION_NOTIFICATION_ID = 'ss-rotation';
+const PROTECTION_NOTIFICATION_ID = 'ss-protection';
+
 function respond (promise, sendResponse, label, ok, timeoutMs?) {
   // IP-48: a promise that never settles used to leave the caller awaiting
   // forever - the popup's control stayed disabled and the only symptom was a
@@ -783,7 +789,7 @@ chrome.commands.onCommand.addListener((command) => {
         if (entry && entry.rotationHours != null) await rearmRotationAlarm('shortcut toggle');
 
         try {
-          await chrome.notifications.create({
+          await chrome.notifications.create(PROTECTION_NOTIFICATION_ID, {
             type: 'basic',
             iconUrl: 'images/icon48.png',
             title: 'ShapeShift',
@@ -804,6 +810,25 @@ chrome.commands.onCommand.addListener((command) => {
     }
   });
 });
+
+// FEAT-03: rotation and shortcut notifications are fire-and-forget unless a
+// click opens something. Both are created with the stable ids above; clicking
+// either one clears it and opens the Options page. An unknown id (a stale
+// notification from another build) is ignored.
+if (chrome.notifications && chrome.notifications.onClicked &&
+    typeof chrome.notifications.onClicked.addListener === 'function') {
+  chrome.notifications.onClicked.addListener(function (notificationId) {
+    if (notificationId !== ROTATION_NOTIFICATION_ID && notificationId !== PROTECTION_NOTIFICATION_ID) return;
+    guardListener('notifications.onClicked', async function () {
+      try {
+        if (typeof chrome.notifications.clear === 'function') await chrome.notifications.clear(notificationId);
+      } catch (_) {
+        // Clearing is best-effort; opening Options is the user-visible action.
+      }
+      await chrome.runtime.openOptionsPage();
+    });
+  });
+}
 
 // PROP-12: the worker is a standalone file - it cannot import core/config.js,
 // which only ever runs in a page context - so it carries a local copy of
@@ -3068,7 +3093,7 @@ async function rotateFingerprintNowInner(context?) {
     // Send notification
     if (cfg.notifyOnRotation !== false) {
       try {
-        await chrome.notifications.create({
+        await chrome.notifications.create(ROTATION_NOTIFICATION_ID, {
           type: 'basic',
           iconUrl: chrome.runtime.getURL('images/icon128.png'),
           title: 'Fingerprint Rotated',
