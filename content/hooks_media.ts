@@ -277,7 +277,7 @@
         // on `navigator`, where the native method lives on `Navigator.prototype`.
         const installedRequestMediaKeySystemAccess = globalThis.ssDefineInterfaceMethod(
           navigator, 'requestMediaKeySystemAccess',
-          function requestMediaKeySystemAccess (keySystem, supportedConfigurations) {
+          function requestMediaKeySystemAccess (keySystem, _supportedConfigurations) {
             // Track statistics
             globalThis.ssHookTrack('drmReads');
 

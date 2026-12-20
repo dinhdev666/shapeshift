@@ -151,7 +151,7 @@
         const OrigCtor = Intl[ctorName];
         if (typeof OrigCtor !== 'function') continue;
         if (isPatched(OrigCtor)) continue;
-        const wrapped = function (locales, options) {
+        const wrapped = function (_locales, _options) {
           const args = Array.prototype.slice.call(arguments);
           const flags = intlExplicitFlags(args, args[1]);
           if (localeSpoofEnabled && canonicalLocale && !flags.localeExplicit) {
