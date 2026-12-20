@@ -203,7 +203,11 @@
         // produces an X instance whose prototype chain ends at the shared native
         // prototype.
         const installedConstructor = function RTCPeerConnection () {
-          if (!new.target) return OrigRTCPeerConnection.apply(this, arguments);
+          // BUG-33: a WebIDL constructor cannot be called without `new`; throw
+          // the same TypeError the native constructor raises.
+          if (!new.target) {
+            throw new TypeError("Failed to construct 'RTCPeerConnection': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+          }
           // Track statistics
           globalThis.ssHookTrack('webrtcCalls');
           log('[shapeshift][webrtc] RTCPeerConnection created');
