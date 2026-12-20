@@ -471,11 +471,17 @@ assert('MAIN-world keeps the real getTimezoneOffset too',
 // `new OrigDateTimeFormat(...arguments)`) and it broke two measured identity
 // facts, so the natives - and therefore every static - are now untouched. The
 // ISOLATED world must not hand-roll a constructor at all.
-assert('the ISOLATED world never replaces the Intl.DateTimeFormat constructor',
-  !tzSrc.includes('Intl.DateTimeFormat = function') &&
+// BUG-17: the constructors ARE wrapped now (to record per-instance explicit
+// locale/timeZone/calendar/numberingSystem flags and to substitute the persona
+// locale for genuinely unspecified requests), but the wrapper must use
+// Reflect.construct with new.target and patch resolvedOptions on the shared
+// prototype - never per instance, never Object.setPrototypeOf.
+assert('the ISOLATED world wraps Intl constructors with new.target and patches resolvedOptions on the prototype',
+  tzSrc.includes('Reflect.construct(OrigCtor, args, new.target || OrigCtor)') &&
   !tzSrc.includes('Object.setPrototypeOf(Intl.DateTimeFormat') &&
-  tzSrc.includes('OrigDateTimeFormat.prototype.resolvedOptions = function'),
-  'hooks_timezone.js still swaps the Intl constructor instead of patching resolvedOptions');
+  !tzSrc.includes('Object.setPrototypeOf(wrapped') &&
+  tzSrc.includes("Object.defineProperty(proto, 'resolvedOptions'"),
+  'hooks_timezone.js still swaps Intl constructors without new.target or shadows resolvedOptions per instance');
 // B6 (MAIN world): the page-world hook patches the SHARED prototype and never
 // replaces the constructor, so `OrigIntlDateTimeFormat` IS `Intl.DateTimeFormat`
 // there. Mirroring the two restore lines from hooks_timezone.js therefore called
@@ -1210,8 +1216,10 @@ assert('timezone resolvedOptions is patched on the prototype, not per instance',
 // PROTOTYPE. A per-instance closure in either world is a one-line detector for
 // exactly the surface the extension spoofs.
 assert('ISOLATED timezone resolvedOptions is patched on the prototype too',
-  tzSrc.includes('const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;') &&
-  !tzSrc.includes('const origResolvedOptions = formatter.resolvedOptions;'),
+  tzSrc.includes('const origLocaleResolvedOptions = currentResolved;') &&
+  tzSrc.includes("Object.defineProperty(proto, 'resolvedOptions'") &&
+  !tzSrc.includes('const origResolvedOptions = formatter.resolvedOptions;') &&
+  !tzSrc.includes('formatter.resolvedOptions ='),
   'hooks_timezone.js still shadows resolvedOptions per instance');
 assert('WebRTC relay-only reaches the MAIN-world constructor',
   injectorSrc.includes('iceTransportPolicy') &&
