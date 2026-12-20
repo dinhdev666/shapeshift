@@ -25,6 +25,29 @@ const ORIGIN_SALT = '00112233445566778899aabbccddeeff';
 let ROOT = '';
 
 /**
+ * A Date constructor pinned to one mutable instant, for schedule tests.
+ * @param {number} startMs - Initial epoch milliseconds.
+ * @returns {object} `{ Date, state }` - pass into the worker seed as `clock`.
+ */
+function fakeClock (startMs) {
+  const state = { now: startMs };
+  class FakeDate extends Date {
+    constructor (...args) {
+      if (args.length === 0) super(state.now);
+      else if (args.length === 1) super(args[0]);
+      else if (args.length === 2) super(args[0], args[1]);
+      else if (args.length === 3) super(args[0], args[1], args[2]);
+      else if (args.length === 4) super(args[0], args[1], args[2], args[3]);
+      else if (args.length === 5) super(args[0], args[1], args[2], args[3], args[4]);
+      else if (args.length === 6) super(args[0], args[1], args[2], args[3], args[4], args[5]);
+      else super(args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
+    }
+    static now () { return state.now; }
+  }
+  return { Date: FakeDate, state: state };
+}
+
+/**
  * Evaluate background/service-worker.js against a stub chrome API.
  * @param {object} seed - `{ local, session }` initial storage contents.
  * @returns {object} Harness handles.
@@ -34,9 +57,12 @@ function loadServiceWorker (seed) {
   const local = makeArea(initial.local);
   const session = makeArea(initial.session);
   let tabs = initial.tabs || [];
-  const listeners = { message: [], updated: [], activated: [], removed: [], alarm: [] };
+  const listeners = { message: [], updated: [], activated: [], removed: [], alarm: [], commands: [], notificationClicked: [] };
   const alarms = new Map();
   const badgeTexts = [];
+  const notifications = [];
+  const clearedNotifications = [];
+  let openedOptions = 0;
   // Tab ids the worker asked to reload, in call order (GATE-04).
   const reloads = [];
   let cryptoCounter = 0;
@@ -63,13 +89,21 @@ function loadServiceWorker (seed) {
         onInstalled: { addListener: function () { } },
         onStartup: { addListener: function () { } },
         onMessage: { addListener: function (fn) { listeners.message.push(fn); } },
+        openOptionsPage: function () { openedOptions += 1; return Promise.resolve(); },
         getURL: function (path) { return 'chrome-extension://unit-test/' + path; }
       },
       storage: { local: local, session: session },
       alarms: {
         onAlarm: { addListener: function (fn) { listeners.alarm.push(fn); } },
         async clear (name) { alarms.delete(name); return true; },
-        async create (name, options) { alarms.set(name, options); }
+        async create (name, options) { alarms.set(name, options); },
+        async get (name) {
+          if (!alarms.has(name)) return undefined;
+          const stored = alarms.get(name) || {};
+          const record: Record<string, any> = Object.assign({ name }, stored);
+          if (typeof stored.when === 'number') record.scheduledTime = stored.when;
+          return record;
+        }
       },
       tabs: {
         onUpdated: { addListener: function (fn) { listeners.updated.push(fn); } },
@@ -90,8 +124,12 @@ function loadServiceWorker (seed) {
         async setBadgeBackgroundColor () { },
         async setBadgeText (options) { badgeTexts.push(options.text); }
       },
-      commands: { onCommand: { addListener: function () { } } },
-      notifications: { async create () { } },
+      commands: { onCommand: { addListener: function (fn) { listeners.commands.push(fn); } } },
+      notifications: {
+        async create (id, options) { notifications.push({ id: id, options: options }); return id || 'id'; },
+        async clear (id) { clearedNotifications.push(id); return true; },
+        onClicked: { addListener: function (fn) { listeners.notificationClicked.push(fn); } }
+      },
       // IMP-02: the origins a rotation hands to browsingData are recorded, not
       // discarded - the destructive half of the opt-in wipe is the part an
       // assertion has to be able to see.
@@ -102,6 +140,9 @@ function loadServiceWorker (seed) {
       }
     }
   };
+  // BUG-01: schedule tests inject a fake clock so every tick stamps its own
+  // lastRotation at a known instant.
+  if (initial.clock) sandbox.Date = initial.clock.Date;
   sandbox.window = sandbox;
   createContext(sandbox);
   runInContext(readFileSync(join(ROOT, 'build', 'background/service-worker.js'), 'utf8'), sandbox, {
@@ -115,6 +156,9 @@ function loadServiceWorker (seed) {
     badgeTexts: badgeTexts,
     reloads: reloads,
     wipes: wipes,
+    notifications: notifications,
+    clearedNotifications: clearedNotifications,
+    openedOptions: function () { return openedOptions; },
     // Top-level function declarations land on the context's global object, so
     // the worker's own functions are callable without exporting anything.
     api: function (name) { return sandbox[name]; },
@@ -1033,12 +1077,18 @@ function loadPopup (seed, tabs) {
   }
 
   // =====================================================================
-  // IP-41 - the alarm is armed at half the interval it must guarantee
+  // BUG-01 / IMP-01 - one-shot due alarm, real stamping delay, per-origin due
   // =====================================================================
-  h.section('IP-41: two fires inside one interval plus delta rotate once');
+  h.section('BUG-01: the armed due instant matches the configured interval under real stamping delay');
   {
     const HOUR = 60 * 60 * 1000;
+    const start = Date.now();
+    const clock = fakeClock(start);
+    // The schedule is due in ten minutes, so the first alarm has a future `when`
+    // rather than the overdue retry.
+    const anchor = start - 24 * HOUR + 10 * 60 * 1000;
     const w = loadServiceWorker({
+      clock: clock,
       local: {
         ssConfig: {
           autoRotateFingerprint: true,
@@ -1047,70 +1097,306 @@ function loadPopup (seed, tabs) {
           notifyOnRotation: false
         },
         ss_salt: LEGACY_SALT,
-        ss_rotation_info: { lastRotation: new Date(0).toISOString(), rotationCount: 0 },
+        ss_rotation_info: { lastRotation: new Date(anchor).toISOString(), rotationCount: 0 },
         ss_site_settings: {}
       },
       session: {}
     });
+    await w.api('setupRotationAlarm')();
+    await settle();
+    const first = w.alarms.get('fingerprint-rotation-check');
+    assert('BUG-01: a 24 h interval arms ONE shot at lastRotation + 24 h',
+      !!first && first.when === anchor + 24 * HOUR && first.periodInMinutes === undefined,
+      JSON.stringify(first));
+
     const fire = async function () {
-      const alarm = w.listeners.alarm[0];
-      await alarm({ name: 'fingerprint-rotation-check' });
+      await w.listeners.alarm[0]({ name: 'fingerprint-rotation-check' });
       await settle();
     };
-    const count = function () {
+    const gaps = [];
+    let previousStamp = anchor;
+    for (let i = 0; i < 4; i++) {
+      const armed = w.alarms.get('fingerprint-rotation-check');
+      assert('BUG-01: tick ' + i + ' is armed at the previous stamp + 24 h',
+        !!armed && armed.when === previousStamp + 24 * HOUR,
+        JSON.stringify({ armed: armed, previousStamp: previousStamp }));
+      // The alarm fires slightly after its scheduled instant and the rotation
+      // stamps its own lastRotation when it runs - the delay that made the old
+      // periodic half-interval alarm skip a boundary and land at 1.5x.
+      const firedAt = armed.when + 37;
+      clock.state.now = firedAt;
+      await fire();
       const info = w.local.store.ss_rotation_info || {};
-      return Number(info.rotationCount) || 0;
-    };
+      const stamp = Date.parse(info.lastRotation);
+      assert('BUG-01: tick ' + i + ' rotates and stamps its own time',
+        info.rotationCount === i + 1 && stamp === firedAt,
+        JSON.stringify({ info: info, firedAt: firedAt }));
+      gaps.push(stamp - previousStamp);
+      previousStamp = stamp;
+    }
+    assert('BUG-01: every rotation period is interval + stamping delay, never 1.5x',
+      gaps.every(function (gap) { return gap === 24 * HOUR + 37 && gap < 30 * HOUR; }),
+      JSON.stringify(gaps));
+    assert('BUG-01: the re-armed alarm targets the last stamped rotation + 24 h',
+      w.alarms.get('fingerprint-rotation-check').when === previousStamp + 24 * HOUR,
+      JSON.stringify(w.alarms.get('fingerprint-rotation-check')));
 
-    // Fire one: the interval has not elapsed, so nothing may rotate.
-    w.local.store.ss_rotation_info = { lastRotation: new Date().toISOString(), rotationCount: 0 };
-    await fire();
-    assert('IP-41: a fire at the start of the interval does not rotate', count() === 0, 'count=' + count());
-
-    // Fire two: delta (5 ms before the interval elapses) is the case the old
-    // whole-interval period lost - the check skipped and the next fire was a
-    // whole interval later, so 24 h became 48 h.
-    w.local.store.ss_rotation_info = {
-      lastRotation: new Date(Date.now() - 24 * HOUR + 5).toISOString(),
-      rotationCount: 0
-    };
-    await fire();
-    assert('IP-41: a fire delta before the interval elapses still does not rotate',
-      count() === 0, 'count=' + count());
-
-    // Fire three: the interval has elapsed, so exactly one rotation happens.
-    w.local.store.ss_rotation_info = {
-      lastRotation: new Date(Date.now() - 24 * HOUR - 1).toISOString(),
-      rotationCount: 0
-    };
-    await fire();
-    assert('IP-41: the fire after the interval rotates exactly once', count() === 1, 'count=' + count());
-
-    // The armed period is half the configured interval, which is what makes the
-    // two fires above land inside one interval.
-    const armed = loadServiceWorker({
+    // A due instant that has already passed (a failed rotation, or a schedule
+    // that was just created) is retried on a bounded cadence, not spun in the
+    // past, and the sub-hour floor still clamps to 30 minutes.
+    const overdueClock = fakeClock(start);
+    const overdue = loadServiceWorker({
+      clock: overdueClock,
       local: {
-        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 24 },
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 0.5, notifyOnRotation: false },
+        ss_salt: LEGACY_SALT,
+        ss_rotation_info: { lastRotation: new Date(start - 2 * HOUR).toISOString(), rotationCount: 0 },
         ss_site_settings: {}
       }
     });
-    await armed.api('setupRotationAlarm')();
+    await overdue.api('setupRotationAlarm')();
     await settle();
-    const created = armed.alarms.get('fingerprint-rotation-check');
-    assert('IP-41: a 24 h interval arms a 720 minute period',
-      !!created && created.periodInMinutes === 720, JSON.stringify(created));
+    const retry = overdue.alarms.get('fingerprint-rotation-check');
+    assert('BUG-01: an overdue schedule is retried in the future, not armed in the past',
+      !!retry && retry.when > start && retry.when <= start + 5 * 60 * 1000,
+      JSON.stringify(retry));
+  }
 
-    const hourly = loadServiceWorker({
+  h.section('BUG-02/IMP-01: paused origins are filtered in checker, alarm and status alike');
+  {
+    const HOUR = 60 * 60 * 1000;
+    const start = Date.now();
+    const clock = fakeClock(start);
+    const PAUSED = 'https://paused.example';
+    const DUE_SOON = 'https://b.example';
+    const LATER = 'https://a.example';
+    const INVALID = 'https://invalid.example';
+    const w = loadServiceWorker({
+      clock: clock,
       local: {
-        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 0.5 },
-        ss_site_settings: {}
+        ssConfig: { autoRotateFingerprint: false, perOriginFingerprint: true },
+        ss_site_settings: {
+          [PAUSED]: { enabled: false, reason: 'Paused by user', rotationHours: 0.5, lastRotation: new Date(start - 5 * HOUR).toISOString() },
+          [DUE_SOON]: { rotationHours: 0.5, lastRotation: new Date(start - 10 * 60 * 1000).toISOString() },
+          [LATER]: { rotationHours: 2, lastRotation: new Date(start - 1 * HOUR).toISOString() },
+          [INVALID]: { rotationHours: 'not-a-number', lastRotation: new Date(start - 9 * HOUR).toISOString() }
+        }
       }
     });
-    await hourly.api('setupRotationAlarm')();
+    await w.api('setupRotationAlarm')();
     await settle();
-    const short = hourly.alarms.get('fingerprint-rotation-check');
-    assert('IP-41: the half interval clamp still arms 15 minutes',
-      !!short && short.periodInMinutes === 15, JSON.stringify(short));
+    const armed = w.alarms.get('fingerprint-rotation-check');
+    const dueSoonAt = start - 10 * 60 * 1000 + 30 * 60 * 1000;
+    assert('IMP-01: the alarm targets the earliest ELIGIBLE due instant',
+      !!armed && armed.when === dueSoonAt, JSON.stringify({ armed: armed, expected: dueSoonAt }));
+
+    const status = await w.api('getRotationStatus')();
+    assert('BUG-02: the status ignores the paused schedule for its summary',
+      status.enabled === true && status.source === 'per-origin' &&
+      status.intervalHours === 0.5 &&
+      status.nextRotation === new Date(dueSoonAt).toISOString() &&
+      status.alarmArmed === true,
+      JSON.stringify(status));
+    const byOrigin = {};
+    (status.origins || []).forEach(function (row) { byOrigin[row.origin] = row; });
+    assert('IMP-01: every per-origin schedule is exposed with its due instant',
+      !!byOrigin[DUE_SOON] && byOrigin[DUE_SOON].eligible === true &&
+      byOrigin[DUE_SOON].paused === false &&
+      byOrigin[DUE_SOON].intervalHours === 0.5 &&
+      byOrigin[DUE_SOON].nextRotation === new Date(dueSoonAt).toISOString() &&
+      byOrigin[DUE_SOON].due === false &&
+      !!byOrigin[LATER] && byOrigin[LATER].nextRotation === new Date(start + 1 * HOUR).toISOString(),
+      JSON.stringify(status.origins));
+    assert('BUG-02: a paused origin is listed but not advertised as scheduled',
+      !!byOrigin[PAUSED] && byOrigin[PAUSED].eligible === false &&
+      byOrigin[PAUSED].paused === true &&
+      byOrigin[PAUSED].nextRotation === null && byOrigin[PAUSED].due === false,
+      JSON.stringify(byOrigin[PAUSED]));
+    assert('IMP-01: an invalid rotationHours row is not eligible',
+      !!byOrigin[INVALID] && byOrigin[INVALID].eligible === false &&
+      byOrigin[INVALID].intervalHours === null && byOrigin[INVALID].nextRotation === null,
+      JSON.stringify(byOrigin[INVALID]));
+
+    // Tick at the due instant: only the due eligible origin rotates; the paused
+    // one (older timestamp, shorter interval) and the not-yet-due one do not.
+    clock.state.now = dueSoonAt + 12;
+    await w.listeners.alarm[0]({ name: 'fingerprint-rotation-check' });
+    await settle();
+    assert('BUG-02: the due origin rotated and no other origin did',
+      typeof w.local.store['ss_salt:' + DUE_SOON] === 'string' &&
+      w.local.store['ss_salt:' + PAUSED] === undefined &&
+      w.local.store['ss_salt:' + LATER] === undefined &&
+      w.local.store['ss_salt:' + INVALID] === undefined,
+      JSON.stringify(Object.keys(w.local.store)));
+    const next = w.alarms.get('fingerprint-rotation-check');
+    const stamped = Date.parse((w.local.store.ss_site_settings[DUE_SOON] || {}).lastRotation);
+    assert('BUG-02: the tick re-arms at the next due instant from the fresh stamp',
+      stamped === dueSoonAt + 12 && !!next && next.when === stamped + 30 * 60 * 1000,
+      JSON.stringify({ next: next, stamped: stamped }));
+    const after = await w.api('getRotationStatus')();
+    assert('BUG-02: the status reflects the re-armed schedule and paused row',
+      after.nextRotation === new Date(stamped + 30 * 60 * 1000).toISOString() &&
+      after.origins.filter(function (row) { return row.origin === PAUSED; })[0].nextRotation === null,
+      JSON.stringify(after));
+  }
+
+  h.section('BUG-02: every eligibility change re-arms the rotation alarm');
+  {
+    const HOUR = 60 * 60 * 1000;
+    const start = Date.now();
+    const clock = fakeClock(start);
+    // 1. A timed pause expires and the sweep clears it: the origin becomes
+    // eligible again, so the alarm that setupRotationAlarm() cleared must come
+    // back and actually rotate the site when it fires.
+    const PAUSED = 'https://expired.example';
+    const sweep = loadServiceWorker({
+      clock: clock,
+      local: {
+        ssConfig: { autoRotateFingerprint: false, perOriginFingerprint: true },
+        ss_site_settings: {
+          [PAUSED]: {
+            enabled: false,
+            // Still paused when the worker arms: the sweep below is what makes
+            // it eligible again.
+            pausedUntil: new Date(start + 5 * 60 * 1000).toISOString(),
+            rotationHours: 0.5,
+            lastRotation: new Date(start - 10 * 60 * 1000).toISOString()
+          }
+        }
+      }
+    });
+    await sweep.api('setupRotationAlarm')();
+    await settle();
+    assert('BUG-02: a paused origin alone arms nothing before the sweep',
+      sweep.alarms.has('fingerprint-rotation-check') === false,
+      JSON.stringify(Array.from(sweep.alarms.keys())));
+    clock.state.now = start + 6 * 60 * 1000;
+    await sweep.api('sweepExpiredPauses')();
+    await settle();
+    const afterSweep = sweep.alarms.get('fingerprint-rotation-check');
+    assert('BUG-02: the expired-pause sweep re-arms the rotation alarm',
+      !!afterSweep && typeof afterSweep.when === 'number' && afterSweep.when > start,
+      JSON.stringify(afterSweep));
+    if (afterSweep) {
+      clock.state.now = afterSweep.when + 5;
+      await sweep.listeners.alarm[0]({ name: 'fingerprint-rotation-check' });
+      await settle();
+      assert('BUG-02: the re-armed alarm actually rotates the resumed origin',
+        typeof sweep.local.store['ss_salt:' + PAUSED] === 'string' &&
+        !!sweep.alarms.get('fingerprint-rotation-check') &&
+        sweep.alarms.get('fingerprint-rotation-check').when >
+          Date.parse(sweep.local.store.ss_site_settings[PAUSED].lastRotation),
+        JSON.stringify({ keys: Object.keys(sweep.local.store), alarm: sweep.alarms.get('fingerprint-rotation-check') }));
+    }
+
+    // 2. A settings save adds, pauses and resumes a schedule: each change is
+    // reflected in the armed alarm without a restart or an explicit
+    // UPDATE_ROTATION_CONFIG.
+    const settings = loadServiceWorker({
+      clock: clock,
+      local: { ssConfig: { autoRotateFingerprint: false } }
+    });
+    const ORIGIN = 'https://settings.example';
+    await settings.api('setupRotationAlarm')();
+    await settle();
+    assert('BUG-02: no schedule leaves no alarm', settings.alarms.has('fingerprint-rotation-check') === false);
+    await settings.listeners.message[0]({
+      type: 'SS_UPDATE_SITE_SETTING', origin: ORIGIN, patch: { rotationHours: 1 }
+    }, {}, function () {});
+    await settle();
+    assert('BUG-02: saving rotationHours arms the alarm',
+      settings.alarms.has('fingerprint-rotation-check') === true,
+      JSON.stringify(Array.from(settings.alarms.keys())));
+    await settings.listeners.message[0]({
+      type: 'SS_UPDATE_SITE_SETTING', origin: ORIGIN, patch: { enabled: false, reason: 'Paused' }
+    }, {}, function () {});
+    await settle();
+    assert('BUG-02: pausing the only scheduled origin clears the alarm',
+      settings.alarms.has('fingerprint-rotation-check') === false,
+      JSON.stringify(Array.from(settings.alarms.keys())));
+    await settings.listeners.message[0]({
+      type: 'SS_UPDATE_SITE_SETTING', origin: ORIGIN, patch: { enabled: true }
+    }, {}, function () {});
+    await settle();
+    assert('BUG-02: resuming it arms the alarm again',
+      settings.alarms.has('fingerprint-rotation-check') === true,
+      JSON.stringify(Array.from(settings.alarms.keys())));
+
+    // 3. The keyboard shortcut pauses/resumes an origin with rotationHours and
+    // re-arms from the same path.
+    const SHORTCUT = 'https://shortcut.example';
+    const shortcut = loadServiceWorker({
+      clock: clock,
+      local: {
+        ssConfig: { autoRotateFingerprint: false },
+        ss_site_settings: {
+          [SHORTCUT]: { enabled: false, reason: 'Paused', rotationHours: 0.5, lastRotation: new Date(start - HOUR).toISOString() }
+        }
+      },
+      tabs: [{ id: 3, url: SHORTCUT + '/page', active: true }]
+    });
+    await shortcut.api('setupRotationAlarm')();
+    await settle();
+    assert('BUG-02: the shortcut test starts with the origin paused and no alarm',
+      shortcut.alarms.has('fingerprint-rotation-check') === false,
+      JSON.stringify(Array.from(shortcut.alarms.keys())));
+    shortcut.listeners.commands[0]('toggle-protection');
+    await settle();
+    assert('BUG-02: resuming from the shortcut re-arms the alarm',
+      shortcut.alarms.has('fingerprint-rotation-check') === true &&
+      shortcut.notifications.length === 1 && shortcut.notifications[0].id === 'ss-protection',
+      JSON.stringify({ alarms: Array.from(shortcut.alarms.keys()), notifications: shortcut.notifications }));
+
+    // 4. A manual ROTATE_NOW moves the global anchor and re-arms at the new due
+    // instant instead of the one armed before the click.
+    const manual = loadServiceWorker({
+      clock: clock,
+      local: {
+        ssConfig: { autoRotateFingerprint: true, rotationIntervalHours: 24, notifyOnRotation: false, reloadTabsOnRotation: false },
+        ss_rotation_info: { lastRotation: new Date(start - 23 * HOUR).toISOString(), rotationCount: 0 }
+      }
+    });
+    await manual.api('setupRotationAlarm')();
+    await settle();
+    const beforeClick = manual.alarms.get('fingerprint-rotation-check');
+    clock.state.now = start + 1000;
+    await manual.listeners.message[0]({ type: 'ROTATE_NOW' }, {}, function () {});
+    await settle();
+    const afterClick = manual.alarms.get('fingerprint-rotation-check');
+    assert('BUG-02: ROTATE_NOW re-arms the alarm at the new stamp + interval',
+      !!beforeClick && !!afterClick &&
+      afterClick.when === clock.state.now + 24 * HOUR &&
+      afterClick.when !== beforeClick.when,
+      JSON.stringify({ before: beforeClick, after: afterClick }));
+  }
+
+  // =====================================================================
+  // BUG-04 - global rotation drops every actual salt key, overrides included
+  // =====================================================================
+  h.section('BUG-04: a global rotation drops salt overrides for unlisted origins');
+  {
+    const UNLISTED = 'https://unlisted.example';
+    const w = loadServiceWorker({
+      local: {
+        ssConfig: { notifyOnRotation: false, reloadTabsOnRotation: false },
+        ss_salt: LEGACY_SALT,
+        ['ss_salt:' + UNLISTED]: ORIGIN_SALT,
+        ss_salt_generation: 2,
+        ss_site_settings: {},
+        ss_stats: { sitesProtectedArray: [], sitesProtected: 0 }
+      }
+    });
+    // This harness has no storage.local.getKeys, so the value fallback is what
+    // runs here; the getKeys() path is pinned in worker-state.ts.
+    await w.api('rotateFingerprintNow')();
+    await settle();
+    assert('BUG-04: an override with no settings row or visited record is dropped',
+      w.local.store['ss_salt:' + UNLISTED] === undefined &&
+      typeof w.local.store.ss_salt === 'string' && w.local.store.ss_salt !== LEGACY_SALT,
+      JSON.stringify(Object.keys(w.local.store)));
+    assert('BUG-04: the generation counter is not mistaken for a salt key',
+      w.local.store.ss_salt_generation === 3,
+      JSON.stringify(w.local.store.ss_salt_generation));
   }
 
   // =====================================================================
