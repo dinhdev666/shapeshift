@@ -78,7 +78,6 @@ function buildRealm () {
       // listener list and can fire an event, so the hook's wrapped target and
       // on* delivery are observable instead of assumed.
       var listeners = [];
-      function battery () {}
       var manager = {
         charging: true, chargingTime: 0, dischargingTime: Infinity, level: 0.98,
         onchargingchange: null, onlevelchange: null,
