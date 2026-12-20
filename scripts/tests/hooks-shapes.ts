@@ -123,6 +123,12 @@ const NATIVES_A = `(function () {
   WebGLRenderingContext.prototype.VENDOR = 0x1F00;
   WebGLRenderingContext.prototype.RENDERER = 0x1F01;
   WebGLRenderingContext.prototype.getParameter = function (p) {
+    // Native WebIDL: GLenum is converted to unsigned long and the argument is
+    // required, so a missing argument throws and "37446" is the same enum as
+    // 37446.
+    if (arguments.length === 0) throw new TypeError('getParameter: 1 argument required');
+    if (typeof p === 'symbol') throw new TypeError('cannot convert Symbol to GLenum');
+    p = Number(p) >>> 0;
     // A context WITHOUT EXT_texture_filter_anisotropic answers null.
     if (p === 0x84E8) return null;
     // A host that cannot answer MAX_VIEWPORT_DIMS answers null.
@@ -133,16 +139,22 @@ const NATIVES_A = `(function () {
     if (p === 0x9999) return -0.5;
     if (p === 0x1F00) return 'WebKit';
     if (p === 0x1F01) return 'WebKit WebGL';
+    if (p === 0x9245) return 'REAL_VENDOR';
+    if (p === 0x9246) return 'REAL_RENDERER';
     return 0;
   };
   WebGLRenderingContext.prototype.getSupportedExtensions = function () {
+    this.__extCalls = (this.__extCalls || 0) + 1;
     return ['ANGLE_instanced_arrays', 'EXT_texture_filter_anisotropic',
       'EXT_disjoint_timer_query_webgl2'];
   };
   WebGLRenderingContext.prototype.getExtension = function (name) {
-    return { name: name };
+    if (arguments.length === 0) throw new TypeError('getExtension: 1 argument required');
+    if (typeof name === 'symbol') throw new TypeError('cannot convert Symbol to DOMString');
+    return { name: String(name) };
   };
-  WebGLRenderingContext.prototype.getShaderPrecisionFormat = function () {
+  WebGLRenderingContext.prototype.getShaderPrecisionFormat = function (shaderType, precisionType) {
+    if (arguments.length < 2) throw new TypeError('getShaderPrecisionFormat: 2 arguments required');
     return new WebGLShaderPrecisionFormat();
   };
   var g = globalThis;
@@ -581,6 +593,83 @@ export async function run (h) {
     h.assert('IMP-26: getExtension() answers null for a name the filtered list drops',
       ext.filteredOut === null && ext.allowed !== null,
       'filtered-out name answered ' + JSON.stringify(ext.filteredOut));
+
+    // BUG-27: pname and extension names are coerced by WebIDL before they reach
+    // the hook. String / boxed / valueOf objects must hit the same branches as
+    // the numeric enum, and getExtension must never hand back a live extension
+    // the filtered list no longer advertises.
+    const coerced = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      function attempt (fn) { try { return { value: fn() }; } catch (e) { return { error: e.name }; } }
+      return {
+        stringPname: gl.getParameter('37446'),
+        boxedPname: gl.getParameter(new String('37446')),
+        valueOfPname: gl.getParameter({ valueOf: function () { return 37446; } }),
+        symbolPname: attempt(function () { return gl.getParameter(Symbol('x')); }),
+        boxedExtension: gl.getExtension(new String('EXT_disjoint_timer_query_webgl2')),
+        toStringExtension: gl.getExtension({ toString: function () { return 'EXT_disjoint_timer_query_webgl2'; } }),
+        allowedBoxed: gl.getExtension(new String('ANGLE_instanced_arrays')),
+        symbolExtension: attempt(function () { return gl.getExtension(Symbol('x')); })
+      };
+    })()`, realm);
+    h.assert('BUG-27: string, boxed and valueOf pnames are masked like the numeric enum',
+      coerced.stringPname !== 'REAL_RENDERER' && coerced.stringPname !== 'REAL_VENDOR' &&
+      coerced.boxedPname !== 'REAL_RENDERER' && coerced.boxedPname !== 'REAL_VENDOR' &&
+      coerced.valueOfPname !== 'REAL_RENDERER' && coerced.valueOfPname !== 'REAL_VENDOR' &&
+      typeof coerced.stringPname === 'string',
+      'string=' + coerced.stringPname + ' boxed=' + coerced.boxedPname +
+      ' valueOf=' + coerced.valueOfPname);
+    h.assert('BUG-27: a Symbol pname still throws the native TypeError',
+      coerced.symbolPname.error === 'TypeError',
+      'got ' + JSON.stringify(coerced.symbolPname));
+    h.assert('BUG-27: boxed and stringifiable extension names obey the allowlist',
+      coerced.boxedExtension === null && coerced.toStringExtension === null &&
+      coerced.allowedBoxed !== null && coerced.allowedBoxed.name === 'ANGLE_instanced_arrays',
+      'boxed=' + JSON.stringify(coerced.boxedExtension) + ' toString=' +
+      JSON.stringify(coerced.toStringExtension));
+    h.assert('BUG-27: a Symbol extension name still throws the native TypeError',
+      coerced.symbolExtension.error === 'TypeError',
+      'got ' + JSON.stringify(coerced.symbolExtension));
+
+    // BUG-28: a missing required argument reaches the native method and throws,
+    // instead of being forwarded as one explicit undefined.
+    const required = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      return {
+        parameter: attempt(function () { return gl.getParameter(); }),
+        extension: attempt(function () { return gl.getExtension(); }),
+        precisionZero: attempt(function () { return gl.getShaderPrecisionFormat(); }),
+        precisionOne: attempt(function () { return gl.getShaderPrecisionFormat(0x8B50); }),
+        validPrecision: gl.getShaderPrecisionFormat(0x8B50, 0x8B51).precision
+      };
+    })()`, realm);
+    h.assert('BUG-28: getParameter/getExtension/getShaderPrecisionFormat throw on missing arguments',
+      required.parameter === 'TypeError' && required.extension === 'TypeError' &&
+      required.precisionZero === 'TypeError' && required.precisionOne === 'TypeError' &&
+      typeof required.validPrecision === 'number',
+      JSON.stringify(required));
+
+    // IMP-03: the filtered + shuffled extension list is cached per context, but
+    // each call hands back a fresh slice so a caller's mutation cannot poison
+    // the next read.
+    const cachedExtensions = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      var a = gl.getSupportedExtensions();
+      var b = gl.getSupportedExtensions();
+      a.push('MUTATED');
+      var c = gl.getSupportedExtensions();
+      return {
+        fresh: a !== b,
+        sameOrder: a.slice(0, -1).join(',') === b.join(','),
+        mutationIsolated: c.indexOf('MUTATED') === -1,
+        allowedOnly: b.every(function (n) { return n !== 'EXT_disjoint_timer_query_webgl2'; })
+      };
+    })()`, realm);
+    h.assert('IMP-03: getSupportedExtensions returns a fresh slice of the cached persona list',
+      cachedExtensions.fresh && cachedExtensions.sameOrder &&
+      cachedExtensions.mutationIsolated && cachedExtensions.allowedOnly,
+      JSON.stringify(cachedExtensions));
 
     // IMP-34: a second injection does not redefine the useragent accessors.
     const platformAfterOne = runInContext(
