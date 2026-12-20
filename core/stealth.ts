@@ -76,11 +76,15 @@
     // enumerable, which is exactly the drift the gate now prevents.
     const makeNonEnumerable: string[] = [
       'ssConfig', 'ssLoadConfig', 'ssValidateConfig', 'ssMigrateConfig', 'ssNormalizeConfig', 'ssFlattenConfig',
+      'ssApplySiteOverrides', 'ssSetOriginOverrides',
       'ssGetSalt', 'ssConfigSchema', 'ssFlatDefaults',
       'ssFlatToNested', 'ssDeriveSeed', 'ssDeriveSeedSimple',
       'ssDeriveStrongSeed', 'ssDeriveSurfaceSeed', 'ssDeriveStrongSeedAsync', 'ssDeriveSurfaceSeedAsync', 'ssHashString', 'ssMixString',
       'ssClampIterations', 'ssFnvInit', 'ssFnvUpdate', 'ssCreatePRNG',
       'ssPRNG', 'ssNoise', 'ssEnv', 'ssReady',
+      // BUG-15: content_main.js publishes the self-test's MAIN-world sample
+      // request under this stable name; it is a namespace global like the rest.
+      'ssRequestMainSample',
       // SHAPE-13: the surface labels the shared ssHookWrap recorded. It is a
       // global because the hooks run in separate files; it must be as invisible
       // as the rest of the namespace.

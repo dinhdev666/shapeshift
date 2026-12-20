@@ -945,6 +945,62 @@
     return { config: out, applied, dropped };
   };
 
+  // BUG-09: per-origin overrides (persona pin + noiseOverrides) used to be
+  // merged into a CLONE in content/bootstrap.js. publishConfig() and the
+  // storage.onChanged reload then overwrote the live ssConfig with the stored
+  // base, so installed hooks kept reading the stale clone while local config
+  // drifted. These two helpers let a frame register its origin overrides once;
+  // every ssLoadConfig() reload re-applies them to the freshly merged base
+  // before publishing in place. `ssApplySiteOverrides` is the pure half, also
+  // used by tests and a caller that wants the merged report.
+  const SITE_PERSONA_MODES = ((schema.stringEnums && schema.stringEnums.persona) ||
+    ['auto', 'windows', 'mac', 'linux']) as string[];
+  const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+    !!value && typeof value === 'object' && !Array.isArray(value);
+  /** @type {{ persona: string | null, noiseOverrides: Record<string, unknown> | null } | null} */
+  let originOverrideRegistration: { persona: string | null; noiseOverrides: Record<string, unknown> | null } | null = null;
+  const cloneSafeRecord = (value: Record<string, unknown>): Record<string, unknown> => {
+    const out = {} as Record<string, unknown>;
+    for (const k in value) {
+      if (!isSafeConfigKey(k)) continue;
+      const v = value[k];
+      out[k] = isPlainRecord(v) ? cloneSafeRecord(v) : v;
+    }
+    return out;
+  };
+  globalThis.ssApplySiteOverrides = function (base: Record<string, unknown>, entry: unknown): {
+    config: Record<string, unknown>;
+    applied: string[];
+    dropped: string[];
+    persona: string | null;
+  } {
+    /** @type {Record<string, unknown>} */
+    let working = {} as Record<string, unknown>;
+    if (isPlainRecord(base)) {
+      for (const k in base) { if (isSafeConfigKey(k)) working[k] = base[k]; }
+    }
+    let applied: string[] = [];
+    let dropped: string[] = [];
+    let persona: string | null = null;
+    if (isPlainRecord(entry)) {
+      if (typeof entry.persona === 'string' && SITE_PERSONA_MODES.indexOf(entry.persona) !== -1) {
+        persona = entry.persona;
+      }
+      if (isPlainRecord(entry.noiseOverrides)) {
+        const merged = globalThis.ssMergeOriginOverrides(working, entry.noiseOverrides);
+        working = merged.config;
+        applied = merged.applied;
+        dropped = merged.dropped;
+      }
+    }
+    if (persona !== null) working.persona = persona;
+    return { config: working, applied: applied, dropped: dropped, persona: persona };
+  };
+  const applyRegisteredSiteOverrides = (base: Record<string, unknown>): Record<string, unknown> => {
+    if (!originOverrideRegistration) return base;
+    return globalThis.ssApplySiteOverrides(base, originOverrideRegistration).config;
+  };
+
   globalThis.ssConfig = config;
 
   // The numeric bounds table is published so a reader can inspect the same
@@ -1036,6 +1092,37 @@
     return live;
   };
 
+  globalThis.ssSetOriginOverrides = function (entry: unknown): {
+    config: Record<string, unknown>;
+    applied: string[];
+    dropped: string[];
+    persona: string | null;
+  } {
+    let next: { persona: string | null; noiseOverrides: Record<string, unknown> | null } | null = null;
+    if (isPlainRecord(entry)) {
+      const persona = typeof entry.persona === 'string' && SITE_PERSONA_MODES.indexOf(entry.persona) !== -1
+        ? entry.persona : null;
+      const noiseOverrides = isPlainRecord(entry.noiseOverrides)
+        ? cloneSafeRecord(entry.noiseOverrides) : null;
+      if (persona !== null || noiseOverrides !== null) {
+        next = { persona: persona, noiseOverrides: noiseOverrides };
+      }
+    }
+    originOverrideRegistration = next;
+    const live = globalThis.ssConfig;
+    if (!isPlainRecord(live)) {
+      return { config: live, applied: [], dropped: [], persona: next ? next.persona : null };
+    }
+    if (!next) return { config: live, applied: [], dropped: [], persona: null };
+    const report = globalThis.ssApplySiteOverrides(live, next);
+    return {
+      config: publishConfig(report.config),
+      applied: report.applied,
+      dropped: report.dropped,
+      persona: report.persona
+    };
+  };
+
   // IMP-50: a cheap deterministic revision for a stored config object.
   //
   // ssLoadConfig() runs on every navigation in every frame and again on every
@@ -1108,7 +1195,7 @@
     for (const k in pristineDefaults) defaultConfig[k] = cloneGroup(pristineDefaults[k]);
     try {
       const hasStorage = typeof chrome !== "undefined" && !!chrome.storage && !!chrome.storage.local;
-      if (!hasStorage) return publishConfig(defaultConfig);
+      if (!hasStorage) return publishConfig(applyRegisteredSiteOverrides(defaultConfig));
       const result = await new Promise<{ ssConfig?: Record<string, unknown> }>((resolve, reject) => {
         chrome.storage.local.get(['ssConfig'], (r) => {
           if (chrome.runtime && chrome.runtime.lastError) reject(chrome.runtime.lastError);
@@ -1145,7 +1232,11 @@
           merged[key] = v;
         }
       }
-      const live = publishConfig(merged);
+      // BUG-09: re-apply this frame's per-origin overrides after every reload.
+      // The registered entry is applied to the freshly merged stored base, so
+      // an onChanged reload keeps the origin's persona/noiseOverrides instead
+      // of silently replacing them with the global values.
+      const live = publishConfig(applyRegisteredSiteOverrides(merged));
       // Report dropped keys AFTER `merged` exists: reading it here used to hit
       // the temporal dead zone, throw, and hand back bare defaults - so one
       // unknown key reset every stored setting on every page load.
@@ -1161,7 +1252,7 @@
       reportConfigLoadFailure(e);
       // GAP-77: publish in place here too, so a document that fell back to
       // defaults still runs on the same object every installed hook holds.
-      return publishConfig(defaultConfig);
+      return publishConfig(applyRegisteredSiteOverrides(defaultConfig));
     }
   };
 

@@ -1210,4 +1210,66 @@ export async function run (h) {
     h.assert('BUG-11: flatten(normalized) reports the same WebRTC policy normalize chose',
       parityFailures.length === 0, parityFailures.slice(0, 3).join(' | '));
   }
+
+  // -------------------------------------------------------------------------
+  // BUG-09: a frame's per-origin overrides live on the one ssConfig object and
+  // are re-applied when a global config change reloads it.
+  // -------------------------------------------------------------------------
+  {
+    const stored: Record<string, any> = {
+      persona: 'mac', canvasNoiseStrength: 2, webrtc: { mode: 'off', blockIPLeak: true, forceRelay: false }
+    };
+    let listener = null;
+    const chrome = {
+      runtime: { lastError: undefined, sendMessage: () => Promise.resolve({ success: true }) },
+      storage: {
+        local: {
+          get: (keys, cb) => { cb({ ssConfig: JSON.parse(JSON.stringify(stored)) }); },
+          set: (items, cb) => { if (items.ssConfig) Object.assign(stored, items.ssConfig); if (cb) cb(); }
+        },
+        sync: { get: (keys, cb) => { cb({}); }, set: (items, cb) => { if (cb) cb(); }, remove: (keys, cb) => { if (cb) cb(); } },
+        onChanged: { addListener: (fn) => { listener = fn; } }
+      }
+    };
+    const box: any = { location: { protocol: 'chrome-extension:' } };
+    new Function('globalThis', 'chrome', 'location', h.read('core/config-schema.js'))(box, chrome, box.location);
+    new Function('globalThis', 'chrome', 'location', h.read('core/config.js'))(box, chrome, box.location);
+    const live = await box.ssLoadConfig();
+    h.assert('BUG-09: the live ssConfig identity survives the first load',
+      live === box.ssConfig && live.persona === 'mac' && live.canvasNoiseStrength === 2,
+      JSON.stringify({ same: live === box.ssConfig, persona: live.persona, strength: live.canvasNoiseStrength }));
+    const report = box.ssSetOriginOverrides({
+      persona: 'windows',
+      noiseOverrides: { canvasNoiseStrength: 7, webrtc: { mode: 'relay-only' }, bogusOverride: 1 }
+    });
+    h.assert('BUG-09: ssSetOriginOverrides applies persona and noise overrides to the live object',
+      report.config === live && live.persona === 'windows' && live.canvasNoiseStrength === 7 &&
+      live.webrtc.mode === 'relay-only' &&
+      report.applied.indexOf('canvasNoiseStrength') !== -1 && report.applied.indexOf('webrtc') !== -1 &&
+      report.dropped.indexOf('bogusOverride') !== -1 && report.persona === 'windows',
+      JSON.stringify({ report: report, live: { persona: live.persona, strength: live.canvasNoiseStrength, mode: live.webrtc.mode } }));
+    // Simulate a global Options save landing while this frame is open: core's
+    // storage.onChanged listener calls ssLoadConfig(), which must re-apply the
+    // registered origin overrides before publishing in place.
+    stored.persona = 'linux';
+    stored.canvasNoiseStrength = 5;
+    stored.webrtc = { mode: 'block-host-srflx', blockIPLeak: true, forceRelay: false };
+    listener({ ssConfig: { oldValue: {}, newValue: JSON.parse(JSON.stringify(stored)) } }, 'local');
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    h.assert('BUG-09: a global config change keeps the frame’s overrides on the same live object',
+      box.ssConfig === live && live.persona === 'windows' && live.canvasNoiseStrength === 7 &&
+      live.webrtc.mode === 'relay-only',
+      JSON.stringify({ persona: live.persona, strength: live.canvasNoiseStrength, mode: live.webrtc.mode }));
+    box.ssSetOriginOverrides(null);
+    await box.ssLoadConfig();
+    h.assert('BUG-09: clearing the registration returns the frame to the stored global config',
+      box.ssConfig === live && live.persona === 'linux' && live.canvasNoiseStrength === 5 &&
+      live.webrtc.mode === 'block-host-srflx',
+      JSON.stringify({ persona: live.persona, strength: live.canvasNoiseStrength, mode: live.webrtc.mode }));
+    const pure = box.ssApplySiteOverrides({ persona: 'mac', canvasNoiseStrength: 2 }, { persona: 'nope', noiseOverrides: { canvasNoiseStrength: 99 } });
+    h.assert('BUG-09: ssApplySiteOverrides validates the pin and clamps the override without mutating its base',
+      pure.persona === null && pure.config.persona === 'mac' && pure.config.canvasNoiseStrength === 10 &&
+      pure.config !== undefined,
+      JSON.stringify(pure));
+  }
 }
