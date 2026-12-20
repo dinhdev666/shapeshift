@@ -905,14 +905,27 @@ assert('stats_tracker declares every counter the MAIN world reports',
   [...mainCategories].every((c) => declaredCounters.has(c)),
   'MAIN posts a category stats_tracker.js does not declare: ' +
   [...mainCategories].filter((c) => !declaredCounters.has(c)).join(', '));
-// SHAPE-16: the SS_STAT channel is page-writable, so the per-message cap is not
-// enough on its own - nothing bounded the NUMBER of messages, and a page that
-// posted the same batch in a loop still fabricated millions of reads per flush.
-// Drive the real tracker: post the same batch 50 times inside one window and
-// read what the flush hands the worker.
+// BUG-16: the SS_STAT bridge is the private transferred MessagePort only. The
+// old inline case drove the page-writable window path (which no longer exists);
+// drive the real tracker over a port instead, and pin both halves: trusted
+// traffic is uncapped, and no window `message` listener is registered.
 {
   const handlers: Record<string, any> = {};
   const sentPayloads = [];
+  const makePort = () => ({
+    onmessage: null as any,
+    postMessage: null as any,
+    close () { this.onmessage = null; }
+  });
+  let remote: any = null;
+  function FakeChannel (this: any) {
+    const local: any = makePort();
+    remote = makePort();
+    local.postMessage = (data: any) => { if (remote.onmessage) remote.onmessage({ data }); };
+    remote.postMessage = (data: any) => { if (local.onmessage) local.onmessage({ data }); };
+    this.port1 = local;
+    this.port2 = remote;
+  }
   const trackerSandbox: Record<string, any> = {
     location: { origin: 'https://stat-window.test' },
     addEventListener: (type, fn) => { handlers[type] = fn; },
