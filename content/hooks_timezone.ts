@@ -99,7 +99,7 @@
       };
       const isPatched = (fn) => !!(globalThis.ssStealth && globalThis.ssStealth.isPatched(fn));
 
-      const intlInstanceState = new WeakMap();
+      const intlInstanceState = new WeakMap<object, any>();
       const intlExplicitFlags = function (args, options) {
         const locales = args[0];
         // `undefined`, an omitted argument and `[]` ask for the default locale,
@@ -160,7 +160,7 @@
           }
           // Reflect.construct keeps a subclass's new.target; `new OrigCtor`
           // silently returned a base instance for `class X extends ...`.
-          const instance = Reflect.construct(OrigCtor, args, new.target || OrigCtor);
+          const instance: any = Reflect.construct(OrigCtor, args, new.target || OrigCtor);
           try { intlInstanceState.set(instance, flags); } catch (_) { /* frozen instance */ }
           return instance;
         };
