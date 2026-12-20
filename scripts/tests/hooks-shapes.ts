@@ -1656,4 +1656,34 @@ export async function run (h) {
       timingUses.length === 0,
       'still open-coded in: ' + timingUses.map((file) => file.rel).join(', '));
   }
+  // ======================================================================
+  // BUG-36 - navigator.languages is one frozen instance
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_navigator.js'], NATIVES_A);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableNavigatorFuzz: true, enableTimezoneProtection: true, ' +
+      'navigator: { shuffleLanguages: true } } }', 1);
+    const langs = runInContext(`(function () {
+      var a = navigator.languages;
+      var b = navigator.languages;
+      var threw = false;
+      try { a.push('xx'); } catch (e) { threw = true; }
+      return {
+        same: a === b,
+        frozen: Object.isFrozen(a),
+        pushThrew: threw,
+        firstMatches: navigator.language === a[0],
+        length: a.length,
+        intact: navigator.languages.length === a.length
+      };
+    })()`, realm);
+    h.assert('BUG-36: navigator.languages returns one frozen instance across reads',
+      langs.same === true && langs.frozen === true && langs.pushThrew === true &&
+      langs.firstMatches === true && langs.intact === true && langs.length > 0,
+      JSON.stringify(langs));
+  }
+
 }
