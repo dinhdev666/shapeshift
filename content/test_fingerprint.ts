@@ -317,6 +317,28 @@
     return mainSampler !== null;
   }
 
+  // BUG-15: content_main.js runs at document_start and owns the private MAIN
+  // bridge, while this file is injected later on demand. The production request
+  // function therefore cannot be read when this file parses: content_main.js
+  // publishes it as `globalThis.ssRequestMainSample` (and as
+  // `ssStatsTracker.requestMainSample`), and it is looked up here at REPORT
+  // time. `mainSampler` remains an explicit override for a caller/test that
+  // supplies its own transport.
+  function resolveMainSampler () {
+    if (typeof mainSampler === 'function') return mainSampler;
+    const host = globalThis as unknown as {
+      ssRequestMainSample?: (ids: string[]) => Promise<Record<string, unknown> | null>;
+      ssStatsTracker?: {
+        requestMainSample?: (ids: string[]) => Promise<Record<string, unknown> | null>;
+      };
+    };
+    if (typeof host.ssRequestMainSample === 'function') return host.ssRequestMainSample;
+    const tracker = host.ssStatsTracker;
+    return tracker && typeof tracker.requestMainSample === 'function'
+      ? tracker.requestMainSample
+      : null;
+  }
+
   // Structured form used by the Options self-test: the composite digest plus the
   // per-surface digests and the list of surfaces the sampler could not reach.
   // IP-36: the report takes an optional per-surface sample override. The
@@ -370,9 +392,10 @@
     // differently). The request travels on the private MAIN bridge; a realm with
     // no bridge, or a MAIN world that does not answer, yields `unavailable`.
     let mainSamples: Record<string, unknown> | null = null;
-    if (typeof mainSampler === 'function') {
+    const samplerForMain = resolveMainSampler();
+    if (typeof samplerForMain === 'function') {
       try {
-        mainSamples = await mainSampler(MAIN_SAMPLE_IDS.slice());
+        mainSamples = await samplerForMain(MAIN_SAMPLE_IDS.slice());
       } catch (_) {
         mainSamples = null;
       }
@@ -383,11 +406,18 @@
       const pageSample = mainSamples && Object.prototype.hasOwnProperty.call(mainSamples, id)
         ? mainSamples[id]
         : undefined;
-      if (pageSample === undefined) {
+      const surface = SURFACES.filter(function (entry) { return entry.id === id; })[0];
+      const selfSample = Object.prototype.hasOwnProperty.call(collected, id)
+        ? collected[id]
+        : undefined;
+      // BUG-15: identical sentinels ('webgl-error', 'no-webgl', ...) on both
+      // sides used to hash equal and print as a MATCH - the one case where the
+      // comparison must say "unavailable" instead of claiming parity. A null or
+      // undefined side is unavailable for the same reason.
+      if (isUnavailableSample(surface, selfSample) || isUnavailableSample(surface, pageSample)) {
         mainWorld[id] = 'unavailable';
         continue;
       }
-      const surface = SURFACES.filter(function (entry) { return entry.id === id; })[0];
       const pageDigest = toHex(hash(surface && surface.raw
         ? String(pageSample) : JSON.stringify(pageSample)));
       mainWorld[id] = pageDigest === parts[id] ? 'match' : 'mismatch';
@@ -414,9 +444,19 @@
 
   globalThis.ssTestFingerprint = testFingerprint;
   globalThis.ssTestFingerprintReport = testFingerprintReport;
-  // FEAT-03: published as a separate global because content/content_main.js is
-  // the file that owns the private MAIN bridge. It is a function the ISOLATED
-  // world consumes and never a value the page can reach: this file runs in the
-  // ISOLATED realm only, and core/stealth.js sweeps the names it publishes.
-  (globalThis as unknown as { ssBindMainSampler?: unknown }).ssBindMainSampler = bindMainSampler;
+  // BUG-15: production no longer reads this name from content_main - it
+  // publishes the stable `ssRequestMainSample` and this file resolves it
+  // lazily. `ssBindMainSampler` remains as a non-enumerable explicit override
+  // for tests/embedding that supply their own transport. This file runs only
+  // in the ISOLATED realm; the page never sees this global.
+  try {
+    Object.defineProperty(globalThis, 'ssBindMainSampler', {
+      value: bindMainSampler,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
+  } catch (_) {
+    (globalThis as unknown as { ssBindMainSampler?: unknown }).ssBindMainSampler = bindMainSampler;
+  }
 })();

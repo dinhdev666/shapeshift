@@ -1,9 +1,11 @@
 (function () {
   const ready = globalThis.ssReady;
   const installers = globalThis.ssHookInstallers || [];
-  const testFingerprint = globalThis.ssTestFingerprint;
-
-  if (!ready || !installers.length) return;
+  // BUG-15: do NOT return early when there is nothing to install. The
+  // self-test listener and the stable MAIN-sample request must be published in
+  // every frame that loaded this file (it runs at document_start), because
+  // test_fingerprint.js is injected much later, on demand, by Diagnostics.
+  const installReady = !!(ready && installers.length);
 
   // GAP-42: the ss-prefixed surface id for one registered installer. The id and
   // the label a hooks_*.js file pushes to ssHookFailures are one string: every
@@ -36,9 +38,15 @@
   // full fingerprint sweeps per load. It is diagnostic output, so it is now
   // opt-in behind the debug flag; in normal browsing the sampler is never
   // called and the page-visible DOM/console surface stays untouched.
-  const runTest = typeof testFingerprint === 'function'
-    ? testFingerprint
-    : async () => 0;
+  // BUG-15: test_fingerprint.js is not loaded at document_start, so reading
+  // ssTestFingerprint at parse time always found undefined. Look it up at call
+  // time instead.
+  const runTest = async (samples?: Record<string, unknown>) => {
+    const fn = (globalThis as unknown as {
+      ssTestFingerprint?: (s?: Record<string, unknown>) => Promise<unknown>;
+    }).ssTestFingerprint;
+    return typeof fn === 'function' ? await fn(samples) : 0;
+  };
   // The sampler is only invoked under the debug flag. Passing a no-op keeps the
   // call sites below simple without paying for two fingerprint sweeps a load.
 
@@ -61,7 +69,8 @@
     }
   };
 
-  ready.then(async env => {
+  if (installReady) {
+    ready.then(async env => {
     if (!env) {
       // Deliberately silent: bootstrap can legitimately return null when the
       // origin is paused, and a console line here leaked the extension to the
@@ -222,7 +231,8 @@
   }).catch(function (error) {
     console.error('[shapeshift] Hook installation failed:', error);
     cleanupGlobals();
-  });
+    });
+  }
 
   // Feature 7.3 (self-test surface): the Options diagnostics button asks the
   // active tab to sample every surface on demand, instead of the user digging
@@ -233,6 +243,12 @@
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener(function (message, _sender, sendResponse) {
       if (!message || message.type !== 'SS_RUN_SELF_TEST') return;
+      // BUG-15: every frame receives a tab-wide runtime message. A subframe's
+      // synchronous "self-test not available" refusal used to race the top
+      // frame's asynchronous report and win. Only the top frame answers.
+      let isTop = false;
+      try { isTop = !window.top || window === window.top; } catch (_) { isTop = false; }
+      if (!isTop) return;
       const report = globalThis.ssTestFingerprintReport;
       if (typeof report !== 'function') {
         sendResponse({ success: false, error: 'self-test not available' });
@@ -264,39 +280,58 @@
     onMainMessage?: (listener: (data: any) => boolean | void) => (() => void) | void;
     postToMain?: (message: unknown) => boolean;
   };
-  const bindMainSampler = (globalThis as unknown as {
-    ssBindMainSampler?: (fn: (ids: string[]) => Promise<Record<string, unknown> | null>) => boolean;
-  }).ssBindMainSampler;
-  if (typeof bindMainSampler === 'function') {
-    bindMainSampler(function (ids: string[]) {
-      return new Promise<Record<string, unknown> | null>(function (resolve) {
-        const bridge = globalThis.ssStatsTracker as unknown as MainBridge | undefined;
-        if (!Array.isArray(ids) || ids.length === 0 || !bridge ||
-            typeof bridge.onMainMessage !== 'function' || typeof bridge.postToMain !== 'function') {
-          resolve(null);
-          return;
-        }
-        let settled = false;
-        let unsubscribe: (() => void) | void = undefined;
-        const finish = function (value: Record<string, unknown> | null) {
-          if (settled) return;
-          settled = true;
-          if (typeof unsubscribe === 'function') unsubscribe();
-          resolve(value);
-        };
-        unsubscribe = bridge.onMainMessage(function (data) {
-          if (!data || data.type !== 'SS_MAIN_SAMPLE_RESULT' || data.protocol !== 1) return false;
-          finish(data.samples && typeof data.samples === 'object' ? data.samples : null);
-          return true;
-        });
-        if (!bridge.postToMain({ type: 'SS_MAIN_SAMPLE', protocol: 1, surfaces: ids })) {
-          finish(null);
-          return;
-        }
-        // A MAIN world that never installed answers nothing at all, so the
-        // diagnostic has to give up rather than hold the Options request open.
-        setTimeout(function () { finish(null); }, MAIN_SAMPLE_TIMEOUT_MS);
+  // BUG-15: publish ONE stable request function from this file, which loads at
+  // document_start. test_fingerprint.js is injected later on demand and looks
+  // this up lazily when its report runs. It is published as
+  // `globalThis.ssRequestMainSample` (concealed by core/stealth.js's sweep like
+  // every other ss* global in this ISOLATED world) and mirrored onto the
+  // existing `ssStatsTracker` namespace object for callers that already hold it.
+  type MainTracker = MainBridge & {
+    requestMainSample?: (ids: string[]) => Promise<Record<string, unknown> | null>;
+  };
+  function requestMainSample (ids: string[]) {
+    return new Promise<Record<string, unknown> | null>(function (resolve) {
+      const bridge = globalThis.ssStatsTracker as unknown as MainBridge | undefined;
+      if (!Array.isArray(ids) || ids.length === 0 || !bridge ||
+          typeof bridge.onMainMessage !== 'function' || typeof bridge.postToMain !== 'function') {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      let unsubscribe: (() => void) | void = undefined;
+      const finish = function (value: Record<string, unknown> | null) {
+        if (settled) return;
+        settled = true;
+        if (typeof unsubscribe === 'function') unsubscribe();
+        resolve(value);
+      };
+      unsubscribe = bridge.onMainMessage(function (data) {
+        if (!data || data.type !== 'SS_MAIN_SAMPLE_RESULT' || data.protocol !== 1) return false;
+        finish(data.samples && typeof data.samples === 'object' ? data.samples : null);
+        return true;
       });
+      if (!bridge.postToMain({ type: 'SS_MAIN_SAMPLE', protocol: 1, surfaces: ids })) {
+        finish(null);
+        return;
+      }
+      // A MAIN world that never installed answers nothing at all, so the
+      // diagnostic has to give up rather than hold the Options request open.
+      setTimeout(function () { finish(null); }, MAIN_SAMPLE_TIMEOUT_MS);
     });
   }
+  const mainTracker = globalThis.ssStatsTracker as unknown as MainTracker | undefined;
+  if (mainTracker && typeof mainTracker === 'object') {
+    try { mainTracker.requestMainSample = requestMainSample; } catch (_) { /* frozen tracker: report stays unavailable */ }
+  }
+  try {
+    // Non-enumerable from the start. core/stealth.js also conceals the name
+    // after install, but the self-test request must never be an enumerable
+    // global even before that sweep runs.
+    Object.defineProperty(globalThis, 'ssRequestMainSample', {
+      value: requestMainSample,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
+  } catch (_) { /* non-extensible realm: the tracker alias remains */ }
 })();
