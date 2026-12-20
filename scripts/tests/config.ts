@@ -1404,4 +1404,109 @@ export async function run (h) {
       normal.log.localWrites[0].ssConfig.profile === 'maximum',
       JSON.stringify(normal.log.localWrites));
   }
+
+  // -------------------------------------------------------------------------
+  // BUG-13: a transient salt read error never mints or overwrites a salt, and
+  // a global salt change evicts cached derived scoped salts.
+  // -------------------------------------------------------------------------
+  {
+    const validSalt = 'a'.repeat(32);
+    const makeSaltRealm = (options) => {
+      const store: Record<string, string> = Object.assign({}, options.store || {});
+      const writes: Array<Record<string, string>> = [];
+      const listeners: Function[] = [];
+      const warns: string[] = [];
+      let reads = 0;
+      let randomCalls = 0;
+      const stub: any = {
+        runtime: {
+          lastError: undefined,
+          sendMessage: (msg, cb) => { if (typeof cb === 'function') cb(undefined); }
+        },
+        storage: {
+          local: {
+            get: (keys, cb) => {
+              reads += 1;
+              const behavior = options.read ? options.read(reads) : null;
+              if (behavior && behavior.error) {
+                stub.runtime.lastError = { message: behavior.error };
+                cb({});
+                stub.runtime.lastError = undefined;
+                return;
+              }
+              const out: Record<string, string> = {};
+              (keys || []).forEach((k) => { if (store[k] !== undefined) out[k] = store[k]; });
+              cb(out);
+            },
+            set: (obj, cb) => { writes.push(obj); Object.assign(store, obj); if (cb) cb(); }
+          },
+          onChanged: { addListener: (fn) => { listeners.push(fn); } }
+        }
+      };
+      const box: any = {
+        ssBumpSeedEpoch: () => { box.__bumps = (box.__bumps || 0) + 1; },
+        crypto: {
+          getRandomValues: (arr) => {
+            randomCalls += 1;
+            for (let i = 0; i < arr.length; i++) arr[i] = 0x11111111 + i;
+            return arr;
+          }
+        }
+      };
+      const quietConsole = { log: () => {}, warn: (...args) => { warns.push(args.map(String).join(' ')); }, error: () => {} };
+      new Function('globalThis', 'chrome', 'console', h.read('core/salts.js'))(box, stub, quietConsole);
+      return { box, store, writes, listeners, warns, randomCalls: () => randomCalls, reads: () => reads };
+    };
+
+    const retried = makeSaltRealm({
+      store: { ss_salt: validSalt },
+      read: (n) => (n === 1 ? { error: 'storage busy' } : null)
+    });
+    const retriedSalt = await retried.box.ssGetSalt();
+    h.assert('BUG-13: one transient read error is retried, not treated as an absent salt',
+      retriedSalt === validSalt && retried.writes.length === 0 && retried.randomCalls() === 0 &&
+      retried.reads() >= 2,
+      JSON.stringify({ salt: retriedSalt, writes: retried.writes.length, random: retried.randomCalls(), reads: retried.reads() }));
+
+    const failing = makeSaltRealm({
+      store: { ss_salt: validSalt },
+      read: () => ({ error: 'storage busy' })
+    });
+    let failure: any = null;
+    let minted: any = null;
+    try {
+      minted = await failing.box.ssGetSalt();
+    } catch (e) {
+      failure = e;
+    }
+    h.assert('BUG-13: a persistent read error fails the load without minting or overwriting the salt',
+      minted === null && failure && failure.name === 'SsSaltReadError' &&
+      failing.writes.length === 0 && failing.randomCalls() === 0 && failing.store.ss_salt === validSalt,
+      JSON.stringify({ minted, error: failure && String(failure), writes: failing.writes.length, random: failing.randomCalls(), stored: failing.store.ss_salt }));
+    h.assert('BUG-13: the read failure is reported once on the console',
+      failing.warns.some((line) => line.indexOf('refusing to mint') !== -1),
+      JSON.stringify(failing.warns));
+
+    const scopedFailing = makeSaltRealm({
+      store: { ss_salt: validSalt },
+      read: () => ({ error: 'storage busy' })
+    });
+    let scopedFailure: any = null;
+    try { await scopedFailing.box.ssGetSalt('https://a.test'); } catch (e) { scopedFailure = e; }
+    h.assert('BUG-13: a scoped salt request also fails rather than minting on a read error',
+      !!scopedFailure && scopedFailing.writes.length === 0 && scopedFailing.randomCalls() === 0 &&
+      Object.keys(scopedFailing.store).length === 1,
+      JSON.stringify({ error: scopedFailure && String(scopedFailure), writes: scopedFailing.writes.length, store: scopedFailing.store }));
+
+    const globalChange = makeSaltRealm({ store: { ss_salt: validSalt } });
+    const before = await globalChange.box.ssGetSalt('https://a.test');
+    const nextGlobal = 'b'.repeat(32);
+    globalChange.store.ss_salt = nextGlobal;
+    globalChange.listeners[0]({ ss_salt: { oldValue: validSalt, newValue: nextGlobal } }, 'local');
+    const after = await globalChange.box.ssGetSalt('https://a.test');
+    const fresh = await makeSaltRealm({ store: { ss_salt: nextGlobal } }).box.ssGetSalt('https://a.test');
+    h.assert('BUG-13: a global salt change evicts cached derived scoped salts',
+      before !== after && after === fresh && (globalChange.box.__bumps || 0) >= 1,
+      JSON.stringify({ before, after, fresh, bumps: globalChange.box.__bumps }));
+  }
 }
