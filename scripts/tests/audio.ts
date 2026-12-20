@@ -21,7 +21,6 @@ const CHANNEL = [0.5, -0.25, 0.125, 0.75, -0.5, 0.375, 0.0625, -0.125];
 function buildRealm () {
   const AudioBuffer = makeAudioBufferCtor(CHANNEL);
   const AudioContext = makeAudioContextCtor();
-
   const sandbox: Record<string, any> = {
     AudioBuffer, AudioContext,
     console: { log: () => {}, error: () => {}, warn: () => {} },
@@ -31,6 +30,41 @@ function buildRealm () {
   sandbox.globalThis = sandbox;
   sandbox.window = sandbox;
   return sandbox;
+}
+
+// Host-side copies of the two mixing primitives so the golden vectors below are
+// computed from the published algorithm instead of from the hook's own output.
+function fnvInit () { return 2166136261 >>> 0; }
+function fnvUpdate (state, key) {
+  let s = state >>> 0;
+  const str = String(key);
+  for (let i = 0; i < str.length; i++) {
+    s ^= str.charCodeAt(i);
+    s = Math.imul(s, 16777619) >>> 0;
+  }
+  return s >>> 0;
+}
+function lowbias32 (value) {
+  let x = value | 0;
+  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+function noiseTable (prefix, scale) {
+  const state = fnvUpdate(fnvInit(), prefix);
+  const table = new Float64Array(256);
+  for (let i = 0; i < 256; i++) {
+    table[i] = ((fnvUpdate(state, i + ':') / 4294967296) - 0.5) * scale;
+  }
+  return table;
+}
+function channelTable (seed, channel, scale) {
+  const state = fnvUpdate(fnvInit(), seed + ':audio:ch:' + channel + ':');
+  const table = new Float64Array(256);
+  for (let i = 0; i < 256; i++) {
+    table[i] = ((fnvUpdate(state, i + '') / 4294967296) - 0.5) * scale;
+  }
+  return table;
 }
 
 /**
@@ -211,4 +245,185 @@ export function run (h) {
       return Math.abs(dest[0] - first[1]) < 1e-12 && Math.abs(dest[1] - first[2]) < 1e-12;
     })(),
     'copyFromChannel disagreed with getChannelData');
+
+  // ======================================================================
+  // BUG-21 / BUG-22 - channel identity, float32 reads, write tracking
+  // ======================================================================
+  const strength = 1e-7;
+  const table0 = channelTable(SEED, 0, strength);
+  const expectedSample = (raw, channel, i) => Math.fround(raw + channelTableCache(channel)[lowbias32(i) & 0xff]);
+  const channelTableCache = (() => {
+    const cache = new Map();
+    return (channel) => {
+      if (!cache.has(channel)) cache.set(channel, channelTable(SEED, channel, strength));
+      return cache.get(channel);
+    };
+  })();
+  h.assert('BUG-22: the golden channel table matches an independent lowbias32 mix',
+    table0[lowbias32(1) & 0xff] === channelTable(SEED, 0, strength)[lowbias32(1) & 0xff]);
+
+  {
+    const fresh = makeBuffer();
+    const view0 = fresh.getChannelData(0);
+    const raw0 = fresh.__data[0];
+    h.assert('BUG-22: an untouched read is rounded to float32 like a real Float32Array',
+      view0[1] === Math.fround(view0[1]) && view0[1] === expectedSample(raw0[1], 0, 1) &&
+      view0[3] === expectedSample(raw0[3], 0, 3),
+      'view[1]=' + view0[1] + ' expected=' + expectedSample(raw0[1], 0, 1));
+    h.assert('BUG-21: string, numeric and fractional channel keys share one proxy',
+      fresh.getChannelData('0') === view0 && fresh.getChannelData(1.5) === fresh.getChannelData(1) &&
+      fresh.getChannelData(-0) === view0,
+      'getChannelData("0") was a different object');
+    fresh.getChannelData('0')[0] = 0.5;
+    h.assert('BUG-21: a write through the string channel key reaches the numeric view',
+      fresh.getChannelData(0)[0] === 0.5 && raw0[0] === 0.5,
+      'view0[0]=' + fresh.getChannelData(0)[0]);
+  }
+
+  {
+    // copyWithin(0,0,0) is a no-op: it must reveal no raw samples and leave the
+    // noised view byte-identical.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    const raw = buf.__data[0];
+    const before = Array.from(view);
+    view.copyWithin(0, 0, 0);
+    h.assert('BUG-21: a no-op copyWithin reveals no raw samples',
+      before.every((value, i) => view[i] === value) &&
+      Array.from(view).every((value, i) => value === expectedSample(raw[i], 0, i)),
+      'a no-op copyWithin changed the view or exposed raw samples');
+  }
+
+  {
+    // reverse commits the permuted NOISED samples, not the raw backing store.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    const raw = buf.__data[0];
+    const rawBefore = Array.from(raw);
+    const before = Array.from(view);
+    const returned = view.reverse();
+    h.assert('BUG-21: reverse returns the view and exposes the reversed noised samples',
+      returned === view && view.length === before.length &&
+      view.every((value, i) => value === before[before.length - 1 - i]) &&
+      view[0] === before[before.length - 1] && raw[0] === before[before.length - 1],
+      'view=' + Array.from(view).join(',') + ' before=' + before.join(','));
+    h.assert('BUG-21: reverse never exposes the untouched raw samples',
+      rawBefore.some((value, i) => value !== rawBefore[rawBefore.length - 1 - i]) &&
+      Array.from(raw).every((value, i) => value === before[before.length - 1 - i]),
+      'the backing store still held raw samples after reverse');
+  }
+
+  {
+    // sort's comparator must see noised values and the result must be sorted.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    const rawBefore = Array.from(buf.__data[0]);
+    const before = Array.from(view);
+    const seen = [];
+    const returned = view.sort((a, b) => { seen.push(a, b); return a - b; });
+    const sorted = before.slice().sort((a, b) => a - b);
+    h.assert('BUG-21: sort operates on noised samples and commits the sorted result',
+      returned === view && Array.from(view).every((value, i) => value === Math.fround(sorted[i])) &&
+      seen.every((value) => before.some((x) => x === value)),
+      'view=' + Array.from(view).join(',') + ' expected=' + sorted.join(','));
+    h.assert('BUG-21: sort never hands the raw samples to its comparator',
+      seen.length > 0 && seen.every((value) => before.includes(value)) &&
+      seen.some((value) => !rawBefore.includes(value)),
+      'comparator values matched the raw backing store');
+  }
+
+  {
+    // fill with negative relative bounds marks exactly the native range.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    const raw = buf.__data[0];
+    const length = view.length;
+    view.fill(0.75, -2);
+    h.assert('BUG-21: negative fill bounds write and mark the last two samples',
+      view[length - 2] === 0.75 && view[length - 1] === 0.75 &&
+      raw[length - 2] === 0.75 && raw[length - 1] === 0.75,
+      'tail=' + view[length - 2] + ',' + view[length - 1]);
+    h.assert('BUG-21: samples outside a negative fill range stay noised, not raw',
+      view[0] === expectedSample(raw[0], 0, 0) && view[0] !== raw[0] &&
+      view[length - 3] === expectedSample(raw[length - 3], 0, length - 3),
+      'view[0]=' + view[0] + ' raw[0]=' + raw[0]);
+    view.fill(0.5, -4, -2);
+    h.assert('BUG-21: a fill range with both bounds negative marks only that window',
+      view[length - 4] === 0.5 && view[length - 3] === 0.5 &&
+      view[length - 2] === 0.75 && view[0] === expectedSample(raw[0], 0, 0),
+      'window=' + view.slice(length - 4, length - 1).join(','));
+  }
+
+  {
+    // copyWithin copies noised source values into the destination range only.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    const raw = buf.__data[0];
+    const before = Array.from(view);
+    view.copyWithin(1, 0, 3);
+    h.assert('BUG-21: copyWithin commits noised source values to the destination only',
+      view[1] === before[0] && view[2] === before[1] && view[3] === before[2] &&
+      view[0] === before[0] && view[4] === before[4],
+      'view=' + Array.from(view).join(',') + ' before=' + before.join(','));
+    h.assert('BUG-21: copyWithin leaves untouched samples noised, never raw',
+      view[4] === expectedSample(raw[4], 0, 4) && view[5] === expectedSample(raw[5], 0, 5),
+      'view[4]=' + view[4] + ' expected=' + expectedSample(raw[4], 0, 4));
+  }
+
+  {
+    // Cross-realm Float32Array views and native unsigned bounds in both copy
+    // directions.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    const raw = buf.__data[0];
+    const other = createContext({});
+    const crossDest = runInContext('new Float32Array(3)', other);
+    buf.copyFromChannel(crossDest, 0, 1);
+    h.assert('BUG-21: copyFromChannel accepts a cross-realm Float32Array view',
+      crossDest[0] === view[1] && crossDest[1] === view[2] && crossDest[2] === view[3],
+      'cross=' + Array.from(crossDest).join(',') + ' view=' + view.slice(1, 4).join(','));
+    const negDest = runInContext('new Float32Array([9, 9])', other);
+    let negThrew = null;
+    try { buf.copyFromChannel(negDest, 0, -1); } catch (e) { negThrew = e && e.name; }
+    h.assert('BUG-21: a negative copyFromChannel offset copies nothing and does not throw',
+      negThrew === null && negDest[0] === 9 && negDest[1] === 9,
+      'threw=' + negThrew + ' dest=' + Array.from(negDest).join(','));
+    const pastDest = new RealmFloat32([8, 8]);
+    buf.copyFromChannel(pastDest, 0, 999);
+    h.assert('BUG-21: a start past the end of the channel copies nothing',
+      pastDest[0] === 8 && pastDest[1] === 8,
+      'dest=' + Array.from(pastDest).join(','));
+
+    const crossSource = runInContext('new Float32Array([0.1, 0.2])', other);
+    buf.copyToChannel(crossSource, 0, 2);
+    h.assert('BUG-21: copyToChannel accepts a cross-realm source and writes through',
+      raw[2] === Math.fround(0.1) && raw[3] === Math.fround(0.2) &&
+      view[2] === Math.fround(0.1) && view[3] === Math.fround(0.2),
+      'raw[2..3]=' + raw[2] + ',' + raw[3]);
+    let longThrew = null;
+    try { buf.copyToChannel(new RealmFloat32([0.3, 0.4, 0.5, 0.6]), 0, 6); } catch (e) { longThrew = e && e.name; }
+    h.assert('BUG-21: a long source at a late offset is truncated instead of throwing RangeError',
+      longThrew === null && raw[6] === Math.fround(0.3) && raw[7] === Math.fround(0.4) &&
+      view[6] === Math.fround(0.3) && view[7] === Math.fround(0.4),
+      'threw=' + longThrew + ' raw[6..7]=' + raw[6] + ',' + raw[7]);
+    let farThrew = null;
+    try { buf.copyToChannel(new RealmFloat32([0.9]), 0, 100); } catch (e) { farThrew = e && e.name; }
+    let negWriteThrew = null;
+    try { buf.copyToChannel(new RealmFloat32([0.9]), 0, -1); } catch (e) { negWriteThrew = e && e.name; }
+    h.assert('BUG-21: copyToChannel past the end or at a negative offset is a no-op success',
+      farThrew === null && negWriteThrew === null && raw[0] !== 0.9,
+      'far=' + farThrew + ' negative=' + negWriteThrew);
+  }
+
+  {
+    // Object.defineProperty writes are tracked like element writes.
+    const buf = makeBuffer();
+    const view = buf.getChannelData(0);
+    Object.defineProperty(view, 2, { value: 0.625, writable: true, enumerable: true, configurable: true });
+    h.assert('BUG-21: a defined element value reads back exactly and neighbours stay noised',
+      view[2] === 0.625 && view[1] === expectedSample(buf.__data[0][1], 0, 1),
+      'view[2]=' + view[2] + ' view[1]=' + view[1]);
+  }
+
+
 }
