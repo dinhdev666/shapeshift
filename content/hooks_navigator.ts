@@ -159,14 +159,18 @@
       if (config.enableTimezoneProtection &&
           navCfg.shuffleLanguages !== false &&
           persona && persona.languages) {
-        const languages = persona.languages as string[];
+        // BUG-36: native `navigator.languages` is ONE frozen array instance -
+        // `navigator.languages === navigator.languages` is true,
+        // `Object.isFrozen` is true, and `push` throws. A fresh mutable slice
+        // per read was an allocation and a one-line oracle (and the self-test
+        // saw a different array than the page). Freeze the persona list once at
+        // install and return that same instance.
+        const languages = Object.freeze((persona.languages as string[]).slice());
         // A real browser keeps `language === languages[0]`; reporting the host's
         // primary language beside a spoofed list is a one-line oracle, so
         // `language` is served from the same tuple rather than left native.
         defineGetter(navTarget, "language", () => languages[0], nav);
-        // Fresh array per read, exactly like the native accessor: one page script
-        // must not be able to mutate a list another script reads back.
-        defineGetter(navTarget, "languages", () => languages.slice(), nav);
+        defineGetter(navTarget, "languages", () => languages, nav);
       }
     });
   });
