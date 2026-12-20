@@ -197,6 +197,10 @@
     }
     const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
     const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
+    // Extension names are matched case-insensitively (the MAIN world checks the
+    // coerced name uppercased), so the allowlist gets one uppercased mirror.
+    const GL_ALLOWED_EXTENSIONS_UPPER = new Set();
+    GL_ALLOWED_EXTENSIONS.forEach(function (name) { GL_ALLOWED_EXTENSIONS_UPPER.add(String(name).toUpperCase()); });
     // IMP-03: the vendor parameter set used to be rebuilt from `gl` on every
     // getParameter call. The four enums are fixed constants; one Set at install
     // is the same membership test with no per-call allocation.
@@ -281,22 +285,17 @@
         // Add timing resistance
         globalThis.ssJitterFull();
 
-        // BUG-28: forward the caller's argument list verbatim. Passing one
-        // explicit `undefined` satisfied the native arity check and turned
-        // `getParameter()` into a value instead of the native TypeError.
-        const value = origGetParameter.apply(this, arguments);
+        // BUG-28: forward a zero-argument call so the native required-argument
+        // TypeError stands (an explicit undefined used to satisfy WebIDL).
+        if (arguments.length === 0) return origGetParameter.apply(this, arguments);
 
-        // BUG-27: GLenum is converted to unsigned long by WebIDL. Comparing the
-        // raw p let `getParameter("37446")` or a `{valueOf}` box bypass
-        // every branch below and return the real renderer. The native call
-        // above already preserved Symbol/BigInt/object throws; coerce the same
-        // value once and use it everywhere.
-        let p;
-        try {
-          p = Number(arguments[0]) >>> 0;
-        } catch (_) {
-          return value;
-        }
+        // BUG-27: GLenum is converted to unsigned long by WebIDL ONCE. Comparing
+        // the raw pname let `getParameter("37446")` or a `{valueOf}` box bypass
+        // every branch below and return the real renderer; converting here and
+        // passing the number to the native method keeps the page's valueOf side
+        // effects to a single conversion and preserves Symbol/BigInt throws.
+        const p = (+arguments[0]) >>> 0;
+        const value = origGetParameter.call(this, p);
 
         // ORACLE-11: a hardware limit must describe the persona GPU, not the
         // host. MAX_VIEWPORT_DIMS is the one limit that comes back as an array.
@@ -367,15 +366,20 @@
             const list = origGetSupportedExtensions.apply(this, arguments);
             if (!Array.isArray(list)) return list;
             let cached = extensionCache.get(this);
-            if (!cached || cached.sourceLength !== list.length) {
+            let same = !!cached && cached.source.length === list.length;
+            if (same) {
+              for (let i = 0; i < list.length; i++) {
+                if (cached.source[i] !== list[i]) { same = false; break; }
+              }
+            }
+            if (!same) {
               // ORACLE-11: the SET came from the host, so it named the real GPU
               // through the family-specific names (PVRTC is Apple, sRGB S3TC is
               // D3D11). Only names in the persona family's allowlist survive, and
               // the filter runs whether or not shuffling is on - the order is only
               // a tell, the contradiction is the leak. getExtension() filters by
               // the SAME allowlist below, so the two answers cannot disagree.
-              const filtered = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
-              const out = filtered.slice();
+              const out = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
               if (shuffleExt && hashString) {
                 // Seed-keyed Fisher-Yates: the SET is identical to native, only the
                 // order varies. A plain .reverse() produced the same order on every
@@ -386,7 +390,7 @@
                   const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
                 }
               }
-              cached = { sourceLength: list.length, value: out };
+              cached = { source: list.slice(), value: out };
               extensionCache.set(this, cached);
             }
             return cached.value.slice();
@@ -420,8 +424,8 @@
             } catch (_) {
               return origGetExtension.apply(this, arguments);
             }
-            if (!GL_ALLOWED_EXTENSIONS.has(extensionName)) return null;
-            return origGetExtension.apply(this, arguments);
+            if (!GL_ALLOWED_EXTENSIONS_UPPER.has(extensionName.toUpperCase())) return null;
+            return origGetExtension.call(this, extensionName);
           };
           if (globalThis.ssStealth) globalThis.ssStealth.markPatched(proto.getExtension);
         }
