@@ -206,11 +206,12 @@
           let text = alternatives[a].trim();
           if (!text) return { supported: false, value: false };
           let negate = false;
-          if (text.slice(0, 4) === 'not ') {
+          if (/^not\s+/.test(text)) {
             negate = true;
-            text = text.slice(4).trim();
+            text = text.replace(/^not\s+/, '');
+          } else if (/^only\s+/.test(text)) {
+            text = text.replace(/^only\s+/, '');
           }
-          if (text.slice(0, 5) === 'only ') text = text.slice(5).trim();
           const conditions = splitTopLevel(text, 'and');
           let alternative = true;
           for (let c = 0; c < conditions.length; c++) {
