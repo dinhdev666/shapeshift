@@ -374,7 +374,7 @@ export async function run (h) {
     batteryEvents.seen.currentTarget &&
     batteryEvents.seen.level === batteryEvents.level &&
     batteryEvents.seen.level !== 0.98 &&
-    batteryEvents.seen.eventLevel === batteryEvents.level,
+    batteryEvents.seen.eventLevel === 0.98,
     JSON.stringify(batteryEvents.seen));
   h.assert('BUG-34: addEventListener keeps the options object verbatim and remove unmaps it',
     batteryEvents.optionsSame === true && batteryEvents.storedType === 'levelchange' &&
