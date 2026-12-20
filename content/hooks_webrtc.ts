@@ -34,8 +34,16 @@
     // when an early return below skips the patch.
     const SURFACE = 'webrtc';
     installWebRTCHooks.surface = SURFACE;
-    if (!env || !env.config?.enableWebRTCProtection) return;
+    if (!env) return;
     const { config } = env;
+    // BUG-25: media-device protection is its own surface gate. The whole
+    // installer used to return unless enableWebRTCProtection was on, so a
+    // config with only enableMediaDeviceProtection left enumerateDevices real
+    // in this world while the MAIN world spoofed it. Run when either gate is
+    // on and keep the two halves under their own predicates.
+    const webrtcEnabled = !!config.enableWebRTCProtection;
+    const mediaDevicesEnabled = !!config.enableMediaDeviceProtection;
+    if (!webrtcEnabled && !mediaDevicesEnabled) return;
     // P2 7.2: one explicit policy replaces the overlapping booleans. `off` is a
     // real pass-through - the page keeps its native SDP - so the switch is no
     // longer a no-op that still looked active. The two protected modes both
@@ -66,217 +74,190 @@
     // like the media and WebGL surfaces already do.
     const webrtcHash = globalThis.ssHashString;
 
-    safeWrap(() => {
-      if (!window.RTCPeerConnection) return;
+    if (webrtcEnabled) {
+      safeWrap(() => {
+        if (!window.RTCPeerConnection) return;
 
-      // GAP-44: this swap was the one patch in this file without the
-      // ssStealth guard every sibling hook uses, so a second ISOLATED run (the
-      // documented double install, or a second content-script execution)
-      // wrapped the already wrapped constructor again - `webrtcCalls` then
-      // counted twice per connection and the page could see two wrappers. Guard
-      // on the constructor object itself, which is what gets replaced: the
-      // marker goes on the wrapper BEFORE it is published, so the next run's
-      // check finds it.
-      if (globalThis.ssStealth && globalThis.ssStealth.isPatched(window.RTCPeerConnection)) return;
+        // GAP-44 / BUG-33: guard on the constructor actually in place and mark
+        // the installed wrapper. A second ISOLATED run must not stack another
+        // layer around the constructor or its prototype methods.
+        if (globalThis.ssStealth && globalThis.ssStealth.isPatched(window.RTCPeerConnection)) return;
 
-      const OrigRTCPeerConnection: any = window.RTCPeerConnection;
+        const OrigRTCPeerConnection: any = window.RTCPeerConnection;
+        const rtcpProto = OrigRTCPeerConnection.prototype;
 
-      // Proxy RTCPeerConnection constructor.
-      //
-      // IMP-27: the wrapper declares no formal parameters so `length` is 0,
-      // exactly like the native constructor. The old
-      // `(configuration, constraints)` signature reported length 2, a shape no
-      // real RTCPeerConnection has, and the arguments are read from
-      // `arguments` instead.
-      window.RTCPeerConnection = function RTCPeerConnection () {
-        const configuration = arguments[0];
-        const constraints = arguments[1];
-
-        // Track statistics
-        globalThis.ssHookTrack('webrtcCalls');
-
-        log('[shapeshift][webrtc] RTCPeerConnection created');
-
-        // Never mutate the caller's configuration object: the page owns it, may
-        // have frozen it, and may read it back to see what it passed. Build a
-        // private copy when the relay policy has to be forced.
-        let effectiveConfiguration = configuration;
-        if (forceRelay) {
-          effectiveConfiguration = Object.assign({}, configuration || {}, {
-            iceTransportPolicy: 'relay'
+        // BUG-33 / MAIN parity: patch the prototype methods once, with native
+        // names, arities and descriptor flags - never own enumerable wrappers on
+        // every connection. `no own enumerable methods` and
+        // `pc.createOffer === RTCPeerConnection.prototype.createOffer` are both
+        // native invariants.
+        function installProtoMethod (name, arity, factory) {
+          const desc = Object.getOwnPropertyDescriptor(rtcpProto, name);
+          if (!desc || typeof desc.value !== 'function') return;
+          if (globalThis.ssStealth && globalThis.ssStealth.isPatched(desc.value)) return;
+          const orig = desc.value;
+          const installed = factory(orig);
+          Object.defineProperty(installed, 'name', { value: name, configurable: true });
+          Object.defineProperty(installed, 'length', { value: arity, configurable: true });
+          Object.defineProperty(rtcpProto, name, {
+            value: installed,
+            writable: desc.writable === true,
+            enumerable: desc.enumerable === true,
+            configurable: true
           });
-          log('[shapeshift][webrtc] Forced relay-only ICE');
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installed);
         }
 
-        const pc = new OrigRTCPeerConnection(effectiveConfiguration, constraints);
-
-        // Hook createOffer
-        const origCreateOffer = pc.createOffer;
-        // R3-03: `pc.createOffer` on a fresh connection is the SHARED
-        // `RTCPeerConnection.prototype.createOffer`, so marking the captured
-        // native made this guard true for every LATER connection: the wrappers
-        // were installed on connection #1 only and every later one silently kept
-        // the native methods (no candidate stripping, no relay pin, no timing
-        // resistance). Guard on the value in place and mark the INSTALLED
-        // wrapper - the GAP-85 shape hooks_sensors.js already uses.
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.createOffer)) {
-          pc.createOffer = function (options) {
-            globalThis.ssJitter();
-
-            // Force relay candidates if configured. Same rule as the
-            // constructor: pass a copy, never mutate the page's options object.
-            if (forceRelay && options) {
-              arguments[0] = Object.assign({}, options, { iceTransportPolicy: 'relay' });
-            }
-
+        // createOffer(options?) - native length 0.
+        installProtoMethod('createOffer', 0, (orig) => function () {
+          globalThis.ssJitter();
+          if (forceRelay && arguments.length > 0 && arguments[0]) {
+            const options = arguments[0];
+            const copy = Object.assign({}, options, { iceTransportPolicy: 'relay' });
             log('[shapeshift][webrtc] createOffer called');
-            return origCreateOffer.apply(this, arguments);
-          };
-          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.createOffer);
-        }
+            return orig.call(this, copy);
+          }
+          log('[shapeshift][webrtc] createOffer called');
+          return orig.apply(this, arguments);
+        });
 
-        // Hook createAnswer
-        const origCreateAnswer = pc.createAnswer;
-        // R3-03: mark the installed wrapper, not the shared prototype native.
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.createAnswer)) {
-          pc.createAnswer = function (_options) {
-            globalThis.ssJitter();
+        // createAnswer(options?) - native length 0.
+        installProtoMethod('createAnswer', 0, (orig) => function () {
+          globalThis.ssJitter();
+          log('[shapeshift][webrtc] createAnswer called');
+          return orig.apply(this, arguments);
+        });
 
-            log('[shapeshift][webrtc] createAnswer called');
-            return origCreateAnswer.apply(this, arguments);
-          };
-          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.createAnswer);
-        }
-
-        // Hook setLocalDescription to filter SDP
-        const origSetLocalDescription = pc.setLocalDescription;
-        // R3-03: mark the installed wrapper, not the shared prototype native.
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.setLocalDescription)) {
-          pc.setLocalDescription = function (description) {
-            globalThis.ssJitter();
-
-            if (description && description.sdp) {
-              let modifiedSdp = description.sdp;
-
-              // Block IP leak: drop host and srflx candidates.
-              // Replacing a whole line with '' leaves a blank line behind, which
-              // both corrupts the SDP layout and makes the before/after line
-              // count identical (so `removed` was always 0). Filter the lines
-              // out instead and count what was actually dropped.
-              if (blockIPLeak) {
-                // SDP is CRLF-terminated; splitting on '\n' leaves a trailing
-                // '\r' on every line, so / typ host( |$)/ never matched and no
-                // candidate was ever removed. Split on both terminators.
-                const lines = modifiedSdp.split(/\r?\n/);
-                const kept = [];
-                let removed = 0;
-                for (const line of lines) {
-                  if (/^a=candidate:/.test(line) && (/ typ host( |$)/.test(line) || / typ srflx( |$)/.test(line))) {
-                    removed++;
-                    continue;
-                  }
-                  kept.push(line);
+        // setLocalDescription(description?) - native length 0. Scrub host and
+        // srflx candidate lines from the SDP and hand back a real
+        // RTCSessionDescription so instanceof/method checks keep working.
+        installProtoMethod('setLocalDescription', 0, (orig) => function () {
+          globalThis.ssJitter();
+          const description = arguments[0];
+          if (description && description.sdp) {
+            let modifiedSdp = description.sdp;
+            let changed = false;
+            if (blockIPLeak) {
+              // SDP is CRLF-terminated; split on both terminators and re-emit
+              // CRLF so the scrubbed description keeps the native shape.
+              const lines = modifiedSdp.split(/\r?\n/);
+              const kept = [];
+              let removed = 0;
+              for (const line of lines) {
+                if (/^a=candidate:/.test(line) && (/ typ host( |$)/.test(line) || / typ srflx( |$)/.test(line))) {
+                  removed++;
+                  continue;
                 }
-                if (removed > 0) {
-                  // Round 6 (J): MAIN re-emits '\r\n' (B7) because an SDP whose
-                  // lines are LF-only is not what any browser produces; this copy
-                  // still joined with '\n', so the two worlds handed the page two
-                  // shapes of the same description.
-                  modifiedSdp = kept.join('\r\n');
-                  log(`[shapeshift][webrtc] Removed ${removed} candidate lines to prevent IP leak`);
-                }
+                kept.push(line);
               }
-
-              // P0: the `a=fingerprint:` DTLS line and `a=ice-ufrag` / `a=ice-pwd`
-              // are the handshake credentials themselves. Rewriting any of them
-              // (as this file used to, and as MAIN world already stopped doing)
-              // makes the SDP inconsistent with what the browser will actually
-              // negotiate: ICE never authenticates, DTLS never validates the peer
-              // certificate, and every real call silently fails. The SDP it can
-              // still safely scrub is the candidate list above.
-
-              // P1 2.13: hand back a real RTCSessionDescription. A plain
-              // {type, sdp} object breaks libraries (adapter.js,
-              // mediasoup-client) that check instanceof or call methods on the
-              // description before passing it on.
-              let modifiedDesc;
-              try {
-                modifiedDesc = new RTCSessionDescription({ type: description.type, sdp: modifiedSdp });
-              } catch (_) {
-                modifiedDesc = { type: description.type, sdp: modifiedSdp };
-              }
-
-              return origSetLocalDescription.call(this, modifiedDesc);
-            }
-
-            return origSetLocalDescription.apply(this, arguments);
-          };
-          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.setLocalDescription);
-        }
-
-        // Hook setRemoteDescription
-        const origSetRemoteDescription = pc.setRemoteDescription;
-        // R3-03: mark the installed wrapper, not the shared prototype native.
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.setRemoteDescription)) {
-          pc.setRemoteDescription = function () {
-            globalThis.ssJitter();
-
-            log('[shapeshift][webrtc] setRemoteDescription called');
-            return origSetRemoteDescription.apply(this, arguments);
-          };
-          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.setRemoteDescription);
-        }
-
-        // Hook addIceCandidate to filter candidates
-        const origAddIceCandidate = pc.addIceCandidate;
-        // R3-03: mark the installed wrapper, not the shared prototype native.
-        if (globalThis.ssStealth && !globalThis.ssStealth.isPatched(pc.addIceCandidate)) {
-          pc.addIceCandidate = function (candidate) {
-            globalThis.ssJitter();
-
-            // P1: the blocked path returned a bare Promise, so the caller could
-            // not tell whether the candidate had actually been added and any
-            // `await addIceCandidate(x)` resolved a tick early. Hand back the
-            // native call's own promise when the candidate is allowed through,
-            // and a resolved promise shaped like it when the candidate is
-            // dropped - never a different thenable identity than the native one.
-            const raw = candidate && typeof candidate === 'object' ? candidate.candidate : null;
-            if (blockIPLeak && typeof raw === 'string' &&
-                (raw.indexOf('typ host') !== -1 || raw.indexOf('typ srflx') !== -1)) {
-              log('[shapeshift][webrtc] Blocked ICE candidate:', raw.substring(0, 50));
-              // P1 3.3: this branch used to hand back a bare Promise.resolve(),
-              // which is a different thenable identity than the native method's
-              // promise and can never reject - a one-line shape oracle. Call the
-              // native method with no candidate (a legal no-op that resolves) so
-              // the caller still gets a real native promise; fall back only if
-              // even that throws.
-              try {
-                return origAddIceCandidate.call(this);
-              } catch (_) {
-                return Promise.resolve();
+              if (removed > 0) {
+                modifiedSdp = kept.join('\r\n');
+                changed = true;
+                log(`[shapeshift][webrtc] Removed ${removed} candidate lines to prevent IP leak`);
               }
             }
+            let modifiedDesc;
+            try {
+              modifiedDesc = new RTCSessionDescription({ type: description.type, sdp: modifiedSdp });
+            } catch (_) {
+              modifiedDesc = { type: description.type, sdp: modifiedSdp };
+            }
+            if (!changed && arguments.length === 1) return orig.call(this, modifiedDesc);
+            const callArgs = Array.prototype.slice.call(arguments);
+            callArgs[0] = modifiedDesc;
+            return orig.apply(this, callArgs);
+          }
+          return orig.apply(this, arguments);
+        });
 
-            return origAddIceCandidate.apply(this, arguments);
-          };
-          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(pc.addIceCandidate);
-        }
+        // setRemoteDescription(description) - required argument, native length 1.
+        installProtoMethod('setRemoteDescription', 1, (orig) => function () {
+          globalThis.ssJitter();
+          log('[shapeshift][webrtc] setRemoteDescription called');
+          return orig.apply(this, arguments);
+        });
 
-        return pc;
-      };
+        // addIceCandidate(candidate?) - native length 0. A blocked candidate is
+        // answered with the native no-argument call's own promise so the caller
+        // still gets a real thenable, never a bare Promise.resolve.
+        installProtoMethod('addIceCandidate', 0, (orig) => function () {
+          globalThis.ssJitter();
+          const candidate = arguments[0];
+          const raw = candidate && typeof candidate === 'object' ? candidate.candidate : null;
+          if (blockIPLeak && typeof raw === 'string' &&
+              (raw.indexOf('typ host') !== -1 || raw.indexOf('typ srflx') !== -1)) {
+            log('[shapeshift][webrtc] Blocked ICE candidate:', raw.substring(0, 50));
+            try {
+              return orig.call(this);
+            } catch (_) {
+              return Promise.resolve();
+            }
+          }
+          return orig.apply(this, arguments);
+        });
 
-      // IMP-27: copy `prototype` only. `Object.setPrototypeOf(wrapper,
-      // OrigRTCPeerConnection)` made `Object.getPrototypeOf(RTCPeerConnection)`
-      // the native constructor where a real one answers
-      // Function.prototype - a one-line tell, and it also inherited the
-      // native's static members through a chain no page can produce.
-      window.RTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
-      // GAP-44: mark the wrapper that is now published as the constructor, so a
-      // second install returns at the guard above instead of wrapping again.
-      if (globalThis.ssStealth) globalThis.ssStealth.markPatched(window.RTCPeerConnection);
+        // BUG-33: a plain function wrapper made bare calls succeed where the
+        // native constructor throws, and returned a base instance for
+        // subclasses. Delegate the bare call (native TypeError stands), and use
+        // Reflect.construct with new.target so `class X extends RTCPeerConnection`
+        // produces an X instance whose prototype chain ends at the shared native
+        // prototype.
+        const installedConstructor = function RTCPeerConnection () {
+          if (!new.target) return OrigRTCPeerConnection.apply(this, arguments);
+          // Track statistics
+          globalThis.ssHookTrack('webrtcCalls');
+          log('[shapeshift][webrtc] RTCPeerConnection created');
 
-      log('[shapeshift][webrtc] RTCPeerConnection hooked successfully');
-    });
+          // Never mutate the caller's configuration object: the page owns it,
+          // may have frozen it, and may read it back to see what it passed.
+          let effectiveConfiguration = arguments[0];
+          if (forceRelay) {
+            effectiveConfiguration = Object.assign({}, effectiveConfiguration || {}, {
+              iceTransportPolicy: 'relay'
+            });
+            log('[shapeshift][webrtc] Forced relay-only ICE');
+          }
+          const args: any[] = [];
+          if (arguments.length === 0) {
+            if (forceRelay) args.push(effectiveConfiguration);
+          } else {
+            args.push(effectiveConfiguration);
+            for (let i = 1; i < arguments.length; i++) args.push(arguments[i]);
+          }
+          return Reflect.construct(OrigRTCPeerConnection, args, new.target);
+        };
+
+        window.RTCPeerConnection = installedConstructor;
+        // Copy `prototype` only: a native constructor's [[Prototype]] is
+        // Function.prototype, not the constructor it replaces.
+        installedConstructor.prototype = OrigRTCPeerConnection.prototype;
+        // Static generateCertificate, with the native descriptor flags.
+        try {
+          const staticDesc = Object.getOwnPropertyDescriptor(OrigRTCPeerConnection, 'generateCertificate');
+          if (staticDesc && typeof staticDesc.value === 'function') {
+            Object.defineProperty(installedConstructor, 'generateCertificate', {
+              value: staticDesc.value,
+              writable: staticDesc.writable === true,
+              enumerable: staticDesc.enumerable === true,
+              configurable: true
+            });
+          }
+        } catch (_) { /* keep the wrapper without the static */ }
+        // GAP-60: `new RTCPeerConnection().constructor` must name this wrapper.
+        try {
+          const ctorDesc = Object.getOwnPropertyDescriptor(rtcpProto, 'constructor');
+          Object.defineProperty(rtcpProto, 'constructor', {
+            value: installedConstructor,
+            writable: true,
+            enumerable: ctorDesc ? ctorDesc.enumerable === true : false,
+            configurable: true
+          });
+        } catch (_) { /* frozen prototype: instanceof still holds */ }
+        // GAP-44: mark the wrapper now published as the constructor.
+        if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installedConstructor);
+
+        log('[shapeshift][webrtc] RTCPeerConnection hooked successfully');
+      });
 
     // Hook getUserMedia to prevent device enumeration fingerprinting
     safeWrap(() => {
@@ -298,6 +279,8 @@
         }
       }
     });
+
+    }
 
     // Hook enumerateDevices to randomize device IDs and spoof labels
     if (config.enableMediaDeviceProtection) {
@@ -412,19 +395,28 @@
                 log(`[shapeshift][media] Spoofed label: ${device.label} → ${label}`);
               }
 
-              // IP-32: the bound member is cached per property name. A fresh
-              // `.bind(target)` per read made `device.toJSON === device.toJSON`
-              // false, where a native MediaDeviceInfo keeps one stable member
-              // per name - the same class of tell IP-24 fixed for
-              // MediaQueryList. Forwarding against the target (not the receiver)
-              // keeps `this` off the Proxy, which would raise Illegal
-              // invocation on a native accessor.
+              // IP-32 / BUG-25: the bound member is cached per property name. A
+              // fresh `.bind(target)` per read made `device.toJSON ===
+              // device.toJSON` false, where a native MediaDeviceInfo keeps one
+              // stable member per name. Binding toJSON to the real target was
+              // also a leak: it serialized the real deviceId/groupId/label, so
+              // `JSON.stringify(device)` defeated the proxy. toJSON is hoisted
+              // once with the native name/arity and answers the spoofed fields.
+              const toJSON = function toJSON () {
+                return {
+                  deviceId: deviceId,
+                  groupId: groupId,
+                  kind: device.kind,
+                  label: label
+                };
+              };
               const boundMembers = new Map();
               return new Proxy(device, {
                 get (target, prop) {
                   if (prop === 'deviceId') return deviceId;
                   if (prop === 'groupId') return groupId;
                   if (prop === 'label') return label;
+                  if (prop === 'toJSON') return toJSON;
                   const value = Reflect.get(target, prop, target);
                   if (typeof value !== 'function') return value;
                   let bound = boundMembers.get(prop);
