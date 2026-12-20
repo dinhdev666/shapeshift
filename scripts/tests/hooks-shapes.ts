@@ -176,7 +176,11 @@ const NATIVES_B = `(function () {
   function Navigator () {}
   function StorageManager () {}
   StorageManager.prototype.estimate = function () {
-    return Promise.resolve({ quota: 1000000000, usage: 500000 });
+    return Promise.resolve({
+      quota: 1000000000,
+      usage: 500000,
+      usageDetails: { indexedDB: 300000, caches: 150000, other: 50000 }
+    });
   };
   function Permissions () {}
   Permissions.prototype.query = function () {
@@ -914,6 +918,70 @@ export async function run (h) {
       runInContext('Atomics.wait', realm) === nativeWait,
       'length ' + atomics.length + ', enumerable ' + atomics.enumerable +
       ', marked ' + atomics.marked);
+  }
+
+  // ======================================================================
+  // Realm B3 - BUG-35 (storage estimate cap and usageDetails)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js'], NATIVES_B);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true } }', 1);
+    const estimate = await runInContext('navigator.storage.estimate()', realm);
+    const detailSum = Object.keys(estimate.usageDetails)
+      .reduce((sum, key) => sum + estimate.usageDetails[key], 0);
+    h.assert('BUG-35: estimate() scales usageDetails to the reported usage and keeps every key',
+      estimate.usage <= estimate.quota && estimate.usage > 500000 &&
+      detailSum === estimate.usage &&
+      Object.keys(estimate.usageDetails).join(',') === 'indexedDB,caches,other' &&
+      estimate.usageDetails.indexedDB !== 300000,
+      JSON.stringify(estimate));
+    h.assert('BUG-35: the normalised quota stays at or above the 10 GiB floor',
+      estimate.quota >= 10 * 1024 * 1024 * 1024,
+      'quota=' + estimate.quota);
+  }
+  {
+    // Near-quota origin: the host already granted 10 GiB and usage is one byte
+    // below it, so adding the spread must cap at the quota instead of reporting
+    // usage > quota.
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js'], NATIVES_B);
+    const GB10 = 10 * 1024 * 1024 * 1024;
+    runInContext('StorageManager.prototype.estimate = function () { return Promise.resolve({' +
+      ' quota: ' + GB10 + ', usage: ' + (GB10 - 1) + ', ' +
+      'usageDetails: { indexedDB: ' + (GB10 - 2000) + ', caches: 1999 } }); };', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true } }', 1);
+    const estimate = await runInContext('navigator.storage.estimate()', realm);
+    const detailSum = estimate.usageDetails.indexedDB + estimate.usageDetails.caches;
+    h.assert('BUG-35: usage never exceeds the granted quota near the cap',
+      estimate.quota === GB10 && estimate.usage === GB10 && estimate.usage <= estimate.quota,
+      JSON.stringify(estimate));
+    h.assert('BUG-35: capped usageDetails still sum to the capped total',
+      detailSum === estimate.usage &&
+      Object.keys(estimate.usageDetails).join(',') === 'indexedDB,caches',
+      'sum=' + detailSum + ' usage=' + estimate.usage);
+  }
+  {
+    // The deprecated callback API applies the same capped usage rule.
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js'], NATIVES_B);
+    const GB10 = 10 * 1024 * 1024 * 1024;
+    runInContext('DeprecatedStorageQuota.prototype.queryUsageAndQuota = function (success) {' +
+      ' success(' + (GB10 - 1) + ', ' + GB10 + '); };', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true } }', 1);
+    const callback = runInContext(`(function () {
+      var seen = null;
+      navigator.webkitTemporaryStorage.queryUsageAndQuota(function (used, granted) {
+        seen = { used: used, granted: granted };
+      });
+      return seen;
+    })()`, realm);
+    h.assert('BUG-35: queryUsageAndQuota caps usage at the normalised quota',
+      callback.used === GB10 && callback.granted === GB10 && callback.used <= callback.granted,
+      JSON.stringify(callback));
   }
 
   // ======================================================================
