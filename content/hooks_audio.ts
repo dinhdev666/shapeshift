@@ -485,6 +485,71 @@
         };
       }
 
+      // FEAT-02 + BUG-22: analyser reads. MAIN derives the noise points for
+      // the frequency and time-domain methods from these exact prefixes with
+      // the same lowbias32 lookup, so the two worlds answer one waveform.
+      const analyserProto = window.AnalyserNode && window.AnalyserNode.prototype;
+      if (analyserProto) {
+        const fnvInit = globalThis.ssFnvInit;
+        const fnvUpdate = globalThis.ssFnvUpdate;
+        function analyserTable (prefixKey, scale) {
+          const table = new Float64Array(256);
+          if (typeof fnvInit !== 'function' || typeof fnvUpdate !== 'function') return table;
+          const prefixState = fnvUpdate(fnvInit(), String(seed) + prefixKey);
+          for (let i = 0; i < 256; i++) {
+            table[i] = ((fnvUpdate(prefixState, i + ':') / 4294967296) - 0.5) * scale;
+          }
+          return table;
+        }
+        function installAnalyserMethod (name, impl) {
+          const orig = analyserProto[name];
+          if (typeof orig !== 'function') return;
+          if (globalThis.ssStealth && globalThis.ssStealth.isPatched(orig)) return;
+          Object.defineProperty(impl, 'name', { value: name, configurable: true });
+          Object.defineProperty(impl, 'length', { value: 1, configurable: true });
+          const installed = function (array) {
+            globalThis.ssHookTrack('audioCalls');
+            const result = orig.apply(this, arguments);
+            if (array && typeof array.length === 'number') impl(array);
+            return result;
+          };
+          Object.defineProperty(installed, 'name', { value: name, configurable: true });
+          Object.defineProperty(installed, 'length', { value: 1, configurable: true });
+          analyserProto[name] = installed;
+          if (globalThis.ssStealth) globalThis.ssStealth.markPatched(installed);
+        }
+
+        const floatTable = analyserTable(':audio:float:', strength);
+        const byteTable = analyserTable(':audio:byte:', 1.5);
+        const timeFloatTable = analyserTable(':audio:timefloat:', strength);
+        const timeByteTable = analyserTable(':audio:timebyte:', 1.5);
+
+        installAnalyserMethod('getFloatFrequencyData', function (array) {
+          for (let i = 0; i < array.length; i++) {
+            array[i] += tableNoise(floatTable, i);
+          }
+        });
+        installAnalyserMethod('getByteFrequencyData', function (array) {
+          for (let i = 0; i < array.length; i++) {
+            const next = array[i] + Math.round(tableNoise(byteTable, i));
+            array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
+          }
+        });
+        installAnalyserMethod('getFloatTimeDomainData', function (array) {
+          for (let i = 0; i < array.length; i++) {
+            let next = array[i] + tableNoise(timeFloatTable, i);
+            if (next > 1) next = 1;
+            else if (next < -1) next = -1;
+            array[i] = next;
+          }
+        });
+        installAnalyserMethod('getByteTimeDomainData', function (array) {
+          for (let i = 0; i < array.length; i++) {
+            const next = array[i] + Math.round(tableNoise(timeByteTable, i));
+            array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
+          }
+        });
+      }
     }
 
     try {
