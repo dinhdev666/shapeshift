@@ -127,9 +127,23 @@
   function sampleFonts () {
     const fonts = (document && document.fonts) ? document.fonts : null;
     if (!fonts) return "no-fonts";
+    // FEAT-01: FontFaceSet.check() is only half the surface. A font the page
+    // cannot use is also visible through the width a 2D context measures for it,
+    // so the page-check asks both worlds for the same deterministic
+    // check/measureText pair. The MAIN sampler mirrors this shape/key order.
+    const measureArial = safe(function () {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.font = '16px Arial';
+      const metrics = ctx.measureText('ShapeShift');
+      const width = metrics ? metrics.width : null;
+      return typeof width === 'number' ? width : null;
+    }, null);
     return {
       size: (typeof fonts.size === 'number') ? fonts.size : null,
-      checkArial: safe(() => fonts.check('16px Arial'), null)
+      checkArial: safe(() => fonts.check('16px Arial'), null),
+      measureArial: measureArial
     };
   }
 
@@ -260,17 +274,38 @@
     return null;
   }
 
-  // FEAT-03: the surfaces content/page_world_injector.js can sample in the MAIN
-  // world. They are the cheap page-visible ones; the rest of the table (audio,
-  // fonts, webrtc, sensors, ...) has no MAIN equivalent to compare against, so a
-  // verdict for it would only ever be `unavailable`.
-  const MAIN_SAMPLE_IDS = ['canvas', 'webgl', 'screen', 'timezone', 'useragent'];
+  /**
+   * Whether a top-level sample means "this world could not answer".
+   * A sentinel/error string or a missing value is never comparable parity.
+   * @param {object|undefined} surface - One SURFACES entry.
+   * @param {*} sample - The sample a world returned.
+   * @returns {boolean} True when the sample is unavailable rather than a value.
+   */
+  function isUnavailableSample (surface, sample) {
+    if (sample === undefined || sample === null) return true;
+    if (typeof sample !== 'string') return false;
+    if (surface && surface.error === sample) return true;
+    return !!(surface && surface.unavailable &&
+      Object.prototype.hasOwnProperty.call(surface.unavailable, sample));
+  }
 
-  // FEAT-03: the MAIN-world sampler, bound by content/content_main.js, which is
-  // the only ISOLATED file that can reach the private MAIN bridge
-  // (ssStatsTracker.postToMain / onMainMessage). `null` in a realm that never
-  // bound one, in which case every verdict is `unavailable` - never a silent
-  // "match" for a world that was never asked.
+  // FEAT-03 / FEAT-01: the surfaces content/page_world_injector.js can sample in
+  // the MAIN world. Audio noise parity, font stacks and codec answers were the
+  // surfaces that could silently drift because the page-check never asked the
+  // page world for them. The order is stable: it is the order the report prints
+  // and the order the MAIN sampler is expected to answer. The remaining table
+  // entries (webrtc, sensors, ...) have no MAIN equivalent, so a verdict for
+  // them would only ever be `unavailable`.
+  const MAIN_SAMPLE_IDS = [
+    'canvas', 'webgl', 'screen', 'timezone', 'useragent',
+    'navigator', 'audio', 'fonts', 'media'
+  ];
+
+  // FEAT-03 / BUG-15: an explicit MAIN-world sampler override. Production does
+  // not set it: content/content_main.js publishes the stable request (it owns
+  // the private MAIN bridge) and resolveMainSampler() looks it up lazily. `null`
+  // in a realm with neither, in which case every verdict is `unavailable` -
+  // never a silent "match" for a world that was never asked.
   let mainSampler: ((ids: string[]) => Promise<Record<string, unknown> | null>) | null = null;
   /**
    * Bind the MAIN-world sampler the report uses.
