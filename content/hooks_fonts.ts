@@ -92,18 +92,22 @@
     const OS_FONTS = fontTable[personaOs] || fontTable.windows;
     for (let i = 0; i < OS_FONTS.length; i++) ALLOWED_FONTS.add(OS_FONTS[i].toLowerCase());
     const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
+    // IMP-03: both patterns were literals inside fontFamilyList, so every
+    // measureText/check call compiled them again. Neither carries `g`, so one
+    // hoisted copy per install is the same regex with no per-call allocation.
+    const FONT_SIZE_RE = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
+    const FONT_LINE_HEIGHT_GAP_RE = /\s+/;
 
     function fontFamilyList (font) {
       const text = String(font || '');
-      const marker = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
-      const match = marker.exec(text);
+      const match = FONT_SIZE_RE.exec(text);
       if (!match) return null;
       const prefix = text.slice(0, match.index + match[0].length);
       const rest = text.slice(match.index + match[0].length);
       const slash = rest.indexOf('/');
       let familyPart = rest;
       if (slash !== -1) {
-        const afterLineHeight = /\s+/.exec(rest.slice(slash));
+        const afterLineHeight = FONT_LINE_HEIGHT_GAP_RE.exec(rest.slice(slash));
         familyPart = afterLineHeight ? rest.slice(slash + afterLineHeight.index) : '';
       }
       const families = familyPart.split(',').map((part) => {
@@ -122,13 +126,17 @@
     function isMaskedFontRequest (font, parsedIn = undefined) {
       const parsed = parsedIn || fontFamilyList(font);
       if (!parsed || parsed.families.length === 0) return false;
+      // BUG-32: mask only when EVERY named family is one the persona does not
+      // resolve. A generic anywhere in the stack (`monospace, "Missing"`) or an
+      // allowed family (`Arial, "Segoe UI", sans-serif`) is a candidate a real
+      // engine resolves first, so the whole request stays native.
       for (let i = 0; i < parsed.families.length; i++) {
         const name = parsed.families[i].trim().toLowerCase();
         if (!name) continue;
-        if (GENERIC.has(name)) continue;
-        if (!ALLOWED_FONTS.has(name)) return true;
+        if (GENERIC.has(name)) return false;
+        if (ALLOWED_FONTS.has(name)) return false;
       }
-      return false;
+      return true;
     }
 
     // Hook canvas text measurement (used for font fingerprinting)
@@ -214,6 +222,11 @@
           const text = arguments.length > 1 ? arguments[1] : undefined;
           globalThis.ssJitterFull();
 
+          // BUG-28: `font` is required. A zero-argument call used to be
+          // forwarded as one explicit undefined (which WebIDL turns into the
+          // string "undefined"), answering a boolean where native throws
+          // TypeError. Delegate the short call untouched.
+          if (arguments.length === 0) return origCheck.apply(this, arguments);
           // FEAT-01: the old blanket false -> true upgrade claimed every font
           // the page asked about, which is itself the fingerprint (and it
           // contradicted measureText, which still measured the fallback width).

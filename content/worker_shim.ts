@@ -181,6 +181,13 @@
       // .timeZone` answered the persona zone while `.format()` still printed Paris.
       '  var iHost={locale:null,timeZone:null};',
       '  try{iHost.locale=new Intl.DateTimeFormat().resolvedOptions().locale||null;iHost.timeZone=new Intl.DateTimeFormat().resolvedOptions().timeZone||null;}catch(e){}',
+      // BUG-17: "explicit argument equals the host default" is NOT "no
+      // argument". Each instance records whether its locale / timeZone /
+      // calendar / numberingSystem was actually supplied, so resolvedOptions
+      // never rewrites an explicit host-default request while formatting keeps
+      // honouring it. Instances that did not come through the wrappers below
+      // have no record and are left untouched.
+      '  var iMeta=(typeof WeakMap==="function")?new WeakMap():null;',
       '  for(var ci=0;ci<IC.length;ci++){',
       '    var ICtor=(typeof Intl!=="undefined")?Intl[IC[ci]]:null;',
       '    var ipr=ICtor&&ICtor.prototype;',
@@ -189,7 +196,11 @@
       '      var iorig=proto.resolvedOptions;',
       '      var ihold={["resolvedOptions"](){',
       '        var o=iorig.call(this);',
-      '        try{if(P.locale&&(!o.locale||o.locale===iHost.locale))o.locale=P.locale;if(P.timeZone&&"timeZone" in o&&(!o.timeZone||o.timeZone===iHost.timeZone))o.timeZone=P.timeZone;}catch(e){}',
+      '        var m=iMeta&&this!==null&&(typeof this==="object"||typeof this==="function")?iMeta.get(this):undefined;',
+      '        try{',
+      '          if(m&&!m.locale&&P.locale&&(!o.locale||o.locale===iHost.locale))o.locale=P.locale;',
+      '          if(m&&!m.timeZone&&P.timeZone&&"timeZone" in o&&(!o.timeZone||o.timeZone===iHost.timeZone))o.timeZone=P.timeZone;',
+      '        }catch(e){}',
       '        return o;',
       '      }};',
       '      var ires=ihold.resolvedOptions;',
@@ -214,16 +225,38 @@
       // source text the identity guard answers with the native text. A `Proxy`
       // was tried first and rejected - `String(proxy)` prints an ANONYMOUS
       // `function () { [native code] }`, which is itself a tell.
-      '  if(P.locale){',
+      // BUG-17: the zone has to be mirrored even when the language surface is
+      // off (`shuffleLanguages` ships false). The constructors are wrapped when
+      // EITHER persona field is available; only the built-in formatting methods
+      // below require a persona locale.
+      '  if(P.locale||P.timeZone){',
       '    for(var cj=0;cj<IC.length;cj++){',
       '      var CN=IC[cj];',
       '      var CO=(typeof Intl!=="undefined")?Intl[CN]:null;',
       '      if(typeof CO!=="function")continue;',
       '      (function(name,orig){',
       '        var cwrap=function(locales,options){',
-      '          var usesDefault=arguments.length===0||locales===undefined||locales===null||(Array.isArray(locales)&&locales.length===0);',
-      '          if(usesDefault)return arguments.length<2?new orig(P.locale):new orig(P.locale,options);',
-      '          return new orig(locales,options);',
+      // BUG-17: `null` is an EXPLICIT (invalid) request, not "no argument" -
+      // the native constructor throws TypeError. Only an omitted/undefined or
+      // empty-list locale asks for the default that is being substituted.
+      '          var usesDefault=arguments.length===0||locales===undefined||(Array.isArray(locales)&&locales.length===0);',
+      // BUG-17: track what the caller actually supplied. Only a genuinely
+      // unspecified locale is replaced with the persona locale; an explicit
+      // locale equal to the host default (e.g. "en-US") is passed through so
+      // formatting and resolvedOptions agree. The same flag is recorded for
+      // options.timeZone/calendar/numberingSystem: explicit choices are never
+      // reported as persona defaults.
+      '          var opts=(options!==null&&typeof options==="object")?options:null;',
+      '          var explicit={locale:!usesDefault,timeZone:!!(opts&&opts.timeZone!==undefined),calendar:!!(opts&&opts.calendar!==undefined),numberingSystem:!!(opts&&opts.numberingSystem!==undefined)};',
+      '          var args=usesDefault?(P.locale?(arguments.length<2?[P.locale]:[P.locale,options]):Array.prototype.slice.call(arguments)):[locales,options];',
+      // BUG-17: `new orig(...)` dropped new.target, so `class X extends
+      // Intl.NumberFormat {}` returned a base-realm object instead of an X.
+      // Reflect.construct preserves the caller's new.target (or the native
+      // constructor for a plain call without `new`).
+      '          var target=(typeof new.target==="function")?new.target:orig;',
+      '          var inst=Reflect.construct(orig,args,target);',
+      '          if(iMeta){try{iMeta.set(inst,explicit);}catch(e){}}',
+      '          return inst;',
       '        };',
       // IMPROVEMENTS-M3: a native constructor's own `prototype` is non-writable,
       // while a `function`'s is writable, so the assignment above left a one-line
@@ -243,6 +276,7 @@
       // default" is answered with the persona's. Each wrapper declares the arity
       // the native member has (`localeCompare` 1, the rest 0) and reads the value
       // off `arguments`, because an arity is a fingerprint (GAP-48).
+      '    if(P.locale){',
       '    var LBM=[[Number.prototype,"toLocaleString",0],[typeof BigInt!=="undefined"?BigInt.prototype:null,"toLocaleString",0],[String.prototype,"localeCompare",1],[String.prototype,"toLocaleUpperCase",0],[String.prototype,"toLocaleLowerCase",0],[dp,"toLocaleString",0],[dp,"toLocaleDateString",0],[dp,"toLocaleTimeString",0]];',
       '    for(var lj=0;lj<LBM.length;lj++){',
       '      var LP=LBM[lj][0],LM=LP?LBM[lj][1]:null,LA=LBM[lj][2];',
@@ -257,6 +291,7 @@
       '        labs.set(lfn,nativeText(name));',
       '      })(LP,LM,LA);',
       '    }',
+      '    }',
       '  }',
       // IMP-06: WorkerNavigator exposes `userAgentData`, and this shim shadowed
       // every textual identity member except that one, so a worker reported the
@@ -270,7 +305,11 @@
       // reported a different platform. Derived from the persona platform
       // instead, and `model` is dropped: a desktop Chrome does not answer it.
       // This mirrors the same rule in content/page_world_injector.js.
-      '    var uPersonaHints=function(out){var pl=String(P.userAgentData.platform);if(pl==="Windows"||pl==="macOS"||pl==="Linux"){out.architecture="x86";out.bitness="64";out.wow64=false;}delete out.model;};',
+      // BUG-30: the worker realm derives the architecture and full version from
+      // the same persona record the page uses. A blanket x86 answer contradicted
+      // an Apple-silicon GPU persona, and leaving the host `uaFullVersion` in
+      // the copied dictionary leaked the real browser build through a worker.
+      '    var uPersonaHints=function(out,hints){out.architecture=String(P.userAgentData.architecture||"x86");out.bitness=String(P.userAgentData.bitness||"64");out.wow64=false;out.model="";var want=false;if(hints)for(var hi=0;hi<hints.length;hi++)if(String(hints[hi])==="uaFullVersion")want=true;if(want)out.uaFullVersion=P.userAgentData.uaFullVersion?String(P.userAgentData.uaFullVersion):"";};',
       '    var ub=Object.freeze(P.userAgentData.brands.map(function(b){return{brand:String(b.brand),version:String(b.version)};}));',
       '    var ureal=null;',
       '    try{ureal=navigator.userAgentData;}catch(e){}',
@@ -278,7 +317,7 @@
       '      var base=(ureal&&typeof ureal.getHighEntropyValues==="function")?ureal.getHighEntropyValues(hints):Promise.resolve({});',
       '      return base.then(function(v){',
       '        var out={};for(var k in v)out[k]=v[k];',
-      '        uPersonaHints(out);',
+      '        uPersonaHints(out,hints);',
       '        out.brands=ub;',
       '        out.platform=String(P.userAgentData.platform);',
       '        out.mobile=!!P.userAgentData.mobile;',
@@ -492,34 +531,60 @@
     return false;
   }
 
+  // BUG-14: the injector deletes the builder on every successful install, but a
+  // paused site, a failed bootstrap or a challenge that lands after the first
+  // two checks never runs the injector - so the named, non-native global stayed
+  // on `window` for the life of exactly the frames where being invisible
+  // matters most. Bound its lifetime: after this delay an UNCONSUMED builder
+  // removes itself. The TTL must outlast the async salt read + KDF + the
+  // opaque-frame retry window (the last retry fires at 1500 ms), hence 5 s; the
+  // injector still deletes it immediately on consumption, making the timer a
+  // no-op there.
+  var BUILDER_TTL_MS = 5000;
+
+  // Remove the global only if it is still the builder THIS file installed. A
+  // page that overwrote the property, or an injector that already consumed it,
+  // must not lose its own value to our timer.
+  function removeBuilderIfOurs(builder) {
+    try {
+      var desc = Object.getOwnPropertyDescriptor(globalThis, 'ssBuildWorkerShim');
+      if (!desc || desc.value !== builder) return;
+      delete globalThis.ssBuildWorkerShim;
+    } catch (_) { /* non-configurable: nothing else to do */ }
+  }
+
   // Deferred, and idempotent: the first pass covers the common challenge frame,
   // the second catches a challenge whose markup or platform script lands after
   // the MAIN-world injection. Both passes do nothing outside a challenge frame,
   // so a normal page keeps the global until the injector consumes it. Timers are
   // guarded: a sandboxed realm may have no `setTimeout`, and the builder global
   // deleting itself must never be the reason a realm throws.
-  function scheduleChallengeFrameCleanup() {
+  function scheduleChallengeFrameCleanup(builder) {
     var check = function () {
-      if (typeof globalThis.ssBuildWorkerShim !== 'function') return;
       if (!isChallengeDocument()) return;
-      try { delete globalThis.ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
+      removeBuilderIfOurs(builder);
     };
     try { setTimeout(check, 0); } catch (_) { /* no timer in this realm */ }
     try { setTimeout(check, 300); } catch (_) { /* no timer in this realm */ }
   }
-  scheduleChallengeFrameCleanup();
 
   // Expose the builder AND a wrapping entry point that validates before
   // returning source, so callers cannot accidentally skip the guard. The
   // property is defined non-enumerable: an enumerable global leaks the
   // extension's presence into the worker realm's key list.
+  var builder = function (persona) {
+    var source = buildWorkerShim(persona);
+    validateShim(source);
+    return source;
+  };
   Object.defineProperty(globalThis, 'ssBuildWorkerShim', {
-    value: function (persona) {
-      var source = buildWorkerShim(persona);
-      validateShim(source);
-      return source;
-    },
+    value: builder,
     writable: true,
+    enumerable: false,
     configurable: true
   });
+  scheduleChallengeFrameCleanup(builder);
+  try {
+    setTimeout(function () { removeBuilderIfOurs(builder); }, BUILDER_TTL_MS);
+  } catch (_) { /* no timer in this realm */ }
 })();

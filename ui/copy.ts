@@ -17,7 +17,12 @@ export type {};
  */
 function formatCount (value: unknown): string {
   const n = Number(value) || 0;
-  if (n >= 1e6) return (n / 1e6).toFixed(1).replace('.0', '') + 'M';
+  // BUG-18: thresholds were checked BEFORE rounding, so 999999 produced
+  // "1000K" (and 999950+ can round to "1.0M" after the K branch). Pick the
+  // unit from the value the rounding will actually print: anything that rounds
+  // to 1000.0K or more is already in the M range. 999950 is the first integer
+  // whose one-decimal K form rounds to 1000.0.
+  if (n >= 999950) return (n / 1e6).toFixed(1).replace('.0', '') + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1).replace('.0', '') + 'K';
   return String(n);
 }

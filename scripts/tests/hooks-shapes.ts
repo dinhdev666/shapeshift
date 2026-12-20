@@ -52,8 +52,9 @@
 // IMP-39 (hooks_fonts): the allowed-family lookup is a Set built at install and
 // `measureText` parses the shorthand once.
 //
-// IMP-55 (hooks_audio): a negative `startInChannel` must reach the native call
-// so the native RangeError stands.
+// BUG-21 (hooks_audio): a negative `startInChannel` wraps to a huge unsigned
+// offset and copies zero samples (Chromium semantics), so it is a no-op rather
+// than a clamped successful copy or a thrown RangeError.
 //
 // IMP-56 (hooks_fonts): `measureText()` with no argument forwards `arguments`
 // verbatim, so the native TypeError stands.
@@ -123,6 +124,12 @@ const NATIVES_A = `(function () {
   WebGLRenderingContext.prototype.VENDOR = 0x1F00;
   WebGLRenderingContext.prototype.RENDERER = 0x1F01;
   WebGLRenderingContext.prototype.getParameter = function (p) {
+    // Native WebIDL: GLenum is converted to unsigned long and the argument is
+    // required, so a missing argument throws and "37446" is the same enum as
+    // 37446.
+    if (arguments.length === 0) throw new TypeError('getParameter: 1 argument required');
+    if (typeof p === 'symbol') throw new TypeError('cannot convert Symbol to GLenum');
+    p = Number(p) >>> 0;
     // A context WITHOUT EXT_texture_filter_anisotropic answers null.
     if (p === 0x84E8) return null;
     // A host that cannot answer MAX_VIEWPORT_DIMS answers null.
@@ -133,16 +140,22 @@ const NATIVES_A = `(function () {
     if (p === 0x9999) return -0.5;
     if (p === 0x1F00) return 'WebKit';
     if (p === 0x1F01) return 'WebKit WebGL';
+    if (p === 0x9245) return 'REAL_VENDOR';
+    if (p === 0x9246) return 'REAL_RENDERER';
     return 0;
   };
   WebGLRenderingContext.prototype.getSupportedExtensions = function () {
+    this.__extCalls = (this.__extCalls || 0) + 1;
     return ['ANGLE_instanced_arrays', 'EXT_texture_filter_anisotropic',
       'EXT_disjoint_timer_query_webgl2'];
   };
   WebGLRenderingContext.prototype.getExtension = function (name) {
-    return { name: name };
+    if (arguments.length === 0) throw new TypeError('getExtension: 1 argument required');
+    if (typeof name === 'symbol') throw new TypeError('cannot convert Symbol to DOMString');
+    return { name: String(name) };
   };
-  WebGLRenderingContext.prototype.getShaderPrecisionFormat = function () {
+  WebGLRenderingContext.prototype.getShaderPrecisionFormat = function (shaderType, precisionType) {
+    if (arguments.length < 2) throw new TypeError('getShaderPrecisionFormat: 2 arguments required');
     return new WebGLShaderPrecisionFormat();
   };
   var g = globalThis;
@@ -163,7 +176,11 @@ const NATIVES_B = `(function () {
   function Navigator () {}
   function StorageManager () {}
   StorageManager.prototype.estimate = function () {
-    return Promise.resolve({ quota: 1000000000, usage: 500000 });
+    return Promise.resolve({
+      quota: 1000000000,
+      usage: 500000,
+      usageDetails: { indexedDB: 300000, caches: 150000, other: 50000 }
+    });
   };
   function Permissions () {}
   Permissions.prototype.query = function () {
@@ -171,8 +188,34 @@ const NATIVES_B = `(function () {
   };
   function MediaCapabilities () {}
   MediaCapabilities.prototype.decodingInfo = function () {
+    if (arguments.length === 0) throw new TypeError('decodingInfo: 1 argument required');
     return Promise.resolve({ supported: true, smooth: true, powerEfficient: true });
   };
+  function HTMLMediaElement () {}
+  HTMLMediaElement.prototype.canPlayType = function (type) {
+    if (arguments.length === 0) throw new TypeError('canPlayType: 1 argument required');
+    var text = String(type);
+    if (text.indexOf('probably') !== -1) return 'probably';
+    if (text.indexOf('maybe') !== -1) return 'maybe';
+    return '';
+  };
+  function MediaSource () {}
+  MediaSource.isTypeSupported = function (type) {
+    if (arguments.length === 0) throw new TypeError('isTypeSupported: 1 argument required');
+    return false;
+  };
+  function MediaRecorder () {}
+  MediaRecorder.isTypeSupported = function (type) {
+    if (arguments.length === 0) throw new TypeError('isTypeSupported: 1 argument required');
+    return false;
+  };
+  function RTCRtpSender () {}
+  RTCRtpSender.getCapabilities = function (kind) {
+    if (arguments.length === 0) throw new TypeError('getCapabilities: 1 argument required');
+    return { codecs: [{ mimeType: 'a/1' }, { mimeType: 'b/2' }, { mimeType: 'c/3' }] };
+  };
+  function RTCRtpReceiver () {}
+  RTCRtpReceiver.getCapabilities = RTCRtpSender.getCapabilities;
   function Performance () {}
   // Native arity 1, so the IMP-87 assertion can tell the native method from a
   // wrapper that re-declared the parameter.
@@ -192,6 +235,11 @@ const NATIVES_B = `(function () {
   g.Permissions = Permissions;
   g.MediaCapabilities = MediaCapabilities;
   g.Performance = Performance;
+  g.HTMLMediaElement = HTMLMediaElement;
+  g.MediaSource = MediaSource;
+  g.MediaRecorder = MediaRecorder;
+  g.RTCRtpSender = RTCRtpSender;
+  g.RTCRtpReceiver = RTCRtpReceiver;
   // Chromium carries these as ENUMERABLE prototype accessors and the instance
   // owns nothing, so that is the shape the realm reproduces.
   var holders = {
@@ -268,7 +316,10 @@ const NATIVES_C = `(function () {
 const NATIVES_D = `(function () {
   function FontFaceSet () {}
   FontFaceSet.prototype[Symbol.iterator] = function () { return [][Symbol.iterator](); };
-  FontFaceSet.prototype.check = function () { return true; };
+  FontFaceSet.prototype.check = function (font) {
+    if (arguments.length === 0) throw new TypeError('check: 1 argument required');
+    return true;
+  };
   function CanvasRenderingContext2D () {}
   // Chromium's measureText(text) has a REQUIRED argument, so the zero-argument
   // call throws a TypeError. The fixture reproduces that (and reports the text it
@@ -304,15 +355,14 @@ const NATIVES_E = `(function () {
   }
   AudioBuffer.prototype.getChannelData = function () { return this._data; };
   // The IDL shape: copyFromChannel(destination, channelNumber, startInChannel)
-  // rejects a bad destination and a missing channel with a TypeError, and a
-  // negative startInChannel with a RangeError. IMP-55 is only observable
-  // against a native that rejects.
+  // rejects a bad destination and a missing channel with a TypeError. The hook
+  // owns startInChannel now, so the fixture keeps the native write path for the
+  // non-negative case.
   AudioBuffer.prototype.copyFromChannel = function (destination, channelNumber, startInChannel) {
     if (arguments.length < 2 || !(destination instanceof Float32Array)) {
       throw new TypeError('bad copyFromChannel arguments');
     }
     var start = startInChannel === undefined ? 0 : startInChannel;
-    if (typeof start !== 'number' || start < 0) throw new RangeError('negative offset');
     for (var i = 0; i < destination.length; i++) destination[i] = this._data[start + i];
   };
   AudioBuffer.prototype.copyToChannel = function () { };
@@ -329,16 +379,47 @@ const NATIVES_F = `(function () {
   function MediaQueryList (query) {
     this._query = query;
     this._calls = [];
+    // Native-shaped listener bookkeeping: the hook has to preserve the
+    // (type, listener, options) triple it was given so removal matches.
+    this._listeners = [];
   }
   MediaQueryList.prototype.addEventListener = function (type, listener, options) {
     this._calls.push([type, listener, options, arguments.length]);
+    this._listeners.push([type, listener, options]);
   };
   MediaQueryList.prototype.removeEventListener = function (type, listener, options) {
     this._calls.push([type, listener, options, arguments.length]);
+    var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
+    for (var i = 0; i < this._listeners.length; i++) {
+      var entry = this._listeners[i];
+      var entryCapture = typeof entry[2] === 'boolean' ? entry[2] : !!(entry[2] && entry[2].capture);
+      if (entry[0] === type && entry[1] === listener && entryCapture === capture) {
+        this._listeners.splice(i, 1);
+        return;
+      }
+    }
+  };
+  MediaQueryList.prototype.addListener = function (listener) {
+    this._listeners.push(['change', listener, undefined]);
+  };
+  MediaQueryList.prototype.removeListener = function (listener) {
+    for (var i = 0; i < this._listeners.length; i++) {
+      if (this._listeners[i][1] === listener) { this._listeners.splice(i, 1); return; }
+    }
+  };
+  MediaQueryList.prototype.__fire = function (matches) {
+    var event = { target: this, currentTarget: this, matches: matches };
+    this._listeners.slice().forEach(function (entry) {
+      var listener = entry[1];
+      if (typeof listener === 'function') listener.call(this, event);
+      else if (listener && typeof listener.handleEvent === 'function') {
+        listener.handleEvent.call(listener, event);
+      }
+    }, this);
   };
   ['matches', 'media'].forEach(function (key) {
     Object.defineProperty(MediaQueryList.prototype, key, {
-      get: function () { return key === 'media' ? this._query : false; },
+      get: function () { return key === 'media' ? this._query : true; },
       enumerable: true, configurable: true
     });
   });
@@ -384,14 +465,25 @@ const NATIVES_G = `(function () {
       enumerable: true, configurable: true
     });
   });
-  MediaDeviceInfo.prototype.toJSON = function () { return {}; };
-  function RTCPeerConnection () {}
-  RTCPeerConnection.prototype.createOffer = function () { return Promise.resolve({}); };
-  RTCPeerConnection.prototype.createAnswer = function () { return Promise.resolve({}); };
-  RTCPeerConnection.prototype.setLocalDescription = function () { return Promise.resolve(); };
-  RTCPeerConnection.prototype.setRemoteDescription = function () { return Promise.resolve(); };
-  RTCPeerConnection.prototype.addIceCandidate = function () { return Promise.resolve(); };
+  // Native toJSON serializes the REAL fields, which is exactly the leak the
+  // ISOLATED proxy has to shadow with spoofed ones.
+  MediaDeviceInfo.prototype.toJSON = function () {
+    return { deviceId: this.deviceId, groupId: this.groupId, kind: this.kind, label: this.label };
+  };
+  function RTCPeerConnection (configuration) {
+    if (!new.target) throw new TypeError('Failed to construct RTCPeerConnection: use new');
+    Object.defineProperty(this, '__configuration', {
+      value: configuration || {}, writable: true, enumerable: false, configurable: true
+    });
+  }
+  RTCPeerConnection.prototype.createOffer = function () { return Promise.resolve({ type: 'offer', sdp: 'v=0\\r\\n' }); };
+  RTCPeerConnection.prototype.createAnswer = function () { return Promise.resolve({ type: 'answer', sdp: 'v=0\\r\\n' }); };
+  RTCPeerConnection.prototype.setLocalDescription = function (description) { return Promise.resolve(description); };
+  RTCPeerConnection.prototype.setRemoteDescription = function (description) { return Promise.resolve(description); };
+  RTCPeerConnection.prototype.addIceCandidate = function (candidate) { return Promise.resolve(candidate); };
   RTCPeerConnection.prototype.close = function () { };
+  RTCPeerConnection.generateCertificate = function () { return Promise.resolve({}); };
+  MediaDeviceInfo.__nativeGenerateCertificate = RTCPeerConnection.generateCertificate;
   function MediaDevices () {}
   MediaDevices.prototype.enumerateDevices = function () {
     return Promise.resolve([
@@ -553,6 +645,96 @@ export async function run (h) {
     h.assert('IMP-26: getExtension() answers null for a name the filtered list drops',
       ext.filteredOut === null && ext.allowed !== null,
       'filtered-out name answered ' + JSON.stringify(ext.filteredOut));
+
+    // BUG-27: pname and extension names are coerced by WebIDL before they reach
+    // the hook. String / boxed / valueOf objects must hit the same branches as
+    // the numeric enum, and getExtension must never hand back a live extension
+    // the filtered list no longer advertises.
+    const coerced = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      function attempt (fn) { try { return { value: fn() }; } catch (e) { return { error: e.name }; } }
+      return {
+        stringPname: gl.getParameter('37446'),
+        boxedPname: gl.getParameter(new String('37446')),
+        valueOfPname: gl.getParameter({ valueOf: function () { return 37446; } }),
+        symbolPname: attempt(function () { return gl.getParameter(Symbol('x')); }),
+        boxedExtension: gl.getExtension(new String('EXT_disjoint_timer_query_webgl2')),
+        toStringExtension: gl.getExtension({ toString: function () { return 'EXT_disjoint_timer_query_webgl2'; } }),
+        allowedBoxed: gl.getExtension(new String('ANGLE_instanced_arrays')),
+        allowedLower: gl.getExtension('angle_instanced_arrays'),
+        symbolExtension: attempt(function () { return gl.getExtension(Symbol('x')); })
+      };
+    })()`, realm);
+    h.assert('BUG-27: string, boxed and valueOf pnames are masked like the numeric enum',
+      coerced.stringPname !== 'REAL_RENDERER' && coerced.stringPname !== 'REAL_VENDOR' &&
+      coerced.boxedPname !== 'REAL_RENDERER' && coerced.boxedPname !== 'REAL_VENDOR' &&
+      coerced.valueOfPname !== 'REAL_RENDERER' && coerced.valueOfPname !== 'REAL_VENDOR' &&
+      typeof coerced.stringPname === 'string',
+      'string=' + coerced.stringPname + ' boxed=' + coerced.boxedPname +
+      ' valueOf=' + coerced.valueOfPname);
+    h.assert('BUG-27: a Symbol pname still throws the native TypeError',
+      coerced.symbolPname.error === 'TypeError',
+      'got ' + JSON.stringify(coerced.symbolPname));
+    h.assert('BUG-27: boxed and stringifiable extension names obey the allowlist',
+      coerced.boxedExtension === null && coerced.toStringExtension === null &&
+      coerced.allowedBoxed !== null && coerced.allowedBoxed.name === 'ANGLE_instanced_arrays',
+      'boxed=' + JSON.stringify(coerced.boxedExtension) + ' toString=' +
+      JSON.stringify(coerced.toStringExtension));
+    h.assert('BUG-27: extension allowlist matching is case-insensitive like MAIN',
+      coerced.allowedLower !== null, 'got ' + JSON.stringify(coerced.allowedLower));
+    const singleCoercion = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      var conversions = 0;
+      var pname = { valueOf: function () { conversions++; return 37446; } };
+      var value = gl.getParameter(pname);
+      return { conversions: conversions, masked: value !== 'REAL_RENDERER' };
+    })()`, realm);
+    h.assert('BUG-27: a pname object is coerced exactly once before the native call',
+      singleCoercion.conversions === 1 && singleCoercion.masked === true,
+      JSON.stringify(singleCoercion));
+    h.assert('BUG-27: a Symbol extension name still throws the native TypeError',
+      coerced.symbolExtension.error === 'TypeError',
+      'got ' + JSON.stringify(coerced.symbolExtension));
+
+    // BUG-28: a missing required argument reaches the native method and throws,
+    // instead of being forwarded as one explicit undefined.
+    const required = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      return {
+        parameter: attempt(function () { return gl.getParameter(); }),
+        extension: attempt(function () { return gl.getExtension(); }),
+        precisionZero: attempt(function () { return gl.getShaderPrecisionFormat(); }),
+        precisionOne: attempt(function () { return gl.getShaderPrecisionFormat(0x8B50); }),
+        validPrecision: gl.getShaderPrecisionFormat(0x8B50, 0x8B51).precision
+      };
+    })()`, realm);
+    h.assert('BUG-28: getParameter/getExtension/getShaderPrecisionFormat throw on missing arguments',
+      required.parameter === 'TypeError' && required.extension === 'TypeError' &&
+      required.precisionZero === 'TypeError' && required.precisionOne === 'TypeError' &&
+      typeof required.validPrecision === 'number',
+      JSON.stringify(required));
+
+    // IMP-03: the filtered + shuffled extension list is cached per context, but
+    // each call hands back a fresh slice so a caller's mutation cannot poison
+    // the next read.
+    const cachedExtensions = runInContext(`(function () {
+      var gl = new WebGLRenderingContext();
+      var a = gl.getSupportedExtensions();
+      var b = gl.getSupportedExtensions();
+      a.push('MUTATED');
+      var c = gl.getSupportedExtensions();
+      return {
+        fresh: a !== b,
+        sameOrder: a.slice(0, -1).join(',') === b.join(','),
+        mutationIsolated: c.indexOf('MUTATED') === -1,
+        allowedOnly: b.every(function (n) { return n !== 'EXT_disjoint_timer_query_webgl2'; })
+      };
+    })()`, realm);
+    h.assert('IMP-03: getSupportedExtensions returns a fresh slice of the cached persona list',
+      cachedExtensions.fresh && cachedExtensions.sameOrder &&
+      cachedExtensions.mutationIsolated && cachedExtensions.allowedOnly,
+      JSON.stringify(cachedExtensions));
 
     // IMP-34: a second injection does not redefine the useragent accessors.
     const platformAfterOne = runInContext(
@@ -755,6 +937,255 @@ export async function run (h) {
   }
 
   // ======================================================================
+  // Realm B3 - BUG-35 (storage estimate cap and usageDetails)
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js'], NATIVES_B);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true } }', 1);
+    const estimate = await runInContext('navigator.storage.estimate()', realm);
+    const detailSum = Object.keys(estimate.usageDetails)
+      .reduce((sum, key) => sum + estimate.usageDetails[key], 0);
+    h.assert('BUG-35: estimate() scales usageDetails to the reported usage and keeps every key',
+      estimate.usage <= estimate.quota && estimate.usage > 500000 &&
+      detailSum === estimate.usage &&
+      Object.keys(estimate.usageDetails).join(',') === 'indexedDB,caches,other' &&
+      estimate.usageDetails.indexedDB !== 300000,
+      JSON.stringify(estimate));
+    h.assert('BUG-35: the normalised quota stays at or above the 10 GiB floor',
+      estimate.quota >= 10 * 1024 * 1024 * 1024,
+      'quota=' + estimate.quota);
+  }
+  {
+    // Near-quota origin: the host already granted 10 GiB and usage is one byte
+    // below it, so adding the spread must cap at the quota instead of reporting
+    // usage > quota.
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js'], NATIVES_B);
+    const GB10 = 10 * 1024 * 1024 * 1024;
+    runInContext('StorageManager.prototype.estimate = function () { return Promise.resolve({' +
+      ' quota: ' + GB10 + ', usage: ' + (GB10 - 1) + ', ' +
+      'usageDetails: { indexedDB: ' + (GB10 - 2000) + ', caches: 1999 } }); };', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true } }', 1);
+    const estimate = await runInContext('navigator.storage.estimate()', realm);
+    const detailSum = estimate.usageDetails.indexedDB + estimate.usageDetails.caches;
+    h.assert('BUG-35: usage never exceeds the granted quota near the cap',
+      estimate.quota === GB10 && estimate.usage === GB10 && estimate.usage <= estimate.quota,
+      JSON.stringify(estimate));
+    h.assert('BUG-35: capped usageDetails still sum to the capped total',
+      detailSum === estimate.usage &&
+      Object.keys(estimate.usageDetails).join(',') === 'indexedDB,caches',
+      'sum=' + detailSum + ' usage=' + estimate.usage);
+  }
+  {
+    // The deprecated callback API applies the same capped usage rule.
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'content/hooks_detection.js'], NATIVES_B);
+    const GB10 = 10 * 1024 * 1024 * 1024;
+    runInContext('DeprecatedStorageQuota.prototype.queryUsageAndQuota = function (success) {' +
+      ' success(' + (GB10 - 1) + ', ' + GB10 + '); };', realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableDetectionResistance: true } }', 1);
+    const callback = runInContext(`(function () {
+      var seen = null;
+      navigator.webkitTemporaryStorage.queryUsageAndQuota(function (used, granted) {
+        seen = { used: used, granted: granted };
+      });
+      return seen;
+    })()`, realm);
+    h.assert('BUG-35: queryUsageAndQuota caps usage at the normalised quota',
+      callback.used === GB10 && callback.granted === GB10 && callback.used <= callback.granted,
+      JSON.stringify(callback));
+  }
+
+  // ======================================================================
+  // Realm B2 - BUG-28 / BUG-29 / BUG-31 / IMP-03 (media)
+  // ======================================================================
+  {
+    // Pick seeds from the realm's own hash: one where the av01 codec record
+    // claims support and one where it does not.
+    const probe = buildRealm();
+    loadInto(h, probe, ['core/hash.js'], NATIVES_B);
+    let supportSeed = null;
+    let noSupportSeed = null;
+    for (let seed = 1; seed < 500 && (supportSeed === null || noSupportSeed === null); seed++) {
+      const claims = runInContext('ssHashString(' + seed + " + ':codec:av01') % 5 === 0", probe);
+      if (claims && supportSeed === null) supportSeed = seed;
+      if (!claims && noSupportSeed === null) noSupportSeed = seed;
+    }
+    h.assert('BUG-29: the probe finds a supporting and a non-supporting seed',
+      supportSeed !== null && noSupportSeed !== null,
+      'support=' + supportSeed + ' noSupport=' + noSupportSeed);
+
+    const mediaRealm = (seed) => {
+      const r = buildRealm();
+      loadInto(h, r, ['core/hash.js', 'content/hooks_media.js'], NATIVES_B);
+      runInContext('globalThis.__counts = []; globalThis.ssStatsTracker = ' +
+        '{ increment: function (name) { globalThis.__counts.push(name); } };', r);
+      install(r, '{ seed: ' + seed + ', config: { debug: false, ' +
+        'enableMediaProtection: true } }', 1);
+      return r;
+    };
+
+    const message = 'video/mp4; codecs="av01.0.04M.08"';
+    for (const order of ['forward', 'reverse']) {
+      const claimsRealm = mediaRealm(supportSeed);
+      const answers = runInContext(`(function () {
+        var message = ${JSON.stringify(message)};
+        var el = Object.create(HTMLMediaElement.prototype);
+        var mse = MediaSource.isTypeSupported(message);
+        var rec = MediaRecorder.isTypeSupported(message);
+        var can = HTMLMediaElement.prototype.canPlayType.call(el, message);
+        return { mse: mse, rec: rec, can: can, counts: __counts.slice() };
+      })()`, claimsRealm);
+      // Both call orders are the same stateless decision; the reverse run is
+      // verified by evaluating in the opposite textual order.
+      const reverseAnswers = order === 'reverse'
+        ? runInContext(`(function () {
+            var message = ${JSON.stringify(message)};
+            var el = Object.create(HTMLMediaElement.prototype);
+            var can = HTMLMediaElement.prototype.canPlayType.call(el, message);
+            var mse = MediaSource.isTypeSupported(message);
+            var rec = MediaRecorder.isTypeSupported(message);
+            return { mse: mse, rec: rec, can: can, counts: __counts.slice(-3) };
+          })()`, mediaRealm(supportSeed))
+        : null;
+      const chosen = order === 'reverse' ? reverseAnswers : answers;
+      h.assert('BUG-29 (' + order + '): a claiming codec is probably/true/true in all three APIs',
+        chosen.can === 'probably' && chosen.mse === true && chosen.rec === true,
+        JSON.stringify(chosen));
+      if (order === 'forward') {
+        h.assert('BUG-29: MediaRecorder.isTypeSupported counts mediaCodecReads',
+          answers.counts.filter((c) => c === 'mediaCodecReads').length === 3,
+          JSON.stringify(answers.counts));
+      }
+    }
+
+    const noClaims = mediaRealm(noSupportSeed);
+    const negatives = runInContext(`(function () {
+      var message = ${JSON.stringify(message)};
+      var el = Object.create(HTMLMediaElement.prototype);
+      return {
+        can: HTMLMediaElement.prototype.canPlayType.call(el, message),
+        mse: MediaSource.isTypeSupported(message),
+        rec: MediaRecorder.isTypeSupported(message),
+        maybe: HTMLMediaElement.prototype.canPlayType.call(el, 'maybe ' + message),
+        probably: HTMLMediaElement.prototype.canPlayType.call(el, 'probably ' + message)
+      };
+    })()`, noClaims);
+    h.assert('BUG-29: a non-claiming codec never upgrades and a native probably is never downgraded',
+      negatives.can === '' && negatives.mse === false && negatives.rec === false &&
+      negatives.maybe === 'maybe' && negatives.probably === 'probably',
+      JSON.stringify(negatives));
+
+    const claimMaybe = runInContext(`(function () {
+      var el = Object.create(HTMLMediaElement.prototype);
+      return HTMLMediaElement.prototype.canPlayType.call(el, 'maybe ${message}');
+    })()`, mediaRealm(supportSeed));
+    h.assert('BUG-29: a claiming codec upgrades native maybe to probably',
+      claimMaybe === 'probably', 'got ' + claimMaybe);
+
+    const shortCalls = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      var el = Object.create(HTMLMediaElement.prototype);
+      return {
+        can: attempt(function () { return HTMLMediaElement.prototype.canPlayType.call(el); }),
+        mse: attempt(function () { return MediaSource.isTypeSupported(); }),
+        rec: attempt(function () { return MediaRecorder.isTypeSupported(); })
+      };
+    })()`, mediaRealm(supportSeed));
+    h.assert('BUG-28: media codec methods throw on zero arguments like the native',
+      shortCalls.can === 'TypeError' && shortCalls.mse === 'TypeError' &&
+      shortCalls.rec === 'TypeError',
+      JSON.stringify(shortCalls));
+
+    // BUG-31: decodingInfo must resolve despite unserializable extras and key
+    // the roll by VALUES (a mutated dictionary answers its new values).
+    const decodeRealm = mediaRealm(SEED);
+    const decodeKey = (video, audio, type) => JSON.stringify({
+      type: type,
+      video: {
+        contentType: video.contentType, width: video.width, height: video.height,
+        bitrate: video.bitrate, framerate: video.framerate
+      },
+      audio: {
+        contentType: audio.contentType, channels: audio.channels,
+        bitrate: audio.bitrate, samplerate: audio.samplerate
+      }
+    });
+    const flipSeed = (() => {
+      for (let seed = 1; seed < 5000; seed++) {
+        const video = { contentType: 'video/mp4; codecs="av01.0.04M.08"', width: 1920, height: 1080, bitrate: 2000000, framerate: 30 };
+        const audio = { contentType: 'audio/mp4; codecs="opus"', channels: 2, bitrate: 128000, samplerate: 48000 };
+        const key = decodeKey(video, audio, 'file');
+        if (runInContext('ssHashString(' + seed + ' + ' + JSON.stringify(':power:' + key) + ') / 4294967296 < 0.1', probe)) {
+          return { seed, video, audio, key };
+        }
+      }
+      return null;
+    })();
+    h.assert('BUG-31: a seed with a flipping decodingInfo key exists', flipSeed !== null);
+    if (flipSeed) {
+      const rollRealm = mediaRealm(flipSeed.seed);
+      const flip = await runInContext(`(async function () {
+        var video = ${JSON.stringify(flipSeed.video)};
+        var audio = ${JSON.stringify(flipSeed.audio)};
+        var configuration = { type: 'file', video: video, audio: audio };
+        var circular = {}; circular.self = circular;
+        configuration.extra = circular;
+        configuration.extraBig = BigInt(42);
+        Object.defineProperty(configuration, 'throwing', {
+          enumerable: true, get: function () { throw new Error('boom'); }
+        });
+        var first = await navigator.mediaCapabilities.decodingInfo(configuration);
+        // Mutate the SAME object to values whose key does not flip.
+        video.contentType = 'video/webm; codecs="vp9"';
+        var second = await navigator.mediaCapabilities.decodingInfo(configuration);
+        var third = await navigator.mediaCapabilities.decodingInfo({
+          type: 'file', video: video, audio: audio
+        });
+        return { first: first.powerEfficient, second: second.powerEfficient,
+          third: third.powerEfficient };
+      })()`, rollRealm);
+      h.assert('BUG-31: circular/BigInt/throwing extras do not reject decodingInfo',
+        flip.first === false && flip.third === flip.second,
+        JSON.stringify(flip));
+      h.assert('BUG-31: the power roll is value-keyed, so mutating one config changes the answer',
+        flip.first !== flip.second,
+        'same object reuse answered ' + flip.first + ' twice');
+    }
+    const zeroDecode = await runInContext(`navigator.mediaCapabilities.decodingInfo()
+      .then(function () { return 'resolved'; }, function (e) { return e.name; })`, decodeRealm);
+    h.assert('BUG-28: decodingInfo without its required argument rejects like the native',
+      zeroDecode === 'TypeError', 'got ' + zeroDecode);
+
+    // IMP-03: with no hash available, stableRoll's old fallback of 1 put the RTP
+    // codec swap index one past the end and produced an undefined entry. The
+    // bounded fallback keeps every entry defined, and a zero-argument
+    // getCapabilities still throws the native TypeError.
+    const noHashRealm = buildRealm();
+    loadInto(h, noHashRealm, ['content/hooks_media.js'], NATIVES_B);
+    install(noHashRealm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableMediaProtection: true } }', 1);
+    const rtp = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      var caps = RTCRtpSender.getCapabilities('audio');
+      return {
+        length: caps.codecs.length,
+        allDefined: caps.codecs.every(function (c) { return !!c && typeof c.mimeType === 'string'; }),
+        zero: attempt(function () { return RTCRtpSender.getCapabilities(); })
+      };
+    })()`, noHashRealm);
+    h.assert('IMP-03: the missing-hash RTP fallback never produces undefined codec entries',
+      rtp.length === 3 && rtp.allDefined === true,
+      JSON.stringify(rtp));
+    h.assert('BUG-28: getCapabilities throws on a missing required kind',
+      rtp.zero === 'TypeError', 'got ' + rtp.zero);
+  }
+
+  // ======================================================================
   // Realm C - IMP-21 / IMP-34 (sensors)
   // ======================================================================
   {
@@ -852,6 +1283,40 @@ export async function run (h) {
     h.assert('IMP-39: a masked family still measures as monospace',
       masked.masked === masked.mono,
       'masked ' + masked.masked + ' vs monospace ' + masked.mono);
+
+    // BUG-32: masking applies only when every named family is unavailable on
+    // the persona OS. A generic or an allowed family anywhere in the stack is a
+    // candidate the real engine resolves, so the request stays native.
+    const stacks = runInContext(`(function () {
+      var fonts = document.fonts;
+      var ctx = document.createElement('canvas').getContext('2d');
+      function width (font, text) {
+        ctx.font = font;
+        return ctx.measureText(text).width;
+      }
+      return {
+        disallowedOnly: fonts.check('12px "Helvetica", "Missing"'),
+        allowedFirst: fonts.check('12px Arial, "Helvetica"'),
+        genericFirst: fonts.check('12px monospace, "Helvetica"'),
+        genericSans: fonts.check('20px Arial, "Helvetica", sans-serif'),
+        measuredDisallowed: width('20px "Helvetica"', 'abc'),
+        measuredAllowedFirst: width('20px Arial, "Helvetica", sans-serif', 'abc'),
+        measuredGenericFirst: width('20px monospace, "Helvetica"', 'abc'),
+        checkZero: (function () { try { fonts.check(); return 'returned'; } catch (e) { return e.name; } })()
+      };
+    })()`, realm);
+    h.assert('BUG-32: check() masks only a stack with no generic or allowed family',
+      stacks.disallowedOnly === false && stacks.allowedFirst === true &&
+      stacks.genericFirst === true && stacks.genericSans === true,
+      'disallowed=' + stacks.disallowedOnly + ' allowedFirst=' + stacks.allowedFirst +
+      ' genericFirst=' + stacks.genericFirst + ' genericSans=' + stacks.genericSans);
+    h.assert('BUG-32: measureText substitutes only a wholly disallowed stack',
+      stacks.measuredDisallowed === stacks.measuredGenericFirst &&
+      stacks.measuredAllowedFirst === 3,
+      'disallowed=' + stacks.measuredDisallowed + ' allowedFirst=' +
+      stacks.measuredAllowedFirst + ' mono=' + stacks.measuredGenericFirst);
+    h.assert('BUG-28: FontFaceSet.check() without its required argument throws',
+      stacks.checkZero === 'TypeError', 'got ' + stacks.checkZero);
   }
 
   // ======================================================================
@@ -881,18 +1346,19 @@ export async function run (h) {
       'fill ' + stable.fill + ', set ' + stable.set + ', map ' + stable.map +
       ', join ' + stable.join);
 
-    // IMP-55: a negative `startInChannel` must reach the native call, so the
-    // native RangeError stands instead of a clamped successful copy.
+    // BUG-21: a negative startInChannel is an unsigned wrap (huge), so the
+    // native bound copies zero samples - no throw and no clamped copy from 0.
     const negative = runInContext(`(function () {
       var buffer = new AudioBuffer(8);
-      var name = null;
-      try { buffer.copyFromChannel(new Float32Array(2), 0, -1); }
-      catch (e) { name = e && e.name; }
-      return name;
+      var out = new Float32Array([7, 7]);
+      var threw = null;
+      try { buffer.copyFromChannel(out, 0, -1); }
+      catch (e) { threw = e && e.name; }
+      return { threw: threw, untouched: out[0] === 7 && out[1] === 7 };
     })()`, realm);
-    h.assert('IMP-55: a negative copyFromChannel offset reaches the native call',
-      negative === 'RangeError',
-      'the call answered ' + negative + ' - a negative offset was clamped to 0');
+    h.assert('BUG-21: a negative copyFromChannel offset copies nothing and does not throw',
+      negative.threw === null && negative.untouched === true,
+      JSON.stringify(negative));
     const positive = runInContext(`(function () {
       var buffer = new AudioBuffer(8);
       var view = buffer.getChannelData(0);
@@ -900,7 +1366,7 @@ export async function run (h) {
       buffer.copyFromChannel(out, 0, 3);
       return Math.abs(out[0] - view[3]) < 1e-6 && Math.abs(out[1] - view[4]) < 1e-6;
     })()`, realm);
-    h.assert('IMP-55: a non-negative offset still copies the noised samples',
+    h.assert('BUG-21: a non-negative offset still copies the noised samples',
       positive === true,
       'copyFromChannel(dest, 0, 3) disagreed with getChannelData');
   }
@@ -951,6 +1417,121 @@ export async function run (h) {
       mql.add === true && mql.remove === true,
       'addEventListener stable ' + mql.add + ', removeEventListener stable ' +
       mql.remove);
+
+    // BUG-23: the modern API is (type, listener, options). The callback must be
+    // wrapped (so its event.target/currentTarget/matches are the spoofed ones),
+    // options must survive verbatim, and removal must map back to the wrapper
+    // the native list actually holds.
+    const modern = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: coarse)');
+      var seen = null;
+      var options = { once: true };
+      var listener = function (event) {
+        seen = {
+          self: this === list,
+          target: event.target === list,
+          currentTarget: event.currentTarget === list,
+          matches: event.target.matches,
+          eventMatches: event.matches
+        };
+      };
+      list.addEventListener('change', listener, options);
+      var stored = list._calls[list._calls.length - 1];
+      list.__fire(false);
+      list.removeEventListener('change', listener, options);
+      return {
+        seen: seen,
+        type: stored[0],
+        argc: stored[3],
+        optionsSame: stored[2] === options,
+        remaining: list._listeners.length
+      };
+    })()`, realm);
+    h.assert('BUG-23: the modern listener observes the spoofed list as target',
+      modern.seen && modern.seen.self && modern.seen.target && modern.seen.currentTarget &&
+      modern.seen.matches === false && modern.seen.eventMatches === false,
+      JSON.stringify(modern.seen));
+    h.assert('BUG-23: addEventListener keeps (type, listener, options) intact',
+      modern.type === 'change' && modern.argc === 3 && modern.optionsSame === true,
+      'type=' + modern.type + ' argc=' + modern.argc + ' options=' + modern.optionsSame);
+    h.assert('BUG-23: removeEventListener maps back to the installed wrapper',
+      modern.remaining === 0,
+      modern.remaining + ' listener(s) still registered');
+
+    const handleEvent = runInContext(`(function () {
+      var list = window.matchMedia('(hover: none)');
+      var seen = null;
+      var objectListener = { handleEvent: function (event) {
+        seen = { self: this === objectListener, target: event.target === list,
+          matches: event.target.matches };
+      } };
+      list.addEventListener('change', objectListener, true);
+      var stored = list._calls[list._calls.length - 1];
+      list.__fire(true);
+      list.removeEventListener('change', objectListener, true);
+      return { seen: seen, wrapped: stored[1] !== objectListener,
+        remaining: list._listeners.length };
+    })()`, realm);
+    h.assert('BUG-23: {handleEvent} listeners are wrapped and delivered the spoofed event',
+      handleEvent.seen && handleEvent.seen.self && handleEvent.seen.target &&
+      handleEvent.seen.matches === false && handleEvent.wrapped === true,
+      JSON.stringify(handleEvent.seen));
+    h.assert('BUG-23: an object listener is removed by its original identity',
+      handleEvent.remaining === 0,
+      handleEvent.remaining + ' listener(s) still registered');
+
+    const capturePair = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: coarse)');
+      function listener () {}
+      list.addEventListener('change', listener, true);
+      list.addEventListener('change', listener, false);
+      var first = list._listeners[0][1];
+      var second = list._listeners[1][1];
+      list.removeEventListener('change', listener, false);
+      return {
+        distinctWrappers: first !== second,
+        remaining: list._listeners.length,
+        keptFirst: list._listeners[0][1] === first
+      };
+    })()`, realm);
+    h.assert('BUG-23: capture:true and capture:false get distinct wrappers and remove maps to the right one',
+      capturePair.distinctWrappers === true && capturePair.remaining === 1 &&
+      capturePair.keptFirst === true,
+      JSON.stringify(capturePair));
+
+    const legacy = runInContext(`(function () {
+      var list = window.matchMedia('(pointer: fine)');
+      var seen = null;
+      var listener = function (event) { seen = event.target.matches; };
+      list.addListener(listener);
+      list.__fire(false);
+      list.removeListener(listener);
+      return { seen: seen, remaining: list._listeners.length };
+    })()`, realm);
+    h.assert('BUG-23: the legacy addListener pair wraps and removes the callback',
+      legacy.seen === true && legacy.remaining === 0,
+      'matches=' + legacy.seen + ' remaining=' + legacy.remaining);
+
+    const grammar = runInContext(`(function () {
+      var mm = function (q) { return window.matchMedia(q).matches; };
+      return {
+        coarse: mm('(pointer: coarse)'),
+        fine: mm('(pointer: fine)'),
+        or: mm('(pointer: coarse), (hover: hover)'),
+        negated: mm('not (pointer: coarse)'),
+        negatedFalse: mm('not (hover: hover)'),
+        screenAnd: mm('screen and (pointer: fine)'),
+        fallback: mm('(pointer: coarse) and (min-width: 100px)')
+      };
+    })()`, realm);
+    h.assert('BUG-23: comma alternatives are OR and not negates the spoofed feature',
+      grammar.coarse === false && grammar.fine === true && grammar.or === true &&
+      grammar.negated === true && grammar.negatedFalse === false &&
+      grammar.screenAnd === true,
+      JSON.stringify(grammar));
+    h.assert('BUG-23: unsupported grammar falls back to the native answer',
+      grammar.fallback === true,
+      'the evaluator rewrote a query it does not understand: ' + grammar.fallback);
   }
 
   // ======================================================================
@@ -987,6 +1568,124 @@ export async function run (h) {
       device.id !== 'device-1',
       'own names ' + device.ownNames + ', keys ' + device.keys +
       ', instanceof ' + device.isInfo + ', id ' + device.id);
+
+    // BUG-25: toJSON/JSON.stringify must answer the spoofed fields, not the
+    // real ones the native toJSON on the Proxy target would serialize.
+    const serialized = await runInContext(`navigator.mediaDevices.enumerateDevices()
+      .then(function (devices) {
+        var d = devices[0];
+        var parsed = JSON.parse(JSON.stringify(d));
+        var direct = d.toJSON();
+        return {
+          parsed: parsed,
+          direct: direct,
+          id: d.deviceId,
+          groupId: d.groupId,
+          label: d.label,
+          stable: d.toJSON === d.toJSON,
+          name: d.toJSON.name,
+          length: d.toJSON.length,
+          arrayParsed: JSON.parse(JSON.stringify(devices))[0]
+        };
+      })`, realm);
+    h.assert('BUG-25: JSON.stringify and toJSON answer the spoofed device fields',
+      serialized.parsed.deviceId === serialized.id &&
+      serialized.parsed.groupId === serialized.groupId &&
+      serialized.parsed.label === serialized.label &&
+      serialized.parsed.label !== 'FaceTime HD Camera' &&
+      serialized.parsed.deviceId !== 'device-1' &&
+      serialized.direct.deviceId === serialized.id &&
+      serialized.arrayParsed.label === serialized.label,
+      JSON.stringify(serialized));
+    h.assert('BUG-25: the proxy toJSON is stable, named and zero-arity like the native',
+      serialized.stable === true && serialized.name === 'toJSON' && serialized.length === 0,
+      'stable=' + serialized.stable + ' name=' + serialized.name + ' length=' + serialized.length);
+
+    // BUG-33: native constructor contract, subclassing, prototype methods and
+    // static shape.
+    const rtcShape = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'returned'; } catch (e) { return e.name; } }
+      var pc = new RTCPeerConnection({});
+      var members = ['createOffer', 'createAnswer', 'setLocalDescription',
+        'setRemoteDescription', 'addIceCandidate'];
+      var ownEnumerable = Object.keys(pc);
+      var sameAsProto = members.every(function (name) {
+        return typeof pc[name] === 'function' &&
+          pc[name] === RTCPeerConnection.prototype[name] &&
+          ssStealth.isPatched(pc[name]);
+      });
+      var arities = members.map(function (name) { return RTCPeerConnection.prototype[name].length; }).join(',');
+      class Sub extends RTCPeerConnection {}
+      var sub = new Sub();
+      return {
+        bare: attempt(function () { return RTCPeerConnection(); }),
+        ownEnumerable: ownEnumerable.length,
+        sameAsProto: sameAsProto,
+        arities: arities,
+        constructorIdentity: pc.constructor === RTCPeerConnection &&
+          RTCPeerConnection.prototype.constructor === RTCPeerConnection,
+        instanceofBase: pc instanceof RTCPeerConnection,
+        subIsSub: sub instanceof Sub,
+        subIsBase: sub instanceof RTCPeerConnection,
+        subProto: Object.getPrototypeOf(sub) === Sub.prototype,
+        staticSame: RTCPeerConnection.generateCertificate === MediaDeviceInfo.__nativeGenerateCertificate,
+        staticEnumerable: Object.prototype.propertyIsEnumerable.call(RTCPeerConnection, 'generateCertificate')
+      };
+    })()`, realm);
+    h.assert('BUG-33: a bare RTCPeerConnection() call throws like the native constructor',
+      rtcShape.bare === 'TypeError', 'got ' + rtcShape.bare);
+    h.assert('BUG-33: subclassing preserves new.target and instance prototype identity',
+      rtcShape.subIsSub === true && rtcShape.subIsBase === true && rtcShape.subProto === true &&
+      rtcShape.instanceofBase === true && rtcShape.constructorIdentity === true,
+      JSON.stringify(rtcShape));
+    h.assert('BUG-33: methods live on the prototype with native names, arity and stable identity',
+      rtcShape.ownEnumerable === 0 && rtcShape.sameAsProto === true &&
+      rtcShape.arities === '0,0,0,1,0',
+      'own=' + rtcShape.ownEnumerable + ' same=' + rtcShape.sameAsProto +
+      ' arities=' + rtcShape.arities);
+    h.assert('BUG-33: the static generateCertificate keeps its native identity and flags',
+      rtcShape.staticSame === true && rtcShape.staticEnumerable === true,
+      JSON.stringify(rtcShape));
+
+    // BUG-25: enumerateDevices is gated on enableMediaDeviceProtection alone,
+    // independently of enableWebRTCProtection.
+    const mediaOnly = buildRealm();
+    loadInto(h, mediaOnly, ['core/hash.js', 'content/hooks_webrtc.js'], NATIVES_G);
+    const nativeRtc = runInContext('RTCPeerConnection', mediaOnly);
+    const nativeEnumerate = runInContext('MediaDevices.prototype.enumerateDevices', mediaOnly);
+    install(mediaOnly, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableWebRTCProtection: false, enableMediaDeviceProtection: true } }', 1);
+    const mediaOnlyState = await runInContext(`(function () {
+      return navigator.mediaDevices.enumerateDevices().then(function (devices) {
+        return {
+          id: devices[0].deviceId,
+          label: devices[0].label
+        };
+      });
+    })()`, mediaOnly);
+    mediaOnlyState.rtcUntouched = runInContext('RTCPeerConnection', mediaOnly) === nativeRtc;
+    mediaOnlyState.enumeratePatched =
+      runInContext('MediaDevices.prototype.enumerateDevices', mediaOnly) !== nativeEnumerate;
+    h.assert('BUG-25: media-only config still spoofs enumerateDevices and leaves RTCPeerConnection native',
+      mediaOnlyState.rtcUntouched === true && mediaOnlyState.enumeratePatched === true &&
+      mediaOnlyState.id !== 'device-1' && mediaOnlyState.label !== 'FaceTime HD Camera',
+      JSON.stringify(mediaOnlyState));
+    h.assert('BUG-25: the native constructor really was the fixture value',
+      nativeRtc === runInContext('RTCPeerConnection', mediaOnly) &&
+      nativeEnumerate !== runInContext('MediaDevices.prototype.enumerateDevices', mediaOnly),
+      'fixture reference mismatch');
+
+    const webrtcOnly = buildRealm();
+    loadInto(h, webrtcOnly, ['core/hash.js', 'content/hooks_webrtc.js'], NATIVES_G);
+    const webrtcNativeEnumerate = runInContext('MediaDevices.prototype.enumerateDevices', webrtcOnly);
+    const webrtcNativeRtc = runInContext('RTCPeerConnection', webrtcOnly);
+    install(webrtcOnly, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableWebRTCProtection: true, enableMediaDeviceProtection: false } }', 1);
+    h.assert('BUG-25: a WebRTC-only config patches RTCPeerConnection and leaves enumerateDevices native',
+      runInContext('RTCPeerConnection', webrtcOnly) !== webrtcNativeRtc &&
+      runInContext('MediaDevices.prototype.enumerateDevices', webrtcOnly) === webrtcNativeEnumerate,
+      'webrtc patched=' + (runInContext('RTCPeerConnection', webrtcOnly) !== webrtcNativeRtc) +
+      ' enumerate same=' + (runInContext('MediaDevices.prototype.enumerateDevices', webrtcOnly) === webrtcNativeEnumerate));
   }
 
   // ======================================================================
@@ -1082,8 +1781,10 @@ export async function run (h) {
       fontsSrc.includes('ALLOWED_FONTS.add(');
     const measureBody = extractBlock(fontsSrc,
       'CanvasProto.measureText = function', 'origMeasureText.apply(this, arguments);');
+    // BUG-32: the mask check now returns true only after confirming every
+    // family is disallowed, so its closing statement is `return true;`.
     const maskedBody = extractBlock(fontsSrc, 'function isMaskedFontRequest (',
-      'return false;\n    }');
+      'return true;\n    }');
     h.assert('IMP-39: the allowed-family lookup is a Set built once at install',
       allowedSet && maskedBody !== '' && maskedBody.indexOf('.indexOf(') === -1,
       'set at install ' + allowedSet + ', no per-call indexOf ' +
@@ -1188,4 +1889,34 @@ export async function run (h) {
       timingUses.length === 0,
       'still open-coded in: ' + timingUses.map((file) => file.rel).join(', '));
   }
+  // ======================================================================
+  // BUG-36 - navigator.languages is one frozen instance
+  // ======================================================================
+  {
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_navigator.js'], NATIVES_A);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableNavigatorFuzz: true, enableTimezoneProtection: true, ' +
+      'navigator: { shuffleLanguages: true } } }', 1);
+    const langs = runInContext(`(function () {
+      var a = navigator.languages;
+      var b = navigator.languages;
+      var threw = false;
+      try { a.push('xx'); } catch (e) { threw = true; }
+      return {
+        same: a === b,
+        frozen: Object.isFrozen(a),
+        pushThrew: threw,
+        firstMatches: navigator.language === a[0],
+        length: a.length,
+        intact: navigator.languages.length === a.length
+      };
+    })()`, realm);
+    h.assert('BUG-36: navigator.languages returns one frozen instance across reads',
+      langs.same === true && langs.frozen === true && langs.pushThrew === true &&
+      langs.firstMatches === true && langs.intact === true && langs.length > 0,
+      JSON.stringify(langs));
+  }
+
 }

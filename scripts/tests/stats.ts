@@ -1,22 +1,31 @@
-// Statistics tracker: the SS_STAT window channel is page-writable, so every
-// shape it accepts has to be bounded.
-//
-// GAP-10: the batched `counts` shape has been capped per message AND per flush
-// window since SHAPE-16, but the single-category shape
-// (`{type:'SS_STAT', protocol:1, category:'canvasReads'}`) fell through to the
-// uncapped `increment()`. No producer in the tree emits that shape -
-// page_world_injector.js always posts `counts` - so a loop over it was a free
-// way to inflate a number the popup and the About pane display.
+// Statistics tracker: BUG-16 moved the MAIN-world bridge to the private
+// transferred MessagePort ONLY. The old window `message` fallback was
+// page-writable before bootstrap finished, and its 10k-per-category budget then
+// throttled trusted port traffic. Every delivery below therefore goes through
+// the port fixture (never `window.postMessage`); trusted traffic must arrive
+// uncapped, capped/forged window traffic must be ignored, fractional counts are
+// floored, and the HOOK_STATUS forward must handle a rejected send.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 
-export const name = 'stats tracker (SS_STAT budget)';
+export const name = 'stats tracker (private port)';
 
 const ORIGIN = 'https://ws-stats.test';
-// Mirrors MAX_COUNTS_PER_MESSAGE in content/stats_tracker.js: one flush window
-// may add at most this much to one category, whatever the message rate.
-const WINDOW_BUDGET = 10000;
+/**
+ * One synchronous MessagePort end. `postMessage` delivers to the other end's
+ * `onmessage` exactly as the browser's structured clone would (the fixture
+ * shares object references, which is enough for plain data assertions).
+ * @returns {{onmessage: Function|null, postMessage: Function, close: Function}}
+ */
+function makePort () {
+  const port: any = {
+    onmessage: null,
+    postMessage: null,
+    close () { this.onmessage = null; }
+  };
+  return port;
+}
 
 /**
  * Build a fresh ISOLATED-shaped realm with the tracker loaded.
@@ -25,12 +34,14 @@ const WINDOW_BUDGET = 10000;
  * @param {Function} [options.respond] - What sendMessage returns; defaults to an
  *   already-resolved promise. A never-settling promise models a worker that is
  *   still busy, which is the state the GAP-45 double-post happened in.
- * @returns {{deliver: Function, teardown: Function, flushed: Array<object>,
- *   sent: Array<object>, flush: Function}} Realm handle.
+ * @returns {{deliver: Function, deliverWindow: Function, openBridge: Function,
+ *   teardown: Function, flushed: Array<object>, sent: Array<object>,
+ *   flush: Function, windowMessageListeners: Array<Function>}} Realm handle.
  */
 function loadTracker (h, options?) {
   const respond = (options && options.respond) || (() => Promise.resolve());
   const listeners = Object.create(null);
+  const windowMessageListeners: Array<Function> = [];
   const flushed = [];
   // Every message the tracker posts, whatever its type: the HOOK_STATUS bridge
   // forwards a different message than UPDATE_STATS, and what it forwards is the
@@ -38,11 +49,16 @@ function loadTracker (h, options?) {
   const sent = [];
   const window: any = {
     addEventListener (type, fn) {
+      if (type === 'message') windowMessageListeners.push(fn);
       (listeners[type] = listeners[type] || []).push(fn);
     },
     postMessage () {}
   };
   window.window = window;
+  // The bridge pair currently installed by openMainBridge(). `local` is the
+  // closure-held ISOLATED end, `remote` is the MAIN-world end the fixture posts
+  // the way page_world_injector.js does.
+  let bridge: { local: any, remote: any } | null = null;
   const sandbox: any = {
     window,
     location: { origin: ORIGIN, href: ORIGIN + '/' },
@@ -60,23 +76,52 @@ function loadTracker (h, options?) {
     console: { log: () => {}, warn: () => {}, error: () => {} },
     setTimeout () { return 1; },
     clearTimeout () {},
-    Math, Object, Array, Number, String, JSON, Promise, Error
+    Math, Object, Array, Number, String, JSON, Promise, Error,
+    MessageChannel: function () {
+      const local = makePort();
+      const remote = makePort();
+      local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
+      remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
+      bridge = { local, remote };
+      this.port1 = local;
+      this.port2 = remote;
+    }
   };
   sandbox.globalThis = sandbox;
   createContext(sandbox);
   runInContext(readFileSync(join(h.ROOT, 'build', 'content/stats_tracker.js'), 'utf8'), sandbox, {
     filename: 'stats_tracker.js'
   });
+  const openBridge = function () {
+    runInContext(
+      "globalThis.ssStatsTracker.openMainBridge({ type: 'SS_CONFIG', protocol: 1, config: {}, seed: 1 })",
+      sandbox);
+    return bridge;
+  };
+  // Most assertions model a healthy frame: the private bridge exists from the
+  // start, exactly as bootstrap opens it before the handshake.
+  if (!(options && options.bridge === false)) openBridge();
   return {
     flushed,
     sent,
+    windowMessageListeners,
+    openBridge,
     /**
-     * Deliver one window message the way the browser would.
+     * Deliver one message on the PRIVATE port, the way the MAIN world does.
      * @param {object} data - The `event.data` payload.
      */
     deliver (data) {
+      if (!bridge) throw new Error('fixture: openBridge() was not called');
+      bridge.remote.postMessage(data);
+    },
+    /**
+     * Deliver a page-forged `window.postMessage` to any message listeners the
+     * tracker registered. With BUG-16 there must be none.
+     * @param {object} data - The `event.data` payload.
+     */
+    deliverWindow (data) {
       const event = { data, source: window, origin: ORIGIN };
-      (listeners.message || []).forEach((fn) => fn(event));
+      (listeners.message || []).slice().forEach((fn) => fn(event));
     },
     /** Force a flush now. @returns {void} */
     flush () { runInContext('globalThis.ssStatsTracker.flush()', sandbox); },
@@ -100,11 +145,8 @@ function loadTracker (h, options?) {
 export async function run (h) {
   h.section(name);
 
-  // --- GAP-10: the single-category shape is capped -------------------------
+  // --- BUG-16: trusted port traffic is never capped -----------------------
   const single = loadTracker(h);
-  // 500 messages of one count each: uncapped, that is 500; capped per window it
-  // is still 500, so the bypass test has to be the AMPLIFIED one below. Both are
-  // delivered here so the payload is available either way.
   for (let i = 0; i < 500; i++) {
     single.deliver({ type: 'SS_STAT', protocol: 1, category: 'canvasReads' });
   }
@@ -112,14 +154,12 @@ export async function run (h) {
   const singleTotal = single.flushed.length === 0
     ? 0
     : single.flushed.reduce((sum, data) => sum + (data.canvasReads || 0), 0);
-  h.assert('GAP-10: a flood of single-category messages is still counted',
-    singleTotal >= 500,
-    'the tracker folded only ' + singleTotal + ' of 500 messages');
+  h.assert('BUG-16: every trusted port message is counted',
+    singleTotal === 500,
+    'the tracker folded ' + singleTotal + ' of 500 trusted messages');
 
-  // Amplified: the branch used to bypass clampToWindowBudget entirely, so a
-  // page could post this shape for ever inside one window. INC-01's ceiling is
-  // per window, so the total across two flushes without an intervening window
-  // reset must stay inside two budgets.
+  // The old per-window budget silently truncated heavy legitimate reads once
+  // the private port existed. The port is trusted, so there is no ceiling.
   const amplified = loadTracker(h);
   for (let i = 0; i < 20000; i++) {
     amplified.deliver({ type: 'SS_STAT', protocol: 1, category: 'webglCalls' });
@@ -128,12 +168,11 @@ export async function run (h) {
   const amplifiedTotal = amplified.flushed.length === 0
     ? 0
     : amplified.flushed.reduce((sum, data) => sum + (data.webglCalls || 0), 0);
-  h.assert('GAP-10: a flood of single-category messages cannot exceed the window budget',
-    amplifiedTotal > 0 && amplifiedTotal <= WINDOW_BUDGET,
-    'one flush window added ' + amplifiedTotal + ' to webglCalls (ceiling ' +
-      WINDOW_BUDGET + ')');
+  h.assert('BUG-16: heavy trusted port traffic is not truncated',
+    amplifiedTotal === 20000,
+    '20,000 trusted webgl reads were reported as ' + amplifiedTotal);
 
-  // --- the batched shape keeps its cap (control) ---------------------------
+  // --- the batched shape is trusted too ------------------------------------
   const batched = loadTracker(h);
   batched.deliver({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 10000 } });
   batched.deliver({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 10000 } });
@@ -141,9 +180,65 @@ export async function run (h) {
   const batchedTotal = batched.flushed.length === 0
     ? 0
     : batched.flushed.reduce((sum, data) => sum + (data.canvasReads || 0), 0);
-  h.assert('GAP-10: the batched shape is still capped per flush window',
-    batchedTotal > 0 && batchedTotal <= WINDOW_BUDGET,
+  h.assert('BUG-16: two large trusted batches add up exactly',
+    batchedTotal === 20000,
     'two 10000-count batches added ' + batchedTotal);
+
+  // --- fractions are floored, not rounded or leaked -----------------------
+  const fractional = loadTracker(h);
+  fractional.deliver({
+    type: 'SS_STAT', protocol: 1,
+    counts: { canvasReads: 2.9, webglCalls: 0.5, audioCalls: 3 }
+  });
+  fractional.flush();
+  const fractionalBatch = fractional.flushed[fractional.flushed.length - 1] || {};
+  h.assert('BUG-16: fractional counts are floored',
+    fractionalBatch.canvasReads === 2 && fractionalBatch.webglCalls === 0 &&
+    fractionalBatch.audioCalls === 3,
+    JSON.stringify(fractionalBatch));
+
+  // --- BUG-16: no page-writable window stats path, before or after bridge --
+  const unbridged = loadTracker(h, { bridge: false });
+  unbridged.deliverWindow({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 50000 } });
+  unbridged.deliverWindow({ type: 'SS_STAT', protocol: 1, category: 'webglCalls' });
+  unbridged.deliverWindow({
+    type: 'HOOK_STATUS', protocol: 1, failed: 18, total: 18, failedSurfaces: ['webgl']
+  });
+  unbridged.flush();
+  h.assert('BUG-16: a forged window SS_STAT before the bridge is inert',
+    unbridged.flushed.length === 0 &&
+    unbridged.sent.filter((message) => message && message.type === 'HOOK_STATUS').length === 0,
+    JSON.stringify(unbridged.sent));
+  h.assert('BUG-16: the tracker registers no window message listener at all',
+    unbridged.windowMessageListeners.length === 0,
+    'registered listeners: ' + unbridged.windowMessageListeners.length);
+  unbridged.openBridge();
+  unbridged.deliverWindow({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 50000 } });
+  unbridged.deliver({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 5 } });
+  unbridged.flush();
+  const unbridgedTotal = unbridged.flushed.reduce(
+    (sum, data) => sum + (data.canvasReads || 0), 0);
+  h.assert('BUG-16: window traffic stays inert after the bridge exists; the port still counts',
+    unbridgedTotal === 5,
+    'forged/trusted deliveries produced ' + unbridgedTotal);
+
+  // A pagehide flush must not re-open any forged-count window. With the window
+  // path gone there is no budget to reset, and trusted traffic remains exact.
+  const teardownForgery = loadTracker(h);
+  teardownForgery.deliver({ type: 'SS_STAT', protocol: 1, counts: { fontReads: 15000 } });
+  teardownForgery.flush();
+  await new Promise((done) => setTimeout(done, 0));
+  teardownForgery.deliverWindow({ type: 'SS_STAT', protocol: 1, counts: { fontReads: 10000 } });
+  teardownForgery.teardown();
+  teardownForgery.flush();
+  teardownForgery.deliver({ type: 'SS_STAT', protocol: 1, counts: { fontReads: 7 } });
+  teardownForgery.flush();
+  await new Promise((done) => setTimeout(done, 0));
+  const forgeryTotal = teardownForgery.flushed.reduce(
+    (sum, data) => sum + (data.fontReads || 0), 0);
+  h.assert('BUG-16: pagehide cannot reset a budget to admit a forged count',
+    forgeryTotal === 15007,
+    'trusted reads plus pagehide forgery produced ' + forgeryTotal);
 
   // --- an unknown category is ignored, not invented ------------------------
   const unknown = loadTracker(h);
@@ -317,4 +412,24 @@ export async function run (h) {
   h.assert('PROP-10: a hook report is never counted as a read',
     bridge.flushed.length === 0,
     JSON.stringify(bridge.flushed));
+
+  // BUG-16: the HOOK_STATUS forward used to discard sendMessage's return value,
+  // so a worker that had gone away produced an unhandled rejection in the
+  // content-script context. The rejection handler must be attached.
+  let hookRejectionHandled = false;
+  const rejectingBridge = loadTracker(h, {
+    respond: () => ({
+      catch (handler) {
+        hookRejectionHandled = typeof handler === 'function';
+        return Promise.resolve();
+      }
+    })
+  });
+  rejectingBridge.deliver({
+    type: 'HOOK_STATUS', protocol: 1, failedSurfaces: ['webgl']
+  });
+  h.assert('BUG-16: the HOOK_STATUS forward attaches a rejection handler',
+    hookRejectionHandled &&
+    rejectingBridge.sent.filter((message) => message && message.type === 'HOOK_STATUS').length === 1,
+    'sendMessage returned a rejecting promise with no catch handler');
 }

@@ -27,23 +27,23 @@ Built from the ground up with a premium control-room interface: deep-space glass
 | Canvas | Pixel-level Gaussian noise, including `OffscreenCanvas` |
 | WebGL | Parameter jittering, vendor masking, extension shuffling, `readPixels` byte perturbation |
 | WebGPU | `GPUAdapter.info` reports the same GPU persona WebGL reports |
-| Audio | `AudioBuffer` channel sample noise |
+| Audio | `AudioBuffer` channel sample noise (reads, writes and copy/reorder operations kept consistent) plus deterministic `AnalyserNode` frequency- and time-domain reads |
 | Fonts | Measurement substitution — a masked family is measured through the same substitute in both worlds |
 | Screen | Resolution spoofing plus `availLeft` / `availTop` / color depth |
 | Navigator | Hardware concurrency, memory, plugins, mime types and the opt-in language persona (`navigator.language` / `languages`, mirrored into worker realms and `Intl`, off by default) |
 | User-Agent | One persona-chosen Chrome version and platform family across `navigator.userAgent`, `appVersion`, `navigator.platform`, `userAgentData` brands and the `Chrome/…` token, so the string and the client hints cannot contradict each other, including the high-entropy
 hints `getHighEntropyValues()` answers (`architecture`, `bitness`, `wow64`; a `model` the persona cannot answer is dropped) (off by default) |
-| Timezone | IANA zone switching that keeps the host's UTC offset **and its country**: a zone is only replaced by one whose DST signature and ISO country both match the host's, and the reported name is the canonical one the engine itself answers, with `Intl.DateTimeFormat.resolvedOptions()` reporting a matching locale, calendar and numbering system. A machine in a single-zone country therefore keeps its own zone name, because an offset-compatible zone from another country contradicts the request's IP |
+| Timezone | IANA zone switching that keeps the host's UTC offset **and its country**: a zone is only replaced by one whose DST signature and ISO country both match the host's, and the reported name is the canonical one the engine itself answers, with `Intl.DateTimeFormat.resolvedOptions()` reporting a matching locale, calendar and numbering system. Explicitly requested locales, time zones, calendars and numbering systems are preserved, including requests equal to the host default, so `resolvedOptions()` never contradicts `.format()`. A machine in a single-zone country therefore keeps its own zone name, because an offset-compatible zone from another country contradicts the request's IP |
 | WebRTC | Tri-state policy (`block-host-srflx` / `relay-only` / `off`), candidate filtering, device enumeration masking |
 | Sensors | Battery, network and `performance.memory` / `measureUserAgentSpecificMemory` shaping |
 | Touch | Touch-capability and pointer-type masking (`maxTouchPoints`, `ontouchstart`, `pointer` / `hover` queries) |
-| Media | Device enumeration masking, `MediaSource` / `MediaRecorder` codec upgrade-only |
+| Media | Device enumeration and live-track label/capability ID masking with native-shaped `toJSON`, and one codec record shared by `canPlayType`, `MediaSource` and `MediaRecorder` so their answers cannot contradict each other |
 | Geolocation | Coarse coordinate perturbation |
 | Keyboard | `navigator.keyboard.getLayoutMap()` reports a layout that matches the UA persona, with native-shaped `maplike` members (`forEach`, `size`, stable identity) |
 | Viewport | `visualViewport` accessors re-asserted on the prototype, real values preserved (guarded by `enableVisualViewportProtection`) |
 | Display capabilities | `matchMedia` and `CSS.supports` answers for `color-gamut`, `dynamic-range`, `forced-colors`, `inverted-colors`, contrast, reduced transparency and reduced data, derived from the same persona as the screen |
 | Speech | `speechSynthesis.getVoices()` filtered and rotated to the persona's platform family |
-| Detection | Storage quota normalization, `document.hidden` / `visibilityState` left native (rewriting them breaks visibility-driven apps), and a `Function.prototype.toString` guard whose replacements are shaped like natives (no own `prototype`, not constructible). `navigator.webdriver` and the `chrome.*` globals are deliberately left alone in the MAIN world — both are already correct on a non-automated browser, and rewriting them produced a shape no real Chrome has — while the ISOLATED hook only re-asserts the native `false` |
+| Detection | Storage quota normalization with usage capped inside the quota and nested usage/memory breakdowns scaled with their totals, `document.hidden` / `visibilityState` left native (rewriting them breaks visibility-driven apps), and a `Function.prototype.toString` guard whose replacements are shaped like natives (no own `prototype`, not constructible). `navigator.webdriver` and the `chrome.*` globals are deliberately left alone in the MAIN world — both are already correct on a non-automated browser, and rewriting them produced a shape no real Chrome has — while the ISOLATED hook only re-asserts the native `false` |
 
 ## Installation
 
@@ -83,7 +83,8 @@ hints `getHighEntropyValues()` answers (`architecture`, `bitness`, `wow64`; a `m
   from every chip and the card head carries a **Paused** badge, so the count can
   never read as this origin's coverage while nothing is running here
 - The auto-rotation countdown, and a hook-diagnostics row with a reload button
-  when an installer failed
+  when an installer failed. Clicking an opt-in rotation notification opens
+  Settings
 - No counters of its own: sites shaped, signals intercepted, identities rotated
   and the persona are all on the Options page
 
@@ -96,7 +97,7 @@ hints `getHighEntropyValues()` answers (`architecture`, `bitness`, `wow64`; a `m
 | Network & media | WebRTC policy, media devices, geolocation offset, sensors and gamepads |
 | Identity | Per-origin fingerprints, protection profile, persona (OS family), Gaussian noise, navigator fuzzing, screen, timezone, auto-rotation and rotate-on-startup |
 | Sites | Per-origin enable/pause list, plus per-origin persona, rotation interval, geolocation and timing-jitter overrides |
-| Advanced | KDF strength, touch, user agent, codecs, detection resistance, timing jitter, sync across devices, block service workers, rotation reload scope, salt guard check, clear site data on rotation, notifications, debug logging, hook health, live self-test with a page-world check, shortcuts, configuration backup |
+| Advanced | KDF strength, touch, user agent, codecs, detection resistance, timing jitter, sync across devices, block service workers, rotation reload scope, salt guard check, clear site data on rotation, notifications, debug logging, hook health, live self-test with a page-world check across nine surfaces, shortcuts, configuration backup |
 | About | Version, repository, license |
 
 ### When a site stops working
@@ -178,6 +179,16 @@ The control room can export your full configuration (`ssConfig`) and per-origin
 site settings (`ss_site_settings`) to a JSON file, and import them back later.
 The persistent salt (`ss_salt`) is deliberately excluded from config export so
 an exported profile cannot clone this machine's identity on another browser.
+
+Importing first shows a review of every config value and per-origin site
+setting the file would change or remove. A partial backup (one that does not
+carry the full config key set) is merged over your current settings; a full
+backup replaces them. Site entries are merged field by field, so importing a
+persona or rotation interval never drops an existing pause unless the backup
+explicitly sets `enabled: true`. If the config write succeeds and the site
+write fails, the page reports a partial import instead of claiming nothing
+changed. Unsaved edits in the control room are protected by a leave-page guard
+and can be dropped with **Discard changes**.
 
 An older profile is read through the same normaliser: the retired per-surface
 switches (`enableCanvasNoise`, `enableWebGLMasking`, `enableAudioNoise`) are
@@ -261,7 +272,9 @@ a child frame cannot overwrite what its parent reported. It is never synced.
 
 `syncConfig` defaults to `false`, and while it is off the extension never
 touches `chrome.storage.sync`: nothing is written there and nothing is adopted
-from it. Settings stay on this device.
+from it. Settings stay on this device. Turning the switch off removes this
+extension's synced replica, so a fresh device cannot adopt the old opted-in
+copy and start mirroring again.
 
 ## Project layout
 
@@ -409,7 +422,9 @@ browser signed into the same profile can pick the settings up. The rule stays
 **local settings win**: a synced config is adopted automatically only when this
 machine has never saved its own. Once it has, the sync store is never read again
 on its own. Turning the switch off stops the mirror and leaves the local copy
-untouched.
+untouched; it also removes this extension's synced replica so another device
+cannot adopt an old opted-in copy. Before adopting, the page re-checks that no
+local config was saved in the meantime.
 
 To override that deliberately, open **Advanced** and press
 **Pull settings from sync**. The pulled config goes through the same

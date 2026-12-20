@@ -90,29 +90,49 @@ function errorText (error) {
  * @returns {undefined} The caller keeps its own `return true`.
  */
 const RESPOND_TIMEOUT_MS = 5000;
+// BUG-05: a global rotation can legitimately outlive the shared 5 s reply timer
+// (an opted-in browsingData wipe plus a serial tab reload). Timing it out made
+// the popup and Options treat a healthy worker as a dead channel and run their
+// own fallback rotation, which removed the salt the worker had just minted. The
+// rotation branch gets a budget that fits the work it was asked to do; every
+// other branch keeps the short timeout that makes a genuinely hung handler
+// visible.
+const ROTATE_RESPOND_TIMEOUT_MS = 5 * 60 * 1000;
 
-function respond (promise, sendResponse, label, ok) {
+// FEAT-03: stable ids for the two notifications the worker raises. Clicking
+// either one opens the Options page and clears it (see the onClicked listener
+// below the command handler).
+const ROTATION_NOTIFICATION_ID = 'ss-rotation';
+const PROTECTION_NOTIFICATION_ID = 'ss-protection';
+
+function respond (promise, sendResponse, label, ok, timeoutMs?) {
   // IP-48: a promise that never settles used to leave the caller awaiting
   // forever - the popup's control stayed disabled and the only symptom was a
   // spinner nobody could dismiss. The reply is raced against a timer, so the
-  // worst case is a 5 s wait and a machine-readable `worker-timeout` the UI can
-  // name. `settled` makes the first answer the only one: a late resolution can
-  // no longer double-answer a channel that already timed out.
+  // worst case is a bounded wait and a machine-readable `worker-timeout` the UI
+  // can name. `settled` makes the first answer the only one: a late resolution
+  // can no longer double-answer a channel that already timed out.
+  const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+    ? timeoutMs
+    : RESPOND_TIMEOUT_MS;
   let settled = false;
-  const timer = setTimeout(function () {
-    if (settled) return;
-    settled = true;
-    sendResponse({ success: false, error: 'worker timeout', code: 'worker-timeout' });
-  }, RESPOND_TIMEOUT_MS);
+  let timer = null;
+  if (budget > 0) {
+    timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      sendResponse({ success: false, error: 'worker timeout', code: 'worker-timeout' });
+    }, budget);
+  }
   promise.then(function (value) {
     if (settled) return;
     settled = true;
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
     sendResponse(ok(value));
   }).catch(function (error) {
     if (settled) return;
     settled = true;
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
     if (label) console.error(label, error);
     sendResponse({ success: false, error: errorText(error) });
   });
@@ -224,7 +244,21 @@ async function initializeStorageInner() {
     });
   }
 
-  if (!result.ss_rotation_info) {
+  const storedRotationInfo = result.ss_rotation_info;
+  if (storedRotationInfo === undefined || storedRotationInfo === null) {
+    await chrome.storage.local.set({
+      ss_rotation_info: {
+        lastRotation: new Date().toISOString(),
+        rotationCount: 0
+      }
+    });
+  } else if (!isPlainObject(storedRotationInfo)) {
+    // BUG-06: `ss_rotation_info` is a record, but a hand-edited or partially
+    // restored profile can hold a string or an array there. Every rotation used
+    // to `Object.assign({}, value)` it straight into index keys ("0", "1", ...)
+    // and write that shape back, so the corruption became permanent. Replace it
+    // with a clean record and record the first corrupt read for Diagnostics.
+    reportCorruptRotationInfo(storedRotationInfo);
     await chrome.storage.local.set({
       ss_rotation_info: {
         lastRotation: new Date().toISOString(),
@@ -550,7 +584,7 @@ function handleMessage (message, sender, sendResponse) {
       return refuseMessage(sendResponse, 'extension-page-only');
     }
     respond(rotateFingerprintNow(), sendResponse, 'Failed to rotate fingerprint:',
-      function () { return { success: true }; });
+      function () { return { success: true }; }, ROTATE_RESPOND_TIMEOUT_MS);
     return true;
   }
 
@@ -649,6 +683,10 @@ function handleMessage (message, sender, sendResponse) {
       } catch (e) {
         console.error('Failed to record origin rotation time:', e);
       }
+      // BUG-02: a manual per-origin rotation re-anchors that origin's schedule,
+      // so re-arm when the entry still carries rotationHours. An entry without a
+      // schedule changes no alarm.
+      if (entry && entry.rotationHours != null) await rearmRotationAlarm('origin rotation');
       sendResponse({ success: true, origin: parsedOrigin, entry });
     }).catch(error => {
       console.error('Failed to rotate origin salt:', error);
@@ -743,8 +781,15 @@ chrome.commands.onCommand.addListener((command) => {
         // read.
         const nowEnabled = originEnabled(entry);
 
+        // BUG-02: pausing or resuming an origin that carries a rotationHours
+        // override changes which schedules are eligible, so the one-shot alarm
+        // has to be re-armed from the same worker-owned path as every other
+        // eligibility change. An entry without rotationHours leaves the alarm
+        // exactly as it was, which also keeps the toggle to one map read.
+        if (entry && entry.rotationHours != null) await rearmRotationAlarm('shortcut toggle');
+
         try {
-          await chrome.notifications.create({
+          await chrome.notifications.create(PROTECTION_NOTIFICATION_ID, {
             type: 'basic',
             iconUrl: 'images/icon48.png',
             title: 'ShapeShift',
@@ -765,6 +810,25 @@ chrome.commands.onCommand.addListener((command) => {
     }
   });
 });
+
+// FEAT-03: rotation and shortcut notifications are fire-and-forget unless a
+// click opens something. Both are created with the stable ids above; clicking
+// either one clears it and opens the Options page. An unknown id (a stale
+// notification from another build) is ignored.
+if (chrome.notifications && chrome.notifications.onClicked &&
+    typeof chrome.notifications.onClicked.addListener === 'function') {
+  chrome.notifications.onClicked.addListener(function (notificationId) {
+    if (notificationId !== ROTATION_NOTIFICATION_ID && notificationId !== PROTECTION_NOTIFICATION_ID) return;
+    guardListener('notifications.onClicked', async function () {
+      try {
+        if (typeof chrome.notifications.clear === 'function') await chrome.notifications.clear(notificationId);
+      } catch (_) {
+        // Clearing is best-effort; opening Options is the user-visible action.
+      }
+      await chrome.runtime.openOptionsPage();
+    });
+  });
+}
 
 // PROP-12: the worker is a standalone file - it cannot import core/config.js,
 // which only ever runs in a page context - so it carries a local copy of
@@ -844,26 +908,31 @@ function diagnosticsStored (record) {
   return !(record && record[DIAGNOSTICS_NOT_STORED] === true);
 }
 
-// IMPROVEMENTS-C2: one parse for `ss_rotation_info.lastRotation`. A truthy but
-// unparseable value (hand edit, legacy format, partial profile restore) used to
-// become an Invalid Date, so the due-check compared NaN forever (rotation
-// silently stopped for the profile) and the status reply threw RangeError. A
-// non-finite parse now reads as "never rotated" (0, i.e. due immediately) and
-// the first occurrence is recorded so the UI can show it. `fallback` is the
-// caller's own clock for the status path, which wants "now" rather than 0.
-function rotationLastTime (rotationInfo, fallback?) {
-  const raw = rotationInfo && rotationInfo.lastRotation;
-  const fallbackMs = typeof fallback === 'number' && isFinite(fallback) ? fallback : 0;
-  if (!raw) return fallbackMs;
+// IMPROVEMENTS-C2: one parse for `ss_rotation_info.lastRotation`, pure so the
+// schedule evaluator can use it. A truthy but unparseable value (hand edit,
+// legacy format, partial profile restore) used to become an Invalid Date, so the
+// due-check compared NaN forever (rotation silently stopped for the profile) and
+// the status reply threw RangeError. A non-finite parse reads as "not usable"
+// and the callers report the raw value through reportCorruptRotationInfo().
+function parseRotationTime (raw) {
+  if (!raw) return null;
   const parsed = Date.parse(raw);
-  if (isFinite(parsed)) return parsed;
-  reportCorruptRotationInfo(raw);
-  return fallbackMs;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+// BUG-06: `ss_rotation_info` is a record, not a list or a string. `null` and
+// `undefined` mean "no record yet"; anything else that is not a plain object is
+// corrupt. The record itself is never spread into a new one until it has passed
+// this check.
+function rotationInfoValue (raw) {
+  if (raw === undefined || raw === null) return { rotationInfo: {}, corrupt: false };
+  if (isPlainObject(raw)) return { rotationInfo: Object.assign({}, raw), corrupt: false };
+  return { rotationInfo: {}, corrupt: true };
 }
 
 let corruptRotationReported = false;
 // IMPROVEMENTS-M6: what the status reply shows as `lastRotation`. The engine's
-// own answer for an unparseable value is "never rotated" (see rotationLastTime),
+// own answer for an unparseable value is "never rotated" (see parseRotationTime),
 // and Options renders the same field through `Date.parse` - so echoing the raw
 // string here made the popup claim a recorded rotation (and a future
 // `nextRotation` derived from `Date.now()`) while Settings printed "No rotation
@@ -911,14 +980,39 @@ function rotationMeta (rotationInfo) {
 // are the only things the two schedules say differently, so the record (and the
 // order of its keys, which the popup walks) has one builder instead of two
 // literals that a later edit could let drift apart.
-function rotationStatus (source, intervalHours, nextRotation, rotationInfo, rotateOnStartup) {
+// IMP-01/BUG-02: the additive fields every status reply carries so Diagnostics
+// (and the UIs) can see the exact per-origin schedules and whether the alarm is
+// actually armed. Existing fields stay in place; these are appended.
+function originScheduleStatus (row) {
+  return {
+    origin: row.origin,
+    eligible: row.eligible === true,
+    paused: row.paused === true,
+    intervalHours: row.intervalHours,
+    lastRotation: row.lastRotationMs === null ? null : new Date(row.lastRotationMs).toISOString(),
+    nextRotation: row.nextRotationMs === null ? null : new Date(row.nextRotationMs).toISOString(),
+    due: row.due === true
+  };
+}
+
+function rotationScheduleExtras (schedule, alarmArmed) {
+  return {
+    origins: schedule && Array.isArray(schedule.origins)
+      ? schedule.origins.map(originScheduleStatus)
+      : [],
+    alarmArmed: alarmArmed === true
+  };
+}
+
+function rotationStatus (source, intervalHours, nextRotation, rotationInfo, rotateOnStartup, schedule?, alarmArmed?) {
   return {
     enabled: true,
     source: source,
     intervalHours: intervalHours,
     nextRotation: nextRotation,
     ...rotationMeta(rotationInfo),
-    rotateOnStartup: rotateOnStartup || false
+    rotateOnStartup: rotateOnStartup || false,
+    ...rotationScheduleExtras(schedule, alarmArmed)
   };
 }
 
@@ -935,7 +1029,12 @@ function writeRotationInfo (rotationInfo, updates) {
   // the arguments of a storage call, and a nested object spread over several
   // lines puts the record's own field names inside that window as if they were
   // storage keys. One line keeps the shape the gate already reads.
-  const next = Object.assign({}, rotationInfo, { rotationCount: rotationCountValue(rotationInfo, 'rotationCount'), perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount'), lastOriginRotation: reportedOriginRotation(rotationInfo) }, updates);
+  //
+  // BUG-06: a non-plain-object value is never spread into the record. Callers
+  // hand over a validated record; the guard here makes the writer safe even if
+  // a future caller forgets.
+  const base = isPlainObject(rotationInfo) ? rotationInfo : {};
+  const next = Object.assign({}, base, { rotationCount: rotationCountValue(base, 'rotationCount'), perOriginRotationCount: rotationCountValue(base, 'perOriginRotationCount'), lastOriginRotation: reportedOriginRotation(base) }, updates);
   return chrome.storage.local.set({ ss_rotation_info: next });
 }
 function reportCorruptRotationInfo (raw) {
@@ -952,6 +1051,16 @@ function reportCorruptRotationInfo (raw) {
   }).then(function (record) {
     if (diagnosticsStored(record)) corruptRotationReported = true;
   }).catch(function () { /* a diagnostic is best-effort */ });
+}
+
+// BUG-06: the validated read the rotation writers use. A corrupt stored record
+// is reported once and read as empty, so the rotation that follows replaces it
+// with a clean object instead of smearing its characters into index keys.
+async function readRotationInfo (): Promise<Record<string, any>> {
+  const result = await chrome.storage.local.get(['ss_rotation_info']);
+  const checked = rotationInfoValue(result.ss_rotation_info);
+  if (checked.corrupt) reportCorruptRotationInfo(result.ss_rotation_info);
+  return checked.rotationInfo;
 }
 
 // The reply every diagnostics-mutating handler sends. `success` now answers the
@@ -988,18 +1097,31 @@ function diagnosticsShape (record) {
   });
 }
 
-function updateDiagnostics (mutator) {
+/**
+ * Merge one diagnostics patch under the single diagnostics queue.
+ * @param {Function} mutator - Receives a copy of the current record.
+ * @param {object} [options] - `{ badge: true }` repaints the toolbar badge from
+ *   the merged record INSIDE the same critical section (BUG-06), so an older
+ *   failure write can never finish after a newer clean one and leave `!` on a
+ *   diagnostics record that says zero failures.
+ * @returns {Promise<object>} The merged record.
+ */
+function updateDiagnostics (mutator, options?) {
   return enqueueDiagnostics(async function () {
     const current = await getDiagnostics();
     const next = mutator(Object.assign({}, current));
     const written = Object.assign({}, current, next);
-    if (diagnosticsShape(current) === diagnosticsShape(written)) return current;
-    try {
-      return await writeSessionDiagnostics(written);
-    } catch (_) {
-      Object.defineProperty(written, DIAGNOSTICS_NOT_STORED, { value: true, enumerable: false });
-      return written;
+    let result = current;
+    if (diagnosticsShape(current) !== diagnosticsShape(written)) {
+      try {
+        result = await writeSessionDiagnostics(written);
+      } catch (_) {
+        Object.defineProperty(written, DIAGNOSTICS_NOT_STORED, { value: true, enumerable: false });
+        result = written;
+      }
     }
+    if (options && options.badge === true) await updateFailureBadge(result);
+    return result;
   });
 }
 
@@ -1251,7 +1373,9 @@ function reportWorkerError (where, error) {
 }
 
 // IMP-02: the last badge state this worker pushed. `updateFailureBadge` is
-// called by every hook report and every bootstrap failure, so a 50-iframe page
+// called inside the diagnostics queue for every hook report and every bootstrap
+// failure (BUG-06: serialised after the merge, so an older paint cannot land
+// after a newer clean one), so a 50-iframe page
 // issued ~100 `chrome.action` IPC calls for one page load, almost all of them
 // re-applying the state the toolbar already showed. The worker remembers what it
 // last set and calls the API only on a change.
@@ -1260,7 +1384,7 @@ let badgeShown = null;
 let badgeColored = null;
 
 async function updateFailureBadge (diagnostics) {
-  const failed = Number(diagnostics && diagnostics.failedInstallers) > 0;
+  const failed = diagnosticCount(diagnostics && diagnostics.failedInstallers) > 0;
   if (failed === badgeShown) return;
   try {
     if (failed) {
@@ -1278,6 +1402,19 @@ async function updateFailureBadge (diagnostics) {
   } catch (_) {
     // Badge updates are best-effort (no window may be open).
   }
+}
+
+// BUG-06: installer counts in the diagnostics record are finite non-negative
+// integers. A report of `Infinity`, `NaN`, `-3`, `1.5` or `1e12` used to be
+// stored as typed (`Number(failed) > 0` let Infinity through), so the pane and
+// the badge could show a number no page could have produced. One clamp, applied
+// to both the incoming report and the previous stored value.
+const MAX_DIAGNOSTIC_COUNT = 1000;
+function diagnosticCount (value) {
+  const n = Number(value);
+  if (Number.isNaN(n) || n <= 0) return 0;
+  if (!Number.isFinite(n)) return MAX_DIAGNOSTIC_COUNT;
+  return Math.min(Math.floor(n), MAX_DIAGNOSTIC_COUNT);
 }
 
 /**
@@ -1308,8 +1445,8 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
   // PROP-10: a page-derived report contributes no count of its own - the count
   // is derived below from the labels it actually carries, so a bare `failed: 18`
   // moves nothing.
-  const failedCount = fromPageBridge ? 0 : (Number(failed) > 0 ? Number(failed) : 0);
-  const reportedTotal = fromPageBridge ? 0 : (Number(total) > 0 ? Number(total) : 0);
+  const failedCount = fromPageBridge ? 0 : diagnosticCount(failed);
+  const reportedTotal = fromPageBridge ? 0 : diagnosticCount(total);
   // PROP-10: and it has no say in the installed-surface list either (a MAIN
   // report used to put its FAILURE labels into that field, so Diagnostics could
   // list a broken surface as installed).
@@ -1341,7 +1478,7 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
         if (storedPageFailed.length > MAX_SURFACE_IDS) storedPageFailed.length = MAX_SURFACE_IDS;
         current.failedSurfaces = storedPageFailed;
         current.failedSurfaceCount = storedPageFailed.length;
-        const previousPage = Number(current.failedInstallers) > 0 ? Number(current.failedInstallers) : 0;
+        const previousPage = diagnosticCount(current.failedInstallers);
         // The count is the number of failures this report NAMED, never the number
         // it typed, and it can only go up. The page's worst case is therefore one
         // extra failure per surface it names - capped by the label budget - and
@@ -1361,14 +1498,23 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
     // top frame that lost an installer reported 0 as soon as any subframe loaded
     // cleanly, and Diagnostics/the badge described a state no frame had. A
     // subframe may only RAISE the count; only a clean TOP-frame report clears it.
-    const previous = Number(current.failedInstallers) > 0 ? Number(current.failedInstallers) : 0;
+    const previous = diagnosticCount(current.failedInstallers);
     const fromTop = isTop !== false; // an older content script sends no flag
     if (fromTop) {
       current.failedInstallers = failedCount;
     } else {
       current.failedInstallers = Math.max(previous, failedCount);
     }
-    current.totalInstallers = reportedTotal > 0 ? reportedTotal : current.totalInstallers;
+    // BUG-06: a subframe report used to overwrite totalInstallers, so a
+    // one-installer iframe replaced the top frame's full count. A subframe may
+    // only raise the total; only a top-frame report replaces it (and a report
+    // with no positive count keeps the stored one, as before).
+    const previousTotal = diagnosticCount(current.totalInstallers);
+    if (fromTop) {
+      current.totalInstallers = reportedTotal > 0 ? reportedTotal : previousTotal;
+    } else {
+      current.totalInstallers = Math.max(previousTotal, reportedTotal);
+    }
     // GAP-25: the installed list follows the same frame rule as the count - the
     // top frame describes the tab's own document, so it REPLACES the list; a
     // subframe may only fill in when nothing is stored yet, because a clean
@@ -1396,8 +1542,7 @@ async function reportHookStatus(failed, total, origin, isTop, surfaces, failedSu
       current.lastFailureOrigin = originLabel;
     }
     return current;
-  });
-  await updateFailureBadge(diagnostics);
+  }, { badge: true });
   return diagnostics;
 }
 
@@ -1458,7 +1603,7 @@ async function reportBootstrapFailure(reason, origin, fromTab?) {
     // toolbar badge carried the understated number. Same rule as
     // reportHookStatus: a frame may only raise the count; only a clean
     // top-frame report clears it.
-    const failedCount = Math.max(Number(current.failedInstallers) || 0, 1);
+    const failedCount = Math.max(diagnosticCount(current.failedInstallers), 1);
     const now = new Date().toISOString();
     current.failedInstallers = failedCount;
     current.lastFailureAt = now;
@@ -1466,8 +1611,7 @@ async function reportBootstrapFailure(reason, origin, fromTab?) {
     current.bootstrapFailureReason = label;
     current.bootstrapFailureAt = now;
     return current;
-  });
-  await updateFailureBadge(diagnostics);
+  }, { badge: true });
   return diagnostics;
 }
 
@@ -1779,10 +1923,13 @@ function flushStatistics () {
     statsFlushTimer = null;
   }
   if (!pending) return Promise.resolve();
-  // BUG-18: the generation this window was accumulated under travels with it, so
-  // a reset that ran in the meantime invalidates the whole window instead of
-  // having it applied on top of the zeroed store.
-  return enqueueStats(() => applyStatistics(pending.deltas, pending.origins, statsGeneration));
+  // BUG-18/BUG-03: the generation this window was accumulated under is captured
+  // HERE, when the window is taken, and travels with it. It used to be read
+  // inside the queued task - so a reset that ran between capture and execution
+  // bumped the generation, the stale window read the NEW number, passed the
+  // guard and was applied on top of the zeroed store.
+  const generation = statsGeneration;
+  return enqueueStats(() => applyStatistics(pending.deltas, pending.origins, generation));
 }
 
 async function applyStatistics(deltas, origins, generation?) {
@@ -2272,6 +2419,11 @@ async function handleSiteSettingUpdate (message: any) {
   if (Object.keys(updates).length === 0) return { success: false, error: 'no update supplied', code: 'no-update' };
 
   const result = await applySiteSettingUpdates(updates);
+  // BUG-02: a settings save can add, change or clear a rotationHours schedule,
+  // pause or resume an origin, or move pausedUntil. Re-arm from the one path so
+  // the one-shot alarm describes the map that was just written. A failed re-arm
+  // is reported on the diagnostics channel but does not undo the save.
+  await rearmRotationAlarm('site settings');
   // GAP-33: the batch form used to answer `success: true` for a request whose
   // every origin was dropped, so the popup resolved its write as saved, left the
   // switch off and toasted "Protection paused" for a store it never touched
@@ -2371,7 +2523,7 @@ async function sweepExpiredPauses() {
   // above is only a pre-filter; the authoritative re-check happens against a map
   // read inside the critical section, so the sweep cannot interleave with a
   // UI-driven merge or a rotation timestamp write either.
-  return enqueueSiteSettingsWrite(async function () {
+  const changed = await enqueueSiteSettingsWrite(async function () {
     const latest = await readSiteSettingsMap();
     let changed = false;
     expired.forEach(function (origin) {
@@ -2397,6 +2549,12 @@ async function sweepExpiredPauses() {
     if (changed) await chrome.storage.local.set({ ss_site_settings: latest });
     return changed;
   });
+  // BUG-02: a lapsed pause makes its origin eligible again (and can make a
+  // paused rotationHours schedule the earliest due one). The sweep used to
+  // write the entry away and stop, so the alarm stayed cleared and the site
+  // silently stopped rotating until the next browser start.
+  if (changed) await rearmRotationAlarm('expired pause sweep');
+  return changed;
 }
 
 // ============================================================================
@@ -2413,94 +2571,164 @@ async function checkRotateOnStartup(): Promise<void> {
   }
 }
 
+// ============================================================================
+// ROTATION SCHEDULE EVALUATOR (IMP-01)
+// ============================================================================
+//
+// BUG-01/BUG-02/IMP-01: eligibility ("has a valid rotationHours", protected,
+// anchored lastRotation, due arithmetic) used to be re-implemented in the
+// checker, the alarm setup and the status reply, and the three copies drifted:
+// the status advertised paused schedules, the alarm was periodic at half the
+// interval while the checker rotated only at a whole one (so real stamping delay
+// pushed every rotation to 1.5x the configured interval), and a pause that
+// lapsed left no alarm behind. This evaluator is the single pure model: it reads
+// no storage, no clock and no globals, and the checker, the alarm setup and the
+// status reply all consume its answer.
+const ROTATION_ALARM = 'fingerprint-rotation-check';
+const ROTATION_MIN_INTERVAL_HOURS = 0.5;
+const ROTATION_DEFAULT_INTERVAL_HOURS = 24;
+const ROTATION_HOUR_MS = 60 * 60 * 1000;
+// A one-shot alarm can fire a hair before its scheduled instant; a due instant
+// within this tolerance is treated as due so a few milliseconds of clock skew
+// cannot make the checker skip a tick the alarm was armed for.
+const ROTATION_DUE_SKEW_MS = 1000;
+// An overdue schedule (a rotation that failed, or a per-origin schedule the
+// worker refuses) is retried on this cadence instead of spinning on an alarm
+// whose `when` is already in the past.
+const ROTATION_RETRY_MS = 5 * 60 * 1000;
+
+// Same clamp every consumer has always applied: non-numeric or zero falls back
+// to 24 h, and the floor is 30 minutes.
+function rotationIntervalHours (value) {
+  const n = Number(value);
+  const base = Number.isFinite(n) && n !== 0 ? n : ROTATION_DEFAULT_INTERVAL_HOURS;
+  return Math.max(ROTATION_MIN_INTERVAL_HOURS, base);
+}
+
+/**
+ * Evaluate every rotation schedule at one instant.
+ * @param {object} config - Stored `ssConfig`.
+ * @param {object} siteSettings - Validated `ss_site_settings` map.
+ * @param {object} rotationInfo - Validated `ss_rotation_info` record.
+ * @param {number} nowMs - Current epoch milliseconds.
+ * @returns {object} `{ now, global, origins, nextAlarmAt, corruptLastRotation }`.
+ *   `global` is null when auto-rotation is off. Each origin row carries
+ *   `eligible` (protected and valid interval), `paused`, `intervalHours`,
+ *   `lastRotationMs`, `needsAnchor`, `dueAtMs`, `due` and `nextRotationMs`.
+ *   `nextAlarmAt` is the earliest due instant across every active schedule, or
+ *   null when nothing is scheduled.
+ */
+function evaluateRotationSchedule (config, siteSettings, rotationInfo, nowMs) {
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : 0;
+  const settings = isPlainObject(siteSettings) ? siteSettings : {};
+  const info = isPlainObject(rotationInfo) ? rotationInfo : {};
+  let corruptLastRotation = null;
+  const globalLast = parseRotationTime(info.lastRotation);
+  if (info.lastRotation && globalLast === null) corruptLastRotation = String(info.lastRotation);
+  let global = null;
+  if (config && config.autoRotateFingerprint) {
+    const hours = rotationIntervalHours(config.rotationIntervalHours);
+    const intervalMs = hours * ROTATION_HOUR_MS;
+    const dueAtMs = globalLast === null ? null : globalLast + intervalMs;
+    global = {
+      intervalHours: hours,
+      intervalMs: intervalMs,
+      lastRotationMs: globalLast,
+      dueAtMs: dueAtMs,
+      // A profile that never recorded a rotation is due now; the countdown
+      // still reports "one interval from now" until that rotation is stamped.
+      nextRotationMs: (globalLast === null ? now : globalLast) + intervalMs,
+      due: globalLast === null || now >= dueAtMs - ROTATION_DUE_SKEW_MS
+    };
+  }
+  const origins = [];
+  Object.keys(settings).forEach(function (origin) {
+    const entry = settings[origin];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+    if (entry.rotationHours == null) return;
+    // BUG-23: a paused origin is not part of any schedule. `originEnabled()`
+    // is the same pause-aware predicate the checker, alarm and status all read.
+    const paused = !originEnabled(entry, now);
+    const storedHours = Number(entry.rotationHours);
+    const valid = Number.isFinite(storedHours);
+    const intervalHours = valid ? Math.max(ROTATION_MIN_INTERVAL_HOURS, storedHours) : null;
+    const intervalMs = intervalHours === null ? null : intervalHours * ROTATION_HOUR_MS;
+    const lastMs = parseRotationTime(entry.lastRotation);
+    // R3-12: a missing or unparseable timestamp is anchored ONCE by the checker
+    // (never on every tick), and the interval is measured from that anchor.
+    const needsAnchor = valid && !paused && lastMs === null;
+    const dueAtMs = lastMs === null || intervalMs === null ? null : lastMs + intervalMs;
+    origins.push({
+      origin: origin,
+      eligible: valid && !paused,
+      paused: valid && paused,
+      intervalHours: intervalHours,
+      intervalMs: intervalMs,
+      lastRotationMs: lastMs,
+      needsAnchor: needsAnchor,
+      dueAtMs: dueAtMs,
+      due: valid && !paused && lastMs !== null && now >= dueAtMs - ROTATION_DUE_SKEW_MS,
+      nextRotationMs: valid && !paused ? (lastMs === null ? now + intervalMs : dueAtMs) : null
+    });
+  });
+  let nextAlarmAt = null;
+  if (global) nextAlarmAt = global.lastRotationMs === null ? now : global.dueAtMs;
+  origins.forEach(function (row) {
+    if (!row.eligible) return;
+    const dueAt = row.lastRotationMs === null ? now : row.dueAtMs;
+    if (nextAlarmAt === null || dueAt < nextAlarmAt) nextAlarmAt = dueAt;
+  });
+  return {
+    now: now,
+    global: global,
+    origins: origins,
+    nextAlarmAt: nextAlarmAt,
+    corruptLastRotation: corruptLastRotation
+  };
+}
+
 // Check if scheduled rotation is needed
 async function checkAndRotateFingerprint(): Promise<void> {
   const result = await chrome.storage.local.get(['ssConfig', 'ss_rotation_info']);
   const config: Record<string, any> = result.ssConfig || {};
-  const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
-  // IMP-48: the config is read ONCE per tick and handed down. The per-origin
-  // path used to read `ssConfig` again for every origin, all on the worker's
-  // single thread, on an alarm that can fire every minute. Nothing is cached
+  const checkedInfo = rotationInfoValue(result.ss_rotation_info);
+  if (checkedInfo.corrupt) reportCorruptRotationInfo(result.ss_rotation_info);
+  const rotationInfo: Record<string, any> = checkedInfo.rotationInfo;
+  // IMP-48: the config is read ONCE per tick and handed down. Nothing is cached
   // ACROSS operations: a config the options page has just written has to be seen
   // by the next tick, so the context lives for one operation only.
-  //
-  // IMP-03: the context used to carry a `siteSettings` field that was assigned
-  // here and never read by anything - it read as state the rotation depended on
-  // when it did not. The map is read where it is used, below.
   const context = { config: config };
+  let nowMs = Date.now();
+  // GAP-86: a corrupt map reads as empty rather than seven junk origins.
+  let siteSettings = await readSiteSettingsMap();
+  let schedule = evaluateRotationSchedule(config, siteSettings, rotationInfo, nowMs);
+  if (schedule.corruptLastRotation) reportCorruptRotationInfo(schedule.corruptLastRotation);
 
   // Global scheduled rotation only. Per-origin rotation is independent and
-  // must still run when global auto-rotation is off, so it is not gated by
-  // this return.
-  if (config.autoRotateFingerprint) {
-    // Same clamp as setupRotationAlarm(): a 0.5 h setting must mean 30 minutes
-    // here too, or the alarm fires while this check still thinks 24 h remain.
-    const intervalHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
-    const intervalMs = intervalHours * 60 * 60 * 1000;
-    const lastRotationMs = rotationLastTime(rotationInfo);
-    const now: any = new Date();
-    const timeSinceRotation = now - lastRotationMs;
-
-    if (timeSinceRotation >= intervalMs) {
-      await rotateFingerprintNow(context);
-    }
+  // must still run when global auto-rotation is off.
+  if (schedule.global && schedule.global.due) {
+    await rotateFingerprintNow(context);
+    // The global rotation may have taken a while; evaluate the per-origin half
+    // again from a fresh map and clock so an origin that became due meanwhile
+    // is not missed until the next alarm.
+    nowMs = Date.now();
+    siteSettings = await readSiteSettingsMap();
+    schedule = evaluateRotationSchedule(config, siteSettings, rotationInfo, nowMs);
   }
 
   // FEAT-3: per-origin rotation scheduling. Each origin in ss_site_settings can
-  // override the global intervalHours. Origins that haven't been rotated long
-  // enough are skipped; those that have get rotateOriginSalt() (their salt is
-  // removed, the tab generation is bumped, and the bfcache guard reloads the
-  // tab on next activation). This is independent of the global rotation above.
-  //
-  // IMP-03: the snapshot is read here and never stored on the context (which
-  // used to carry a `siteSettings` field nobody read).
-  const siteSettings = await readSiteSettingsMap();
-  const origins = Object.keys(siteSettings);
-  const nowMs = Date.now();
-  for (let i = 0; i < origins.length; i++) {
-    const origin = origins[i];
-    // Round 6 (IMP-15): this re-read the whole site-settings map on every
-    // iteration, on the worker's single thread and serially awaited - 2N full
-    // reads of a map that can hold 500 origins, on an alarm that can fire every
-    // minute. The decision can use the snapshot taken above: the WRITE below
-    // still re-reads inside the critical section, which is what keeps a
-    // concurrent popup/Options edit from being reverted (BUG-10).
-    const entry = siteSettings[origin];
-    if (!entry || entry.rotationHours == null) continue;
-
-    // BUG-23: the loop consulted `rotationHours` but never `originEnabled()`,
-    // although the same file honours the pause in applyStatistics() and
-    // getProtectedOrigins(). A site the user paused that still carries a
-    // `rotationHours` override therefore rotated forever: a fresh salt was
-    // written, the profile-wide generation was bumped, and every unrelated tab
-    // was re-stamped on every interval - for a site the user asked to be left
-    // alone (a pause keeps the overrides, so the switch does not clear this).
-    if (!originEnabled(entry)) continue;
-
-    // IMPROVEMENTS-C7: `Math.max(0.5, NaN)` is NaN, and every comparison with
-    // NaN is false - so a hand-edited or legacy non-numeric `rotationHours` made
-    // the origin look due on EVERY tick while setupRotationAlarm() skipped it
-    // (it has its own isFinite test), i.e. a reload loop. Skip it here the same
-    // way.
-    const storedHours = Number(entry.rotationHours);
-    if (!isFinite(storedHours)) continue;
-    const originIntervalHours = Math.max(0.5, storedHours);
-    const originIntervalMs = originIntervalHours * 60 * 60 * 1000;
-    // Round 6 (M): a missing timestamp used to parse as 1970, so a brand-new
-    // `rotationHours` override - which the Options page writes without a
-    // lastRotation - counted as ~56 years overdue and rotated the site on the
-    // very next check instead of waiting the interval the user chose.
-    //
-    // R3-12: the fix for that - re-anchoring a missing timestamp to `now` on
-    // every tick - made the schedule dead instead. `originTimeSince` became
-    // exactly 0 forever, so the origin was never due, while `getRotationStatus`
-    // promised `now + interval` (the countdown the popup renders and the user
-    // watches slide). Anchor the missing (or unparseable) timestamp ONCE,
-    // through the settings queue so it cannot interleave with a UI merge, and
-    // skip this tick - from the next tick on the interval is measured from a
-    // timestamp that exists.
-    const parsedLastRotation = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
-    if (!entry.lastRotation || !Number.isFinite(parsedLastRotation)) {
+  // override the global intervalHours. Origins that are not due are skipped;
+  // those that are get rotateOriginSalt() (their salt is overwritten, the tab
+  // generation is bumped, and the bfcache guard reloads the tab on next
+  // activation). This is independent of the global rotation above.
+  for (let i = 0; i < schedule.origins.length; i++) {
+    const row = schedule.origins[i];
+    // BUG-23/IMP-01: the evaluator already applied originEnabled() and the
+    // finite rotationHours clamp, so a paused or invalid origin never reaches
+    // the rotation call and the checker cannot disagree with the alarm.
+    if (!row.eligible) continue;
+    const origin = row.origin;
+    if (row.needsAnchor) {
       // IMP-03: through the canonical mutator instead of an open-coded
       // read-merge-set. The R3-12 anchor is idempotent by construction - an
       // entry whose timestamp already parses is returned unchanged and IMP-49's
@@ -2509,24 +2737,21 @@ async function checkAndRotateFingerprint(): Promise<void> {
       await mutateSiteSetting(origin, anchorLastRotation).catch(function () { /* reported by the queue */ });
       continue;
     }
-    const originTimeSince = nowMs - parsedLastRotation;
-
-    if (originTimeSince < originIntervalMs) continue;
+    if (!row.due) continue;
 
     let rotationError = null;
     try {
       await rotateOriginSalt(origin, context);
       // CORE-02: the timestamp write happens inside the site-settings queue, so
       // it cannot interleave with a UI-driven merge (and vice versa).
-      // BUG-10: `entry` was captured before the awaited rotation, so merging it
-      // back reverted every popup/Options edit (toggle, persona, rotationHours)
-      // that landed while the rotation ran. The merge rebuilds from the entry
-      // read inside the critical section and sets only the field this loop owns.
+      // BUG-10: the decision used the snapshot taken at tick start, but the
+      // merge rebuilds from the entry read inside the critical section and sets
+      // only the field this loop owns.
       //
-      // IMP-03: and it is the same canonical mutator path as the anchor above,
-      // so BUG-22's entry guard and IMP-49's no-op skip exist in one place
-      // rather than three. `stampLastRotation` always writes a fresh timestamp:
-      // the rotation just happened.
+      // IMP-03: the same canonical mutator path as the anchor above, so
+      // BUG-22's entry guard and IMP-49's no-op skip exist in one place.
+      // `stampLastRotation` always writes a fresh timestamp: the rotation just
+      // happened.
       await mutateSiteSetting(origin, stampLastRotation).catch(function () { /* reported by the queue */ });
     } catch (e) {
       rotationError = e;
@@ -2554,62 +2779,92 @@ async function ensurePeriodicAlarm (alarmName: string, periodInMinutes: number):
   await chrome.alarms.create(alarmName, { periodInMinutes });
 }
 
-// Setup alarm to periodically check for rotation
+// The currently armed rotation alarm, or null when none is armed (or the host
+// has no alarms.get). CORE-16: read-only lookup used for idempotent re-arming
+// and for the status reply's `alarmArmed`.
+async function getRotationAlarm (): Promise<any> {
+  if (!chrome.alarms || typeof chrome.alarms.get !== 'function') return null;
+  try {
+    return await chrome.alarms.get(ROTATION_ALARM);
+  } catch (_) {
+    return null;
+  }
+}
+
+// BUG-01: the rotation alarm is ONE-SHOT and armed at the earliest due instant
+// the evaluator computed, not periodic at some fraction of the interval.
+//
+// The old alarm fired every interval/2 while the checker only rotated once
+// `now - lastRotation >= interval`; because `lastRotation` is stamped a few
+// milliseconds AFTER the alarm fires, the next boundary tick saw
+// `interval − δ` and skipped, so the rotation landed on the third half-tick -
+// 1.5x the configured interval. A one-shot alarm at the exact due instant makes
+// eligibility and the armed alarm agree: when it fires the schedule is due, the
+// rotation stamp moves `lastRotation` to the stamping time, and the re-arm after
+// the tick targets `lastRotation + interval` again.
+//
+// CORE-16: create-or-replace in place and skip the write when the alarm already
+// points at this instant. Never clear first: an eviction between clear and
+// create would leave the profile with no alarm until the next install/start.
+async function ensureOneShotAlarm (alarmName: string, when: number, existing): Promise<void> {
+  if (existing && existing.periodInMinutes === undefined && existing.scheduledTime === when) return;
+  await chrome.alarms.create(alarmName, { when });
+}
+
+// Setup the one-shot alarm for the next due rotation, or clear it when no
+// schedule has work. BUG-02: every eligibility change routes here through
+// rearmRotationAlarm() (settings update, shortcut toggle, expired-pause sweep,
+// each rotation, and the startup/install paths), so a schedule that becomes
+// eligible after a pause lapses cannot be left with no wake-up.
 async function setupRotationAlarm(): Promise<void> {
-  const result = await chrome.storage.local.get(['ssConfig']);
+  const result = await chrome.storage.local.get(['ssConfig', 'ss_rotation_info']);
   const config: Record<string, any> = result.ssConfig || {};
+  const checkedInfo = rotationInfoValue(result.ss_rotation_info);
+  if (checkedInfo.corrupt) reportCorruptRotationInfo(result.ss_rotation_info);
   // GAP-86: a corrupt map reads as empty rather than seven junk origins.
   const siteSettings = await readSiteSettingsMap();
-  const alarmName = 'fingerprint-rotation-check';
-
-  // Round 6 (L): the alarm used to be created only inside
-  // `if (config.autoRotateFingerprint)`, while checkAndRotateFingerprint()
-  // documents that per-origin rotation "is independent and must still run when
-  // global auto-rotation is off" - and auto-rotation defaults to off. The
-  // per-site "rotate this site every N hours" override written by the Options
-  // page therefore never fired at all. Arm the check whenever either schedule
-  // has work, at the shortest interval either of them needs.
-  let shortestHours = Infinity;
-  if (config.autoRotateFingerprint) {
-    shortestHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
-  }
-  const origins = Object.keys(siteSettings);
-  for (let i = 0; i < origins.length; i++) {
-    const entry = siteSettings[origins[i]];
-    if (!entry || entry.rotationHours == null) continue;
-    // BUG-23: a paused origin is not part of any schedule. Counting its
-    // `rotationHours` here armed the alarm for a site the checker below now
-    // skips, so the profile paid a wakeup every interval for nothing.
-    if (!originEnabled(entry)) continue;
-    const hours = Math.max(0.5, Number(entry.rotationHours));
-    if (Number.isFinite(hours) && hours < shortestHours) shortestHours = hours;
-  }
-
-  if (!Number.isFinite(shortestHours)) {
+  const now = Date.now();
+  // IMP-01: one evaluator decides the due instants for the checker, the alarm
+  // and the status reply, paused-origin filtering included.
+  const schedule = evaluateRotationSchedule(config, siteSettings, checkedInfo.rotationInfo, now);
+  if (schedule.corruptLastRotation) reportCorruptRotationInfo(schedule.corruptLastRotation);
+  const existing = await getRotationAlarm();
+  if (schedule.nextAlarmAt === null) {
     // CORE-16: the ONLY case that clears. An alarm for a schedule that no longer
     // exists must not survive, but a live schedule must never be dropped.
-    await chrome.alarms.clear(alarmName);
+    if (existing || !chrome.alarms || typeof chrome.alarms.get !== 'function') {
+      await chrome.alarms.clear(ROTATION_ALARM);
+    }
     return;
   }
+  // A due instant in the past (overdue retry, or a rotation that just failed)
+  // is retried on a bounded cadence rather than spinning an alarm in the past.
+  const when = schedule.nextAlarmAt > now ? schedule.nextAlarmAt : now + ROTATION_RETRY_MS;
+  await ensureOneShotAlarm(ROTATION_ALARM, when, existing);
+}
 
-  // Track the configured interval instead of a hard-coded hour, so a sub-hour
-  // rotation setting is honoured rather than delayed by up to 60 min.
-  //
-  // IP-41: the alarm is armed at HALF the configured interval. `lastRotation` is
-  // written a few milliseconds after the alarm fires, so at the next fire
-  // `timeSinceRotation` is `interval − δ` and the check skips; the rotation then
-  // happens at the fire after that, i.e. every `2 × interval` - the default 24 h
-  // silently became 48 h. A half-interval tick always lands inside the interval,
-  // so exactly one of the two fires rotates.
-  const periodInMinutes = Math.max(1, Math.round(shortestHours * 30));
-
-  await ensurePeriodicAlarm(alarmName, periodInMinutes);
+// BUG-02: the one worker-owned re-arm path. A failure to arm the alarm is a
+// worker failure (reported on the diagnostics channel) but never undoes the
+// change that triggered it.
+async function rearmRotationAlarm (where: string): Promise<void> {
+  try {
+    await setupRotationAlarm();
+  } catch (error) {
+    await reportWorkerError(where + ' alarm re-arm', error).catch(function () { /* reporter failed */ });
+  }
 }
 
 // Listen for alarm
 chrome.alarms.onAlarm.addListener((alarm) => guardListener('onAlarm', async () => {
-  if (alarm.name === 'fingerprint-rotation-check') {
-    await checkAndRotateFingerprint();
+  if (alarm.name === ROTATION_ALARM) {
+    try {
+      await checkAndRotateFingerprint();
+    } finally {
+      // BUG-01: the one-shot alarm is re-armed after EVERY tick at the new
+      // earliest due instant, whether the tick rotated, anchored, failed, or
+      // found nothing due (another schedule moved while this one fired).
+      await rearmRotationAlarm('rotation check');
+    }
   } else if (alarm.name === SALT_GUARD_ALARM) {
     await sweepExpiredPauses();
     await reloadStaleTabs();
@@ -2675,38 +2930,34 @@ function enqueueRotation(task: () => Promise<any>): Promise<any> {
   return rotationQueue(task);
 }
 
-// IMP-46: the salt keys a rotation has to drop, without reading the whole of
-// chrome.storage.local. `get(null)` came back with the config, every counter and
-// every salt so the caller could pick out a few key names; the set is derivable
-// from the origins the profile itself records:
-//
-//   * `ss_salt` - the install-wide salt, always present;
-//   * one `ss_salt:<origin>` per entry of ss_site_settings (a pause or an
-//     override is written for an origin the user has touched);
-//   * one per origin in ss_stats.sitesProtectedArray - the record of origins
-//     that reported reads, which is where a per-origin salt exists for a site
-//     that has no settings row.
-//
-// The trade-off is explicit: a salt whose origin is in NEITHER list is left
-// alone. Reaching it needs the full read this replaces, and an origin the
-// profile has no record of is one it never recorded a visit from - the same
-// union getProtectedOrigins() scopes a wipe by.
+// BUG-04: the salt keys a rotation has to drop are the keys that ACTUALLY exist,
+// not the ones derivable from ss_site_settings + ss_stats.sitesProtectedArray.
+// A per-origin rotation writes `ss_salt:<origin>` for an origin that may have no
+// settings row and may never have reported a read, so the old derived list left
+// that override behind and core/salts.js kept serving it after a global
+// rotation. `storage.local.getKeys()` names the whole area without reading its
+// values; hosts that predate it fall back to `get(null)`. Both see every salt,
+// including the ones the profile has no record of.
 async function collectSaltKeys () {
-  const saltKeys = ['ss_salt'];
-  const known = { ss_salt: true };
-  const addOrigin = function (origin) {
-    if (typeof origin !== 'string' || origin === '') return;
-    const key = 'ss_salt:' + origin;
-    if (known[key]) return;
-    known[key] = true;
-    saltKeys.push(key);
-  };
-  const settings = await readSiteSettingsMap();
-  Object.keys(settings).forEach(addOrigin);
-  const statsResult = await chrome.storage.local.get(['ss_stats']);
-  const stats: Record<string, any> = statsResult.ss_stats || {};
-  const visited = Array.isArray(stats.sitesProtectedArray) ? stats.sitesProtectedArray : [];
-  visited.forEach(addOrigin);
+  let localKeys = null;
+  if (chrome.storage.local && typeof chrome.storage.local.getKeys === 'function') {
+    const keys = await chrome.storage.local.getKeys();
+    if (Array.isArray(keys)) localKeys = keys;
+  }
+  if (localKeys === null) {
+    const all = await chrome.storage.local.get(null);
+    localKeys = all && typeof all === 'object' ? Object.keys(all) : [];
+  }
+  const saltKeys = [];
+  localKeys.forEach(function (key) {
+    if (typeof key !== 'string') return;
+    if (key !== 'ss_salt' && key.indexOf('ss_salt:') !== 0) return;
+    if (saltKeys.indexOf(key) === -1) saltKeys.push(key);
+  });
+  // The rotation always mints a replacement install salt after removing the
+  // old ones; including the key unconditionally keeps that contract explicit
+  // even on a profile that never stored one.
+  if (saltKeys.indexOf('ss_salt') === -1) saltKeys.push('ss_salt');
   return saltKeys;
 }
 
@@ -2745,13 +2996,19 @@ async function rotateFingerprintNowInner(context?) {
     // Update rotation info. BUG-21: the count is coerced to a number before it
     // is incremented; FEAT-02: the per-origin fields ride along through the one
     // writer, which also keeps the fields this build does not know about.
-    const result = await chrome.storage.local.get(['ss_rotation_info']);
-    const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+    // BUG-06: validated read, so a string/array stored at this key is reported
+    // and replaced by the write below instead of being spread into index keys.
+    const rotationInfo = await readRotationInfo();
 
     await writeRotationInfo(rotationInfo, {
       lastRotation: new Date().toISOString(),
       rotationCount: rotationCountValue(rotationInfo, 'rotationCount') + 1
     });
+
+    // BUG-01/BUG-02: a manual rotation moves the global schedule's anchor, so
+    // the one-shot alarm must target the new due instant instead of the one it
+    // was armed for before the click.
+    await rearmRotationAlarm('manual rotation');
 
     console.log('[ShapeShift Rotation] Fingerprint rotated successfully');
 
@@ -2836,7 +3093,7 @@ async function rotateFingerprintNowInner(context?) {
     // Send notification
     if (cfg.notifyOnRotation !== false) {
       try {
-        await chrome.notifications.create({
+        await chrome.notifications.create(ROTATION_NOTIFICATION_ID, {
           type: 'basic',
           iconUrl: chrome.runtime.getURL('images/icon128.png'),
           title: 'Fingerprint Rotated',
@@ -2921,8 +3178,9 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
   // the last per-origin rotation. This runs inside the rotation queue and does
   // not await between the read and the write, so it cannot lose the pair with a
   // concurrent global rotation.
-  const rotationResult = await chrome.storage.local.get(['ss_rotation_info']);
-  const rotationInfo: Record<string, any> = rotationResult.ss_rotation_info || {};
+  // BUG-06: validated read; a corrupt record is reported and replaced by the
+  // write below rather than spread into index keys.
+  const rotationInfo = await readRotationInfo();
   await writeRotationInfo(rotationInfo, {
     perOriginRotationCount: rotationCountValue(rotationInfo, 'perOriginRotationCount') + 1,
     lastOriginRotation: new Date().toISOString()
@@ -2986,37 +3244,38 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
 async function getRotationStatus(): Promise<Record<string, any>> {
   const result = await chrome.storage.local.get(['ssConfig', 'ss_rotation_info']);
   const config: Record<string, any> = result.ssConfig || {};
-  const rotationInfo: Record<string, any> = result.ss_rotation_info || {};
+  const checkedInfo = rotationInfoValue(result.ss_rotation_info);
+  if (checkedInfo.corrupt) reportCorruptRotationInfo(result.ss_rotation_info);
+  const rotationInfo: Record<string, any> = checkedInfo.rotationInfo;
   // GAP-86: validated read, so a corrupt key cannot list junk origins here.
   const siteSettings = await readSiteSettingsMap();
+  // IMP-01: the status consumes the same pure evaluator as the checker and the
+  // alarm, so a paused origin cannot be advertised as the next schedule and the
+  // countdown and the armed due instant cannot drift.
+  const schedule = evaluateRotationSchedule(config, siteSettings, rotationInfo, Date.now());
+  if (schedule.corruptLastRotation) reportCorruptRotationInfo(schedule.corruptLastRotation);
+  const alarmArmed = (await getRotationAlarm()) !== null;
 
-  // SHAPE-22: setupRotationAlarm() arms the check when EITHER schedule has work
-  // and checkAndRotateFingerprint() rotates per-origin schedules with global
-  // auto-rotation off, but this answered `enabled: false` in that case - so the
-  // popup hid the whole section while the engine was still replacing identities
-  // underneath the user. Report the shortest per-origin schedule instead, with
-  // the same clamp setupRotationAlarm() applies.
+  // SHAPE-22: the check is armed when EITHER schedule has work and the checker
+  // rotates per-origin schedules with global auto-rotation off, so report the
+  // shortest ELIGIBLE per-origin schedule instead of hiding the section.
   let perOriginHours = Infinity;
-  let perOriginNext: Date | null = null;
-  const origins = Object.keys(siteSettings);
-  for (let i = 0; i < origins.length; i++) {
-    const entry = siteSettings[origins[i]];
-    if (!entry || entry.rotationHours == null) continue;
-    const hours = Math.max(0.5, Number(entry.rotationHours));
-    if (!Number.isFinite(hours) || hours >= perOriginHours) continue;
-    perOriginHours = hours;
+  let perOriginNext: number | null = null;
+  for (let i = 0; i < schedule.origins.length; i++) {
+    const row = schedule.origins[i];
+    // BUG-02: paused origins are listed in `origins` with their own flag, but
+    // they never drive the summary or the next-alarm answer.
+    if (!row.eligible || row.intervalHours === null) continue;
+    if (row.intervalHours >= perOriginHours) continue;
+    perOriginHours = row.intervalHours;
     // R3-12: a missing timestamp is anchored ONCE by checkAndRotateFingerprint()
     // on its next tick, and the origin is due one full interval after that
-    // anchor - so `now + interval` is the honest "not before" answer, and it is
-    // no longer a promise the checker breaks (it used to re-anchor every tick
-    // and never rotate at all).
-    const parsedLast = entry.lastRotation ? Date.parse(entry.lastRotation) : NaN;
-    const lastMs = Number.isFinite(parsedLast) ? parsedLast : Date.now();
-    perOriginNext = new Date(lastMs + hours * 60 * 60 * 1000);
+    // anchor - so `now + interval` is the honest "not before" answer.
+    perOriginNext = row.nextRotationMs;
   }
 
   if (!config.autoRotateFingerprint) {
-    if (!Number.isFinite(perOriginHours)) {
+    if (!Number.isFinite(perOriginHours) || perOriginNext === null) {
       // Round 7 (P-1): `rotateOnStartup` is a THIRD way this engine replaces
       // identities - checkRotateOnStartup() calls rotateFingerprintNow() on
       // every browser start when it is true - and it used to fall through to
@@ -3027,37 +3286,30 @@ async function getRotationStatus(): Promise<Record<string, any>> {
       //
       // A startup rotation has no next-fire time (the next one is the next
       // browser start, which the worker cannot date), so it is reported with
-      // `nextRotation: null` and `source: 'startup'`. The countdown strip is
-      // rendered with "on next start" rather than a number, which is the
-      // honest answer.
+      // `nextRotation: null` and `source: 'startup'`.
       if (config.rotateOnStartup === true) {
         return {
           enabled: true,
           source: 'startup',
           nextRotation: null,
           ...rotationMeta(rotationInfo),
-          rotateOnStartup: true
+          rotateOnStartup: true,
+          ...rotationScheduleExtras(schedule, alarmArmed)
         };
       }
       return {
         enabled: false,
         nextRotation: null,
-        ...rotationMeta(rotationInfo)
+        ...rotationMeta(rotationInfo),
+        ...rotationScheduleExtras(schedule, alarmArmed)
       };
     }
-    return rotationStatus('per-origin', perOriginHours, perOriginNext ? perOriginNext.toISOString() : null, rotationInfo, config.rotateOnStartup);
+    return rotationStatus('per-origin', perOriginHours, new Date(perOriginNext).toISOString(), rotationInfo, config.rotateOnStartup, schedule, alarmArmed);
   }
 
-  // Keep the status countdown consistent with the alarm that drives it.
-  const intervalHours = Math.max(0.5, Number(config.rotationIntervalHours) || 24);
-  const intervalMs = intervalHours * 60 * 60 * 1000;
-  // IMPROVEMENTS-C2: `new Date(unparseable)` is Invalid Date, and
-  // `InvalidDate.getTime() + intervalMs` is NaN, so `toISOString()` threw
-  // "RangeError: Invalid time value" and the whole status message failed.
-  const lastRotation = new Date(rotationLastTime(rotationInfo, Date.now()));
-  const nextRotation = new Date(lastRotation.getTime() + intervalMs);
-
-  return rotationStatus('global', intervalHours, nextRotation.toISOString(), rotationInfo, config.rotateOnStartup);
+  // Keep the status countdown consistent with the due instant that drives it.
+  const global = schedule.global;
+  return rotationStatus('global', global.intervalHours, new Date(global.nextRotationMs).toISOString(), rotationInfo, config.rotateOnStartup, schedule, alarmArmed);
 }
 
 // ============================================================================

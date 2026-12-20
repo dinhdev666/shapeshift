@@ -127,9 +127,23 @@
   function sampleFonts () {
     const fonts = (document && document.fonts) ? document.fonts : null;
     if (!fonts) return "no-fonts";
+    // FEAT-01: FontFaceSet.check() is only half the surface. A font the page
+    // cannot use is also visible through the width a 2D context measures for it,
+    // so the page-check asks both worlds for the same deterministic
+    // check/measureText pair. The MAIN sampler mirrors this shape/key order.
+    const measureArial = safe(function () {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.font = '16px Arial';
+      const metrics = ctx.measureText('ShapeShift');
+      const width = metrics ? metrics.width : null;
+      return typeof width === 'number' ? width : null;
+    }, null);
     return {
       size: (typeof fonts.size === 'number') ? fonts.size : null,
-      checkArial: safe(() => fonts.check('16px Arial'), null)
+      checkArial: safe(() => fonts.check('16px Arial'), null),
+      measureArial: measureArial
     };
   }
 
@@ -260,17 +274,38 @@
     return null;
   }
 
-  // FEAT-03: the surfaces content/page_world_injector.js can sample in the MAIN
-  // world. They are the cheap page-visible ones; the rest of the table (audio,
-  // fonts, webrtc, sensors, ...) has no MAIN equivalent to compare against, so a
-  // verdict for it would only ever be `unavailable`.
-  const MAIN_SAMPLE_IDS = ['canvas', 'webgl', 'screen', 'timezone', 'useragent'];
+  /**
+   * Whether a top-level sample means "this world could not answer".
+   * A sentinel/error string or a missing value is never comparable parity.
+   * @param {object|undefined} surface - One SURFACES entry.
+   * @param {*} sample - The sample a world returned.
+   * @returns {boolean} True when the sample is unavailable rather than a value.
+   */
+  function isUnavailableSample (surface, sample) {
+    if (sample === undefined || sample === null) return true;
+    if (typeof sample !== 'string') return false;
+    if (surface && surface.error === sample) return true;
+    return !!(surface && surface.unavailable &&
+      Object.prototype.hasOwnProperty.call(surface.unavailable, sample));
+  }
 
-  // FEAT-03: the MAIN-world sampler, bound by content/content_main.js, which is
-  // the only ISOLATED file that can reach the private MAIN bridge
-  // (ssStatsTracker.postToMain / onMainMessage). `null` in a realm that never
-  // bound one, in which case every verdict is `unavailable` - never a silent
-  // "match" for a world that was never asked.
+  // FEAT-03 / FEAT-01: the surfaces content/page_world_injector.js can sample in
+  // the MAIN world. Audio noise parity, font stacks and codec answers were the
+  // surfaces that could silently drift because the page-check never asked the
+  // page world for them. The order is stable: it is the order the report prints
+  // and the order the MAIN sampler is expected to answer. The remaining table
+  // entries (webrtc, sensors, ...) have no MAIN equivalent, so a verdict for
+  // them would only ever be `unavailable`.
+  const MAIN_SAMPLE_IDS = [
+    'canvas', 'webgl', 'screen', 'timezone', 'useragent',
+    'navigator', 'audio', 'fonts', 'media'
+  ];
+
+  // FEAT-03 / BUG-15: an explicit MAIN-world sampler override. Production does
+  // not set it: content/content_main.js publishes the stable request (it owns
+  // the private MAIN bridge) and resolveMainSampler() looks it up lazily. `null`
+  // in a realm with neither, in which case every verdict is `unavailable` -
+  // never a silent "match" for a world that was never asked.
   let mainSampler: ((ids: string[]) => Promise<Record<string, unknown> | null>) | null = null;
   /**
    * Bind the MAIN-world sampler the report uses.
@@ -280,6 +315,28 @@
   function bindMainSampler (fn) {
     mainSampler = typeof fn === 'function' ? fn : null;
     return mainSampler !== null;
+  }
+
+  // BUG-15: content_main.js runs at document_start and owns the private MAIN
+  // bridge, while this file is injected later on demand. The production request
+  // function therefore cannot be read when this file parses: content_main.js
+  // publishes it as `globalThis.ssRequestMainSample` (and as
+  // `ssStatsTracker.requestMainSample`), and it is looked up here at REPORT
+  // time. `mainSampler` remains an explicit override for a caller/test that
+  // supplies its own transport.
+  function resolveMainSampler () {
+    if (typeof mainSampler === 'function') return mainSampler;
+    const host = globalThis as unknown as {
+      ssRequestMainSample?: (ids: string[]) => Promise<Record<string, unknown> | null>;
+      ssStatsTracker?: {
+        requestMainSample?: (ids: string[]) => Promise<Record<string, unknown> | null>;
+      };
+    };
+    if (typeof host.ssRequestMainSample === 'function') return host.ssRequestMainSample;
+    const tracker = host.ssStatsTracker;
+    return tracker && typeof tracker.requestMainSample === 'function'
+      ? tracker.requestMainSample
+      : null;
   }
 
   // Structured form used by the Options self-test: the composite digest plus the
@@ -335,9 +392,10 @@
     // differently). The request travels on the private MAIN bridge; a realm with
     // no bridge, or a MAIN world that does not answer, yields `unavailable`.
     let mainSamples: Record<string, unknown> | null = null;
-    if (typeof mainSampler === 'function') {
+    const samplerForMain = resolveMainSampler();
+    if (typeof samplerForMain === 'function') {
       try {
-        mainSamples = await mainSampler(MAIN_SAMPLE_IDS.slice());
+        mainSamples = await samplerForMain(MAIN_SAMPLE_IDS.slice());
       } catch (_) {
         mainSamples = null;
       }
@@ -348,11 +406,18 @@
       const pageSample = mainSamples && Object.prototype.hasOwnProperty.call(mainSamples, id)
         ? mainSamples[id]
         : undefined;
-      if (pageSample === undefined) {
+      const surface = SURFACES.filter(function (entry) { return entry.id === id; })[0];
+      const selfSample = Object.prototype.hasOwnProperty.call(collected, id)
+        ? collected[id]
+        : undefined;
+      // BUG-15: identical sentinels ('webgl-error', 'no-webgl', ...) on both
+      // sides used to hash equal and print as a MATCH - the one case where the
+      // comparison must say "unavailable" instead of claiming parity. A null or
+      // undefined side is unavailable for the same reason.
+      if (isUnavailableSample(surface, selfSample) || isUnavailableSample(surface, pageSample)) {
         mainWorld[id] = 'unavailable';
         continue;
       }
-      const surface = SURFACES.filter(function (entry) { return entry.id === id; })[0];
       const pageDigest = toHex(hash(surface && surface.raw
         ? String(pageSample) : JSON.stringify(pageSample)));
       mainWorld[id] = pageDigest === parts[id] ? 'match' : 'mismatch';
@@ -379,9 +444,19 @@
 
   globalThis.ssTestFingerprint = testFingerprint;
   globalThis.ssTestFingerprintReport = testFingerprintReport;
-  // FEAT-03: published as a separate global because content/content_main.js is
-  // the file that owns the private MAIN bridge. It is a function the ISOLATED
-  // world consumes and never a value the page can reach: this file runs in the
-  // ISOLATED realm only, and core/stealth.js sweeps the names it publishes.
-  (globalThis as unknown as { ssBindMainSampler?: unknown }).ssBindMainSampler = bindMainSampler;
+  // BUG-15: production no longer reads this name from content_main - it
+  // publishes the stable `ssRequestMainSample` and this file resolves it
+  // lazily. `ssBindMainSampler` remains as a non-enumerable explicit override
+  // for tests/embedding that supply their own transport. This file runs only
+  // in the ISOLATED realm; the page never sees this global.
+  try {
+    Object.defineProperty(globalThis, 'ssBindMainSampler', {
+      value: bindMainSampler,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
+  } catch (_) {
+    (globalThis as unknown as { ssBindMainSampler?: unknown }).ssBindMainSampler = bindMainSampler;
+  }
 })();

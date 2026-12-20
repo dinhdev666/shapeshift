@@ -93,7 +93,24 @@ const NATIVES = `(function () {
         brands: [{ brand: 'Chromium', version: '120' }],
         mobile: false,
         platform: 'macOS',
-        getHighEntropyValues: function () { return Promise.resolve({}); }
+        getHighEntropyValues: function () {
+          if (arguments.length === 0) throw new TypeError('getHighEntropyValues: 1 argument required');
+          // Host values that must never leak into the persona's answer.
+          return Promise.resolve({
+            brands: [{ brand: 'HostBrand', version: '1' }],
+            mobile: true,
+            platform: 'HostOS',
+            architecture: 'host-arch',
+            bitness: '32',
+            wow64: true,
+            model: 'HostModel',
+            platformVersion: '0.0.0',
+            uaFullVersion: '1.2.3.4',
+            fullVersionList: [{ brand: 'HostBrand', version: '1.2.3.4' }],
+            futureHint: 'host-future'
+          });
+        },
+        toJSON: function () { return { host: true }; }
       };
     },
     enumerable: true, configurable: true
@@ -143,7 +160,7 @@ async function uaChRead (h, seed) {
   return {
     brands: runInContext('navigator.userAgentData.brands', realm),
     fullVersionList: await runInContext(
-      'navigator.userAgentData.getHighEntropyValues([]).then(function (v) {' +
+      'navigator.userAgentData.getHighEntropyValues(["fullVersionList"]).then(function (v) {' +
       ' return v.fullVersionList; })', realm),
     ua: runInContext('navigator.userAgent', realm)
   };
@@ -451,4 +468,417 @@ export async function run (h) {
       'zone ' + personaOn.zone + ' (persona ' + personaOn.personaZone + '), ' +
       'navigator.language ' + personaOn.language + ' (persona ' + personaOn.personaLocale + ')');
   }
+  // ======================================================================
+  // BUG-19 - timing helpers tolerate a partial ssTimingUtils
+  // ======================================================================
+  {
+    const timingRealm = buildRealm();
+    loadInto(h, timingRealm, [], NATIVES);
+    const timing = runInContext(`(function () {
+      function attempt (fn) { try { fn(); return 'ok'; } catch (e) { return e.name; } }
+      var results = {};
+      globalThis.ssTimingUtils = {};
+      results.empty = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      globalThis.ssTimingUtils = { randomDelaySync: function () {} };
+      results.delayOnly = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      globalThis.ssTimingUtils = { executionJitter: function () {} };
+      results.execOnly = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      globalThis.ssTimingUtils = { randomDelaySync: 'not a function', executionJitter: 7 };
+      results.wrongTypes = [attempt(ssJitter), attempt(ssJitterFull), attempt(ssJitterExecution)];
+      var calls = [];
+      globalThis.ssTimingUtils = {
+        randomDelaySync: function () { calls.push('delay'); },
+        executionJitter: function () { calls.push('exec'); }
+      };
+      ssJitter(); ssJitterExecution(); ssJitterFull();
+      results.calls = calls;
+      return results;
+    })()`, timingRealm);
+    const allOk = (list) => list.every((x) => x === 'ok');
+    h.assert('BUG-19: jitter helpers do nothing on an empty or partial ssTimingUtils',
+      allOk(timing.empty) && allOk(timing.delayOnly) &&
+      allOk(timing.execOnly) && allOk(timing.wrongTypes),
+      JSON.stringify(timing));
+    h.assert('BUG-19: complete timing utils still receive each call in shape order',
+      timing.calls.join(',') === 'delay,exec,delay,exec',
+      JSON.stringify(timing.calls));
+  }
+
+  // ======================================================================
+  // BUG-30 - ISOLATED getHighEntropyValues mirrors the MAIN persona allowlist
+  // ======================================================================
+  {
+    const probe = buildRealm();
+    loadInto(h, probe, ['core/hash.js'], NATIVES);
+    let macArmSeed = null;
+    let macIntelSeed = null;
+    let winSeed = null;
+    for (let seed = 1; seed < 5000 && (macArmSeed === null || macIntelSeed === null || winSeed === null); seed++) {
+      const os = runInContext('ssHashString(' + seed + " + ':persona') % 3", probe);
+      const gpu = runInContext('ssHashString(' + seed + " + ':gpu') % 5", probe);
+      if (os === 1 && gpu < 4 && macArmSeed === null) macArmSeed = seed;
+      if (os === 1 && gpu === 4 && macIntelSeed === null) macIntelSeed = seed;
+      if (os === 0 && winSeed === null) winSeed = seed;
+    }
+    h.assert('BUG-30: probe finds ARM-Mac, Intel-Mac and Windows persona seeds',
+      macArmSeed !== null && macIntelSeed !== null && winSeed !== null,
+      'arm=' + macArmSeed + ' intel=' + macIntelSeed + ' win=' + winSeed);
+
+    const readHints = async (seed, hints) => {
+      const realm = buildRealm();
+      loadInto(h, realm, ['core/hash.js', 'content/hooks_useragent.js'], NATIVES);
+      install(realm, '{ seed: ' + seed + ', config: { debug: false, enableUserAgentProtection: true } }', 1);
+      const literal = JSON.stringify(hints);
+      return runInContext(`navigator.userAgentData.getHighEntropyValues(${literal})
+        .then(function (v) {
+          return {
+            out: v,
+            keys: Object.keys(v).sort(),
+            ua: navigator.userAgent,
+            brandsSame: v.brands === navigator.userAgentData.brands,
+            brandsFrozen: Object.isFrozen(navigator.userAgentData.brands),
+            listFrozen: v.fullVersionList ? Object.isFrozen(v.fullVersionList) : null
+          };
+        }).then(function (first) {
+          return navigator.userAgentData.getHighEntropyValues(${literal}).then(function (w) {
+            first.secondCall = {
+              listSame: w.fullVersionList ? w.fullVersionList === first.out.fullVersionList : null,
+              brandsSame: w.brands === first.out.brands
+            };
+            return first;
+          });
+        })`, realm);
+    };
+
+    const allHints = ['architecture', 'bitness', 'wow64', 'model', 'platformVersion',
+      'uaFullVersion', 'fullVersionList', 'futureHint'];
+    const arm = await readHints(macArmSeed, allHints);
+    const armRelease = /Chrome\/(\d+\.\d+\.\d+\.\d+)/.exec(arm.ua);
+    h.assert('BUG-30: an Apple-silicon Mac persona answers arm/64/false and model ""',
+      arm.out.architecture === 'arm' && arm.out.bitness === '64' &&
+      arm.out.wow64 === false && arm.out.model === '' &&
+      arm.out.platform === 'macOS' && arm.out.mobile === false &&
+      arm.out.platformVersion === '10.15.7',
+      JSON.stringify(arm.out));
+    h.assert('BUG-30: the high-entropy answer never leaks the host dictionary values',
+      arm.out.uaFullVersion !== '1.2.3.4' &&
+      !!armRelease && arm.out.uaFullVersion === armRelease[1] &&
+      arm.out.brands.every((b) => b.brand !== 'HostBrand') &&
+      arm.out.fullVersionList.every((b) => b.brand !== 'HostBrand') &&
+      !Object.prototype.hasOwnProperty.call(arm.out, 'futureHint'),
+      JSON.stringify(arm.out));
+    h.assert('BUG-30: brands/fullVersionList are the frozen shared arrays and stable across calls',
+      arm.brandsSame === true && arm.brandsFrozen === true && arm.listFrozen === true &&
+      arm.secondCall.brandsSame === true && arm.secondCall.listSame === true,
+      JSON.stringify({ brandsSame: arm.brandsSame, frozen: arm.brandsFrozen,
+        listFrozen: arm.listFrozen, second: arm.secondCall }));
+
+    const intel = await readHints(macIntelSeed, ['architecture', 'bitness', 'wow64']);
+    h.assert('BUG-30: an Intel-Mac persona answers x86 while keeping the same bitness/wow64',
+      intel.out.architecture === 'x86' && intel.out.bitness === '64' &&
+      intel.out.wow64 === false && intel.out.platform === 'macOS',
+      JSON.stringify(intel.out));
+    const win = await readHints(winSeed, ['architecture', 'model', 'platformVersion']);
+    h.assert('BUG-30: a Windows persona answers x86, empty model and 10.0.0 platformVersion',
+      win.out.architecture === 'x86' && win.out.model === '' &&
+      win.out.platformVersion === '10.0.0' && win.out.platform === 'Windows',
+      JSON.stringify(win.out));
+
+    const allowed = await readHints(winSeed, ['architecture', 'unknownFutureHint']);
+    h.assert('BUG-30: only requested known hints are added to the base persona dictionary',
+      allowed.keys.join(',') === 'architecture,brands,mobile,platform' &&
+      allowed.out.architecture === 'x86' &&
+      !Object.prototype.hasOwnProperty.call(allowed.out, 'uaFullVersion') &&
+      !Object.prototype.hasOwnProperty.call(allowed.out, 'fullVersionList') &&
+      !Object.prototype.hasOwnProperty.call(allowed.out, 'unknownFutureHint'),
+      JSON.stringify(allowed.out));
+    const empty = await readHints(winSeed, []);
+    h.assert('BUG-30: an empty hint list returns only brands, mobile and platform',
+      empty.keys.join(',') === 'brands,mobile,platform',
+      empty.keys.join(','));
+
+    const bound = runInContext(`(function () {
+      var uad = navigator.userAgentData;
+      var zero = 'returned';
+      try { uad.getHighEntropyValues(); } catch (e) { zero = e.name; }
+      return {
+        toJSONStable: uad.toJSON === uad.toJSON,
+        getHighEntropyStable: uad.getHighEntropyValues === uad.getHighEntropyValues,
+        getHighEntropyLength: uad.getHighEntropyValues.length,
+        zeroArgs: zero,
+        frozenPush: (function () { try { uad.brands.push({ brand: 'x', version: '1' }); return 'returned'; }
+          catch (e) { return e.name; } })()
+      };
+    })()`, (() => {
+      const r = buildRealm();
+      loadInto(h, r, ['core/hash.js', 'content/hooks_useragent.js'], NATIVES);
+      install(r, '{ seed: ' + winSeed + ', config: { debug: false, enableUserAgentProtection: true } }', 1);
+      return r;
+    })());
+    h.assert('BUG-30: bound fallback members are cached, the method keeps arity 1 and zero args throw',
+      bound.toJSONStable === true && bound.getHighEntropyStable === true &&
+      bound.getHighEntropyLength === 1 && bound.zeroArgs === 'TypeError',
+      JSON.stringify(bound));
+    h.assert('BUG-30: the frozen brands array rejects in-place mutation',
+      bound.frozenPush === 'TypeError', 'push answered ' + bound.frozenPush);
+  }
+
+  // ======================================================================
+  // BUG-17 - explicit Intl arguments survive; formatting matches persona only
+  // when the locale was genuinely unspecified; subclasses keep new.target.
+  // ======================================================================
+  {
+    const pristine = createContext({});
+    const realm = buildRealm();
+    loadInto(h, realm, ['core/hash.js', 'core/persona.js',
+      'content/hooks_timezone.js'], NATIVES);
+    runInContext(`(function () {
+      var hostZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+      var hostLocale = new Intl.NumberFormat().resolvedOptions().locale;
+      globalThis.__hostZone = hostZone;
+      globalThis.__hostLocale = hostLocale;
+      var personaLocale = hostLocale === 'ja-JP' ? 'en-US' : 'ja-JP';
+      var personaZone = hostZone === 'Asia/Tokyo' ? 'America/Chicago' : 'Asia/Tokyo';
+      globalThis.__personaLocale = personaLocale;
+      globalThis.__personaZone = personaZone;
+      globalThis.ssCreatePersona = function () {
+        return { locale: personaLocale, languages: [personaLocale, personaLocale.split('-')[0]], zone: personaZone };
+      };
+    })()`, realm);
+    install(realm, '{ seed: ' + SEED + ', config: { debug: false, ' +
+      'enableTimezoneProtection: true, enableUserAgentProtection: true, ' +
+      'navigator: { shuffleLanguages: true } } }', 1);
+    const values = runInContext('({ hostZone: __hostZone, hostLocale: __hostLocale, ' +
+      'personaLocale: __personaLocale, personaZone: __personaZone })', realm);
+    const q = JSON.stringify;
+    const L = values.hostLocale;
+    const PL = values.personaLocale;
+    const Z = values.hostZone;
+    const PZ = values.personaZone;
+
+    // Explicit locale equal to the host default must be honoured end-to-end.
+    const explicitLocale = runInContext(`(function () {
+      var nf = new Intl.NumberFormat(${q(L)});
+      return {
+        locale: nf.resolvedOptions().locale,
+        format: nf.format(1234.5),
+        dtLocale: new Intl.DateTimeFormat(${q(L)}).resolvedOptions().locale
+      };
+    })()`, realm);
+    const nativeExplicitLocale = runInContext(`(function () {
+      var nf = new Intl.NumberFormat(${q(L)});
+      return { locale: nf.resolvedOptions().locale, format: nf.format(1234.5),
+        dtLocale: new Intl.DateTimeFormat(${q(L)}).resolvedOptions().locale };
+    })()`, pristine);
+    h.assert('BUG-17: an explicit locale equal to the host default is reported and formats as requested',
+      explicitLocale.locale === L && explicitLocale.dtLocale === L &&
+      explicitLocale.format === nativeExplicitLocale.format &&
+      explicitLocale.locale === nativeExplicitLocale.locale,
+      JSON.stringify(explicitLocale) + ' vs native ' + JSON.stringify(nativeExplicitLocale));
+
+    // Explicit host-default timeZone must not be rewritten to the persona zone.
+    const explicitZone = runInContext(`(function () {
+      var dtf = new Intl.DateTimeFormat(${q(L)}, { timeZone: ${q(Z)} });
+      var opts = dtf.resolvedOptions();
+      var dtfDefaultLocale = new Intl.DateTimeFormat(undefined, { timeZone: ${q(Z)} });
+      return {
+        zone: opts.timeZone,
+        format: dtf.format(0),
+        locale: opts.locale,
+        defaultLocaleZone: dtfDefaultLocale.resolvedOptions().timeZone,
+        defaultLocaleFormat: dtfDefaultLocale.format(0),
+        defaultLocaleLocale: dtfDefaultLocale.resolvedOptions().locale
+      };
+    })()`, realm);
+    const nativeExplicitZone = runInContext(`(function () {
+      var dtf = new Intl.DateTimeFormat(${q(L)}, { timeZone: ${q(Z)} });
+      return { format: dtf.format(0), locale: dtf.resolvedOptions().locale,
+        defaultFormat: new Intl.DateTimeFormat(${q(PL)}, { timeZone: ${q(Z)} }).format(0) };
+    })()`, pristine);
+    h.assert('BUG-17: an explicit timeZone equal to the host default is kept in report and formatting',
+      explicitZone.zone === Z && explicitZone.format === nativeExplicitZone.format &&
+      explicitZone.locale === L && explicitZone.defaultLocaleZone === Z &&
+      explicitZone.defaultLocaleFormat === nativeExplicitZone.defaultFormat &&
+      explicitZone.defaultLocaleLocale === PL,
+      JSON.stringify(explicitZone) + ' native=' + JSON.stringify(nativeExplicitZone));
+
+    // Genuinely omitted fields take the persona defaults, in both metadata and
+    // formatting, and the persona defaults are normalized to gregory/latn.
+    const defaultsOut = runInContext(`(function () {
+      var nf = new Intl.NumberFormat();
+      var dtf = new Intl.DateTimeFormat();
+      return {
+        nfLocale: nf.resolvedOptions().locale,
+        nfNumbering: nf.resolvedOptions().numberingSystem,
+        nfFormat: nf.format(1234.5),
+        dtfLocale: dtf.resolvedOptions().locale,
+        dtfZone: dtf.resolvedOptions().timeZone,
+        dtfCalendar: dtf.resolvedOptions().calendar,
+        dtfNumbering: dtf.resolvedOptions().numberingSystem,
+        dtfString: dtf.format(0)
+      };
+    })()`, realm);
+    const nativeDefaults = runInContext(`({
+      nfFormat: new Intl.NumberFormat(${q(PL)}).format(1234.5),
+      dtfString: new Intl.DateTimeFormat(${q(PL)}).format(0)
+    })`, pristine);
+    h.assert('BUG-17: omitted locale/timeZone report the persona and format in the persona locale',
+      defaultsOut.nfLocale === PL && defaultsOut.nfNumbering === 'latn' &&
+      defaultsOut.dtfLocale === PL && defaultsOut.dtfZone === PZ &&
+      defaultsOut.dtfCalendar === 'gregory' && defaultsOut.dtfNumbering === 'latn' &&
+      defaultsOut.nfFormat === nativeDefaults.nfFormat &&
+      defaultsOut.dtfString === nativeDefaults.dtfString,
+      JSON.stringify(defaultsOut) + ' native=' + JSON.stringify(nativeDefaults));
+
+    // Explicit ar-EG / th-TH: native-resolved locale, calendar and numbering
+    // system survive and formatting is byte-identical with a pristine realm.
+    for (const tag of ['ar-EG', 'th-TH']) {
+      const patched = runInContext(`(function () {
+        var nf = new Intl.NumberFormat(${q(tag)});
+        var dtf = new Intl.DateTimeFormat(${q(tag)});
+        return {
+          num: nf.resolvedOptions(), number: nf.format(1234.5),
+          date: dtf.resolvedOptions(), dateString: dtf.format(0)
+        };
+      })()`, realm);
+      const pristineResult = runInContext(`(function () {
+        var nf = new Intl.NumberFormat(${q(tag)});
+        var dtf = new Intl.DateTimeFormat(${q(tag)});
+        return {
+          num: nf.resolvedOptions(), number: nf.format(1234.5),
+          date: dtf.resolvedOptions(), dateString: dtf.format(0)
+        };
+      })()`, pristine);
+      h.assert('BUG-17: explicit ' + tag + ' keeps the engine-resolved metadata and formatting',
+        patched.num.locale === pristineResult.num.locale &&
+        patched.num.numberingSystem === pristineResult.num.numberingSystem &&
+        patched.num.calendar === pristineResult.num.calendar &&
+        patched.number === pristineResult.number &&
+        patched.date.locale === pristineResult.date.locale &&
+        patched.date.calendar === pristineResult.date.calendar &&
+        patched.date.numberingSystem === pristineResult.date.numberingSystem &&
+        patched.dateString === pristineResult.dateString &&
+        (tag !== 'th-TH' || patched.date.calendar === pristineResult.date.calendar),
+        JSON.stringify(patched) + ' vs ' + JSON.stringify(pristineResult));
+    }
+    const thaiCalendar = runInContext('new Intl.DateTimeFormat("th-TH").resolvedOptions().calendar', realm);
+    const nativeThaiCalendar = runInContext('new Intl.DateTimeFormat("th-TH").resolvedOptions().calendar', pristine);
+    h.assert('BUG-17: th-TH is not forced to gregory when the engine resolves another calendar',
+      thaiCalendar === nativeThaiCalendar && (nativeThaiCalendar !== 'gregory' || thaiCalendar === 'gregory'),
+      'patched=' + thaiCalendar + ' native=' + nativeThaiCalendar);
+
+    // Japanese-era calendar: explicit tag and explicit option both survive.
+    const japanese = runInContext(`(function () {
+      var tagged = new Intl.DateTimeFormat('ja-JP-u-ca-japanese');
+      var opted = new Intl.DateTimeFormat('ja-JP', { calendar: 'japanese' });
+      var unspecified = new Intl.DateTimeFormat(undefined, { calendar: 'buddhist' });
+      return {
+        tagCalendar: tagged.resolvedOptions().calendar,
+        tagFormat: tagged.format(0),
+        optCalendar: opted.resolvedOptions().calendar,
+        optFormat: opted.format(0),
+        unspecifiedCalendar: unspecified.resolvedOptions().calendar,
+        unspecifiedLocale: unspecified.resolvedOptions().locale,
+        unspecifiedFormat: unspecified.format(0)
+      };
+    })()`, realm);
+    const nativeJapanese = runInContext(`({
+      tagFormat: new Intl.DateTimeFormat('ja-JP-u-ca-japanese').format(0),
+      optFormat: new Intl.DateTimeFormat('ja-JP', { calendar: 'japanese' }).format(0),
+      buddhistFormat: new Intl.DateTimeFormat(${q(PL)}, { calendar: 'buddhist' }).format(0)
+    })`, pristine);
+    h.assert('BUG-17: Japanese-era calendars keep their resolved calendar and era formatting',
+      japanese.tagCalendar === 'japanese' && japanese.optCalendar === 'japanese' &&
+      japanese.tagFormat === nativeJapanese.tagFormat &&
+      japanese.optFormat === nativeJapanese.optFormat,
+      JSON.stringify(japanese));
+    h.assert('BUG-17: an explicit calendar option survives locale substitution',
+      japanese.unspecifiedCalendar === 'buddhist' && japanese.unspecifiedLocale === PL &&
+      japanese.unspecifiedFormat === nativeJapanese.buddhistFormat,
+      JSON.stringify(japanese) + ' native=' + nativeJapanese.buddhistFormat);
+
+    // Explicit numberingSystem option survives when only the locale is defaulted.
+    const numbering = runInContext(`(function () {
+      var nf = new Intl.NumberFormat(undefined, { numberingSystem: 'arab' });
+      return { numbering: nf.resolvedOptions().numberingSystem,
+        locale: nf.resolvedOptions().locale, format: nf.format(1234.5) };
+    })()`, realm);
+    const nativeNumbering = runInContext(
+      'new Intl.NumberFormat(' + q(PL) + ", { numberingSystem: 'arab' }).format(1234.5)", pristine);
+    h.assert('BUG-17: an explicit numberingSystem survives locale substitution',
+      numbering.numbering === 'arab' && numbering.locale === PL &&
+      numbering.format === nativeNumbering,
+      JSON.stringify(numbering) + ' native=' + nativeNumbering);
+
+    // Subclassing and shape: new.target is preserved and instances own nothing.
+    const shape = runInContext(`(function () {
+      class MyNumberFormat extends Intl.NumberFormat {}
+      class MyDateTimeFormat extends Intl.DateTimeFormat {}
+      var nf = new MyNumberFormat();
+      var dtf = new MyDateTimeFormat();
+      var base = new Intl.NumberFormat();
+      return {
+        nfSubclass: nf instanceof MyNumberFormat,
+        nfBase: nf instanceof Intl.NumberFormat,
+        nfProto: Object.getPrototypeOf(nf) === MyNumberFormat.prototype,
+        nfLocale: nf.resolvedOptions().locale,
+        dtfSubclass: dtf instanceof MyDateTimeFormat,
+        dtfBase: dtf instanceof Intl.DateTimeFormat,
+        dtfProto: Object.getPrototypeOf(dtf) === MyDateTimeFormat.prototype,
+        dtfZone: dtf.resolvedOptions().timeZone,
+        constructorIdentity: base.constructor === Intl.NumberFormat &&
+          Object.getPrototypeOf(Intl.NumberFormat) === Function.prototype &&
+          Intl.NumberFormat.name === 'NumberFormat' &&
+          typeof Intl.NumberFormat.supportedLocalesOf === 'function',
+        ownProps: Object.getOwnPropertyNames(base).length +
+          Object.getOwnPropertyNames(new Intl.DateTimeFormat()).length
+      };
+    })()`, realm);
+    h.assert('BUG-17: Intl subclasses keep their prototype and new.target',
+      shape.nfSubclass && shape.nfBase && shape.nfProto && shape.nfLocale === PL &&
+      shape.dtfSubclass && shape.dtfBase && shape.dtfProto && shape.dtfZone === PZ,
+      JSON.stringify(shape));
+    h.assert('BUG-17: the wrapped constructors keep native identity/prototype shape and instances own nothing',
+      shape.constructorIdentity === true && shape.ownProps === 0,
+      JSON.stringify(shape));
+
+    // Date locale wrappers and the Number/String built-ins follow the same
+    // default-only rule as the Intl constructors.
+    const builtins = runInContext(`({
+      numberDefault: (1234.5).toLocaleString(),
+      numberExplicit: (1234.5).toLocaleString(${q(L)}),
+      stringDefault: 'I'.toLocaleLowerCase(),
+      compareDefault: 'a'.localeCompare('b'),
+      dateDefault: new Date(0).toLocaleString(),
+      dateExplicit: new Date(0).toLocaleString(${q(L)}),
+      dateString: new Date(0).toString()
+    })`, realm);
+    const nativeBuiltins = runInContext(`({
+      numberDefault: (1234.5).toLocaleString(${q(PL)}),
+      numberExplicit: (1234.5).toLocaleString(${q(L)}),
+      stringDefault: 'I'.toLocaleLowerCase(${q(PL)}),
+      compareDefault: 'a'.localeCompare('b', ${q(PL)}),
+      dateDefault: new Date(0).toLocaleString(${q(PL)}),
+      dateExplicit: new Date(0).toLocaleString(${q(L)}),
+      zoneLabel: (function () {
+        var parts = new Intl.DateTimeFormat(${q(PL)}, { timeZone: ${q(PZ)}, timeZoneName: 'long' }).formatToParts(new Date(0));
+        for (var i = 0; i < parts.length; i++) if (parts[i].type === 'timeZoneName') return parts[i].value;
+        return '';
+      })()
+    })`, pristine);
+    h.assert('BUG-17: locale built-ins and Date.toLocale* default to the persona and honour explicit locales',
+      builtins.numberDefault === nativeBuiltins.numberDefault &&
+      builtins.numberExplicit === nativeBuiltins.numberExplicit &&
+      builtins.stringDefault === nativeBuiltins.stringDefault &&
+      builtins.compareDefault === nativeBuiltins.compareDefault &&
+      builtins.dateDefault === nativeBuiltins.dateDefault &&
+      builtins.dateExplicit === nativeBuiltins.dateExplicit,
+      JSON.stringify(builtins) + ' native=' + JSON.stringify(nativeBuiltins));
+    h.assert('BUG-17: Date.toString finishes with the persona zone long label',
+      nativeBuiltins.zoneLabel === '' ? true :
+        builtins.dateString.slice(-nativeBuiltins.zoneLabel.length - 2) ===
+          '(' + nativeBuiltins.zoneLabel + ')',
+      'dateString=' + builtins.dateString + ' label=' + nativeBuiltins.zoneLabel);
+  }
+
 }

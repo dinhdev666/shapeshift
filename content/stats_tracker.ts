@@ -43,30 +43,13 @@
   // useful while cutting the wakeups by ~7x; beforeunload still flushes.
   const FLUSH_INTERVAL = 15000;
 
-  // A6: upper bound on the counts one SS_STAT window message may add to one
-  // category. The message channel is page-writable (any page script can post the
-  // same shape), so without a cap one message could pin a counter at 1e15 and the
-  // popup would display it forever. A legitimate flush covers 500 ms of reads,
-  // which for the fastest hook (a canvas read) stays orders of magnitude below
-  // this ceiling.
-  const MAX_COUNTS_PER_MESSAGE = 10000;
-
-  // SHAPE-16: the cap above is per MESSAGE, and nothing bounded the number of
-  // messages - the comment claimed a "per-flush" maximum that the code never
-  // applied. `window.postMessage({type:'SS_STAT', counts:{canvasReads:10000}})`
-  // in a loop still fabricated millions of reads per flush window. Spend the
-  // budget per window instead: every category may add at most
-  // MAX_COUNTS_PER_MESSAGE between two flushes, whatever the message rate.
-  // A real 500 ms MAIN batch is three orders of magnitude below it.
-  const windowSpent = Object.create(null);
-
-  function clampToWindowBudget (category, n) {
-    const spent = windowSpent[category] || 0;
-    const remaining = Math.max(0, MAX_COUNTS_PER_MESSAGE - spent);
-    const grant = Math.min(n, remaining);
-    windowSpent[category] = spent + grant;
-    return grant;
-  }
+  // BUG-16: there is no untrusted ingress left. The old window `message`
+  // fallback accepted `SS_STAT` from page script before the private port
+  // existed (and shared a 10k-per-category budget with the trusted port
+  // afterwards, silently truncating heavy legitimate reads). The MAIN world now
+  // sends ONLY over the transferred MessagePort, whose near end lives in this
+  // closure, so port traffic is trusted and deliberately uncapped. Do not add a
+  // page-visible fallback: a same-origin postMessage cannot be authenticated.
 
   // PROP-10: the label shape the worker's own sanitiser accepts
   // (SURFACE_LABEL_RE in background/service-worker.js), applied on this side
@@ -127,10 +110,6 @@
       clearTimeout(flushTimeout);
       flushTimeout = null;
     }
-
-    // SHAPE-16: a flush opens a new budget window. Reset even when there is
-    // nothing to send - an idle window must not carry a spend into the next one.
-    for (const key in windowSpent) delete windowSpent[key];
 
     // Check if there are any updates to send
     const hasUpdates = Object.values(localStats).some(count => count > 0);
@@ -232,14 +211,13 @@
   // counted. Only the fixed category label crosses the boundary, and it is
   // validated against localStats before it is applied.
   //
-  // IMP-16: the fold itself is unchanged; what changed is the WIRE. The MAIN
-  // world now sends on a transferred `MessagePort` (see openMainBridge below),
-  // whose other end is this closure - so no page `message` listener can read a
-  // count, a seed or the list of failed surfaces any more. The window
-  // `message` listener is kept ONLY as the fallback for a realm where no port
-  // could be established, and it is disarmed the moment one is: that ordering
-  // is what closes the page-writable variant of this channel too (PROP-10 /
-  // SHAPE-16 hardening still applies, because a page can always post).
+  // IMP-16 / BUG-16: the MAIN world sends on a transferred `MessagePort` (see
+  // openMainBridge below), whose other end is this closure. The window
+  // `message` fallback was removed entirely: any same-origin script can post
+  // that shape, so it was a page-writable counter channel during the whole
+  // async bootstrap (and on paused/challenged/failed frames) and a pagehide
+  // flush reset its "anti-forgery" budget. A realm with no MessageChannel gets
+  // no bridge and no fallback.
   function foldMainMessage (data) {
     // FEAT-03: a registered listener sees every MAIN→ISOLATED message first and
     // may CLAIM one by returning true, in which case the fold below is skipped.
@@ -285,7 +263,7 @@
       const labels = sanitizeHookLabels(data.failedSurfaces);
       if (labels.length === 0) return;
       try {
-        chrome.runtime.sendMessage({
+        const sent = chrome.runtime.sendMessage({
           type: 'HOOK_STATUS',
           protocol: 1,
           // The worker's discriminator: `protocol: 1` means the payload came
@@ -298,6 +276,17 @@
           top: window === window.top,
           origin: location.origin
         });
+        // BUG-16: sendMessage returns a promise in MV3; an unhandled rejection
+        // from a stopped worker was an unhandled rejection in the page's
+        // content-script context. Attach a handler on both the report forward
+        // and the UPDATE_STATS send below (which already has one).
+        if (sent && typeof sent.catch === 'function') {
+          sent.catch(function (error) {
+            if (globalThis.ssConfig?.debug) {
+              console.warn('[shapeshift][stats] Failed to forward HOOK_STATUS:', error);
+            }
+          });
+        }
       } catch (error) {
         if (globalThis.ssConfig?.debug) {
           console.warn('[shapeshift][stats] Failed to forward HOOK_STATUS:', error);
@@ -312,19 +301,13 @@
       // directly to avoid N increment() calls on a hot path.
       Object.keys(data.counts).forEach(function (category) {
         if (Object.prototype.hasOwnProperty.call(localStats, category)) {
-          const n = Number(data.counts[category]);
-          // A6: while this was a window message both guards (`event.source ===
-          // window` and `event.origin === location.origin`) were satisfied by
-          // page script, so the channel was not a security boundary.
-          // Unbounded values let any page post { canvasReads: 1e15 } and
-          // permanently inflate the counters the popup and the About pane
-          // display. Clamp every message to a plausible per-flush maximum
-          // instead.
-          // SHAPE-16: one message is capped at MAX_COUNTS_PER_MESSAGE, but the
-          // window is capped too - a page that posts the same batch 50 times
-          // used to add 50x the ceiling.
+          // BUG-16: trusted port traffic is not capped - only floored, so a
+          // fractional count cannot leak into the integer counters the popup
+          // and About pane display. `Math.floor(Infinity)` is still Infinity
+          // and rejected by Number.isFinite.
+          const n = Math.floor(Number(data.counts[category]));
           if (Number.isFinite(n) && n > 0) {
-            localStats[category] += clampToWindowBudget(category, n);
+            localStats[category] += n;
             // GAP-45: the folded batch is new data for the next flush.
             mutationSeq++;
           }
@@ -332,16 +315,11 @@
       });
       scheduleFlush();
     } else if (typeof data.category === 'string') {
-      // GAP-10: the single-category shape was the same launderable channel
-      // without even the per-message clamp - `postMessage({type:'SS_STAT',
-      // protocol:1, category:'canvasReads'})` in a loop inflated a number the
-      // popup and the About pane display, and no producer in the tree emits the
-      // shape (page_world_injector.js always posts `counts`). Route it through
-      // the same window budget instead of the unbounded increment().
+      // The single-category shape is trusted too (it can only arrive on the
+      // private port); no producer emits it today, but folding it through
+      // increment() keeps the additive contract for older MAIN-world builds.
       if (Object.prototype.hasOwnProperty.call(localStats, data.category)) {
-        // One message grants at most one read, and only while the window budget
-        // lasts - then the normal increment path applies it.
-        if (clampToWindowBudget(data.category, 1) > 0) increment(data.category);
+        increment(data.category);
       }
     }
   }
@@ -407,10 +385,10 @@
    * config, the seed, the counters or the failed-surface list, and it cannot post
    * into it either.
    *
-   * Every call installs a FRESH bridge and disarms the window fallback for good.
-   * That is what the opaque-frame retry needs: a transferred port is dead on the
-   * sender, so the retry must re-arm this end instead of re-posting a neutered
-   * one. Returns `null` where `MessageChannel` does not exist.
+   * Every call installs a FRESH bridge. That is what the opaque-frame retry
+   * needs: a transferred port is dead on the sender, so the retry must re-arm
+   * this end instead of re-posting a neutered one. Returns `null` where
+   * `MessageChannel` does not exist.
    *
    * The payload is posted on THIS end, because a channel delivers to the far
    * end: posting on the returned port would hand the config back to this world.
@@ -421,6 +399,9 @@
    */
   function openMainBridge (payload) {
     if (typeof MessageChannel === 'undefined') return null;
+    if (mainPort) {
+      try { mainPort.onmessage = null; mainPort.close(); } catch (_) { /* already detached */ }
+    }
     const channel = new MessageChannel();
     mainPort = channel.port1;
     mainPort.onmessage = (event) => {
@@ -430,33 +411,9 @@
     return channel.port2;
   }
 
-  // IP-38: an opaque-origin document (`about:blank`, `srcdoc`, a sandboxed
-  // frame) reports `location.origin === 'null'` while a message posted to
-  // itself arrives with the origin it INHERITED, so the strict comparison below
-  // dropped every MAIN-world batch in exactly the frames where
-  // page_world_injector.js widens its own handshake. Only the SINGLE inherited
-  // origin counts - `ancestorOrigins[0]`, the one content/bootstrap.ts
-  // `resolveScope()` returns - never the whole ancestor chain, and the
-  // `event.source !== window` guard above still requires this window.
-  function isOwnOrigin (origin) {
-    if (origin === location.origin) return true;
-    try {
-      if (location.origin === 'null' || !location.origin) {
-        const inherited = location.ancestorOrigins;
-        return !!(inherited && inherited.length > 0 && inherited[0] === origin);
-      }
-    } catch (_) { /* no ancestorOrigins: strict comparison only */ }
-    return false;
-  }
-
-  window.addEventListener('message', function (event) {
-    // IMP-16: once the private port exists it is the ONLY ingress. A window
-    // message after that point is page traffic, not MAIN-world traffic.
-    if (mainPort) return;
-    if (event.source !== window) return;
-    if (!isOwnOrigin(event.origin)) return;
-    foldMainMessage(event.data);
-  });
+  // BUG-16: no `window.addEventListener('message', ...)` here. The private
+  // transferred port is the only ingress for MAIN→ISOLATED statistics and hook
+  // reports; page script cannot reach either end.
 
   // Export to global scope
   globalThis.ssStatsTracker = {

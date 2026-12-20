@@ -1,24 +1,17 @@
 // P9: Development watch mode for ShapeShift.
 //
 // Watches the runtime tree (core/, content/, background/, popup/, options/,
-// manifest.json, _locales/, images/) for changes and rebuilds dist/ on
+// ui/, manifest.json, _locales/, images/) for changes and rebuilds dist/ on
 // debounce. Run `pnpm run dev` during development to avoid manually
 // reloading the extension on every edit.
 import { watch, existsSync } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { RUNTIME_WATCH_DIRS, createRebuildQueue } from './lib/watch-queue.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const WATCH_DIRS = [
-  'core',
-  'content',
-  'background',
-  'popup',
-  'options',
-  'images',
-  '_locales',
-];
+const WATCH_DIRS = RUNTIME_WATCH_DIRS;
 const WATCH_FILES = ['manifest.json', 'package.json'];
 
 const watchPaths = WATCH_DIRS.filter((d) => existsSync(join(ROOT, d))).map(
@@ -34,32 +27,34 @@ if (watchPaths.length === 0) {
   process.exit(1);
 }
 
-let timer = null;
-
-function rebuild() {
-  clearTimeout(timer);
-  timer = setTimeout(doRebuild, 300);
+function spawnBuild() {
+  return new Promise((resolveBuild, rejectBuild) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'scripts/build.ts'], {
+      cwd: ROOT,
+      stdio: 'inherit',
+    });
+    child.on('error', rejectBuild);
+    child.on('close', (code) => resolveBuild(code));
+  });
 }
 
-function doRebuild() {
-  const child = spawn(process.execPath, ['--import', 'tsx', 'scripts/build.ts'], {
-    cwd: ROOT,
-    stdio: 'inherit',
-  });
-  child.on('close', (code) => {
-    if (code === 0) {
-      console.log(
-        '[' +
-          new Date().toISOString() +
-          '] Rebuilt dist/ — reload chrome://extensions'
-      );
+// BUG-46: one debounced, single-flight queue. `ui/` is runtime source loaded by
+// both pages; before this it was absent from the watch list, so editing a
+// shared helper never rebuilt dist/. Events that arrive while a child is
+// running set the dirty flag and queue exactly one follow-up build.
+const queue = createRebuildQueue(spawnBuild, {
+  debounceMs: 300,
+  onSettled: (result) => {
+    const stamp = '[' + new Date().toISOString() + '] ';
+    if (result.ok && result.value === 0) {
+      console.log(stamp + 'Rebuilt dist/ — reload chrome://extensions');
+    } else if (result.ok) {
+      console.error(stamp + 'Build failed (exit ' + result.value + ')');
     } else {
-      console.error(
-        '[' + new Date().toISOString() + '] Build failed (exit ' + code + ')'
-      );
+      console.error(stamp + 'Build failed (' + String((result.error && result.error.message) || result.error) + ')');
     }
-  });
-}
+  },
+});
 
 // IP-72: the exclusion was a substring test on the raw relative path. Node
 // reports `dist\…` on Windows - which the CI matrix gates - so the watcher's own
@@ -81,20 +76,20 @@ console.log(
   'Edit a file, then reload the unpacked extension in chrome://extensions.'
 );
 console.log('First build:');
-doRebuild();
+queue.schedule();
 
 watchPaths.forEach((dir) => {
   try {
     watch(dir, { recursive: true }, (_event, filename) => {
       if (!isRuntimePath(filename || dir)) return;
-      rebuild();
+      queue.schedule();
     });
   } catch (_) {
     // On some Node versions recursive watching of a directory with subdirectories
     // throws; fall back to non-recursive.
     watch(dir, (_event, filename) => {
       if (!isRuntimePath(filename || dir)) return;
-      rebuild();
+      queue.schedule();
     });
   }
 });

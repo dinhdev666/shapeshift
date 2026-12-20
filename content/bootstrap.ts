@@ -187,6 +187,83 @@
     }
   }
 
+  // BUG-09: the per-origin `persona` and `noiseOverrides` are part of the
+  // config every installed hook reads, not a one-time input to a clone. There is
+  // ONE live config object (`globalThis.ssConfig`, mutated in place by
+  // core/config.js `publishConfig()`), and both `env.config` and the local
+  // `config` must be that object. Anything that reloads the stored config later
+  // (the storage.onChanged listener in core/config.js calls `ssLoadConfig()`)
+  // publishes the base values into it, so the origin's overrides have to be
+  // reapplied on top - otherwise an open tab silently loses them while the
+  // page's hooks keep reading the same object.
+  //
+  // The merge itself stays in core/config.js (`ssMergeOriginOverrides`): one
+  // definition of the validation/clamp rules, and this file only decides WHEN
+  // to run it.
+  const SAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+
+  function publishInto (live, next) {
+    if (!live || typeof live !== 'object' || Array.isArray(live)) return live;
+    if (!next || typeof next !== 'object' || Array.isArray(next)) return live;
+    for (const liveKey in live) {
+      if (SAFE_KEYS.indexOf(liveKey) !== -1) continue;
+      if (Object.prototype.hasOwnProperty.call(next, liveKey)) continue;
+      try { delete live[liveKey]; } catch (_) { /* frozen in a test sandbox */ }
+    }
+    for (const nextKey in next) {
+      if (SAFE_KEYS.indexOf(nextKey) !== -1) continue;
+      try { live[nextKey] = next[nextKey]; } catch (_) { /* frozen */ }
+    }
+    return live;
+  }
+
+  function applyOriginOverrides (live, originOverrides) {
+    if (!live || typeof live !== 'object' || Array.isArray(live) || !originOverrides) return live;
+    if (originOverrides.persona) {
+      try { live.persona = originOverrides.persona; } catch (_) { /* frozen */ }
+    }
+    const noiseOverrides = originOverrides.noiseOverrides;
+    if (noiseOverrides && typeof noiseOverrides === 'object' && !Array.isArray(noiseOverrides) &&
+        typeof globalThis.ssMergeOriginOverrides === 'function') {
+      const merged = globalThis.ssMergeOriginOverrides(live, noiseOverrides);
+      if (merged && merged.config) publishInto(live, merged.config);
+    }
+    return live;
+  }
+
+  // BUG-09: core/config.js owns the `ssConfig` storage listener (it reloads and
+  // publishes the base config). This listener is registered AFTER it - core
+  // loads before this file - so the base publish has already been queued when
+  // this one runs. It reapplies the origin's overrides immediately (so the
+  // window between core's synchronous publish and our reload is not exposed to
+  // a hook) and again after OUR `ssLoadConfig()` resolves. Both calls read the
+  // same store; the second one also covers a slow core callback.
+  function watchOriginOverrides (originOverrides) {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.onChanged) return;
+    try {
+      chrome.storage.onChanged.addListener(function (changes, area) {
+        if (area !== 'local' || !changes || !changes.ssConfig) return;
+        applyOriginOverrides(globalThis.ssConfig, originOverrides);
+        const loaded = typeof globalThis.ssLoadConfig === 'function'
+          ? globalThis.ssLoadConfig()
+          : null;
+        if (loaded && typeof loaded.then === 'function') {
+          loaded.then(function (published) {
+            applyOriginOverrides(
+              published && typeof published === 'object' && !Array.isArray(published)
+                ? published
+                : globalThis.ssConfig,
+              originOverrides);
+          }).catch(function () {
+            applyOriginOverrides(globalThis.ssConfig, originOverrides);
+          });
+        }
+      });
+    } catch (_) {
+      // A realm with no storage events keeps the initial merged config.
+    }
+  }
+
   // Read the guard counter directly from the same key the service worker owns
   // (background/service-worker.js SALT_GENERATION_KEY). Deliberately read BEFORE
   // the salt: if a rotation lands in between, this document reports the OLDER
@@ -228,6 +305,7 @@
     // detached), and then the diagnostic named an origin the seed was never
     // derived from, which is the one field a reader uses to reproduce the bug.
     let resolvedScope = null;
+    let originOverrides = null;
     try {
       const getSalt = globalThis.ssGetSalt;
       const loadConfig = globalThis.ssLoadConfig;
@@ -250,6 +328,20 @@
       } catch (e) {
         throw tagged('ss-config', e);
       }
+      // BUG-09: the live object is the one every installed hook holds. A
+      // bootstrap in a test realm may get a config without `ssConfig` being
+      // published; adopt the loaded object as the live one in that case so both
+      // bindings exist before any override is applied.
+      const initialLive = globalThis.ssConfig;
+      if (!initialLive || typeof initialLive !== 'object' || Array.isArray(initialLive)) {
+        globalThis.ssConfig = config;
+      }
+      const liveConfig = globalThis.ssConfig;
+      // A stub loader (unit harness) may answer a fresh object without
+      // publishing it; fold its values into the live identity too, so `config`
+      // is ALWAYS the object the hooks will hold.
+      if (liveConfig !== config) publishInto(liveConfig, config);
+      config = liveConfig;
       debugEnabled = !!config.debug;
 
       // IMP-01: one resolved scope for this frame, used for the salt, the seed,
@@ -329,58 +421,111 @@
             return null; // Skip hook installation
           }
 
-          // FEAT-4: per-origin persona override. The global `persona` setting
-          // applies to every site, but some contexts need a specific OS family
-          // (e.g., a Windows-only web app). The per-origin value is read here
-          // and merged into the config BEFORE the env object is constructed so
-          // every downstream surface (UA-CH, WebGL, WebGPU, keyboard, etc.)
-          // sees the same override. The `:persona` seed key is unchanged — the
-          // persona only selects which tagged record to read, not how it is
-          // derived.
-          if (siteSetting && siteSetting.persona) {
-            const PERSONA_MODES = ['auto', 'windows', 'mac', 'linux'];
-            if (PERSONA_MODES.indexOf(siteSetting.persona) !== -1) {
-              const prevPersona = config.persona;
-              config = Object.assign({}, config, { persona: siteSetting.persona });
-              if (config.debug) {
-                console.log('[shapeshift][bootstrap] Per-origin persona override for', currentOrigin, ':', prevPersona, '→', siteSetting.persona);
+          // FEAT-4 / FEAT-1: per-origin persona and noise-strength overrides.
+          // Both are applied to the ONE live config object so every installed
+          // hook (which holds `env.config === globalThis.ssConfig`) and every
+          // later reader sees the same effective values.
+          //
+          // BUG-09: when core/config.js publishes its override registry
+          // (`ssSetOriginOverrides`), hand the origin's entry to it. Core then
+          // re-applies the registered overrides inside every `ssLoadConfig()`,
+          // including the storage.onChanged reload, so this file needs no
+          // second listener and no manual clone/publish. The fallback below
+          // keeps older core builds (and the isolated harness) working with the
+          // same in-place merge and a local re-apply listener.
+          const hasPersonaOverride = !!(siteSetting && siteSetting.persona);
+          const hasNoiseOverride = !!(siteSetting && siteSetting.noiseOverrides &&
+            typeof siteSetting.noiseOverrides === 'object' && !Array.isArray(siteSetting.noiseOverrides));
+          const setOriginOverrides = (globalThis as unknown as {
+            ssSetOriginOverrides?: (entry: unknown) => {
+              applied?: string[]; dropped?: string[]; persona?: string | null;
+            } | null;
+          }).ssSetOriginOverrides;
+          let helperApplied = false;
+          if (typeof setOriginOverrides === 'function' && (hasPersonaOverride || hasNoiseOverride)) {
+            const prevPersona = config.persona;
+            const prevOverrides = hasNoiseOverride
+              ? Object.keys(siteSetting.noiseOverrides).map(function (k) { return k + ':' + config[k]; })
+              : [];
+            try {
+              const report = setOriginOverrides({
+                persona: siteSetting.persona,
+                noiseOverrides: siteSetting.noiseOverrides
+              });
+              if (report) {
+                helperApplied = true;
+                config = liveConfig;
+                if (hasPersonaOverride && report.persona) {
+                  if (config.debug) {
+                    console.log('[shapeshift][bootstrap] Per-origin persona override for', currentOrigin, ':', prevPersona, '→', report.persona);
+                  }
+                }
+                if (hasNoiseOverride) {
+                  const appliedKeys = Array.isArray(report.applied) ? report.applied : [];
+                  const droppedKeys = Array.isArray(report.dropped) ? report.dropped : [];
+                  if (config.debug) {
+                    const nextOverrides = appliedKeys.map(function (k) { return k + ':' + config[k]; });
+                    console.log('[shapeshift][bootstrap] Per-origin noise overrides for', currentOrigin, ':', prevOverrides.join(', '), '→', nextOverrides.join(', '));
+                    if (droppedKeys.length) console.log('[shapeshift][bootstrap] Dropped invalid override keys:', droppedKeys.join(', '));
+                  }
+                }
               }
+            } catch (_) {
+              helperApplied = false;
             }
           }
+          if (!helperApplied) {
+            if (siteSetting && siteSetting.persona) {
+              const PERSONA_MODES = ['auto', 'windows', 'mac', 'linux'];
+              if (PERSONA_MODES.indexOf(siteSetting.persona) !== -1) {
+                const prevPersona = config.persona;
+                config = liveConfig;
+                if (!originOverrides) originOverrides = { persona: null, noiseOverrides: null };
+                originOverrides.persona = siteSetting.persona;
+                config.persona = siteSetting.persona;
+                if (config.debug) {
+                  console.log('[shapeshift][bootstrap] Per-origin persona override for', currentOrigin, ':', prevPersona, '→', siteSetting.persona);
+                }
+              }
+            }
 
-          // FEAT-1: per-origin noise-strength overrides merge on top of the
-          // global config for this origin only. Values are surface scalars
-          // keyed by surface name (canvasNoiseStrength, webglJitter,
-          // audioNoiseStrength, ...). Each hook reads its own key from config,
-          // so an override takes effect wherever that surface's noise strength
-          // is consulted.
-          if (siteSetting && siteSetting.noiseOverrides && typeof siteSetting.noiseOverrides === 'object') {
-            // Sanitize the per-origin override before it lands in the effective
-            // config: clamp every numeric scalar to its schema bounds, keep only
-            // whitelisted keys, and drop unknown / wrong-typed values. A corrupt
-            // or hand-edited ss_site_settings entry must not be able to push a
-            // surface noise strength outside the range ssValidateConfig enforces
-            // at config load (this merge runs after that clamp).
-            //
-            // SHAPE-14: one definition of the merge, in core/config.js. The
-            // inline copy this replaced replaced WHOLE groups (an override of one
-            // sub-key reset its siblings, re-enabling a surface the user had
-            // switched off globally), admitted any value for an undeclared
-            // sub-key, and used a hand-maintained numeric table instead of the
-            // schema. ssMergeOriginOverrides clones the effective config, keeps
-            // the siblings, and validates against the same schema the loader uses.
-            // IMP-57: snapshot the pre-merge values BEFORE the merge, and
-            // before `config` is reassigned. The old order computed this line
-            // after both, so the debug output printed the post-merge value on
-            // each side of the `→` and an override looked like a no-op.
-            const prevOverrides = Object.keys(siteSetting.noiseOverrides).map(function (k) { return k + ':' + config[k]; });
-            const appliedMerge = globalThis.ssMergeOriginOverrides(config, siteSetting.noiseOverrides);
-            config = appliedMerge.config;
-            const dropped = appliedMerge.dropped;
-            if (config.debug) {
-              const nextOverrides = appliedMerge.applied.map(function (k) { return k + ':' + config[k]; });
-              console.log('[shapeshift][bootstrap] Per-origin noise overrides for', currentOrigin, ':', prevOverrides.join(', '), '→', nextOverrides.join(', '));
-              if (dropped.length) console.log('[shapeshift][bootstrap] Dropped invalid override keys:', dropped.join(', '));
+            // FEAT-1: per-origin noise-strength overrides merge on top of the
+            // global config for this origin only. Values are surface scalars
+            // keyed by surface name (canvasNoiseStrength, webglJitter,
+            // audioNoiseStrength, ...). Each hook reads its own key from config,
+            // so an override takes effect wherever that surface's noise strength
+            // is consulted.
+            if (hasNoiseOverride) {
+              // Sanitize the per-origin override before it lands in the effective
+              // config: clamp every numeric scalar to its schema bounds, keep only
+              // whitelisted keys, and drop unknown / wrong-typed values. A corrupt
+              // or hand-edited ss_site_settings entry must not be able to push a
+              // surface noise strength outside the range ssValidateConfig enforces
+              // at config load (this merge runs after that clamp).
+              //
+              // SHAPE-14: one definition of the merge, in core/config.js. The
+              // inline copy this replaced replaced WHOLE groups (an override of one
+              // sub-key reset its siblings, re-enabling a surface the user had
+              // switched off globally), admitted any value for an undeclared
+              // sub-key, and used a hand-maintained numeric table instead of the
+              // schema. ssMergeOriginOverrides clones the effective config, keeps
+              // the siblings, and validates against the same schema the loader uses.
+              // IMP-57: snapshot the pre-merge values BEFORE the merge, and
+              // before `config` is reassigned. The old order computed this line
+              // after both, so the debug output printed the post-merge value on
+              // each side of the `→` and an override looked like a no-op.
+              const prevOverrides = Object.keys(siteSetting.noiseOverrides).map(function (k) { return k + ':' + config[k]; });
+              config = liveConfig;
+              if (!originOverrides) originOverrides = { persona: null, noiseOverrides: null };
+              originOverrides.noiseOverrides = siteSetting.noiseOverrides;
+              const appliedMerge = globalThis.ssMergeOriginOverrides(config, siteSetting.noiseOverrides);
+              publishInto(config, appliedMerge.config);
+              const dropped = appliedMerge.dropped;
+              if (config.debug) {
+                const nextOverrides = appliedMerge.applied.map(function (k) { return k + ':' + config[k]; });
+                console.log('[shapeshift][bootstrap] Per-origin noise overrides for', currentOrigin, ':', prevOverrides.join(', '), '→', nextOverrides.join(', '));
+                if (dropped.length) console.log('[shapeshift][bootstrap] Dropped invalid override keys:', dropped.join(', '));
+              }
             }
           }
         } catch (e) {
@@ -511,26 +656,12 @@
         globalThis.ssTimingUtils.init(prngFor('timing'), config);
       }
 
-      // IMPROVEMENTS-B7: the per-origin persona / noiseOverrides merges above
-      // rebind the LOCAL `config`; `globalThis.ssConfig` kept the base object, so
-      // any ISOLATED consumer that reads the global (stats_tracker's debug flag,
-      // the audio / navigator debug logs) saw the un-merged values. Publish the
-      // effective config back onto the live object, in place, exactly the way
-      // core/config.js publishConfig() does: the identity every installed hook
-      // holds survives and the keys the merge did not produce are dropped.
-      const liveConfig = globalThis.ssConfig;
-      if (liveConfig && typeof liveConfig === 'object' && !Array.isArray(liveConfig) && liveConfig !== config) {
-        for (const liveKey in liveConfig) {
-          if (Object.prototype.hasOwnProperty.call(config, liveKey)) continue;
-          try { delete liveConfig[liveKey]; } catch (_) { /* frozen in a test sandbox */ }
-        }
-        for (const configKey in config) {
-          try { liveConfig[configKey] = config[configKey]; } catch (_) { /* frozen */ }
-        }
-      } else if (!liveConfig) {
-        globalThis.ssConfig = config;
-      }
-
+      // BUG-09: `config` is the live object here - the persona/noise merges
+      // above wrote into it instead of cloning it. `env.config`, the local
+      // binding and `globalThis.ssConfig` are therefore the same identity, and
+      // a later storage reload only has to have the origin's overrides
+      // reapplied (watchOriginOverrides) rather than republishing a stale clone.
+      config = liveConfig;
       const env = { salt, seed, prng, prngFor, noise, gaussianNoise, uniformNoise, config };
 
       globalThis.ssPRNG = prng;
@@ -588,6 +719,11 @@
         }
         return null;
       }
+
+      // BUG-09: only a frame that actually installed the overrides needs the
+      // storage listener. Register it after every refusal/challenge gate so a
+      // paused or challenged document keeps no listener and no merged state.
+      if (originOverrides) watchOriginOverrides(originOverrides);
 
       // The private bridge. `content/stats_tracker.js` owns this world's end and
       // keeps it in a closure; the MAIN world gets the other end in the handshake

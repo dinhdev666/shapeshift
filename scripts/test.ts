@@ -471,11 +471,17 @@ assert('MAIN-world keeps the real getTimezoneOffset too',
 // `new OrigDateTimeFormat(...arguments)`) and it broke two measured identity
 // facts, so the natives - and therefore every static - are now untouched. The
 // ISOLATED world must not hand-roll a constructor at all.
-assert('the ISOLATED world never replaces the Intl.DateTimeFormat constructor',
-  !tzSrc.includes('Intl.DateTimeFormat = function') &&
+// BUG-17: the constructors ARE wrapped now (to record per-instance explicit
+// locale/timeZone/calendar/numberingSystem flags and to substitute the persona
+// locale for genuinely unspecified requests), but the wrapper must use
+// Reflect.construct with new.target and patch resolvedOptions on the shared
+// prototype - never per instance, never Object.setPrototypeOf.
+assert('the ISOLATED world wraps Intl constructors with new.target and patches resolvedOptions on the prototype',
+  tzSrc.includes('Reflect.construct(OrigCtor, args, new.target || OrigCtor)') &&
   !tzSrc.includes('Object.setPrototypeOf(Intl.DateTimeFormat') &&
-  tzSrc.includes('OrigDateTimeFormat.prototype.resolvedOptions = function'),
-  'hooks_timezone.js still swaps the Intl constructor instead of patching resolvedOptions');
+  !tzSrc.includes('Object.setPrototypeOf(wrapped') &&
+  tzSrc.includes("Object.defineProperty(proto, 'resolvedOptions'"),
+  'hooks_timezone.js still swaps Intl constructors without new.target or shadows resolvedOptions per instance');
 // B6 (MAIN world): the page-world hook patches the SHARED prototype and never
 // replaces the constructor, so `OrigIntlDateTimeFormat` IS `Intl.DateTimeFormat`
 // there. Mirroring the two restore lines from hooks_timezone.js therefore called
@@ -905,14 +911,27 @@ assert('stats_tracker declares every counter the MAIN world reports',
   [...mainCategories].every((c) => declaredCounters.has(c)),
   'MAIN posts a category stats_tracker.js does not declare: ' +
   [...mainCategories].filter((c) => !declaredCounters.has(c)).join(', '));
-// SHAPE-16: the SS_STAT channel is page-writable, so the per-message cap is not
-// enough on its own - nothing bounded the NUMBER of messages, and a page that
-// posted the same batch in a loop still fabricated millions of reads per flush.
-// Drive the real tracker: post the same batch 50 times inside one window and
-// read what the flush hands the worker.
+// BUG-16: the SS_STAT bridge is the private transferred MessagePort only. The
+// old inline case drove the page-writable window path (which no longer exists);
+// drive the real tracker over a port instead, and pin both halves: trusted
+// traffic is uncapped, and no window `message` listener is registered.
 {
   const handlers: Record<string, any> = {};
   const sentPayloads = [];
+  const makePort = () => ({
+    onmessage: null as any,
+    postMessage: null as any,
+    close () { this.onmessage = null; }
+  });
+  let remote: any = null;
+  function FakeChannel (this: any) {
+    const local: any = makePort();
+    remote = makePort();
+    local.postMessage = (data: any) => { if (remote.onmessage) remote.onmessage({ data }); };
+    remote.postMessage = (data: any) => { if (local.onmessage) local.onmessage({ data }); };
+    this.port1 = local;
+    this.port2 = remote;
+  }
   const trackerSandbox: Record<string, any> = {
     location: { origin: 'https://stat-window.test' },
     addEventListener: (type, fn) => { handlers[type] = fn; },
@@ -928,37 +947,34 @@ assert('stats_tracker declares every counter the MAIN world reports',
   };
   trackerSandbox.window = trackerSandbox;
   trackerSandbox.globalThis = trackerSandbox;
-  new Function('globalThis', 'window', 'chrome', 'location', 'console', 'setTimeout', 'clearTimeout',
+  new Function('globalThis', 'window', 'chrome', 'location', 'console', 'setTimeout', 'clearTimeout', 'MessageChannel',
     readFileSync(rt('content/stats_tracker.js'), 'utf8'))(
-    trackerSandbox, trackerSandbox, trackerSandbox.chrome, trackerSandbox.location, console, setTimeout, clearTimeout);
+    trackerSandbox, trackerSandbox, trackerSandbox.chrome, trackerSandbox.location, console, setTimeout, clearTimeout,
+    FakeChannel);
 
-  const post = handlers.message;
+  trackerSandbox.ssStatsTracker.openMainBridge({
+    type: 'SS_CONFIG', protocol: 1, config: {}, seed: 1
+  });
   for (let i = 0; i < 50; i++) {
-    post({
-      source: trackerSandbox,
-      origin: 'https://stat-window.test',
-      data: { type: 'SS_STAT', protocol: 1, counts: { canvasReads: 10000 } }
-    });
+    remote.postMessage({ type: 'SS_STAT', protocol: 1, counts: { canvasReads: 10000 } });
   }
   trackerSandbox.ssStatsTracker.flush();
   const flushed = sentPayloads.length ? sentPayloads[sentPayloads.length - 1].data.canvasReads : -1;
-  assert('the SS_STAT counter is capped per flush window, not per message',
-    flushed === 10000,
-    '50 identical batches inside one window added ' + flushed +
-    ' to a counter whose per-window ceiling is 10000');
-  assert('a legitimate batch still reaches the worker after the cap',
+  assert('trusted port batches are not capped per flush window',
+    flushed === 500000,
+    '50 trusted 10000-count batches added ' + flushed);
+  assert('the tracker no longer registers a page-writable window stats path',
+    handlers.message === undefined,
+    'a window message listener is back');
+  assert('a legitimate batch still reaches the worker after heavy traffic',
     (() => {
       const before = flushed;
-      post({
-        source: trackerSandbox,
-        origin: 'https://stat-window.test',
-        data: { type: 'SS_STAT', protocol: 1, counts: { webglCalls: 3 } }
-      });
+      remote.postMessage({ type: 'SS_STAT', protocol: 1, counts: { webglCalls: 3 } });
       trackerSandbox.ssStatsTracker.flush();
       const last = sentPayloads.length ? sentPayloads[sentPayloads.length - 1].data : {};
-      return last.webglCalls === 3 && before === 10000;
+      return last.webglCalls === 3 && before === 500000;
     })(),
-    'the budget closed the channel for every surface after one saturated category');
+    'the channel stopped delivering after one heavy category');
   trackerSandbox.ssStatsTracker.flush();
 }
 
@@ -1200,8 +1216,10 @@ assert('timezone resolvedOptions is patched on the prototype, not per instance',
 // PROTOTYPE. A per-instance closure in either world is a one-line detector for
 // exactly the surface the extension spoofs.
 assert('ISOLATED timezone resolvedOptions is patched on the prototype too',
-  tzSrc.includes('const origResolvedOptions = OrigDateTimeFormat.prototype.resolvedOptions;') &&
-  !tzSrc.includes('const origResolvedOptions = formatter.resolvedOptions;'),
+  tzSrc.includes('const origLocaleResolvedOptions = currentResolved;') &&
+  tzSrc.includes("Object.defineProperty(proto, 'resolvedOptions'") &&
+  !tzSrc.includes('const origResolvedOptions = formatter.resolvedOptions;') &&
+  !tzSrc.includes('formatter.resolvedOptions ='),
   'hooks_timezone.js still shadows resolvedOptions per instance');
 assert('WebRTC relay-only reaches the MAIN-world constructor',
   injectorSrc.includes('iceTransportPolicy') &&
@@ -1750,7 +1768,11 @@ assert('a lone mode alias still folds into webrtc.mode',
 // L/M/N: scheduling.
 const bgSrc6 = readFileSync(rt('background/service-worker.js'), 'utf8');
 assert('the rotation alarm arms without the global auto-rotate switch',
-  /let shortestHours = Infinity;/.test(bgSrc6) && /entry\.rotationHours == null/.test(bgSrc6),
+  // IMP-01/BUG-02: the one-shot alarm is derived from the shared schedule
+  // evaluator, which considers per-origin schedules (and the pause predicate)
+  // even when global auto-rotation is off.
+  /function evaluateRotationSchedule/.test(bgSrc6) && /entry\.rotationHours == null/.test(bgSrc6) &&
+  /originEnabled\(entry, now\)/.test(bgSrc6) && /nextAlarmAt/.test(bgSrc6),
   'a per-site rotationHours override is inert while auto-rotate is off');
 // R3-12: a missing timestamp used to be re-anchored to `now` on every tick, so
 // `now - anchor` was 0 forever and the origin never rotated - while the popup's
@@ -1759,7 +1781,9 @@ assert('the rotation alarm arms without the global auto-rotate switch',
 // measures from a timestamp that exists. Pin the anchor write, not a ternary that
 // never fires.
 assert('a rotation schedule with no timestamp is anchored once instead of firing or hanging',
-  bgSrc6.includes('if (!entry.lastRotation || !Number.isFinite(parsedLastRotation))') &&
+  bgSrc6.includes('const needsAnchor = valid && !paused && lastMs === null;') &&
+  bgSrc6.includes('mutateSiteSetting(origin, anchorLastRotation)') &&
+  bgSrc6.includes('if (row.needsAnchor)') &&
   /lastRotation: new Date\(\)\.toISOString\(\)/.test(bgSrc6) &&
   !/Number\.isFinite\(parsedLastRotation\) \? parsedLastRotation : nowMs/.test(bgSrc6),
   'a schedule without a timestamp either rotates immediately or never rotates');
@@ -1829,8 +1853,8 @@ assert('every suite ran', suiteResult.failed.length === 0, suiteResult.failed.jo
 // list, which is the one place that says what the suite set is.
 const EXPECTED_SUITES = [
   'antibot', 'audio', 'commits', 'config', 'determinism', 'hooks-detection', 'hooks-mirrors',
-  'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'selftest', 'sensors',
-  'stats', 'ui-contract', 'worker-state'
+  'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'round8-content', 'selftest',
+  'sensors', 'stats', 'ui-contract', 'worker-state'
 ];
 const missingSuites = EXPECTED_SUITES.filter((name) => suiteResult.names.indexOf(name) === -1);
 const unregisteredSuites = suiteResult.names.filter((name) => EXPECTED_SUITES.indexOf(name) === -1);
