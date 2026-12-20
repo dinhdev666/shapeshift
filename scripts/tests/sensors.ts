@@ -44,7 +44,17 @@ function buildRealm () {
   // `performance` instance, which is what the shim used to add.
   Object.defineProperty(Performance.prototype, 'measureUserAgentSpecificMemory', {
     value: function () {
-      return Promise.resolve({ bytes: 12345678, breakdown: [], callable: false });
+      // BUG-35: a breakdown plus an extra native key, so the hook's scaling and
+      // key preservation are observable.
+      return Promise.resolve({
+        bytes: 12345678,
+        breakdown: [
+          { bytes: 10000000, types: ['JavaScript'], attribution: [{ url: '', scope: 'Window' }] },
+          { bytes: 2345678, types: ['DOM'], attribution: [{ url: '', scope: 'Window', nested: { bytes: 500000 } }] }
+        ],
+        callable: false,
+        extraNativeKey: 'kept'
+      });
     },
     writable: true, enumerable: true, configurable: true
   });
@@ -418,6 +428,22 @@ export async function run (h) {
   h.assert('PROP-18: the shim still noises the reported bytes',
     !!measured && typeof measured.bytes === 'number' && measured.bytes !== 12345678,
     'bytes=' + (measured && measured.bytes));
+
+  // BUG-35: the breakdown is scaled with the total, so summing it still agrees
+  // and the nested byte counts no longer recover the real values.
+  const breakdownBytes = Array.isArray(measured.breakdown)
+    ? measured.breakdown.reduce((sum, entry) => sum + entry.bytes, 0)
+    : -1;
+  const ratio = measured.bytes / 12345678;
+  h.assert('BUG-35: the memory breakdown sums to the perturbed total',
+    breakdownBytes === measured.bytes && measured.breakdown.length === 2 &&
+    measured.breakdown.every((entry) => Number.isInteger(entry.bytes)),
+    'sum=' + breakdownBytes + ' total=' + measured.bytes);
+  h.assert('BUG-35: nested breakdown bytes are scaled by the same ratio and native keys survive',
+    measured.breakdown[1].attribution[0].nested.bytes === Math.round(500000 * ratio) &&
+    measured.extraNativeKey === 'kept' && measured.callable === false,
+    'nested=' + measured.breakdown[1].attribution[0].nested.bytes + ' ratio=' + ratio +
+    ' extra=' + measured.extraNativeKey);
 
   // The increment inside the patched function used to be unguarded, so a realm
   // without the tracker (an early bootstrap return, the diagnostic page) threw a
