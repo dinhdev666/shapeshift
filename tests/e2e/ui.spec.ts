@@ -189,7 +189,14 @@ test.describe('control-room write paths', () => {
       toggle.checked = false;
       toggle.dispatchEvent(new Event('change'));
     });
-    await popup.waitForTimeout(400);
+    await popup.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => resolve(undefined))
+          )
+        )
+    );
     const stored = await popup.evaluate(async () => {
       const data = await chrome.storage.local.get('ss_site_settings');
       return data.ss_site_settings || {};

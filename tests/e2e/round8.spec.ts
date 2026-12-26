@@ -408,7 +408,6 @@ test.describe('round 8 real-Chromium seams', () => {
       state.events.length = 0;
       state.changingList.dispatchEvent(new Event('change'));
     });
-    await page.waitForTimeout(150);
     const afterObjectRemoval = await page.evaluate(
       () => (window as Round8Window).__ssRound8MatchMedia!.events.length
     );
