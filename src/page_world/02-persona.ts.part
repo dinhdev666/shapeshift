@@ -1,0 +1,763 @@
+// page-world module: 02-persona
+    const PERSONA_OS = ['windows', 'mac', 'linux'];
+
+    // ========================================================================
+    // PERSONA RECORD (FEAT-02) - WS-A section.
+    //
+    // This is the MAIN-world copy of core/persona.js. The manifest injects this
+    // file alone into the page's realm, so it cannot load that module - the same
+    // constraint that made CHROME_STABLE_VERSIONS an inlined copy above. The two
+    // copies MUST stay identical: scripts/tests/persona.ts derives a record
+    // from each over hundreds of seeds, hosts and pins and fails on any
+    // difference. Change one, change the other.
+    //
+    // Every value below is a function of (seed, host hints, pinned family):
+    // no `Math.random`, no `Date.now`, no `new Date()` without an argument. The
+    // host is read ONCE and used only as a FILTER, never as a hash key, so the
+    // same identity reports the same zone on both sides of a DST boundary
+    // (ORACLE-22).
+    // ========================================================================
+    const PERSONA_LOCALE_ZONES = {
+      'en-US': [
+        'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+        'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Adak', 'America/Juneau',
+        'America/Nome', 'America/Sitka'
+      ],
+      'en-GB': ['Europe/London'],
+      'en-CA': [
+        'America/Toronto', 'America/Vancouver', 'America/Edmonton', 'America/Winnipeg',
+        'America/Halifax', 'America/St_Johns', 'America/Glace_Bay', 'America/Moncton',
+        'America/Whitehorse'
+      ],
+      'en-AU': [
+        'Australia/Sydney', 'Australia/Melbourne', 'Australia/Brisbane', 'Australia/Perth',
+        'Australia/Adelaide', 'Australia/Darwin', 'Australia/Eucla', 'Australia/Lord_Howe',
+        'Australia/Broken_Hill'
+      ],
+      'en-IN': ['Asia/Kolkata'],
+      'en-NZ': ['Pacific/Auckland', 'Pacific/Chatham'],
+      'en-ZA': ['Africa/Johannesburg'],
+      'de-DE': ['Europe/Berlin'],
+      'de-AT': ['Europe/Vienna'],
+      'fr-FR': ['Europe/Paris'],
+      'fr-CA': ['America/Toronto'],
+      'es-ES': ['Europe/Madrid', 'Atlantic/Canary'],
+      'es-MX': [
+        'America/Mexico_City', 'America/Monterrey', 'America/Tijuana', 'America/Hermosillo',
+        'America/Mazatlan'
+      ],
+      'es-AR': ['America/Argentina/Buenos_Aires'],
+      'pt-BR': [
+        'America/Sao_Paulo', 'America/Bahia', 'America/Fortaleza', 'America/Manaus', 'America/Noronha'
+      ],
+      'pt-PT': ['Europe/Lisbon', 'Atlantic/Azores'],
+      'ja-JP': ['Asia/Tokyo'],
+      'vi-VN': ['Asia/Ho_Chi_Minh'],
+      'th-TH': ['Asia/Bangkok'],
+      'id-ID': ['Asia/Jakarta'],
+      'km-KH': ['Asia/Phnom_Penh'],
+      'lo-LA': ['Asia/Vientiane'],
+      'zh-CN': ['Asia/Shanghai'],
+      'zh-TW': ['Asia/Taipei'],
+      'zh-HK': ['Asia/Hong_Kong'],
+      'ko-KR': ['Asia/Seoul'],
+      'en-SG': ['Asia/Singapore'],
+      'en-PH': ['Asia/Manila'],
+      'en-NG': ['Africa/Lagos'],
+      'en-KE': ['Africa/Nairobi'],
+      'en-AE': ['Asia/Dubai'],
+      'en-PK': ['Asia/Karachi'],
+      'en-BD': ['Asia/Dhaka'],
+      'en-LK': ['Asia/Colombo'],
+      'hi-IN': ['Asia/Kolkata'],
+      'uz-UZ': ['Asia/Tashkent'],
+      'az-AZ': ['Asia/Baku'],
+      'ru-RU': [
+        'Europe/Moscow', 'Asia/Vladivostok', 'Asia/Anadyr', 'Asia/Magadan', 'Asia/Sakhalin',
+        'Asia/Srednekolymsk'
+      ],
+      'it-IT': ['Europe/Rome'],
+      'nl-NL': ['Europe/Amsterdam'],
+      'pl-PL': ['Europe/Warsaw'],
+      'fr-BE': ['Europe/Brussels'],
+      'tr-TR': ['Europe/Istanbul'],
+      'ar-EG': ['Africa/Cairo'],
+      'ar-SA': ['Asia/Riyadh'],
+      'es-CO': ['America/Bogota'],
+      'es-PE': ['America/Lima'],
+      'el-GR': ['Europe/Athens'],
+      'fi-FI': ['Europe/Helsinki'],
+      'ro-RO': ['Europe/Bucharest'],
+      'ky-KG': ['Asia/Bishkek'],
+      'es-BO': ['America/La_Paz'],
+      'es-VE': ['America/Caracas'],
+      'es-CL': ['America/Coyhaique', 'America/Santiago', 'Pacific/Easter'],
+      'fr-PF': ['Pacific/Marquesas', 'Pacific/Gambier', 'Pacific/Tahiti'],
+      'pt-CV': ['Atlantic/Cape_Verde'],
+      'ne-NP': ['Asia/Katmandu'],
+      'fa-IR': ['Asia/Tehran'],
+      'mh-MH': ['Pacific/Kwajalein', 'Pacific/Majuro'],
+      'to-TO': ['Pacific/Tongatapu'],
+      'fj-FJ': ['Pacific/Fiji'],
+      'kl-GL': ['America/Godthab', 'America/Scoresbysund', 'America/Thule'],
+      'en-UM': ['Pacific/Midway', 'Pacific/Wake'],
+      'sm-AS': ['Pacific/Pago_Pago'],
+      'en-GH': ['Africa/Accra'],
+      'en-AQ': ['Antarctica/McMurdo', 'Antarctica/Troll'],
+      'en-GS': ['Atlantic/South_Georgia'],
+      'en-PN': ['Pacific/Pitcairn'],
+      'en-BM': ['Atlantic/Bermuda'],
+      'en-CC': ['Indian/Cocos'],
+      'en-NF': ['Pacific/Norfolk'],
+      'en-CK': ['Pacific/Rarotonga'],
+      'fr-CI': ['Africa/Abidjan'],
+      'ar-DZ': ['Africa/Algiers'],
+      'ar-TN': ['Africa/Tunis'],
+      'fr-PM': ['America/Miquelon'],
+      'es-PY': ['America/Asuncion'],
+      'pt-MZ': ['Africa/Maputo'],
+      'fa-AF': ['Asia/Kabul'],
+      'kk-KZ': ['Asia/Almaty', 'Asia/Qostanay'],
+      'my-MM': ['Asia/Rangoon'],
+      'en-KI': ['Pacific/Enderbury', 'Pacific/Kiritimati', 'Pacific/Tarawa'],
+      'en-FM': ['Pacific/Kosrae', 'Pacific/Ponape'],
+      'en-TK': ['Pacific/Fakaofo'],
+      'sm-WS': ['Pacific/Apia'],
+      'en-PG': ['Pacific/Bougainville'],
+      'bi-VU': ['Pacific/Efate'],
+      'en-SB': ['Pacific/Guadalcanal'],
+      'na-NR': ['Pacific/Nauru'],
+      'en-NU': ['Pacific/Niue'],
+      'fr-NC': ['Pacific/Noumea'],
+      'en-TV': ['Pacific/Funafuti'],
+      'fr-WF': ['Pacific/Wallis']
+    };
+    const PERSONA_OS_PROFILES = {
+      windows: { mobile: false, memory: [4, 8] },
+      mac: { mobile: false, memory: [8] },
+      linux: { mobile: false, memory: [2, 4, 8] },
+      android: { mobile: true, memory: [2, 4] }
+    };
+    const PERSONA_SCREENS = [
+      { w: 1920, h: 1080, weight: 0.30 },  // Most common
+      { w: 1366, h: 768, weight: 0.14 },
+      { w: 2560, h: 1440, weight: 0.11 },
+      { w: 1536, h: 864, weight: 0.09 },
+      { w: 1440, h: 900, weight: 0.07 },
+      { w: 1600, h: 900, weight: 0.06 },
+      { w: 3840, h: 2160, weight: 0.04 },  // 4K
+      { w: 2880, h: 1800, weight: 0.03 },  // Retina
+      { w: 1280, h: 720, weight: 0.03 },
+      { w: 1680, h: 1050, weight: 0.04 },  // Common laptop
+      { w: 1920, h: 1200, weight: 0.04 },  // Common laptop
+      { w: 3440, h: 1440, weight: 0.05 }   // Ultrawide monitor
+    ];
+    const PERSONA_ZONE_LOCALES = (function () {
+      const index = {};
+      for (const locale in PERSONA_LOCALE_ZONES) {
+        const zones = PERSONA_LOCALE_ZONES[locale];
+        for (let i = 0; i < zones.length; i++) {
+          if (!index[zones[i]]) index[zones[i]] = [];
+          if (index[zones[i]].indexOf(locale) === -1) index[zones[i]].push(locale);
+        }
+      }
+      return index;
+    })();
+    const PERSONA_ALL_ZONES = Object.keys(PERSONA_ZONE_LOCALES).sort();
+    // ORACLE-22 (IP plausibility): the ISO country a zone belongs to, read off the
+    // locales that reach it. The MAIN-world mirror of `zoneCountry` in
+    // core/persona.js - scripts/tests/persona.ts compares the two resolvers, so
+    // the rule has to stay identical in both.
+    const PERSONA_LOCALE_REGION_RE = /[-_]([A-Z]{2})$/;
+    // ORACLE-22 (zone aliases): a machine reports the name ITS tzdb uses, which is
+    // not always the name these tables are keyed by - this host answers
+    // `Asia/Saigon` where the table says `Asia/Ho_Chi_Minh`, and `US/Eastern`
+    // where it says `America/New_York`. A raw-string lookup found no country for
+    // those hosts and silently skipped the country filter, which is how a Saigon
+    // address kept answering Asia/Phnom_Penh. `personaZoneKey` maps either
+    // spelling onto the table entry; the alias index is built only on a miss.
+    let personaAliasIndex: Record<string, string> | null = null;
+    function personaCanonicalName(zone) {
+      try {
+        return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
+      } catch (_) {
+        return null;
+      }
+    }
+    function personaZoneKey(zone) {
+      if (!zone) return null;
+      if (PERSONA_ZONE_LOCALES[zone]) return zone;
+      const canonical = personaCanonicalName(zone);
+      if (canonical && PERSONA_ZONE_LOCALES[canonical]) return canonical;
+      if (!personaAliasIndex) {
+        personaAliasIndex = {};
+        for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
+          const written = PERSONA_ALL_ZONES[i];
+          if (!personaAliasIndex[written]) personaAliasIndex[written] = written;
+          const canon = personaCanonicalName(written);
+          if (canon && !personaAliasIndex[canon]) personaAliasIndex[canon] = written;
+        }
+      }
+      if (canonical && personaAliasIndex[canonical]) return personaAliasIndex[canonical];
+      return personaAliasIndex[zone] || canonical || zone;
+    }
+    function personaZoneCountry(zone) {
+      const locales = PERSONA_ZONE_LOCALES[personaZoneKey(zone)];
+      if (!locales) return null;
+      for (let i = 0; i < locales.length; i++) {
+        const match = PERSONA_LOCALE_REGION_RE.exec(locales[i]);
+        if (match) return match[1];
+      }
+      return null;
+    }
+    // The name to REPORT for a zone: the one the engine resolves it to, so the
+    // answer is always a name a browser itself could produce.
+    function personaZoneReportName(zone) {
+      return personaCanonicalName(zone) || zone;
+    }
+    // Fixed instants, not "now": a zone's offsets on these two dates describe
+    // its DST rules, which never change, instead of what its offset happens to
+    // be today. ORACLE-22 is exactly this distinction.
+    const PERSONA_SAMPLE_A = Date.UTC(2024, 0, 15, 12, 0, 0);
+    const PERSONA_SAMPLE_B = Date.UTC(2024, 6, 15, 12, 0, 0);
+
+    function personaZoneOffset (zone, ms) {
+      try {
+        const dtf = new Intl.DateTimeFormat('en-US', {
+          timeZone: zone,
+          hour12: false,
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+        const instant = new Date(ms);
+        const parts = dtf.formatToParts(instant);
+        const f: Record<string, string> = {};
+        for (let i = 0; i < parts.length; i++) {
+          if (parts[i].type !== 'literal') f[parts[i].type] = parts[i].value;
+        }
+        return Math.round((Date.UTC(+f.year, +f.month - 1, +f.day, +f.hour, +f.minute, +f.second) - ms) / 60000);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // GAP-88: this block used to MEASURE every zone - two `Intl.DateTimeFormat`
+    // constructions per zone, 159 formatters and 4.8 ms of page main thread on
+    // every document, in every realm. A zone's offsets on the two fixed instants
+    // below are a property of the tz database, i.e. of this source file, so the
+    // table is committed here instead - byte-identical to the `ZONE_SIGNATURES`
+    // in core/persona.js (this file cannot import it, and persona.ts compares
+    // the two records through the real handshake, so a one-sided edit fails
+    // there). `personaZoneOffset` stays for the HOST's own two offsets, which
+    // genuinely have to be measured.
+    const PERSONA_ZONE_SIGNATURES = {
+      'Africa/Abidjan': [0, 0],
+      'Africa/Accra': [0, 0],
+      'Africa/Algiers': [60, 60],
+      'Africa/Cairo': [120, 180],
+      'Africa/Johannesburg': [120, 120],
+      'Africa/Lagos': [60, 60],
+      'Africa/Maputo': [120, 120],
+      'Africa/Nairobi': [180, 180],
+      'Africa/Tunis': [60, 60],
+      'America/Adak': [-600, -540],
+      'America/Anchorage': [-540, -480],
+      'America/Argentina/Buenos_Aires': [-180, -180],
+      'America/Asuncion': [-180, -240],
+      'America/Bahia': [-180, -180],
+      'America/Bogota': [-300, -300],
+      'America/Caracas': [-240, -240],
+      'America/Chicago': [-360, -300],
+      'America/Coyhaique': [-180, -240],
+      'America/Denver': [-420, -360],
+      'America/Edmonton': [-420, -360],
+      'America/Fortaleza': [-180, -180],
+      'America/Glace_Bay': [-240, -180],
+      'America/Godthab': [-120, -60],
+      'America/Halifax': [-240, -180],
+      'America/Hermosillo': [-420, -420],
+      'America/Juneau': [-540, -480],
+      'America/La_Paz': [-240, -240],
+      'America/Lima': [-300, -300],
+      'America/Los_Angeles': [-480, -420],
+      'America/Manaus': [-240, -240],
+      'America/Mazatlan': [-420, -420],
+      'America/Mexico_City': [-360, -360],
+      'America/Miquelon': [-180, -120],
+      'America/Moncton': [-240, -180],
+      'America/Monterrey': [-360, -360],
+      'America/New_York': [-300, -240],
+      'America/Nome': [-540, -480],
+      'America/Noronha': [-120, -120],
+      'America/Phoenix': [-420, -420],
+      'America/Santiago': [-180, -240],
+      'America/Sao_Paulo': [-180, -180],
+      'America/Scoresbysund': [-60, -60],
+      'America/Sitka': [-540, -480],
+      'America/St_Johns': [-210, -150],
+      'America/Thule': [-240, -180],
+      'America/Tijuana': [-480, -420],
+      'America/Toronto': [-300, -240],
+      'America/Vancouver': [-480, -420],
+      'America/Whitehorse': [-420, -420],
+      'America/Winnipeg': [-360, -300],
+      'Antarctica/McMurdo': [780, 720],
+      'Antarctica/Troll': [0, 120],
+      'Asia/Almaty': [360, 300],
+      'Asia/Anadyr': [720, 720],
+      'Asia/Baku': [240, 240],
+      'Asia/Bangkok': [420, 420],
+      'Asia/Bishkek': [360, 360],
+      'Asia/Colombo': [330, 330],
+      'Asia/Dhaka': [360, 360],
+      'Asia/Dubai': [240, 240],
+      'Asia/Ho_Chi_Minh': [420, 420],
+      'Asia/Hong_Kong': [480, 480],
+      'Asia/Jakarta': [420, 420],
+      'Asia/Kabul': [270, 270],
+      'Asia/Karachi': [300, 300],
+      'Asia/Katmandu': [345, 345],
+      'Asia/Kolkata': [330, 330],
+      'Asia/Magadan': [660, 660],
+      'Asia/Manila': [480, 480],
+      'Asia/Phnom_Penh': [420, 420],
+      'Asia/Qostanay': [360, 300],
+      'Asia/Rangoon': [390, 390],
+      'Asia/Riyadh': [180, 180],
+      'Asia/Sakhalin': [660, 660],
+      'Asia/Seoul': [540, 540],
+      'Asia/Shanghai': [480, 480],
+      'Asia/Singapore': [480, 480],
+      'Asia/Srednekolymsk': [660, 660],
+      'Asia/Taipei': [480, 480],
+      'Asia/Tashkent': [300, 300],
+      'Asia/Tehran': [210, 210],
+      'Asia/Tokyo': [540, 540],
+      'Asia/Vientiane': [420, 420],
+      'Asia/Vladivostok': [600, 600],
+      'Atlantic/Azores': [-60, 0],
+      'Atlantic/Bermuda': [-240, -180],
+      'Atlantic/Canary': [0, 60],
+      'Atlantic/Cape_Verde': [-60, -60],
+      'Atlantic/South_Georgia': [-120, -120],
+      'Australia/Adelaide': [630, 570],
+      'Australia/Brisbane': [600, 600],
+      'Australia/Broken_Hill': [630, 570],
+      'Australia/Darwin': [570, 570],
+      'Australia/Eucla': [525, 525],
+      'Australia/Lord_Howe': [660, 630],
+      'Australia/Melbourne': [660, 600],
+      'Australia/Perth': [480, 480],
+      'Australia/Sydney': [660, 600],
+      'Europe/Amsterdam': [60, 120],
+      'Europe/Athens': [120, 180],
+      'Europe/Berlin': [60, 120],
+      'Europe/Brussels': [60, 120],
+      'Europe/Bucharest': [120, 180],
+      'Europe/Helsinki': [120, 180],
+      'Europe/Istanbul': [180, 180],
+      'Europe/Lisbon': [0, 60],
+      'Europe/London': [0, 60],
+      'Europe/Madrid': [60, 120],
+      'Europe/Moscow': [180, 180],
+      'Europe/Paris': [60, 120],
+      'Europe/Rome': [60, 120],
+      'Europe/Vienna': [60, 120],
+      'Europe/Warsaw': [60, 120],
+      'Indian/Cocos': [390, 390],
+      'Pacific/Apia': [780, 780],
+      'Pacific/Auckland': [780, 720],
+      'Pacific/Bougainville': [660, 660],
+      'Pacific/Chatham': [825, 765],
+      'Pacific/Easter': [-300, -360],
+      'Pacific/Efate': [660, 660],
+      'Pacific/Enderbury': [780, 780],
+      'Pacific/Fakaofo': [780, 780],
+      'Pacific/Fiji': [720, 720],
+      'Pacific/Funafuti': [720, 720],
+      'Pacific/Gambier': [-540, -540],
+      'Pacific/Guadalcanal': [660, 660],
+      'Pacific/Honolulu': [-600, -600],
+      'Pacific/Kiritimati': [840, 840],
+      'Pacific/Kosrae': [660, 660],
+      'Pacific/Kwajalein': [720, 720],
+      'Pacific/Majuro': [720, 720],
+      'Pacific/Marquesas': [-570, -570],
+      'Pacific/Midway': [-660, -660],
+      'Pacific/Nauru': [720, 720],
+      'Pacific/Niue': [-660, -660],
+      'Pacific/Norfolk': [720, 660],
+      'Pacific/Noumea': [660, 660],
+      'Pacific/Pago_Pago': [-660, -660],
+      'Pacific/Pitcairn': [-480, -480],
+      'Pacific/Ponape': [660, 660],
+      'Pacific/Rarotonga': [-600, -600],
+      'Pacific/Tahiti': [-600, -600],
+      'Pacific/Tarawa': [720, 720],
+      'Pacific/Tongatapu': [780, 780],
+      'Pacific/Wake': [720, 720],
+      'Pacific/Wallis': [720, 720]
+    };
+
+    const personaZoneSignatures = (function () {
+      const table = {};
+      for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
+        const zone = PERSONA_ALL_ZONES[i];
+        const committed = PERSONA_ZONE_SIGNATURES[zone];
+        // A zone that reached the locale table without the signature table
+        // being regenerated is MEASURED rather than dropped: correctness first,
+        // and scripts/tests/determinism.ts fails on the missing entry so it
+        // cannot stay that way.
+        table[zone] = committed
+          ? { a: committed[0], b: committed[1] }
+          : { a: personaZoneOffset(zone, PERSONA_SAMPLE_A), b: personaZoneOffset(zone, PERSONA_SAMPLE_B) };
+      }
+      return table;
+    })();
+
+    // Host hints. `realNavBase` (closure-scoped, see GAP-26 above) carries the
+    // values captured before the first patch so a retried install inside this
+    // same copy cannot derive a persona from an already-spoofed navigator.
+    function readPersonaHost() {
+      // Defensive reads: this runs at the very top of the handshake, before any
+      // patch, and a page-shaped realm may still be missing a surface (an opaque
+      // iframe exposes no `screen`). A missing field falls back to the same
+      // defaults the persona module uses, so both worlds derive one record
+      // instead of one of them throwing.
+      const nav: any = typeof navigator !== 'undefined' && navigator ? navigator : {};
+      // Off `window` rather than as a bare identifier: a sandbox without a
+      // `screen` global must read as "no hints", not throw a ReferenceError.
+      const screenObj: any = (window && window.screen) ? window.screen : {};
+      const cores = (realNavBase && realNavBase.cores) || nav.hardwareConcurrency || 4;
+      if (!realNavBase) realNavBase = { cores: cores, memory: nav.deviceMemory || 8 };
+      let zone: string | null = null;
+      try { zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (_) { zone = null; }
+      return {
+        cores: Math.max(1, Math.round(Number(cores) || 4)),
+        dpr: Number(window.devicePixelRatio) || 1,
+        screenW: Math.max(1, Math.round(Number(screenObj.width) || 1920)),
+        screenH: Math.max(1, Math.round(Number(screenObj.height) || 1080)),
+        zone: zone,
+        offsetA: zone ? personaZoneOffset(zone, PERSONA_SAMPLE_A) : null,
+        offsetB: zone ? personaZoneOffset(zone, PERSONA_SAMPLE_B) : null
+      };
+    }
+
+    // P-3: this used to be a bare weighted pick while core/persona.js
+    // (sampleResolution, Round 6 IMP-13) walked forward from the pick to the
+    // first family that COVERS the host's real screen. The two copies then
+    // disagreed on 70-96% of (seed, host) pairs, and the disagreement is not
+    // hypothetical: the pick could be smaller than the real screen, which
+    // leaves a maximised window reading `innerWidth > screen.width` - a state
+    // no real machine is in. The two files are required to agree (see the
+    // header of core/persona.js), so the walk is now identical here.
+    //
+    // A caller with no host at all keeps the old behaviour of returning the
+    // weighted pick, which is what the module does too.
+    function personaResolution(seedU, host) {
+      const r = hashString(seedU + ':screen:resolution') / 4294967296;
+      let start = -1;
+      let cumulative = 0;
+      for (let i = 0; i < PERSONA_SCREENS.length; i++) {
+        cumulative += PERSONA_SCREENS[i].weight;
+        if (r < cumulative) { start = i; break; }
+      }
+      if (start === -1) start = 0;
+      const realW = Number(host && host.screenW) || 0;
+      const realH = Number(host && host.screenH) || 0;
+      if (realW <= 0 || realH <= 0) {
+        return { w: PERSONA_SCREENS[start].w, h: PERSONA_SCREENS[start].h };
+      }
+      for (let step = 0; step < PERSONA_SCREENS.length; step++) {
+        const family = PERSONA_SCREENS[(start + step) % PERSONA_SCREENS.length];
+        if (family.w >= realW && family.h >= realH) return { w: family.w, h: family.h };
+      }
+      return { w: realW, h: realH };
+    }
+
+    // IP-34 (narrowed): this is the MAIN-world COPY of the persona record
+    // derivation whose other copy is `freezeRecord()` in core/persona.js. The
+    // full "carry the one frozen record into MAIN" refactor is deliberately NOT
+    // done here - the MAIN world cannot load a core module (the manifest injects
+    // this file alone), so the record has to be re-derived in this realm. What
+    // keeps the two honest is `scripts/tests/persona.ts`, which derives both
+    // and compares field by field: a change on either side that the other does
+    // not mirror fails that suite. Any new field added to the record (see
+    // IP-23 `maxTouchPoints`) must be added to BOTH copies.
+    function createPersona(seedValue, pin) {
+      const host = readPersonaHost();
+      const seedU = (seedValue >>> 0) || 0;
+      const pick = (key, list) => list[hashString(seedU + ':' + key) % list.length];
+
+      const allOs = ['windows', 'mac', 'linux', 'android'];
+      const os = allOs.indexOf(pin) !== -1
+        ? pin
+        : PERSONA_OS[hashString(seedU + ':persona') % PERSONA_OS.length];
+      const profile = PERSONA_OS_PROFILES[os];
+
+      // ORACLE-01: `deviceMemory` is exactly one of 0.25/0.5/1/2/4/8 and Chrome
+      // caps at 8, so the `max(4, real + hash % 5 - 2)` fuzz that produced
+      // 14-18 was a one-line "this is modified" probe. The value is picked from
+      // the family's legal set instead - from the SAME key as the ISOLATED
+      // mirror, so both worlds report one number.
+      const CORE_STEPS = [-2, -1, 0, 1, 2];
+      const cores = Math.max(2, host.cores + CORE_STEPS[hashString(seedU + ':nav:cores') % CORE_STEPS.length]);
+      const memory = pick('persona:memory', profile.memory);
+
+      // The host is passed through so the pick covers the real screen exactly
+      // like core/persona.js does - see personaResolution().
+      const resolution = personaResolution(seedU, host);
+      // Snapped to a quarter step: no OS display-scale setting produces 1.81,
+      // and `(resolution: 1.81dppx)` would be a tell by itself.
+      const widthScale = host.screenW > 0 ? resolution.w / host.screenW : 1;
+      const dpr = Math.min(3, Math.max(1, Math.round(host.dpr * widthScale * 4) / 4));
+
+      // ORACLE-02/ORACLE-22: the candidate pool is every zone whose DST
+      // signature matches the host's on BOTH fixed instants - so the spoofed
+      // zone can never contradict the real getTimezoneOffset() the page reads -
+      // and the hash is keyed on the seed alone. The locale then comes from the
+      // zone's own region, so the pair is one a real machine has.
+      const eligible: string[] = [];
+      if (typeof host.offsetA === 'number' && typeof host.offsetB === 'number') {
+        for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
+          const sig = personaZoneSignatures[PERSONA_ALL_ZONES[i]];
+          if (sig && sig.a === host.offsetA && sig.b === host.offsetB) eligible.push(PERSONA_ALL_ZONES[i]);
+        }
+      }
+      // ORACLE-22 (IP plausibility): a matching DST signature keeps the OFFSET
+      // honest but says nothing about the country the request came from - whole
+      // continents share [+420,+420] - so prefer the host zone's own country and
+      // fall back to the signature-only pool when the tables cannot name it.
+      // This is the MAIN-world mirror of the same rule in core/persona.js; the
+      // two are compared by scripts/tests/persona.ts, so they must not drift.
+      let pool = eligible;
+      const hostCountry = host.zone ? personaZoneCountry(host.zone) : null;
+      if (hostCountry) {
+        const sameCountry: string[] = [];
+        for (let i = 0; i < eligible.length; i++) {
+          if (personaZoneCountry(eligible[i]) === hostCountry) sameCountry.push(eligible[i]);
+        }
+        if (sameCountry.length > 0) pool = sameCountry;
+      }
+      let zone: any = null;
+      let locale: any = null;
+      let zones: string[] = [];
+      if (pool.length > 0) {
+        zone = pool[hashString(seedU + ':tz') % pool.length];
+        // BUG-03: the locale is a FUNCTION of the zone, so the seed is NOT
+        // consulted here - the rule core/persona.js already applies. This copy
+        // used to draw with `hashString(seedU + ':tz:locale') % localeChoices
+        // .length`, so a zone whose table names more than one locale (Toronto
+        // is both en-CA and fr-CA, Bangkok both en-GB and th-TH - fourteen zones
+        // in all) answered a different locale on each side of the two-world
+        // boundary. The page's `Intl` then described a machine the ISOLATED
+        // mirror did not, which is a contradiction a page reads in one line.
+        // Sorted once and read at index 0, the answer is the same for every seed
+        // and every host, and it does not depend on the order the tables above
+        // happen to be written in. scripts/tests/persona.ts sweeps every
+        // multi-locale zone and pins this copy against the module's.
+        const localeChoices = PERSONA_ZONE_LOCALES[zone].slice().sort();
+        locale = localeChoices[0];
+        zones = PERSONA_LOCALE_ZONES[locale].slice().sort();
+        // ORACLE-22 (canonical spelling): the MAIN-world mirror of the rule in
+        // core/persona.js. The tables are keyed by tzdb names that the engine
+        // never reports for some zones (`Asia/Ho_Chi_Minh` -> `Asia/Saigon`,
+        // `Asia/Calcutta` -> `Asia/Kolkata`), and a name missing from
+        // `Intl.supportedValuesOf('timeZone')` is a one-line oracle. Emit the
+        // canonical spelling for the zone and its companion list.
+        zone = personaZoneReportName(zone);
+        zones = zones.map(personaZoneReportName);
+      } else {
+        // Coherence beats coverage: the real pair is the only one guaranteed to
+        // agree, so an uncovered host keeps it rather than advertising a
+        // combination no machine has.
+        zone = host.zone || null;
+        zones = host.zone ? [host.zone] : [];
+      }
+
+      return {
+        os: os,
+        mobile: profile.mobile === true,
+        // IP-23: the same derived field `freezeRecord()` in core/persona.js
+        // freezes. content/hooks_touch.js reads `maxTouchPoints` off its record;
+        // this copy has to CARRY the field too, or the MAIN read at the
+        // `navigator.maxTouchPoints` patch silently falls back to the formula
+        // there and the two worlds are only accidentally equal.
+        maxTouchPoints: profile.mobile === true ? (os === 'windows' ? 10 : 5) : 0,
+        locale: locale,
+        languages: locale ? [locale, String(locale).split('-')[0]] : null,
+        zone: zone,
+        zones: zones,
+        screen: { w: resolution.w, h: resolution.h, dpr: dpr },
+        cores: cores,
+        memory: memory
+      };
+    }
+
+    const persona = createPersona(seed, config.persona);
+    // P2 7.4: an explicit profile pins the family; 'auto' (or an absent key)
+    // keeps the seed-derived pick. Both branches yield one of PERSONA_OS, so
+    // every downstream `.filter((p) => p.os === personaOs)` is non-empty. The
+    // pick itself now lives in the persona record, so the UA, client-hint and
+    // GPU surfaces read the family that the locale, the zone, the screen and the
+    // touch capability were built around.
+    const personaOs = PERSONA_OS.indexOf(persona.os) !== -1 ? persona.os : 'windows';
+
+    // BUG-30: the GPU persona is picked HERE, from the same ':gpu' key and the
+    // same filtered list the WebGL block uses, because the client hints have to
+    // agree with the renderer. Apple-silicon Mac personas are arm; every other
+    // shipped profile is x86_64. Hoisting the table is what makes that one pick.
+    const GPU_PERSONAS_ALL = [
+      // Windows — NVIDIA
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      // Windows — Intel
+      { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      // Windows — AMD
+      { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      { os: 'windows', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)' },
+      // macOS — Apple silicon
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1, OpenGL 4.1)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M2, OpenGL 4.1)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M3, OpenGL 4.1)' },
+      { os: 'mac', vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, Apple M1 Pro, OpenGL 4.1)' },
+      // macOS — Intel
+      { os: 'mac', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel Iris Plus Graphics 655 OpenGL 4.1)' },
+      // Linux — Mesa / OpenGL
+      { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (CML GT2), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
+      { os: 'linux', vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (DG1 GT1), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
+      { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 580 (POLARIS10, DRM 3.40.0, LLVM 12.0.1), OpenGL 4.6 (Core Profile) Mesa 21.2.6)' },
+      { os: 'linux', vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon RX 6600 (NAVI23, DRM 3.40.0, LLVM 15.0.0), OpenGL 4.6 (Core Profile) Mesa 22.3.0)' },
+      { os: 'linux', vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 OpenGL 4.6 (Core Profile) Mesa 21.2.6)' }
+    ];
+    const GPU_PERSONAS = GPU_PERSONAS_ALL.filter((p) => p.os === personaOs);
+    const personaGpu = GPU_PERSONAS[
+      hashString(seed + ':gpu') % GPU_PERSONAS.length];
+
+    // BUG-04 (shared language persona): `navigator.language` and
+    // `navigator.languages` were never patched in the MAIN world at all - the
+    // only language override that existed lived in hooks_navigator.js, i.e. in
+    // the ISOLATED world, where no page can observe it. A page therefore read
+    // the host locale next to a spoofed platform, UA and client hint, and every
+    // worker repeated the host locale too.
+    //
+    // ORACLE-02: the list no longer comes from its own ':nav:lang' draw. The
+    // locale IS a field of the persona record, chosen from the region of the
+    // zone record.zone was chosen from, so `navigator.language` and
+    // `resolvedOptions().timeZone` can never describe two different countries -
+    // the pair a fingerprinter reads first. A locale of `null` means the host's
+    // DST rules matched no zone we could offer (see createPersona): the real
+    // locale and the real zone are then the only coherent pair, so both are left
+    // alone.
+    const spoofedLanguages = persona.languages ? persona.languages.slice() : null;
+    const spoofedLocale = spoofedLanguages ? spoofedLanguages[0] : null;
+    // R3-06: the native `navigator.languages` is ONE frozen array, so
+    // `languages === languages` is true, `Object.isFrozen` is true and
+    // `languages.push('x')` throws. Handing out a fresh mutable copy per read -
+    // here and in the worker shim - was three one-line tells. Freeze the list
+    // once and return that same instance from both the accessor and the persona
+    // the worker receives.
+    const frozenLanguages = spoofedLanguages ? Object.freeze(spoofedLanguages.slice()) : null;
+    // IMP-04: `resolvedOptions()` reports locale, calendar and numberingSystem
+    // as one coherent triple. Every locale in the persona table is a Gregorian
+    // Latin-digit locale, so those two values are correct for all of them -
+    // hard-coding them stops a page from seeing `locale: 'ja-JP'` beside a
+    // Japanese-numbered calendar that no Japanese Chrome reports by default.
+    const spoofedNumberingSystem = 'latn';
+    const spoofedCalendar = 'gregory';
+    // The locale family must never contradict the navigator surface, so it
+    // follows the SAME gates as the accessors it has to agree with: with
+    // `enableUserAgentProtection` off, navigator.language is real and Intl must
+    // stay real too instead of answering a locale the page cannot see anywhere
+    // else.
+    //
+    // ORACLE-04: `navigator.shuffleLanguages` is the Options-page toggle for
+    // exactly this behaviour. It used to gate ONLY the navigator installs, so
+    // switching it off left `Intl.DateTimeFormat().resolvedOptions().locale`
+    // answering a table locale while `navigator.language` answered the real one
+    // - one read, two machines. One predicate now decides both surfaces, so the
+    // two can never disagree about whether the language is spoofed.
+    //
+    // IMP-30: the zone and the locale are ONE surface, so one predicate now
+    // decides both. The locale used to require `enableUserAgentProtection`
+    // (false by default) while the zone needed only `enableTimezoneProtection`
+    // (true by default), so a default install answered a persona `timeZone`
+    // beside the REAL `navigator.language` and the real `Intl` locale - two
+    // machines in one read, and exactly the contradiction README's Timezone row
+    // promises cannot happen. The locale bundle now follows the zone: with the
+    // zone off, the real zone and the real locale are the only pair guaranteed
+    // to agree, so nothing language-shaped is spoofed at all.
+    const zoneSpoofEnabled = config.enableTimezoneProtection !== false &&
+      !!persona.zone && !!persona.locale;
+    const languageSpoofEnabled = zoneSpoofEnabled &&
+      config.navigator?.shuffleLanguages !== false &&
+      !!spoofedLocale;
+    // One zone value shared by the Date labels and the unified Intl block.
+    const spoofedZone = zoneSpoofEnabled ? persona.zone : null;
+
+    // ORACLE-03: every Intl constructor that reports a locale through
+    // `resolvedOptions()`. Declared here because two passes read it - the patch
+    // itself and the toString registration at the bottom of the file - so a
+    // constructor added to this one table can never be patched without also
+    // being registered as native.
+    const INTL_LOCALE_CONSTRUCTORS = [
+      'DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules',
+      'RelativeTimeFormat', 'Segmenter', 'ListFormat', 'DisplayNames'
+    ];
+
+    // IMP-05 (matchMedia families): the CSS profile table far below needs the
+    // spoofed devicePixelRatio to decide color-gamut/dynamic-range, but that
+    // value is computed inside the screen block. Publish it here so the profile
+    // table reads the value the page actually sees instead of re-deriving (and
+    // possibly disagreeing with) it.
+    let ssSpoofedPixelRatio: number | null = null;
+    // ORACLE-05: the same rule for the panel ITSELF. `device-width`,
+    // `device-height`, `device-aspect-ratio` and `resolution` used to fall
+    // through to the style engine and answer the real panel, which is the
+    // loudest possible contradiction of a spoofed screen. They are computed from
+    // this pair instead, so every media feature in the table agrees with the
+    // screen and pixel ratio the page reads through JS.
+    let ssSpoofedScreen: { width: number; height: number } | null = null;
+
+    // P1 5.3 (own-property leak): real Chrome keeps every navigator field as an
+    // accessor on Navigator.prototype; the instance's own property list is
+    // EMPTY. Defining shadows on `navigator` itself put hardwareConcurrency,
+    // deviceMemory, plugins, mimeTypes, maxTouchPoints, userAgent, appVersion,
+    // platform, userAgentData and webdriver into
+    // Object.getOwnPropertyNames(navigator) - a one-line detector that also
+    // disagreed with the ISOLATED world. Every field below is now defined on
+    // this prototype, exactly like hooks_screen.js does for Screen.
+    const navProto = Object.getPrototypeOf(navigator) || navigator;
+
+    // BUG-10 / BUG-30: architecture and bitness follow the chosen GPU persona,
+    // not a hard-coded x86 guess and never the host. An Apple-silicon Mac GPU
+    // persona is arm; every other shipped desktop profile is x86_64. `wow64`
+    // is false and `model` is the empty string, which is what desktop Chrome
+    // answers (the old code deleted the key instead).
+    function personaHighEntropyHints () {
+      const gpuVendor = personaGpu ? String(personaGpu.vendor || '') : '';
+      const arm = gpuVendor.indexOf('Apple') !== -1;
+      return {
+        architecture: arm ? 'arm' : 'x86',
+        bitness: '64',
+        wow64: false,
+        model: ''
+      };
+    }
+
+    // P1 (determinism): the streaming `prng`/`gaussianNoise`/`noise` trio used
+    // to live here. Every call site has since moved to hashString(seed + …),
+    // which is stable across reads and identical in both worlds, so the trio
+    // was dead weight that only invited a future call site to reintroduce a
+    // drifting value. `config.useGaussianNoise` is still accepted and clamped
+    // by sanitizeConfig; it now only documents the intended distribution.
+
+    // IMP-06: the first surface block. Everything above this line is preamble,
+    // and only a preamble failure may be retried.
+    surfacesStarted = true;
+

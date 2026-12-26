@@ -46,3 +46,4 @@ coverage/
 # backstop, not permission: `git add -A` must not be able to publish someone
 # else's source tree from this working copy.
 refers/
+.typecheck/

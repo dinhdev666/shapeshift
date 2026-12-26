@@ -1,0 +1,427 @@
+// page-world module: 20-finalize
+    // ========================================================================
+    // P2: PATCH DETECTION - Function.prototype.toString.
+    //
+    // Every hook above replaced a native method with a JS closure. The default
+    // toString() prints that closure's source, so one call to
+    // `navigator.mediaDevices.enumerateDevices.toString()` reveals both the
+    // shim and its logic. Real native methods print
+    // `function X() { [native code] }`. Answer that string for the functions
+    // actually replaced here, and only those, so unrelated page functions and
+    // the page's own wrappers are untouched.
+    // ========================================================================
+    try {
+      // The registry state (`nativeFns` / `nativeLabels`) and the two helpers are
+      // declared once near the top of this install, because the proxy surfaces
+      // that install earlier claim their hoisted members through them (PROP-06).
+      // What remains here is the policy: which member of which object answers a
+      // native source string.
+      registerNative(window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype, 'getImageData');
+      registerNative(window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype, 'measureText');
+      registerNative(window.HTMLCanvasElement && HTMLCanvasElement.prototype, 'toDataURL');
+      registerNative(window.HTMLCanvasElement && HTMLCanvasElement.prototype, 'toBlob');
+      registerNative(window.AudioBuffer && AudioBuffer.prototype, 'getChannelData');
+      // ORACLE-06: the two buffer copy paths are patched shims too, so their
+      // toString must answer the native source string like every other hook.
+      registerNative(window.AudioBuffer && AudioBuffer.prototype, 'copyFromChannel');
+      registerNative(window.AudioBuffer && AudioBuffer.prototype, 'copyToChannel');
+      registerNative(window.HTMLMediaElement && HTMLMediaElement.prototype, 'canPlayType');
+      registerNative(window.MediaSource, 'isTypeSupported');
+      registerNative(window.MediaRecorder, 'isTypeSupported');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getFloatFrequencyData');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getByteFrequencyData');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getFloatTimeDomainData');
+      registerNative(window.AnalyserNode && window.AnalyserNode.prototype, 'getByteTimeDomainData');
+      registerNative(window.OffscreenCanvasRenderingContext2D &&
+        window.OffscreenCanvasRenderingContext2D.prototype, 'getImageData');
+      registerNative(window.OffscreenCanvas && window.OffscreenCanvas.prototype, 'getContext');
+      // GAP-29: the export path is a patched native like every other shim, so
+      // its toString must answer the native source instead of the hook body.
+      registerNative(window.OffscreenCanvas && window.OffscreenCanvas.prototype, 'convertToBlob');
+      registerNative(window, 'createImageBitmap');
+      // GAP-31: the two worker constructors are replaced further up. They were
+      // never registered, so `String(Worker)` printed the hook source (comments
+      // included) and `.name` stayed 'Wrapped'. Registration restores the native
+      // name and source text; the arity was restored in the wrapper itself.
+      registerNativeConstructor(window, 'Worker');
+      registerNativeConstructor(window, 'SharedWorker');
+      registerNative(navigator.mediaDevices, 'enumerateDevices');
+      // ORACLE-21: the live-track settings shim is a patched native too.
+      registerNative(window.MediaStreamTrack && window.MediaStreamTrack.prototype, 'getSettings');
+      // BUG-25: capabilities and the label accessor are patched on the same
+      // prototype, so they answer native source/names like getSettings.
+      registerNative(window.MediaStreamTrack && window.MediaStreamTrack.prototype, 'getCapabilities');
+      registerAccessors(window.MediaStreamTrack && window.MediaStreamTrack.prototype, ['label']);
+      registerNative(window.MediaDeviceInfo && window.MediaDeviceInfo.prototype, 'toJSON');
+      registerNative(navigator.storage, 'estimate');
+      registerNative(navigator.permissions, 'query');
+      registerNative(window, 'matchMedia');
+      registerNative(window.RTCPeerConnection && window.RTCPeerConnection.prototype, 'setLocalDescription');
+      // GAP-32: `getStats` and the `onicecandidate` accessor pair were the three
+      // WebRTC shims left out of this registry. Both were created inside an
+      // object-literal descriptor, so named evaluation named them after the
+      // descriptor key (`getStats.name` was 'value', the accessors were 'get' and
+      // 'set') and their `toString()` printed the hook body - including the
+      // sentence about the ISOLATED counter. registerNative names the method and
+      // registerAccessors reads the LIVE descriptor, so it picks up the patched
+      // get/set pair and answers `get onicecandidate` / `set onicecandidate`.
+      registerNative(window.RTCPeerConnection && window.RTCPeerConnection.prototype, 'getStats');
+      registerAccessors(window.RTCPeerConnection && window.RTCPeerConnection.prototype,
+        ['onicecandidate']);
+      // PROP-02: GAP-68 moved the two ICE-masking shims onto EventTarget.prototype
+      // and never registered them here, so
+      // `String(EventTarget.prototype.addEventListener)` printed the hook body -
+      // the patch, its policy and the `blockIPLeak` gate - on every page with
+      // WebRTC protection on. They are registered only while the shim is
+      // installed: on a realm where the WebRTC block never ran these two members
+      // are the real natives and must stay untouched.
+      if (ssEventTargetShims) {
+        registerNative(ssEventTargetShims, 'addEventListener');
+        registerNative(ssEventTargetShims, 'removeEventListener');
+      }
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getParameter');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getParameter');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'readPixels');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'readPixels');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getShaderPrecisionFormat');
+      // ORACLE-12: the three shadowing getters live on the native precision
+      // prototype, so their toString must answer the accessor shape.
+      registerAccessors(window.WebGLShaderPrecisionFormat &&
+        window.WebGLShaderPrecisionFormat.prototype, ['rangeMin', 'rangeMax', 'precision']);
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getShaderPrecisionFormat');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getSupportedExtensions');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getSupportedExtensions');
+      registerNative(window.WebGLRenderingContext && WebGLRenderingContext.prototype, 'getExtension');
+      registerNative(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype, 'getExtension');
+
+      // Accessor shims installed on Navigator.prototype by the blocks above.
+      // Every name here is a data property on a real Chrome navigator whose
+      // value this extension replaces, so a page probing any of them must see
+      // the native-looking accessor source.
+      // IMPROVEMENTS-M6: `'webdriver'` was listed here although the MAIN world
+      // has not patched it since P2 (see the note at the top of the detection
+      // block). The registry is documented as "exactly the members that are
+      // ours", and an entry that is not ours makes that invariant false for the
+      // shape and toString passes that read it.
+      registerAccessors(navProto, [
+        'hardwareConcurrency', 'deviceMemory', 'plugins', 'mimeTypes',
+        'maxTouchPoints', 'userAgent', 'appVersion', 'platform',
+        'userAgentData',
+        // BUG-04: the shared language persona is an accessor pair on
+        // Navigator.prototype too, so both getters must answer the native
+        // `get language() { [native code] }` shape.
+        'language', 'languages'
+      ]);
+      registerAccessors(Object.getPrototypeOf(window.screen) || window.screen, [
+        'width', 'height', 'availWidth', 'availHeight', 'colorDepth', 'pixelDepth',
+        // P2 5.3 (toString prefix): availLeft/availTop are patched by the screen
+        // block above through the same defineGetter helper, so they are accessor
+        // shims too. Leaving them out made
+        // `Object.getOwnPropertyDescriptor(Screen.prototype, 'availLeft').get`
+        // print the hook closure instead of `get availLeft() { [native code] }`,
+        // which is a one-line oracle for exactly the two fields the extension
+        // pins to 0.
+        'availLeft', 'availTop'
+      ]);
+      // devicePixelRatio is an own accessor of the WINDOW object natively (real
+      // Chrome keeps it on the global, not on Screen.prototype), so it is
+      // registered on the same object the screen block patched.
+      registerAccessors(window, ['devicePixelRatio']);
+      // The screen.orientation block re-defines `type` and `angle` on
+      // ScreenOrientation.prototype, so those replacements are accessor shims
+      // too and must answer the native `get type() { [native code] }` shape.
+      registerAccessors(window.ScreenOrientation && window.ScreenOrientation.prototype,
+        SCREEN_ORIENTATION_FIELDS);
+      // BUG-07: the masked `candidate` getter now lives on
+      // RTCPeerConnectionIceEvent.prototype instead of being an own data
+      // property of each dispatched event, so it is an accessor shim like the
+      // rest and has to answer `get candidate() { [native code] }`.
+      registerAccessors(window.RTCPeerConnectionIceEvent &&
+        window.RTCPeerConnectionIceEvent.prototype, ['candidate']);
+      // P2 5.3 (toString prefix, second pass): the blocks above also replace
+      // accessors OUTSIDE Navigator/Screen - the WebGPU adapter info getter,
+      // every VisualViewport metric, the performance.memory and connection
+      // getters, and document.hidden/visibilityState. Each of those printed the
+      // hook closure when a page read `.get.toString()` off the descriptor, so
+      // they are registered on the same object the block patched.
+      registerAccessors(window.GPUAdapter && window.GPUAdapter.prototype, ['info']);
+      // IMP-17: the four masked readings are answered by accessors installed on
+      // GPUAdapterInfo.prototype, so they are patched functions too and must
+      // print the native getter text like the `info` accessor above.
+      registerAccessors(
+        (window as any).GPUAdapterInfo && (window as any).GPUAdapterInfo.prototype,
+        (window as any).GPUAdapterInfo && (window as any).GPUAdapterInfo.prototype
+          ? Object.getOwnPropertyNames((window as any).GPUAdapterInfo.prototype) : []);
+      // SHAPE-04: the accessors SHAPE-04 moved from the copies onto the real
+      // prototypes are patched functions too, so their descriptors must answer
+      // the native getter text as well.
+      registerAccessors(window.MediaDeviceInfo && window.MediaDeviceInfo.prototype,
+        MEDIA_DEVICE_FIELDS);
+      registerAccessors(window.GeolocationCoordinates &&
+        window.GeolocationCoordinates.prototype, COORDS_FIELDS);
+      registerAccessors(window.GeolocationPosition &&
+        window.GeolocationPosition.prototype, POSITION_FIELDS);
+      registerAccessors(performance.memory && Object.getPrototypeOf(performance.memory),
+        ['jsHeapSizeLimit', 'totalJSHeapSize', 'usedJSHeapSize']);
+      // IMPROVEMENTS-M5: `registerNative(globalThis.Atomics, 'wait')` stood here
+      // for the pass-through deleted above; with the wrapper gone the intrinsic
+      // keeps its own identity and needs no mask.
+      registerNative(window.GeolocationCoordinates && window.GeolocationCoordinates.prototype, 'toJSON');
+      registerNative(window.GeolocationPosition && window.GeolocationPosition.prototype, 'toJSON');
+      registerAccessors(window.VisualViewport && window.VisualViewport.prototype,
+        VISUAL_VIEWPORT_FIELDS);
+      registerAccessors(
+        Object.getPrototypeOf(performance) || performance, ['memory']);
+      // BUG-37: the getters live on NetworkInformation.prototype, NOT as own
+      // properties of the instance. registerAccessors only reads own
+      // descriptors, so passing the instance registered nothing and left
+      // unregistered arrow getters (empty name, shim source) on the prototype.
+      registerAccessors(
+        (function () {
+          const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+          return conn ? Object.getPrototypeOf(conn) : null;
+        })(),
+        // ORACLE-15: `rtt` is patched too, so its descriptor must answer the
+        // native getter text like its two siblings. The array below is the same
+        // one the ISOLATED mirror registers.
+        ['effectiveType', 'downlink', 'rtt']);
+      // The same second pass for plain methods: these are closures too, so a
+      // `.toString()` on them revealed the shim even though the values were
+      // plausible.
+      registerNative(navProto, 'requestMediaKeySystemAccess');
+      registerNative(navigator, 'getBattery');
+      registerNative(navigator, 'getGamepads');
+      // P2 5.3 (toString prefix, third pass): three more page-visible methods
+      // were patched above but never registered. `pc.addIceCandidate` and both
+      // geolocation entry points are redefined as own functions, so
+      // `.toString()` on any of them printed the hook closure - the same oracle
+      // the earlier passes closed for their siblings.
+      registerNative(window.RTCPeerConnection && window.RTCPeerConnection.prototype, 'addIceCandidate');
+      registerNative(window.Geolocation && window.Geolocation.prototype, 'getCurrentPosition');
+      registerNative(window.Geolocation && window.Geolocation.prototype, 'watchPosition');
+      registerNative(window.MediaCapabilities && window.MediaCapabilities.prototype, 'decodingInfo');
+      // P2 5.3 (toString prefix, fourth pass): two more patched methods were
+      // still printing their hook source. `navigator.gpu.requestAdapter` is the
+      // WebGPU entry point the block above replaces, and `document.fonts.check`
+      // is replaced on the FontFaceSet instance itself. Both are reachable from
+      // a stable object at guard time, so both are registered here.
+      registerNative(navigator.gpu, 'requestAdapter');
+      registerNative(document.fonts, 'check');
+      registerNative(window.Keyboard && window.Keyboard.prototype, 'getLayoutMap');
+      registerNative(window.DeprecatedStorageQuota && window.DeprecatedStorageQuota.prototype,
+        'queryUsageAndQuota');
+      registerNative(window.Performance && window.Performance.prototype,
+        'measureUserAgentSpecificMemory');
+      // IMP-03: SpeechSynthesis.getVoices is a closure on the prototype too.
+      registerNative(window.SpeechSynthesis && window.SpeechSynthesis.prototype, 'getVoices');
+      registerNative(window.RTCRtpSender, 'getCapabilities');
+      registerNative(window.RTCRtpReceiver, 'getCapabilities');
+      // IMPROVEMENTS-M5: `registerNative(performance, 'getEntriesByType')` went
+      // with the pass-through it masked.
+      // GAP-74: the Date wrappers are page-visible methods, so their toString
+      // must answer the native form like every other hook.
+      registerNative(Date.prototype, 'toString');
+      registerNative(Date.prototype, 'toTimeString');
+      registerNative(Date.prototype, 'toLocaleString');
+      registerNative(Date.prototype, 'toLocaleDateString');
+      registerNative(Date.prototype, 'toLocaleTimeString');
+      // IMPROVEMENTS-L8: `Intl.DateTimeFormat` used to be registered here AND in
+      // the INTL_LOCALE_CONSTRUCTORS loop below, which pushed the same name into
+      // the registry twice. Harmless (the second entry is skipped) but it made
+      // the list look like it needed a special case it does not.
+      registerNative(typeof CSS !== 'undefined' ? CSS : null, 'supports');
+      // P2 5.3 (toString prefix, fifth pass): three more page-visible hooks
+      // still printed their closure source. The RTCPeerConnection CONSTRUCTOR
+      // (not just its prototype methods), the FontFaceSet iterator that the
+      // font block redefines under Symbol.iterator, and the timezone
+      // `resolvedOptions` accessor that is now patched on the prototype.
+      // registerNative already supports symbol keys because `obj[key]` works
+      // for them too.
+      registerNativeConstructor(window, 'RTCPeerConnection');
+      registerNative(document.fonts && Object.getPrototypeOf(document.fonts), Symbol.iterator);
+      registerNative(Intl.DateTimeFormat && Intl.DateTimeFormat.prototype, 'resolvedOptions');
+      // IMP-04: the locale reported by DateTimeFormat and NumberFormat must
+      // agree with navigator.language, so both resolvedOptions shims register.
+      registerNative(Intl.NumberFormat && Intl.NumberFormat.prototype, 'resolvedOptions');
+      // IMP-12: the locale-sensitive built-ins the intl block redirects.
+      registerNative(Number.prototype, 'toLocaleString');
+      registerNative(typeof BigInt !== 'undefined' ? BigInt.prototype : null, 'toLocaleString');
+      registerNative(String.prototype, 'localeCompare');
+      registerNative(String.prototype, 'toLocaleUpperCase');
+      registerNative(String.prototype, 'toLocaleLowerCase');
+      // GAP-62: the plugin shim was the one patched surface whose members were
+      // never registered, so `String(navigator.plugins.item)` printed the hook
+      // body - both the fact of the patch and its logic - and `refresh`,
+      // `values`, `keys`, `forEach` and every Plugin entry accessor did too.
+      // Register them all from the live objects (the proxy answers the same
+      // function for every read, so one registration covers the surface).
+      if (navigator.plugins && navigator.mimeTypes) {
+        const pluginArrayKeys = ['item', 'namedItem', 'refresh', 'values', 'keys', 'forEach'];
+        for (let i = 0; i < pluginArrayKeys.length; i++) {
+          registerNative(navigator.plugins, pluginArrayKeys[i]);
+          if (pluginArrayKeys[i] !== 'refresh') {
+            registerNative(navigator.mimeTypes, pluginArrayKeys[i]);
+          }
+        }
+        // Symbol keys have no printable name, but `obj[key]` works for them, so
+        // the iterators register the same way.
+        registerNative(navigator.plugins, Symbol.iterator);
+        registerNative(navigator.mimeTypes, Symbol.iterator);
+        // One Plugin entry covers the five: `makePluginEntries` builds them from
+        // one table, so every entry shares these three functions.
+        const firstPlugin = navigator.plugins[0];
+        if (firstPlugin) {
+          registerNative(firstPlugin, 'item');
+          registerNative(firstPlugin, 'namedItem');
+          registerNative(firstPlugin, 'values');
+          registerNative(firstPlugin, Symbol.iterator);
+        }
+      }
+      // ORACLE-03: the remaining six locale-reporting constructors are patched
+      // from the same table that drove the patch, so a constructor added there
+      // can never be forgotten here (an unregistered wrapper is the cleanest
+      // tell of all: `.toString()` prints the hook source).
+      for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
+        const name = INTL_LOCALE_CONSTRUCTORS[i];
+        // SHAPE-09: the constructors themselves are wrapped now, so they must
+        // answer the native source text too - an unregistered wrapper is the
+        // cleanest tell of all.
+        registerNativeConstructor(Intl, name);
+        if (name === 'DateTimeFormat' || name === 'NumberFormat') continue;
+        registerNative(Intl[name] && Intl[name].prototype, 'resolvedOptions');
+      }
+
+      // P2 (native shape): re-shape every member the registry above named, now
+      // that the registration list is complete and BEFORE the guard exists - so
+      // the replacements this pass creates are labelled for the guard in the
+      // same block that labels everything else. A `function` expression carries a
+      // non-configurable own `prototype`, so the shape cannot be edited in place:
+      // the installed function has to be replaced by one created from
+      // method/accessor shorthand, which no native shape check can separate from
+      // the real thing.
+      reshapeRegisteredMembers();
+
+      const origFnToString = Function.prototype.toString;
+      // P2 (native shape): the guard is created from method shorthand, not from a
+      // `function` expression. `Function.prototype.toString` is the most-probed
+      // function on the web, and a function expression gives it an own
+      // `prototype` that no native has - so the tell sat on the one object a
+      // detector reaches without touching any spoofed surface:
+      //   Object.getOwnPropertyNames(Function.prototype.toString)  // ['length','name','prototype']
+      //   'prototype' in Function.prototype.toString               // true
+      // Both are false / ['length','name'] for every native method here.
+      const nativeToString = {
+        toString() {
+          if (typeof this === 'function' && nativeFns.has(this)) {
+            const label = nativeLabels.get(this);
+            if (label) {
+              const parts = label.split(' ');
+              // R3-04: V8 prints a native setter with NO parameter list -
+              // `function set devicePixelRatio() { [native code] }` - so the
+              // `(v)` this branch used to emit was itself a universal tell: one
+              // expression over any registered accessor pair separated every
+              // patched setter from the real ones. The comment here used to
+              // claim the opposite.
+              // GAP-57: V8 prints an accessor WITH the `function ` keyword -
+              // `function get userAgent() { [native code] }` - and this branch
+              // emitted `get userAgent() { [native code] }`. The missing keyword
+              // was itself a universal tell: one loop over
+              // `getOwnPropertyDescriptor(Navigator.prototype, k).get.toString()`
+              // separated every patched accessor from the real ones.
+              if (parts[0] === 'set' && parts.length === 2) {
+                return 'function set ' + parts[1] + '() { [native code] }';
+              }
+              if (parts[0] === 'get' && parts.length === 2) {
+                return 'function get ' + parts[1] + '() { [native code] }';
+              }
+              // Round 6 (C): registerNative stores a plain property name, which is
+              // a method, not an accessor - treating it as one printed
+              // `get undefined() { [native code] }`.
+              return 'function ' + label + '() { [native code] }';
+            }
+            const name = this.name ? this.name : '';
+            return 'function ' + name + '() { [native code] }';
+          }
+          return origFnToString.call(this);
+        }
+      }.toString;
+      // SHAPE-01: the guard's own function was the one registered shim with no
+      // label, so the fallback branch printed its declaration name and
+      // `String(Function.prototype.toString)` answered
+      // `function nativeToString() { [native code] }` where Chromium answers
+      // `function toString() { [native code] }` - one expression, no object and
+      // no call, detected the extension on every page and frame. Label it like
+      // every other patched native so the guard proves itself too.
+      nativeLabels.set(nativeToString, 'toString');
+      Object.defineProperty(nativeToString, 'name', { value: 'toString', configurable: true });
+      nativeFns.add(nativeToString);
+      try {
+        // Must be non-enumerable: a plain assignment would create an own
+        // enumerable property on Function.prototype itself.
+        Object.defineProperty(Function.prototype, 'toString', {
+          value: nativeToString, enumerable: false, configurable: true, writable: true
+        });
+      } catch (_) { /* ignore */ }
+
+      log('[shapeshift][page][stealth] toString guard installed');
+    } catch (e) {
+      failSurface('stealth', e);
+    }
+
+    log('[shapeshift][page] All hooks installed successfully');
+    // BUG-14: the worker builder must not outlive installation even when the
+    // detection/worker block below never ran (or left it for the success path).
+    releaseWorkerShimBuilder();
+    // Readiness signal for consumers (e2e tests) that must not sample a
+    // protected surface until every MAIN-world hook is installed.
+    //
+    // C5: this used to be defined unconditionally, which made `'__ssHooksReady'
+    // in window` - and the `ss:hooks-ready` event name - a permanent, page-readable
+    // extension tell on every site, in every profile. Both now exist only when
+    // `config.debug` is on, i.e. when the user explicitly enabled diagnostics and
+    // accepted the rest of the debug surface too. The e2e fixture turns debug on
+    // through extension storage, which a page cannot do.
+    if (config.debug) {
+      try {
+        Object.defineProperty(window, '__ssHooksReady', {
+          value: true, writable: false, enumerable: false, configurable: true
+        });
+        window.dispatchEvent(new CustomEvent('ss:hooks-ready'));
+      } catch (_) { /* ignore */ }
+    }
+    } catch (installError) {
+      // IMP-06: the latches used to be CLEARED here, on the theory that a
+      // half-installed realm is worse than none and a re-posted handshake (the
+      // opaque-frame retry) should get a second chance. It does not: the ~20
+      // surfaces that already ran are still installed, and `mainWorldPatches`
+      // is consulted at only three of the patch sites - so the retry wrapped
+      // canvas, audio, WebGL, Date and Intl a SECOND time, on top of "originals"
+      // that were already ours. Noise and jitter then applied twice, and the
+      // page read values no single install produces.
+      //
+      // Once a surface has run the latch is PERMANENT for this realm: every
+      // later SS_INIT_PAGE_HOOKS is refused at the guard above. That is the
+      // honest failure direction - the surfaces that installed keep working, the
+      // ones that did not stay native, and nothing is double-wrapped - and it is
+      // the only one that cannot be turned into a second, inconsistent install by
+      // a message the page itself can post. Snapshot/restore was the alternative;
+      // it would have to enumerate and re-define ~20 prototypes correctly while
+      // the engine is in an unknown state, which is strictly more risk than a
+      // latch that stays shut. A PREAMBLE failure installed nothing at all, so
+      // that one still clears both latches and lets the retry in (SHAPE-10).
+      if (!surfacesStarted) {
+        ssInitialized = false;
+        realmInstalled = false;
+      }
+      // BUG-14: an install error is an error exit; no page-visible builder stays.
+      releaseWorkerShimBuilder();
+      if (config && config.debug) {
+        console.error('[shapeshift][page] Hook installation failed:', installError);
+      }
+    }
+    };
+  }); // NOTE: deliberately NOT `{ once: true }`. The ISOLATED bootstrap posts
+      // SS_INIT_PAGE_HOOKS after this listener is registered, so a once-listener
+      // would consume that first message and every MAIN-world hook would stay
+      // uninstalled. Re-init is prevented by the ssInitialized latch instead.
+})();

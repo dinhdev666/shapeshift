@@ -14,6 +14,7 @@ import { runSuites } from './lib/suites.ts';
 import { completeConfig, makePortPair } from './lib/handshake-fixture.ts';
 import { loadCore as loadCoreFrom } from './lib/load-core.ts';
 import { stripLineComments } from './lib/source-scan.ts';
+import { assemblePageWorldInjector, PAGE_WORLD_ORDER } from './lib/page-world-assembly.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // The sources are TypeScript; the suites load the compiled `.js` from build/,
@@ -258,6 +259,17 @@ assert('audioNoiseStrength default is 1e-7', config.ssConfig.audioNoiseStrength 
 
 const canvasSrc = readFileSync(rt('content/hooks_canvas.js'), 'utf8');
 const injectorSrc = readFileSync(rt('content/page_world_injector.js'), 'utf8');
+// I03: the MAIN-world injector is split into ordered surface fragments and
+// assembled deterministically at build time. The assembled text must match the
+// built artifact size/order contract and remain parseable as one script.
+const assembledInjector = assemblePageWorldInjector(ROOT);
+let injectorParses = true;
+try { new Function(injectorSrc); } catch (_) { injectorParses = false; }
+assert('I03: page-world injector assembles from ordered surface fragments',
+  assembledInjector.files.length === PAGE_WORLD_ORDER.length &&
+  assembledInjector.files.every((name, i) => name === PAGE_WORLD_ORDER[i] + '.ts.part') &&
+  injectorSrc.length > 200000 && injectorParses,
+  'fragments=' + assembledInjector.files.length + ' bytes=' + injectorSrc.length);
 // FEAT-02: the persona record (OS family, locale, zone, panel, cores, memory)
 // moved into core/persona.js, which both worlds load, so the assertions that used
 // to compare two inlined copies now pin the one module that owns them.

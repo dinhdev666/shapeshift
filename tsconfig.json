@@ -18,7 +18,8 @@
     "background/**/*.ts",
     "popup/**/*.ts",
     "options/**/*.ts",
-    "ui/**/*.ts"
+    "ui/**/*.ts",
+    ".typecheck/**/*.ts"
   ],
   "exclude": ["dist/", "build/", "node_modules/"]
 }

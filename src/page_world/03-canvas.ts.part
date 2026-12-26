@@ -1,0 +1,399 @@
+// page-world module: 03-canvas
+    // ========================================================================
+    // CANVAS HOOKS
+    // ========================================================================
+    // FEAT-1: check new enableCanvasProtection first, fall back to legacy flag.
+    if (config.enableCanvasProtection) {
+      try {
+        // Must match core/config.js (canvasNoiseStrength: 2) and the ISOLATED
+        // hooks so both worlds apply the same magnitude.
+        const noiseStrength = config.canvasNoiseStrength ?? 2;
+        const canvasSeed = String(seed);
+        // Deterministic per-pixel noise keyed on (seed, absolute byte offset):
+        // two reads of the same canvas return identical pixels and a reload
+        // reproduces them, so the noise is not a drifting stream.
+        //
+        // GAP-87: this used to be `fnvUpdate(prefixState, index)` per byte, and
+        // that per-byte `String(index)` allocation plus its digit loop cost more
+        // than everything else in the hook put together - measured on a
+        // 1000x1000 canvas, getImageData 2.56 ms -> 98.7 ms and toDataURL
+        // 4.3 ms -> 117 ms, i.e. a 40x slowdown on a surface every canvas
+        // fingerprinter exercises. Three changes, none of which changes the
+        // distribution or the determinism:
+        //   1. one 256-entry table is derived from the same `<seed>:` FNV prefix
+        //      once per install (256 folds total, not one per pixel byte);
+        //   2. the absolute offset picks a slot through a fixed integer mix
+        //      (three imuls, no allocation, no string), so the selection is
+        //      still a pure function of (seed, offset);
+        //   3. the values are uniform on [-s/2, s/2) exactly like before, just
+        //      drawn from 256 pre-computed points instead of one per byte.
+        const canvasPrefixState = fnvUpdate(FNV_OFFSET, canvasSeed + ':');
+        const CANVAS_NOISE_TABLE = new Float64Array(256);
+        for (let i = 0; i < 256; i++) {
+          CANVAS_NOISE_TABLE[i] =
+            ((fnvUpdate(canvasPrefixState, i) / 4294967296) - 0.5) * noiseStrength;
+        }
+        function canvasPixelNoise(index) {
+          return CANVAS_NOISE_TABLE[lowbias32(index) & 0xff];
+        }
+        // B2: key the noise on the ABSOLUTE byte offset inside the canvas, not
+        // on the index inside the returned window. Index-keyed noise gave the
+        // same physical pixel different values depending on the crop it was
+        // read through, so `getImageData(0,0,W,H)` and `getImageData(10,10,W,H)`
+        // disagreed about the same pixel and an exported PNG disagreed with a
+        // cropped read of the very same canvas - a two-line oracle, because a
+        // real canvas returns identical pixels however they are read.
+        //
+        // A full-canvas read (x = y = 0, w = canvas.width) keeps its old values:
+        // the absolute offset equals the array index there, so existing
+        // identities do not shift. Both canvas paths (HTMLCanvasElement and
+        // OffscreenCanvas) resolve their own width first and pass it in, because
+        // the receiver that answers `canvas.width` differs between the two.
+        function noiseAbsolutePixels(data, x, y, w, canvasWidth) {
+          const rowBytes = w * 4;
+          const rowStride = canvasWidth * 4;
+          let rowStart = (y * canvasWidth + x) * 4;
+          let col = 0;
+          for (let index = 0; index < data.length; index += 4) {
+            const abs = rowStart + col;
+            data[index] += canvasPixelNoise(abs);
+            data[index + 1] += canvasPixelNoise(abs + 1);
+            data[index + 2] += canvasPixelNoise(abs + 2);
+            col += 4;
+            if (col >= rowBytes) { col = 0; rowStart += rowStride; }
+          }
+        }
+        const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+        const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+        const origToBlob = HTMLCanvasElement.prototype.toBlob;
+
+        // IP-30: the whole argument list travels, so the optional fifth
+        // `options` argument (`{ colorSpace: 'display-p3' }`) reaches the native
+        // call. The shim used to declare four parameters and forward four, which
+        // answered a legal call in the default colour space instead.
+        function noisedImageData(ctx, args) {
+          const x = args[0];
+          const y = args[1];
+          const w = args[2];
+          const imgData = origGetImageData.apply(ctx, args);
+          const data = imgData.data;
+          const canvasWidth = (ctx && ctx.canvas && ctx.canvas.width) || w;
+          noiseAbsolutePixels(data, x, y, w, canvasWidth);
+          return imgData;
+        }
+
+        CanvasRenderingContext2D.prototype.getImageData = function(_x, _y, _w, _h) {
+          bumpStat('canvasReads');
+          // IP-30: `arguments`, not the four declared parameters - the declared
+          // arity stays the native 4 while the fifth argument is forwarded. The
+          // parameters are `_`-prefixed because the body reads them out of
+          // `arguments` (the neighbouring toBlob/convertToBlob shims do the
+          // same), and the standard `argsIgnorePattern: '^_'` keeps the gate
+          // quiet about a name the arity requires but the body never reads.
+          return noisedImageData(this, arguments);
+        };
+
+        // Export helper: one noised COPY of a context's pixels, never the pixels
+        // themselves. Writing noise into the backing store permanently mutated the
+        // canvas, so a second toDataURL()/toBlob() stacked noise on top of the
+        // already-noised pixels and the canvas the page saw drifted from the one
+        // it drew. `original` is what the caller compares against; the export path
+        // below only ever consumes `noised`.
+        //
+        // `read` is the raw-pixel getter for the surface being exported: the
+        // 2d-canvas one above, or the offscreen one when the exporter is
+        // OffscreenCanvas.convertToBlob (GAP-29). A context of one kind rejects
+        // the other kind's getImageData with "Illegal invocation", so the reader
+        // travels with the call instead of being assumed.
+        function noisedCopyOf(ctx, width, height, read) {
+          const readPixels = typeof read === 'function' ? read : origGetImageData;
+          const original = readPixels.call(ctx, 0, 0, width, height);
+          const copy = ctx.createImageData(original.width, original.height);
+          copy.data.set(original.data);
+          for (let index = 0; index < copy.data.length; index += 4) {
+            copy.data[index] += canvasPixelNoise(index);
+            copy.data[index + 1] += canvasPixelNoise(index + 1);
+            copy.data[index + 2] += canvasPixelNoise(index + 2);
+          }
+          return { original: original, noised: copy };
+        }
+
+        // GAP-72: a WebGL canvas has NO 2d context, so the export found
+        // `ctx === null` and encoded the real GPU pixels - the surface this whole
+        // hook exists for, reachable in three lines
+        // (`const gl = c.getContext('webgl'); …draw…; c.toDataURL()`), and the
+        // getImageData hook never sees it because WebGL has no getImageData.
+        //
+        // PROP-03/04: every export hands its bytes over from a SCRATCH surface,
+        // never from the page's canvas. That is what makes `toBlob()` - the one
+        // export the 2d path could not cover without mutating the page - work for
+        // a WebGL canvas too, and it is what lets all three exporters share one
+        // code path: copy the pixels in, noise the copy, encode the copy. Nothing
+        // is written back, so there is no restore window, no `pendingRestore`
+        // entry, and two overlapping exports cannot compound their noise.
+        //
+        // `makeScratch` builds a surface of the SAME kind as the source (an
+        // HTMLCanvasElement for toBlob/toDataURL, an OffscreenCanvas for
+        // convertToBlob), because the encoder called afterwards lives on that kind
+        // and the scratch has to be the object the bytes are read from. `read` is
+        // the RAW pixel getter of the context the scratch holds - the 2d one for
+        // the page canvas, the offscreen one for convertToBlob (GAP-29); a context
+        // of one kind rejects the other kind's getImageData with "Illegal
+        // invocation", so the reader travels with the call instead of being
+        // assumed. Reading through the raw getter also keeps the noise at one dose
+        // per export: the patched getImageData would add its own.
+        function htmlScratchFor(width, height) {
+          if (typeof document === 'undefined' || !document ||
+              typeof document.createElement !== 'function') return null;
+          const scratch = document.createElement('canvas');
+          scratch.width = width;
+          scratch.height = height;
+          return scratch;
+        }
+        function offscreenScratchFor(width, height) {
+          if (!window.OffscreenCanvas) return null;
+          return new window.OffscreenCanvas(width, height);
+        }
+        function noisedScratch(source, makeScratch, read) {
+          const width = source.width;
+          const height = source.height;
+          const scratch = makeScratch(width, height);
+          if (!scratch) return null;
+          // The scratch is created per call and never stored on the page's
+          // element, so nothing is left behind on an object the page can walk.
+          let ctx: any = null;
+          try { ctx = scratch.getContext('2d'); } catch (_) { ctx = null; }
+          if (!ctx || typeof ctx.putImageData !== 'function') return null;
+          // BUG-20: NEVER probe the source with getContext('2d'). A canvas that
+          // has not chosen a context yet would be permanently locked to 2d, so
+          // `toDataURL()` followed by `getContext('webgl')` returned null where
+          // a clean realm hands back a WebGL context. drawImage reads a 2d
+          // canvas, a WebGL drawing buffer and an OffscreenCanvas alike without
+          // touching the source's context mode: the scratch composites first
+          // and is noised second.
+          if (typeof ctx.drawImage !== 'function') return null;
+          ctx.drawImage(source, 0, 0);
+          const snapshot = noisedCopyOf(ctx, width, height, read);
+          ctx.putImageData(snapshot.noised, 0, 0);
+          return scratch;
+        }
+
+        HTMLCanvasElement.prototype.toDataURL = function() {
+          // GAP-84: an export IS a canvas read, and it used to be the one read
+          // that did not move the counter - a page could fingerprint by
+          // toDataURL() alone and the popup still reported zero canvas reads
+          // while getImageData() on the same canvas counted. Report it over the
+          // same SS_STAT bridge, before the export can throw.
+          bumpStat('canvasReads');
+          let target = this;
+          try {
+            // Plain getContext inside the helper: willReadFrequently silently
+            // switches an existing canvas to software rendering and warns when a
+            // 2d context already exists with other attributes.
+            const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
+            if (scratch) target = scratch;
+          } catch (_) { /* the native encode of the page's own canvas */ }
+          return origToDataURL.apply(target, arguments);
+        };
+
+        // GAP-48: the IDL declares `toBlob(callback, optional type, optional
+        // quality)`, so a real Chrome reports `length === 1`. The shim declared
+        // no parameter and reported 0, which is a one-expression arity tell next
+        // to the native args[1]/args[2] forwarding restored below.
+        HTMLCanvasElement.prototype.toBlob = function (_callback) {
+          // IP-26: toBlob is a canvas READ like toDataURL (line above) and
+          // getImageData, and it was the one exporter that counted nothing - so
+          // a page that fingerprinted purely through blobs left every counter at
+          // zero and the popup reported a canvas surface nobody had touched.
+          bumpStat('canvasReads');
+          let target = this;
+          try {
+            const scratch = noisedScratch(this, htmlScratchFor, origGetImageData);
+            if (scratch) target = scratch;
+          } catch (_) { /* the native encode of the page's own canvas */ }
+          // GAP-30: forward every argument, not the first two. The old call
+          // passed `args[1]` and dropped `args[2]` (quality), so every
+          // JPEG/WebP a page wrote was silently re-encoded at Chrome's default
+          // 0.92 - a legal call answered differently depending on whether this
+          // extension is loaded, and a size oracle beside it.
+          //
+          // PROP-04: the callback is the page's own, unwrapped. It used to be
+          // wrapped so the live canvas could be restored from it, which is what
+          // tied the page's pixels to the timing of an alias the page cannot see
+          // fire: a draw between the call and the callback was overwritten, and a
+          // callback that never ran left the canvas noised for good.
+          return origToBlob.apply(target, arguments);
+        };
+
+        // P2: OffscreenCanvas is a modern canvas-fingerprint path that the
+        // HTMLCanvasElement hooks above never see. getImageData is the read
+        // surface; the export methods consume the backing store, so only the
+        // returned pixels are noised here (no restore dance needed).
+        // FEAT-5: createImageBitmap is an async factory that copies canvas
+        // pixels into a new ImageBitmap without going through getImageData, so
+        // it bypasses the per-context pixel hook. Hoist the original method so
+        // both patches can read raw pixels and apply pixelNoise once.
+        let origOffscreenGetImageData: Function | null = null;
+        const offscreenProto = window.OffscreenCanvasRenderingContext2D &&
+          window.OffscreenCanvasRenderingContext2D.prototype;
+        if (offscreenProto && offscreenProto.getImageData) {
+          origOffscreenGetImageData = offscreenProto.getImageData;
+          offscreenProto.getImageData = function (x, y, w, _h) {
+            bumpStat('canvasReads');
+            // IP-30: the fifth `options` argument is forwarded. The shim declared
+            // four parameters and called the native with four, so
+            // `getImageData(..., { colorSpace: 'display-p3' })` was silently
+            // answered in the default colour space - a legal call that behaved
+            // differently with the extension loaded.
+            const imgData = origOffscreenGetImageData!.apply(this, arguments);
+            const data = imgData.data;
+            // B2: same absolute-offset keying as the HTML canvas path above.
+            const canvasWidth = (this && this.canvas && this.canvas.width) || w;
+            noiseAbsolutePixels(data, x, y, w, canvasWidth);
+            return imgData;
+          };
+        }
+
+        // GAP-29: convertToBlob() is an OffscreenCanvas's only encoder and it
+        // reads the backing store directly, so `fillText` + `convertToBlob()`
+        // returned pristine PNG bytes - a complete glyph-rasterisation
+        // fingerprint with no hooked API anywhere in the path, because the
+        // getImageData patch above only ever sees a read the page chooses to
+        // make.
+        //
+        // PROP-04: this used to reuse the snapshot -> noised copy -> restore dance
+        // the HTMLCanvasElement exporters had, and that dance was the bug. The
+        // encoder runs off the live store and resolves a promise later, so the
+        // page's canvas stayed noised for the whole await: a draw made in that
+        // window was thrown away by the restore, two overlapping exports read an
+        // already-noised store and applied a second dose, and an encoding that
+        // never settled (or a caller that never awaited) left the canvas poisoned
+        // for the life of the document. The noise now lands on a scratch
+        // OffscreenCanvas that is encoded in place, so the page's own store is
+        // never written, nothing has to be restored, and the promise the caller
+        // gets is the encoder's own.
+        const offscreenCanvasProto = window.OffscreenCanvas && window.OffscreenCanvas.prototype;
+        const origConvertToBlob = offscreenCanvasProto && offscreenCanvasProto.convertToBlob;
+        if (typeof origConvertToBlob === 'function' && typeof origOffscreenGetImageData === 'function') {
+          // GAP-48: `convertToBlob(optional options)` reports `length === 0` in
+          // Chromium, so the shim declares no parameter and reads `arguments`,
+          // and it forwards every argument, so the caller's own type/quality
+          // reach the real encoder unchanged.
+          offscreenCanvasProto.convertToBlob = function () {
+            // IP-26: same omission as toBlob above - the OffscreenCanvas encoder
+            // read the backing store and counted nothing.
+            bumpStat('canvasReads');
+            let target = this;
+            try {
+              const scratch = noisedScratch(this, offscreenScratchFor, origOffscreenGetImageData);
+              if (scratch) target = scratch;
+            } catch (_) { /* the native encode of the page's own canvas */ }
+            return origConvertToBlob.apply(target, arguments);
+          };
+        }
+
+        // FEAT-5: wrap createImageBitmap so any bitmap originating from a
+        // canvas is perturbed at creation time, reading raw pixels via the
+        // original offscreen getImageData and applying the same noise.
+        //
+        // B4: this branch used to be guarded on `globalThis.ssStealth`, which is
+        // created by core/stealth.js and therefore only exists in the ISOLATED
+        // world. In MAIN the guard was always falsy, so the whole patch - and the
+        // FEAT-5 protection it advertises - was dead code: a page could read raw
+        // canvas pixels through createImageBitmap(canvas). The MAIN world now
+        // tracks its own patches instead of borrowing a global it cannot have.
+        if (typeof createImageBitmap === 'function' && !mainWorldPatches.has(window.createImageBitmap)) {
+          const origCreateImageBitmap = window.createImageBitmap;
+          // Round 6 (I): the branch had no check on the *source*, so every
+          // decode - createImageBitmap(someBlob), createImageBitmap(imgElement),
+          // the normal path for image editors, games and filter pipelines - was
+          // re-encoded through an OffscreenCanvas with every pixel shifted. Only
+          // a canvas-originated bitmap carries fingerprintable pixels; anything
+          // else is returned untouched (and its native promise is preserved).
+          const isCanvasSource = function (source) {
+            try {
+              return (typeof HTMLCanvasElement === 'function' && source instanceof HTMLCanvasElement) ||
+                (typeof OffscreenCanvas === 'function' && source instanceof OffscreenCanvas) ||
+                (typeof window.ImageData === 'function' && source instanceof window.ImageData) ||
+                (typeof window.ImageBitmap === 'function' && source instanceof window.ImageBitmap);
+            } catch (_) {
+              return false;
+            }
+          };
+          window.createImageBitmap = function (source) {
+            if (!isCanvasSource(source)) return origCreateImageBitmap.apply(this, arguments);
+            bumpStat('canvasReads');
+            // BUG-17: `this` and `arguments` are captured HERE, at the call the
+            // page made. The fallback below runs in a `.then` callback, where
+            // `arguments` is the resolved bitmap and `this` is undefined - so
+            // calling `origCreateImageBitmap.apply(this, arguments)` from there
+            // would decode the CLOSED bitmap instead of the page's source and
+            // reject with InvalidStateError.
+            const owner = this;
+            const originalArgs = arguments;
+            const sourceIsImageData = (function () {
+              try {
+                return typeof window.ImageData === 'function' && source instanceof window.ImageData;
+              } catch (_) { return false; }
+            })();
+            return origCreateImageBitmap.apply(owner, originalArgs).then(function (bitmap) {
+              if (bitmap && typeof bitmap.width === 'number' && typeof bitmap.height === 'number' && origOffscreenGetImageData) {
+                const bw = bitmap.width;
+                const bh = bitmap.height;
+                try {
+                  // BUG-20: draw the decoded bitmap into a fresh scratch 2d
+                  // canvas, noise the copy there, and call the CANVAS's own
+                  // transferToImageBitmap() - the old path called
+                  // transferFromImageBitmap on a 2d context (not a method
+                  // there) and transferToImageBitmap on the context rather than
+                  // the canvas, so every call threw and the catch returned the
+                  // raw native bitmap. Nothing consumes the original bitmap
+                  // here, so a fallible step can never hand back a closed one.
+                  const oc = new OffscreenCanvas(bw, bh);
+                  const octx = oc.getContext('2d');
+                  if (octx && typeof oc.transferToImageBitmap === 'function') {
+                    if (sourceIsImageData && typeof octx.putImageData === 'function') {
+                      octx.putImageData(source, 0, 0);
+                    } else {
+                      octx.drawImage(bitmap, 0, 0);
+                    }
+                    const id = origOffscreenGetImageData.call(octx, 0, 0, bw, bh);
+                    const data = id.data;
+                    for (let index = 0; index < data.length; index += 4) {
+                      data[index] += canvasPixelNoise(index);
+                      data[index + 1] += canvasPixelNoise(index + 1);
+                      data[index + 2] += canvasPixelNoise(index + 2);
+                    }
+                    octx.putImageData(id, 0, 0);
+                    return oc.transferToImageBitmap();
+                  }
+                } catch (_) {
+                  // Offscreen creation may fail in some contexts; return a
+                  // USABLE bitmap rather than the one the failed attempt may
+                  // already have consumed. `origCreateImageBitmap` produces a
+                  // fresh, drawable result for the same source; when even that
+                  // is unavailable the untouched original is still the better
+                  // answer (a consumed one would break the page outright).
+                  try {
+                    const fresh = origCreateImageBitmap.apply(owner, originalArgs);
+                    if (fresh && typeof fresh.then === 'function') {
+                      return fresh.then(function (replacement) {
+                        return replacement || bitmap;
+                      });
+                    }
+                    if (fresh) return fresh;
+                  } catch (_) { /* fall through to the original */ }
+                }
+              }
+              return bitmap;
+            });
+          };
+          mainWorldPatches.add(window.createImageBitmap);
+        }
+
+        log('[shapeshift][page][canvas] Hooks installed');
+      } catch (e) {
+        failSurface('canvas', e);
+      }
+    }
+

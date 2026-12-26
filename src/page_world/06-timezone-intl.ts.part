@@ -1,0 +1,433 @@
+// page-world module: 06-timezone-intl
+    // ========================================================================
+    // TIMEZONE HOOKS
+    // ========================================================================
+    if (config.enableTimezoneProtection) {
+      try {
+        const OrigIntlDateTimeFormat = Intl.DateTimeFormat;
+
+        // ORACLE-02 / ORACLE-22: the zone is a field of the persona record now.
+        // The old block built its candidate list from
+        // `new Date().getTimezoneOffset()` and hashed that OFFSET into the key
+        // (`':tz:' + offsetKey`), so an identity's zone was a function of
+        // today's DST state as much as of the seed - it could change with the
+        // season - and the locale beside it came from an unrelated draw, which
+        // is how `es-ES` at `Asia/Bangkok` was possible. The record picks a zone
+        // whose DST RULES match the host on both fixed instants (so no probe
+        // date can contradict `getTimezoneOffset()`) and pairs it with a locale
+        // from that zone's own region.
+        // IMPROVEMENTS-H1: this gate is the ZONE predicate and stays as it was -
+        // the `resolvedOptions` report and the Date labels below are zone
+        // surfaces, and `shuffleLanguages` has no say over them. What was wrong
+        // was the LOCALE half: the `toLocale*` family defaulted `locales` to the
+        // persona locale under this same gate, while the navigator language
+        // accessors and the Intl bundle run on `languageSpoofEnabled` (which also
+        // requires `shuffleLanguages !== false`, shipped `false`) - so on a
+        // default install a page formatted dates in the persona locale beside a
+        // host `navigator.language`, a host `Intl` and a host worker. The locale
+        // half is gated on that one predicate now (see `dateLocale`).
+        if (spoofedZone && persona.locale) {
+          // P2 5.3 (own-property leak): this used to assign a fresh closure to
+          // EVERY instance's own `resolvedOptions`. Real Chrome returns [] from
+          // Object.getOwnPropertyNames(new Intl.DateTimeFormat()) while the
+          // shim returned ['resolvedOptions'] - a one-line oracle - and
+          // `.resolvedOptions.toString()` printed the hook source. Patch the
+          // shared PROTOTYPE with one named function instead; the toString
+          // guard below registers it so it answers the native form.
+          //
+          // BUG-17: the resolvedOptions rewrite moved into the unified Intl
+          // block below, which wraps every constructor and records per instance
+          // whether locale/timeZone/calendar/numberingSystem were explicitly
+          // supplied. Comparing the resolved zone with the host zone was the
+          // bug: `new Intl.DateTimeFormat('en-US', {timeZone: hostZone})`
+          // explicitly requested the host zone and was rewritten to the persona
+          // zone even though `.format()` still printed host time. Only the
+          // REPORTED zone changed here, never the formatting.
+          // The old prototype capture was
+          // `const origResolvedOptions = OrigIntlDateTimeFormat.prototype.resolvedOptions;`
+          // and the unified block still patches the shared prototype, not any
+          // per-instance member.
+
+          // GAP-74: `Intl.DateTimeFormat` was the ONLY timezone surface this
+          // block patched, so `new Date().toString()` still ended in the HOST's
+          // zone name - `(Indochina Time)` on a machine whose Intl insists it is
+          // America/New_York - and a page could read the real zone from a Date
+          // object without touching Intl at all. Three hooks close that:
+          //   * `toString` / `toTimeString` keep the host's correct local clock
+          //     and offset (the persona zone is chosen to have the same offset
+          //     on both sample instants, so the visible `GMT+hhmm` agrees) but
+          //     answer the persona zone's long label;
+          //   * the `toLocale*` family defaults `locales` to the persona locale
+          //     instead of the host's, so a page that formats a date sees the
+          //     same locale its navigator advertises.
+          // Every wrapper is declared with zero parameters because the natives
+          // are (`Date.prototype.toString.length === 0`, and all three
+          // `toLocale*` take `[optional]` arguments), and each is registered by
+          // the toString guard at the bottom of the file.
+          // The locale half of this block. `undefined` leaves the `toLocale*`
+          // family native, which is what the worker realm does with the same
+          // predicate (`P.locale`), so the two realms cannot disagree.
+          const dateLocale = languageSpoofEnabled ? persona.locale : undefined;
+          // One long zone label per distinct UTC offset: a zone contributes at
+          // most two (standard and daylight), so this is a cache of two in
+          // practice and the formatter cost is paid once per state, not once
+          // per call. `formatToParts` is used because a formatter with ONLY
+          // `timeZoneName` set also emits the date fields on some builds, and
+          // picking the part by type is the only portable way to read it.
+          const zoneLabelCache = {};
+          const dateZoneLabelFor = (date) => {
+            try {
+              const key = String(date.getTimezoneOffset());
+              if (Object.prototype.hasOwnProperty.call(zoneLabelCache, key)) {
+                return zoneLabelCache[key];
+              }
+              let label = '';
+              try {
+                const parts = new OrigIntlDateTimeFormat(dateLocale, {
+                  timeZone: spoofedZone,
+                  timeZoneName: 'long'
+                }).formatToParts(date);
+                for (let i = 0; i < parts.length; i++) {
+                  if (parts[i] && parts[i].type === 'timeZoneName') {
+                    label = parts[i].value;
+                    break;
+                  }
+                }
+              } catch (_) { label = ''; }
+              // P2 (label quality): a build whose ICU has no long name for the
+              // chosen zone answers with the bare offset - `vi-VN` +
+              // `Asia/Ho_Chi_Minh` is `GMT+08:00` on this machine's ICU while
+              // `vi-VN` + `Asia/Phnom_Penh` (the same offset) is
+              // `Giờ Đông Dương`. Substituting the offset form produced a page
+              // whose Date printed `(GMT+08:00)` where a real machine prints the
+              // zone's name, which is a louder tell than the zone name it was
+              // meant to hide - and it disagreed with the worker realm, whose
+              // native Date still printed the real name. An offset-only label is
+              // therefore treated as "no label": the native text stands, and the
+              // worker shim (which receives this same cache) does the same.
+              if (/^GMT[+-]/.test(label)) label = '';
+              zoneLabelCache[key] = label;
+              return label;
+            } catch (_) {
+              return '';
+            }
+          };
+          // GAP-70: the worker shim is built from a JSON literal, so it cannot
+          // call this function. Ship the cache itself - one long label per
+          // distinct UTC offset - so the shim can pick by the DATE's offset the
+          // way `zoneLabelled` does. Round 6 (IMP-05): it used to ship a single
+          // string, the label for the install instant, so `new Date(0).toString()`
+          // answered "(Eastern Daylight Time)" in the worker and
+          // "(Eastern Standard Time)" in the page for half of every year.
+          // The four samples cover both DST states of any zone; the cache only
+          // ever holds what the formatter produced.
+          // PROP-01: the values stay in this install's closure. Publishing them
+          // on `globalThis` made an enumerable own property of the page's window -
+          // the extension announcing itself, and the persona's zone handed over
+          // for free - and no cleanup pass in this file can un-publish it after
+          // the page has already read it.
+          try {
+            // ss-lint-allow: wall-clock (the page-visible zone label, not a seed input)
+            ssDateZoneLabel = dateZoneLabelFor(new Date());
+            const zoneOffsets = [Date.UTC(2024, 0, 15, 12), Date.UTC(2024, 3, 15, 12),
+              Date.UTC(2024, 6, 15, 12), Date.UTC(2024, 9, 15, 12)];
+            const labels = {};
+            for (let i = 0; i < zoneOffsets.length; i++) {
+              const sample = new Date(zoneOffsets[i]);
+              const label = dateZoneLabelFor(sample);
+              if (label) labels[String(sample.getTimezoneOffset())] = label;
+            }
+            ssDateZoneLabels = labels;
+          } catch (_) { ssDateZoneLabel = ''; ssDateZoneLabels = {}; }
+          const zoneLabelled = (orig, self) => {
+            const text = orig.call(self);
+            if (typeof text !== 'string') return text;
+            const label = dateZoneLabelFor(self);
+            // Only the trailing `(Zone Name)` group is replaced; the weekday,
+            // date and `GMT+hhmm` in front of it are the host's real values.
+            if (!label) return text;
+            return text.replace(/\([^()]*\)\s*$/, '(' + label + ')');
+          };
+          const origDateToString = Date.prototype.toString;
+          const origDateToTimeString = Date.prototype.toTimeString;
+          if (typeof origDateToString === 'function') {
+            Object.defineProperty(Date.prototype, 'toString', {
+              value: function toString () {
+                bumpStat('timezoneReads');
+                return zoneLabelled(origDateToString, this);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(Date.prototype, 'toString'),
+              configurable: true
+            });
+          }
+          if (typeof origDateToTimeString === 'function') {
+            Object.defineProperty(Date.prototype, 'toTimeString', {
+              value: function toTimeString () {
+                bumpStat('timezoneReads');
+                return zoneLabelled(origDateToTimeString, this);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(Date.prototype, 'toTimeString'),
+              configurable: true
+            });
+          }
+          // `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` all
+          // take `locales` as an OPTIONAL first argument (native `length` is 0),
+          // so the wrapper declares nothing and reads `arguments`.
+          const DATE_LOCALE_METHODS = ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'];
+          for (let i = 0; languageSpoofEnabled && i < DATE_LOCALE_METHODS.length; i++) {
+            const name = DATE_LOCALE_METHODS[i];
+            const origToLocale = Date.prototype[name];
+            if (typeof origToLocale !== 'function') continue;
+            Object.defineProperty(Date.prototype, name, {
+              value: function () {
+                bumpStat('timezoneReads');
+                const args = Array.prototype.slice.call(arguments);
+                // An explicit locale from the page is honoured; only the
+                // "give me the default" case is redirected.
+                if (args[0] === undefined) args[0] = dateLocale;
+                return origToLocale.apply(this, args);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(Date.prototype, name),
+              configurable: true
+            });
+          }
+
+          log('[shapeshift][page][timezone] Spoofed zone:', spoofedZone,
+            languageSpoofEnabled ? '(' + dateLocale + ')' : '(host locale)');
+        } else {
+          // No zone in the persona table shares this host's DST rules (an
+          // exotic offset, or an unreadable host zone). Coherence beats
+          // coverage: the real zone and the real locale are the only pair
+          // guaranteed to agree, so both surfaces stay real instead of
+          // advertising a combination no machine has.
+          log('[shapeshift][page][timezone] No coherent zone for this host; keeping the real zone');
+        }
+      } catch (e) {
+        failSurface('timezone', e);
+      }
+    }
+
+    // ========================================================================
+    // INTL LOCALE COHERENCE (IMP-04)
+    //
+    // Patching only `navigator.language`/`languages` left the locale readable
+    // through Intl instead: `new Intl.DateTimeFormat().resolvedOptions().locale`
+    // and the same call on NumberFormat both returned the REAL host locale, so a
+    // page could compare the two surfaces and see a machine whose navigator
+    // claims ja-JP while its formatters are en-US - a stronger fingerprint than
+    // either value alone, and a contradiction the ISOLATED world cannot fix
+    // because the page never loads that copy.
+    //
+    // The reported triple is `locale`, `calendar` and `numberingSystem`, and all
+    // three have to describe the same locale: answering `locale: 'ja-JP'` beside
+    // `calendar: 'japanese'` would be a locale no Chrome ships by default.
+    //
+    // This lives in its own block (instead of inside the timezone hook above,
+    // which also rewrites `resolvedOptions`) because the locale must stay in
+    // force when timezone protection is switched off - the gate that decides it
+    // is the one the navigator accessors use.
+    // ========================================================================
+    if (zoneSpoofEnabled) {
+      try {
+        // BUG-17: a candidate the page NAMED must survive. The old wrappers
+        // compared the resolved locale/zone with the host default and treated
+        // equality as "nothing requested", so `new Intl.NumberFormat('en-US')`
+        // on an en-US host reported the persona locale while formatting in
+        // en-US - one read, two machines. Every wrapped instance now records
+        // whether each field was explicitly supplied, and only genuinely
+        // unspecified fields take the persona default.
+        let canonicalLocale = spoofedLocale;
+        if (languageSpoofEnabled && canonicalLocale) {
+          try {
+            canonicalLocale = Intl.getCanonicalLocales(canonicalLocale)[0] || canonicalLocale;
+          } catch (_) { /* keep the table value */ }
+        }
+        const intlInstanceState = new WeakMap();
+        const intlExplicitFlags = function (args, options) {
+          const locales = args[0];
+          // `undefined`, an omitted argument and `[]` all ask for the default
+          // locale, which is exactly the answer being substituted. `null` is an
+          // explicit (invalid) request and is left for the native constructor
+          // to reject.
+          const localeExplicit = !(args.length === 0 || locales === undefined ||
+            (Array.isArray(locales) && locales.length === 0));
+          const flags = {
+            localeExplicit: localeExplicit,
+            timeZoneExplicit: false,
+            calendarExplicit: false,
+            numberingSystemExplicit: false
+          };
+          try {
+            if (options && typeof options === 'object') {
+              if (options.timeZone !== undefined) flags.timeZoneExplicit = true;
+              if (options.calendar !== undefined) flags.calendarExplicit = true;
+              if (options.numberingSystem !== undefined) flags.numberingSystemExplicit = true;
+            }
+          } catch (_) { /* a throwing options getter reaches the native call */ }
+          return flags;
+        };
+        const LOCALE_PROTOS: Array<{ name: string; proto: any; resolvedLocale: any }> = [];
+        for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
+          const ctor = Intl[INTL_LOCALE_CONSTRUCTORS[i]];
+          if (ctor && ctor.prototype) {
+            // The locale the engine RESOLVES for the persona tag can be
+            // canonicalised differently per constructor (`vi-VN` -> `vi` for
+            // Collator/PluralRules, unchanged for DateTimeFormat). Report that
+            // resolved form when the locale was replaced, exactly as the
+            // native constructor asked for the same tag would.
+            let resolvedLocale = canonicalLocale;
+            try {
+              if (canonicalLocale) {
+                const probe = new ctor(canonicalLocale);
+                const resolved = probe.resolvedOptions();
+                if (resolved && typeof resolved.locale === 'string') {
+                  resolvedLocale = resolved.locale;
+                }
+              }
+            } catch (_) { /* constructors needing options keep the tag */ }
+            LOCALE_PROTOS.push({
+              name: INTL_LOCALE_CONSTRUCTORS[i],
+              proto: ctor.prototype,
+              resolvedLocale: resolvedLocale
+            });
+          }
+        }
+        // ORACLE-03 + BUG-17: wrap every locale-reporting constructor once,
+        // preserving new.target so `class X extends Intl.NumberFormat` returns
+        // an X instance instead of collapsing to the base class. The wrapper
+        // also feeds the instance state the resolvedOptions patch below reads.
+        for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
+          const ctorName = INTL_LOCALE_CONSTRUCTORS[i];
+          const OrigCtor = Intl[ctorName];
+          if (typeof OrigCtor !== 'function') continue;
+          const wrapped = function (_locales, _options) {
+            const args = Array.prototype.slice.call(arguments);
+            const flags = intlExplicitFlags(args, args[1]);
+            if (languageSpoofEnabled && canonicalLocale && !flags.localeExplicit) {
+              if (args.length === 0) args.push(canonicalLocale);
+              else args[0] = canonicalLocale;
+            }
+            // Reflect.construct keeps a subclass's new.target; `new OrigCtor`
+            // silently returned a base instance for `class X extends …`.
+            const instance: any = Reflect.construct(OrigCtor, args, new.target || OrigCtor);
+            try { intlInstanceState.set(instance, flags); } catch (_) { /* frozen instance */ }
+            return instance;
+          };
+          try {
+            // IMPROVEMENTS-M1: `Object.setPrototypeOf(wrapped, OrigCtor)` used
+            // to stand in for inheritance, which gave the wrapper a [[Prototype]]
+            // of the native constructor instead of `Function.prototype`. The one
+            // static these constructors own (`supportedLocalesOf`) is copied on
+            // instead, as a non-enumerable own property, so
+            // `Object.getOwnPropertyNames(Intl.NumberFormat)` still reports the
+            // four names a clean realm does.
+            wrapped.prototype = OrigCtor.prototype;
+            sealWrapperPrototype(wrapped, OrigCtor.prototype);
+            try {
+              Object.defineProperty(wrapped, 'supportedLocalesOf', {
+                value: OrigCtor.supportedLocalesOf,
+                writable: true,
+                enumerable: false,
+                configurable: true
+              });
+            } catch (_) { /* keep the wrapper without the static */ }
+            // GAP-60: the shared prototype must name the wrapper as its owner.
+            pointConstructorAt(wrapped.prototype, wrapped);
+            Object.defineProperty(wrapped, 'name', { value: ctorName, configurable: true });
+            Object.defineProperty(wrapped, 'length', { value: OrigCtor.length, configurable: true });
+            Object.defineProperty(Intl, ctorName, {
+              value: wrapped, writable: true, enumerable: false, configurable: true
+            });
+          } catch (_) { /* leave the native constructor in place */ }
+        }
+        for (let i = 0; i < LOCALE_PROTOS.length; i++) {
+          const proto = LOCALE_PROTOS[i].proto;
+          const spoofedResolvedLocale = LOCALE_PROTOS[i].resolvedLocale || canonicalLocale;
+          if (!proto || typeof proto.resolvedOptions !== 'function') continue;
+          const origLocaleResolvedOptions = proto.resolvedOptions;
+          Object.defineProperty(proto, 'resolvedOptions', {
+            value: function resolvedOptions () {
+              if (zoneSpoofEnabled) bumpStat('timezoneReads');
+              const options = origLocaleResolvedOptions.call(this);
+              if (!options || typeof options !== 'object') return options;
+              const flags = intlInstanceState.get(this);
+              const timeZoneUnspecified = !flags || !flags.timeZoneExplicit;
+              const localeUnspecified = !flags || !flags.localeExplicit;
+              const localeReplaced = languageSpoofEnabled && !!canonicalLocale &&
+                localeUnspecified && ('locale' in options);
+              if (localeReplaced) options.locale = spoofedResolvedLocale;
+              if (spoofedZone && ('timeZone' in options) && timeZoneUnspecified) {
+                options.timeZone = spoofedZone;
+              }
+              // The persona's reported calendar/numberingSystem pair describes
+              // the persona locale, so it is normalized ONLY when that locale
+              // replaced the request. An explicit `ar-EG`, `th-TH` or Japanese
+              // calendar keeps exactly what the engine resolved.
+              if (localeReplaced) {
+                if ('calendar' in options && (!flags || !flags.calendarExplicit)) {
+                  options.calendar = spoofedCalendar;
+                }
+                if ('numberingSystem' in options && (!flags || !flags.numberingSystemExplicit)) {
+                  options.numberingSystem = spoofedNumberingSystem;
+                }
+              }
+              return options;
+            },
+            writable: true,
+            enumerable: nativeEnumerable(proto, 'resolvedOptions'),
+            configurable: true
+          });
+        }
+        // IMP-12: the locale-sensitive BUILT-INS one prototype over were still
+        // native, so on a vi-VN host with an en-GB persona
+        // `(1234.5).toLocaleString()` answered "1.234,5" beside
+        // `new Intl.NumberFormat().format(1234.5)` answering "1,234.5" - one
+        // expression, no worker, no timing. Redirect the default-locale case
+        // exactly like the Date trio: an explicit locale from the page is
+        // honoured, only "give me the default" is answered with the persona's.
+        if (languageSpoofEnabled && canonicalLocale) {
+          const LOCALE_BUILTIN_METHODS: Array<[any, string, number]> = [
+            [Number.prototype, 'toLocaleString', 0],
+            [typeof BigInt !== 'undefined' && BigInt.prototype, 'toLocaleString', 0],
+            [String.prototype, 'localeCompare', 1],
+            [String.prototype, 'toLocaleUpperCase', 0],
+            [String.prototype, 'toLocaleLowerCase', 0]
+          ];
+          for (let i = 0; i < LOCALE_BUILTIN_METHODS.length; i++) {
+            const targetProto = LOCALE_BUILTIN_METHODS[i][0];
+            const methodName = LOCALE_BUILTIN_METHODS[i][1];
+            const arity = LOCALE_BUILTIN_METHODS[i][2];
+            if (!targetProto) continue;
+            const origBuiltin = targetProto[methodName];
+            if (typeof origBuiltin !== 'function') continue;
+            const wrappedLocale = arity === 1
+              // The parameter exists only to keep `.length` native; the value is
+              // read off `arguments` like every other wrapper here.
+              ? function (_locales) {
+                const args = Array.prototype.slice.call(arguments);
+                if (args[0] === undefined) args[0] = canonicalLocale;
+                return origBuiltin.apply(this, args);
+              }
+              : function () {
+                const args = Array.prototype.slice.call(arguments);
+                if (args[0] === undefined) args[0] = canonicalLocale;
+                return origBuiltin.apply(this, args);
+              };
+            Object.defineProperty(wrappedLocale, 'name', { value: methodName, configurable: true });
+            Object.defineProperty(targetProto, methodName, {
+              value: wrappedLocale,
+              writable: true,
+              enumerable: nativeEnumerable(targetProto, methodName),
+              configurable: true
+            });
+          }
+        }
+        log('[shapeshift][page][intl] Locale persona:', spoofedLocale || '(zone only)');
+      } catch (e) {
+        failSurface('intl', e);
+      }
+    }
+

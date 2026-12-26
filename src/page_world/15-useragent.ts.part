@@ -1,0 +1,283 @@
+// page-world module: 15-useragent
+    // ========================================================================
+    // USER AGENT HOOKS (MAIN world) - one persona shared by every surface so
+    // navigator.userAgent and userAgentData never disagree (P1 2.9).
+    // ========================================================================
+    if (config.enableUserAgentProtection) {
+      try {
+        const platformsAll = [
+          { os: 'windows', platform: 'Win32', ua: 'Windows NT 10.0; Win64; x64', brands: ['Chromium', 'Google Chrome', 'Not-A.Brand'] },
+          { os: 'mac', platform: 'MacIntel', ua: 'Macintosh; Intel Mac OS X 10_15_7', brands: ['Chromium', 'Google Chrome', 'Not-A.Brand'] },
+          { os: 'linux', platform: 'Linux x86_64', ua: 'X11; Linux x86_64', brands: ['Chromium', 'Google Chrome', 'Not-A.Brand'] }
+        ];
+        // P2 7.2: the OS family is owned by the shared ':persona' pick, so the
+        // UA platform, the client hints and the GPU renderer can never describe
+        // three different machines. hooks_useragent.js derives the same family
+        // from the same key.
+        const platforms = platformsAll.filter((p) => p.os === personaOs);
+        const persona = platforms[hashString(seed + ':ua') % platforms.length];
+
+        // P0 (real Chrome versions, Cloudflare UA check). This used to be
+        //     build = 6000 + (hash % 500);  patch = (hash >>> 8) % 200;
+        // which produced strings like `Chrome/126.0.6234.187` - build numbers
+        // that have never shipped. Cloudflare keeps a database of real Chrome
+        // releases and binds `cf_clearance` to the exact User-Agent that earned
+        // it, so a fabricated build both fails the plausibility check and
+        // invalidates the clearance cookie on the next navigation: the "verify
+        // you are human" loop after a rotation.
+        //
+        // MAIN cannot load core/chrome-versions.js (manifest.json injects this
+        // file alone into the MAIN world), so the table is inlined here. It MUST
+        // stay identical to core/chrome-versions.js - that file carries the
+        // matching comment. Both worlds fold the SAME (seed + ':uabuild') key
+        // with the SAME FNV-1a, so they always land on the same real release.
+        // IMP-76: the same 16 releases, in the same order, as
+        // core/chrome-versions.js. The table used to stop at 141 (Oct 2025),
+        // ~13 majors behind stable, so `pickChromeVersion` answered `null` by
+        // design and the ':uabuild' stream never changed the advertised
+        // version. `scripts/verify.ts` compares the two arrays.
+        const CHROME_STABLE_VERSIONS = [
+          '144.0.7559.135', '145.0.7632.162', '146.0.7680.180', '147.0.7727.139',
+          '148.0.7778.218', '149.0.7827.201', '150.0.7871.189', '151.0.7922.176',
+          '152.0.7977.85', '153.0.8010.55', '154.0.8037.100', '155.0.8059.86',
+          '156.0.8078.82', '157.0.8103.81', '158.0.8127.109', '159.0.8154.59'
+        ];
+        const buildHash = hashString(seed + ':uabuild');
+        const realMajorMatch = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(navigator.userAgent);
+        const realMajor = realMajorMatch ? Number(realMajorMatch[1]) : null;
+        // SHAPE-11: byte-for-byte the policy in core/chrome-versions.js, because
+        // this file cannot load it and the two worlds must answer one seed with
+        // one version. The rule: prefer an ACTUAL table release whose major is
+        // not older than the host; when the host is newer than the whole table,
+        // keep the host's own release instead of inventing a build number; never
+        // splice one release's major onto another release's build (which is how
+        // this copy used to produce `156.0.7390.55`).
+        const hostRelease = realMajorMatch
+          ? { major: realMajorMatch[1], minor: realMajorMatch[2], build: realMajorMatch[3], patch: realMajorMatch[4] }
+          : { major: '126', minor: '0', build: '6478', patch: '127' };
+        // IMP-75: the window used to be a bare `8` here while
+        // core/chrome-versions.js declared `CHROME_VERSION_WINDOW = 8`. Nothing
+        // compared the two, so changing the core constant silently made the
+        // worlds pick from different candidate sets - a per-seed version
+        // disagreement, which is exactly the SHAPE-11 bug this policy exists to
+        // prevent. The constant is named here and
+        // scripts/tests/mainworld.ts pins the two together.
+        const CHROME_VERSION_WINDOW = 8;
+        const pickChromeVersion = function (hash, hostMajor) {
+          let candidates;
+          if (hostMajor === null) {
+            const start = Math.max(0, CHROME_STABLE_VERSIONS.length - CHROME_VERSION_WINDOW);
+            candidates = CHROME_STABLE_VERSIONS.slice(start);
+          } else {
+            // IP-07: the filter is `<= hostMajor`, the mirror of
+            // core/chrome-versions.js. A candidate ABOVE the host's own major is a
+            // build from the future - Chrome 121 advertising 159.0.8154.59 - which
+            // is the exact tell this policy exists to remove. A host OLDER than the
+            // whole table therefore yields no candidate and `null`, which both
+            // callers already read as "keep the host's real, shipped version".
+            // IMPROVEMENTS-C1: the two branches core/chrome-versions.js has and
+            // this copy lacked. Above the table the only answer that is both a
+            // shipped release and never newer than the host is the newest entry;
+            // filtering `<= hostMajor` instead handed back all sixteen entries and
+            // `hash % 16` then advertised a build the ISOLATED consumers
+            // (client hints, worker UA) never chose - two versions for one seed in
+            // one document, the SHAPE-11 oracle this policy exists to remove. A
+            // host below the table returns null, as the filter's empty result
+            // already did.
+            const newestRelease = CHROME_STABLE_VERSIONS.slice(-1)[0];
+            const floorMajor = Number(CHROME_STABLE_VERSIONS[0].split('.')[0]);
+            if (hostMajor > Number(newestRelease.split('.')[0])) {
+              candidates = [newestRelease];
+            } else if (hostMajor < floorMajor) {
+              return null;
+            } else {
+              candidates = CHROME_STABLE_VERSIONS.filter(function (v) {
+                return Number(v.split('.')[0]) <= hostMajor;
+              });
+              if (candidates.length === 0) return null;
+            }
+          }
+          const idx = Math.abs(Number(hash) || 0) % candidates.length;
+          const full = candidates[idx];
+          const parts = full.split('.');
+          return { major: parts[0], minor: parts[1], build: parts[2], patch: parts[3], full: full };
+        };
+        const pickedRelease = pickChromeVersion(buildHash, realMajor) || hostRelease;
+        const uaVersionString = pickedRelease.major + '.' + pickedRelease.minor + '.' +
+          pickedRelease.build + '.' + pickedRelease.patch;
+        // Published for the worker shim's high-entropy answer, so a worker
+        // cannot fall back to the host's `uaFullVersion` (BUG-30).
+        ssUadFullVersion = uaVersionString;
+        // UA-CH reports the same major the UA string carries.
+        const major = pickedRelease.major;
+        const uaGet = () =>
+          'Mozilla/5.0 (' + persona.ua + ') AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' +
+          uaVersionString + ' Safari/537.36';
+
+        Object.defineProperty(navProto, 'userAgent', {
+          get: uaGet, enumerable: nativeEnumerable(navProto, 'userAgent'), configurable: true
+        });
+        Object.defineProperty(navProto, 'appVersion', {
+          get: () => uaGet().replace('Mozilla/', ''),
+          enumerable: nativeEnumerable(navProto, 'appVersion'), configurable: true
+        });
+        Object.defineProperty(navProto, 'platform', {
+          get: () => persona.platform,
+          enumerable: nativeEnumerable(navProto, 'platform'), configurable: true
+        });
+
+        if (navigator.userAgentData) {
+          const realUAD = navigator.userAgentData;
+          // ORACLE-17: the GREASE brand is not a constant. Chrome picks it per
+          // build from a rotating label list, at a pseudo-random position, with
+          // a small fixed version - so `brands[0].brand === 'Not-A.Brand'` (or
+          // the array always being in the same order, or the grease version
+          // always being '99') identified the shim, and 'Not-A.Brand' itself is
+          // the label only Chrome 100-102 used. The label, the slot and the
+          // version are all derived from (seed, ':uagrease') here, so the list
+          // looks like a real build's and still never changes per identity.
+          const UA_GREASE_LABELS = ['Not A(Brand', 'Not_A Brand', 'Not)A;Brand', 'Not;A=Brand'];
+          const greaseHash = hashString(seed + ':uagrease');
+          const greaseLabel = UA_GREASE_LABELS[greaseHash % UA_GREASE_LABELS.length];
+          // Real Chrome steps the grease version alongside its major release;
+          // the three values below are the ones the shipping releases use.
+          const greaseVersion = ['8', '24', '99'][Number(major) % 3];
+          const greaseSlot = (greaseHash >>> 8) % 3;
+          // Everything the persona lists that is not a grease brand, in order.
+          const realBrands = persona.brands.filter((b) => b.indexOf('Not') !== 0);
+          const brands: Array<{ brand: string; version: string }> = [];
+          // IMP-04: the persona brands used to be indexed with `brands.length`,
+          // and that length counts the grease entry too - so `greaseSlot === 1`
+          // produced [Chromium, <grease>, Chromium]: one brand twice and no
+          // 'Google Chrome' at all, an impossible list a page checks in one
+          // line. Real Chrome always advertises both brands plus exactly one
+          // grease entry, so advance a counter only the non-grease slots touch.
+          // ISOLATED derives the identical list in content/hooks_useragent.ts.
+          let realBrandIndex = 0;
+          for (let i = 0; i < 3; i++) {
+            if (i === greaseSlot) {
+              brands.push({ brand: greaseLabel, version: greaseVersion });
+            } else {
+              brands.push({ brand: realBrands[realBrandIndex++], version: major });
+            }
+          }
+          // P0: platformVersion was hard-coded to '10.0.0' for every OS (a
+          // Windows-only string on macOS/Linux builds), the version list held
+          // only majors, and `mobile` passed the real value through even when
+          // the persona claims a desktop platform. All four are high-entropy
+          // oracles, so derive them from the persona.
+          const platformVersion = persona.platform === 'Win32' ? '10.0.0'
+            : (persona.platform === 'MacIntel' ? '10.15.7' : '6.6.0');
+          // P0: every brand now carries the SAME real 4-part release, and the
+          // grease brand keeps the conventional '<grease>.0.0.0' shape real
+          // Chrome uses, so fullVersionList can never look like a mixed machine.
+          const fullVersionList = brands.map((b) => ({
+            brand: b.brand,
+            version: b.version === greaseVersion ? greaseVersion + '.0.0.0' : uaVersionString
+          }));
+          // R3-06: both native arrays are frozen - `Object.isFrozen(
+          // navigator.userAgentData.brands)` is true and `brands.push(...)`
+          // throws in a clean realm, while this shim's were plain mutable arrays
+          // handed out by identity.
+          Object.freeze(brands);
+          Object.freeze(fullVersionList);
+          const uadPlatform = persona.platform === 'MacIntel' ? 'macOS'
+            : (persona.platform === 'Win32' ? 'Windows' : 'Linux');
+          // IMPROVEMENTS-M2: publish both for the worker shim's persona.
+          ssUadPlatformVersion = platformVersion;
+          ssUadFullVersionList = fullVersionList;
+
+          // P1 identity stability: the Proxy used to be constructed inside the
+          // getter, so every read returned a NEW object and
+          // `navigator.userAgentData === navigator.userAgentData` was false -
+          // a one-line oracle. Build it once, exactly like navigator.plugins.
+          //
+          // ORACLE-13: the identity has to hold one level down as well. The
+          // `getHighEntropyValues` trap returned a fresh arrow on every read, so
+          // `navigator.userAgentData.getHighEntropyValues ===
+          //  navigator.userAgentData.getHighEntropyValues` was false while it is
+          // true natively (methods are stable IDL operations). Hoisted below,
+          // with the native arity of 1 so `fn.length` still matches.
+          const highEntropyValues = function getHighEntropyValues (_hints) {
+            // BUG-30: call the native method first (it validates the required
+            // argument and preserves the synchronous TypeError), but build the
+            // ANSWER from a persona allowlist. Copying the native dictionary
+            // leaked uaFullVersion/model/architecture from the host and passed
+            // through future high-entropy keys nobody has classified yet.
+            const nativePromise = realUAD.getHighEntropyValues.apply(realUAD, arguments);
+            let requested: string[] = [];
+            try {
+              const list = arguments[0];
+              if (list) {
+                for (let i = 0; i < list.length; i++) requested.push(String(list[i]));
+              }
+            } catch (_) { requested = []; }
+            const personaHints = personaHighEntropyHints();
+            return nativePromise.then(() => {
+              const out: Record<string, any> = {
+                brands: brands,
+                platform: uadPlatform
+              };
+              out.mobile = false;
+              for (let i = 0; i < requested.length; i++) {
+                const hint = requested[i];
+                if (hint === 'architecture') out.architecture = personaHints.architecture;
+                else if (hint === 'bitness') out.bitness = personaHints.bitness;
+                else if (hint === 'wow64') out.wow64 = personaHints.wow64;
+                else if (hint === 'model') out.model = personaHints.model;
+                else if (hint === 'platformVersion') out.platformVersion = platformVersion;
+                else if (hint === 'uaFullVersion') out.uaFullVersion = uaVersionString;
+                else if (hint === 'fullVersionList') out.fullVersionList = fullVersionList;
+                // Any other hint is deliberately omitted: an unknown
+                // high-entropy field must not leak the host value.
+              }
+              return out;
+            });
+          };
+          // IMP-18: the hoisted member is registered like every other patched
+          // native, so `String(navigator.userAgentData
+          // .getHighEntropyValues)` answers the native text instead of the shim
+          // body.
+          registerNative(null, 'getHighEntropyValues', highEntropyValues);
+          // IMP-18: the bound fallback is cached per name. A fresh
+          // `.bind(target)` per read made
+          // `navigator.userAgentData.toJSON === navigator.userAgentData.toJSON`
+          // false, where a native object keeps one stable member per name.
+          const uadBoundMembers = new Map();
+          const uadProxy = new Proxy(realUAD, {
+            get (target, prop) {
+              if (prop === 'brands') return brands;
+              if (prop === 'mobile') return false;
+              if (prop === 'platform') return uadPlatform;
+              if (prop === 'getHighEntropyValues') return highEntropyValues;
+              const v = Reflect.get(target, prop, target);
+              return stableBoundMember(target, prop, v, uadBoundMembers);
+            }
+          });
+          Object.defineProperty(navProto, 'userAgentData', {
+            get: () => uadProxy,
+            enumerable: nativeEnumerable(navProto, 'userAgentData'), configurable: true
+          });
+        }
+
+        // BUG-04: the locale is part of the same persona as the UA, the platform
+        // and the client hints, so it is defined here - on Navigator.prototype,
+        // non-enumerable, gated on this same block - rather than on the instance
+        // (Object.getOwnPropertyNames(navigator) must stay empty). `languages`
+        // hands out a fresh copy per read, exactly like the native accessor, so
+        // one page script cannot mutate the list another one reads.
+        //
+        // ORACLE-04: this used to re-read `shuffleLanguages` on its own while
+        // the Intl block above read only `enableUserAgentProtection`, so turning
+        // the toggle off left `navigator.language` real and
+        // `Intl.DateTimeFormat().resolvedOptions().locale` spoofed - one read,
+        // two machines. Both now consult the single `languageSpoofEnabled`
+        // predicate, which also carries the "no coherent locale for this host"
+        // case, so the two surfaces cannot disagree about whether the language
+        // is spoofed at all.
+        log('[shapeshift][page][ua] Hooks installed, platform:', persona.platform);
+      } catch (e) {
+        failSurface('ua', e);
+      }
+    }
+

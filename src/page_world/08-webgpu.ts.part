@@ -1,0 +1,204 @@
+// page-world module: 08-webgpu
+    // ========================================================================
+    // WEBGPU HOOKS (P2 7.3)
+    //
+    // navigator.gpu was completely unprotected, so a page could read the real
+    // GPU out of GPUAdapter.info while the WebGL hook reported a persona - two
+    // answers for one machine, which is itself a fingerprint. WebGPU exposes no
+    // per-context vendor enum, only the async adapter, so the patch is on
+    // requestAdapter plus the GPUAdapter.prototype.info accessor and the persona
+    // is derived from the same ':gpu' key as the WebGL one.
+    // ========================================================================
+    if (config.enableWebGPUProtection) {
+      try {
+        const gpu = navigator.gpu;
+        const GPUAdapterCtor = window.GPUAdapter;
+        if (gpu && typeof gpu.requestAdapter === 'function' &&
+            GPUAdapterCtor && GPUAdapterCtor.prototype) {
+          // Same list ordering as the WebGL personas, so the vendor a page reads
+          // back through WebGPU agrees with the one WebGL reports.
+          // P2 7.2: same OS tags, same order and same filter as GPU_PERSONAS_ALL
+          // above, so index i of the filtered list always names the same GPU in
+          // both the WebGL and the WebGPU answer.
+          const WEBGPU_PERSONAS_ALL = [
+            // Windows — NVIDIA
+            { os: 'windows', vendor: 'nvidia', architecture: 'turing', device: '0x2184', description: 'NVIDIA GeForce GTX 1660' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ampere', device: '0x2484', description: 'NVIDIA GeForce RTX 3060' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ampere', device: '0x2486', description: 'NVIDIA GeForce RTX 3070' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ampere', device: '0x2487', description: 'NVIDIA GeForce RTX 3080' },
+            { os: 'windows', vendor: 'nvidia', architecture: 'ada-lovelace', device: '0x2684', description: 'NVIDIA GeForce RTX 4060' },
+            // Windows — Intel
+            { os: 'windows', vendor: 'intel', architecture: 'gen-9', device: '0x5917', description: 'Intel(R) UHD Graphics 620' },
+            { os: 'windows', vendor: 'intel', architecture: 'xe-lp', device: '0x9a40', description: 'Intel(R) Iris(R) Xe Graphics' },
+            // Windows — AMD
+            { os: 'windows', vendor: 'amd', architecture: 'gcn-4', device: '0x67df', description: 'AMD Radeon RX 580' },
+            { os: 'windows', vendor: 'amd', architecture: 'rdna-2', device: '0x73ff', description: 'AMD Radeon RX 6600' },
+            { os: 'windows', vendor: 'amd', architecture: 'rdna-2', device: '0x73df', description: 'AMD Radeon RX 6700 XT' },
+            // macOS — Apple silicon
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m1', device: '0x0000', description: 'Apple M1' },
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m2', device: '0x0000', description: 'Apple M2' },
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m3', device: '0x0000', description: 'Apple M3' },
+            { os: 'mac', vendor: 'apple', architecture: 'apple-m1-pro', device: '0x0000', description: 'Apple M1 Pro' },
+            // macOS — Intel
+            { os: 'mac', vendor: 'intel', architecture: 'gen-9', device: '0x5917', description: 'Intel Iris Plus Graphics 655' },
+            // Linux — Mesa / OpenGL
+            { os: 'linux', vendor: 'intel', architecture: 'gen-9', device: '0x5917', description: 'Intel(R) UHD Graphics 620 (CML GT2)' },
+            { os: 'linux', vendor: 'intel', architecture: 'xe-lp', device: '0x9a40', description: 'Intel(R) Iris(R) Xe Graphics (DG1 GT1)' },
+            { os: 'linux', vendor: 'amd', architecture: 'gcn-4', device: '0x67df', description: 'AMD Radeon RX 580 (POLARIS10)' },
+            { os: 'linux', vendor: 'amd', architecture: 'rdna-2', device: '0x73ff', description: 'AMD Radeon RX 6600 (NAVI23)' },
+            { os: 'linux', vendor: 'nvidia', architecture: 'turing', device: '0x2184', description: 'NVIDIA GeForce GTX 1660' }
+          ];
+          const WEBGPU_PERSONAS = WEBGPU_PERSONAS_ALL.filter((p) => p.os === personaOs);
+          const webgpuPersona = WEBGPU_PERSONAS[
+            hashString(seed + ':gpu') % WEBGPU_PERSONAS.length];
+
+          // The adapter instance is keyed in a WeakMap and the spoof happens in
+          // the prototype getter, so no own property ever appears on the adapter
+          // (Object.getOwnPropertyNames(adapter) must stay as native as it was).
+          //
+          // IMP-17: `info` used to answer an object LITERAL with four own
+          // enumerable properties and `Object.prototype` as its prototype, so
+          // three one-line probes separated a shimmed adapter from a real one:
+          //   Object.getPrototypeOf(a.info) === GPUAdapterInfo.prototype
+          //   a.info instanceof GPUAdapterInfo
+          //   Object.getOwnPropertyNames(a.info).length === 0
+          // all answered the wrong way. The real interface keeps its four
+          // readings behind PROTOTYPE accessors backed by internal slots, so the
+          // masked info object is now created from that prototype and the values
+          // travel in a WeakMap read by the patched getters - the
+          // `precisionShadows` pattern above. An adapter this hook did not tag
+          // returns the native object untouched.
+          const adapterInfoProto = (window as any).GPUAdapterInfo &&
+            (window as any).GPUAdapterInfo.prototype;
+          const adapterInfoShadows = new WeakMap();
+          // BUG-26: newer Chromium adds attributes to GPUAdapterInfo.prototype
+          // (isFallbackAdapter, subgroupMinSize, subgroupMaxSize,
+          // subgroupMatrixConfigs, ...). Shadow EVERY own accessor the realm
+          // has, not just the four legacy readings: reading an unshadowed one
+          // on the slotless info object threw Illegal invocation where a real
+          // adapter answers a value. Values the persona cannot derive use
+          // plausible desktop defaults, and a future accessor gets a safe
+          // undefined instead of throwing.
+          const GPU_INFO_DEFAULTS: Record<string, any> = {
+            isFallbackAdapter: false,
+            subgroupMinSize: 4,
+            subgroupMaxSize: 128,
+            subgroupMatrixConfigs: Object.freeze([])
+          };
+          const adapterInfoKeys: string[] = [];
+          if (adapterInfoProto) {
+            const ownKeys = Object.getOwnPropertyNames(adapterInfoProto);
+            for (const key of ownKeys) {
+              try {
+                const infoDesc = Object.getOwnPropertyDescriptor(adapterInfoProto, key);
+                if (!infoDesc || typeof infoDesc.get !== 'function') continue;
+                adapterInfoKeys.push(key);
+                Object.defineProperty(adapterInfoProto, key, {
+                  get: function () {
+                    const held = adapterInfoShadows.get(this);
+                    if (held && Object.prototype.hasOwnProperty.call(held, key)) {
+                      return held[key];
+                    }
+                    return infoDesc!.get!.call(this);
+                  },
+                  // Keep the native descriptor flags: IDL attributes on a
+                  // prototype are enumerable and configurable.
+                  enumerable: infoDesc.enumerable,
+                  configurable: true
+                });
+              } catch (_) { /* a locked prototype leaves the value real */ }
+            }
+          }
+          const adapterPersona = new WeakMap();
+          // BUG-06: WebGPU declares `[SameObject] readonly attribute
+          // GPUAdapterInfo info`, so `a.info === a.info` is true in a clean
+          // Chrome. Every read here used to build a NEW
+          // `Object.create(adapterInfoProto)`, so the identity was false - a
+          // one-expression detector on a surface this block exists to hide -
+          // and the native getter was re-invoked per read for nothing. The
+          // masked object is built once per adapter, exactly like
+          // `navigator.plugins`/`userAgentData` (P1 identity stability), and
+          // the native getter is read only on the first call.
+          const adapterInfoCache = new WeakMap();
+          const origInfoDesc = Object.getOwnPropertyDescriptor(GPUAdapterCtor.prototype, 'info') as (PropertyDescriptor & { get: () => any }) | undefined;
+          if (origInfoDesc && typeof origInfoDesc.get === 'function') {
+            Object.defineProperty(GPUAdapterCtor.prototype, 'info', {
+              get: function () {
+                const cached = adapterInfoCache.get(this);
+                if (cached) return cached;
+                const real = origInfoDesc.get.call(this);
+                const persona = adapterPersona.get(this);
+                if (!persona) return real;
+                // A realm with no GPUAdapterInfo at all has no prototype to
+                // hide behind: the literal is the only shape left, and a
+                // plausible value still beats an unspoofed read.
+                let out;
+                if (!adapterInfoProto) {
+                  out = {
+                    vendor: persona.vendor,
+                    architecture: persona.architecture,
+                    device: persona.device,
+                    description: persona.description,
+                    isFallbackAdapter: false,
+                    subgroupMinSize: 4,
+                    subgroupMaxSize: 128,
+                    subgroupMatrixConfigs: Object.freeze([])
+                  };
+                } else {
+                  out = Object.create(adapterInfoProto);
+                  const shadow: Record<string, any> = {
+                    vendor: persona.vendor,
+                    architecture: persona.architecture,
+                    device: persona.device,
+                    description: persona.description
+                  };
+                  for (const key of adapterInfoKeys) {
+                    if (Object.prototype.hasOwnProperty.call(shadow, key)) continue;
+                    shadow[key] = Object.prototype.hasOwnProperty.call(GPU_INFO_DEFAULTS, key)
+                      ? GPU_INFO_DEFAULTS[key] : undefined;
+                  }
+                  adapterInfoShadows.set(out, shadow);
+                }
+                try { adapterInfoCache.set(this, out); } catch (_) { /* a frozen adapter: identity cannot be cached */ }
+                return out;
+              },
+              enumerable: nativeEnumerable(GPUAdapterCtor.prototype, 'info'),
+              configurable: true
+            });
+          }
+
+          const origRequestAdapter = gpu.requestAdapter;
+          const tagAdapter = function (adapter) {
+            if (adapter && typeof adapter === 'object') {
+              try { adapterPersona.set(adapter, webgpuPersona); } catch (_) { /* ignore */ }
+            }
+            return adapter;
+          };
+          // SHAPE-03: this was a member-expression assignment on the instance
+          // (`gpu.requestAdapter = …`), which creates an own **enumerable**
+          // property, while Chromium keeps `requestAdapter` on `GPU.prototype`
+          // and a page reads `Object.getOwnPropertyNames(navigator.gpu) === []`.
+          // It also broke `navigator.gpu.requestAdapter ===
+          // GPU.prototype.requestAdapter`. The block above already states that no
+          // own property may ever appear on this surface, so use the shared
+          // helper and leave the method native if the define is refused.
+          const requestAdapterInstalled = defineProtoMethod(gpu, 'requestAdapter', function () {
+            const result = origRequestAdapter.apply(this, arguments);
+            // requestAdapter returns a promise; a non-promise result is only
+            // possible in a stub environment, so pass it through either way.
+            if (result && typeof result.then === 'function') {
+              return result.then(tagAdapter);
+            }
+            return tagAdapter(result);
+          });
+          if (!requestAdapterInstalled) {
+            log('[shapeshift][page][webgpu] Could not patch requestAdapter - left native');
+          }
+        }
+
+        log('[shapeshift][page][webgpu] Hooks installed');
+      } catch (e) {
+        failSurface('webgpu', e);
+      }
+    }
+
