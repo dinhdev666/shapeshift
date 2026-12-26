@@ -18,10 +18,10 @@
 // cross-checks navigator.userAgent against navigator.userAgentData.fullVersionList
 // now sees one real version in both places.
 //
-// MAIN world note: page_world_injector.js cannot load this file (manifest.json
-// injects it alone into the MAIN world), so the identical table is inlined
-// there. The two copies MUST stay in sync - page_world_injector.js carries a
-// pointer back to this comment.
+// MAIN world note: the MAIN-world injector cannot load this file (manifest.json
+// injects it alone into the MAIN world), so the identical table is generated
+// into src/page_world/15-useragent.ts.part by scripts/generate-shared-tables.ts.
+// The `--check` gate keeps the copies in sync.
 (function () {
   'use strict';
 

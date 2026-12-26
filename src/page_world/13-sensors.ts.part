@@ -367,6 +367,7 @@
           // and >= 2000 ms, 2g < 70 kbps and >= 1400 ms, 3g < 700 kbps and
           // >= 270 ms, 4g everything better. downlink is capped at 10 (Mbps),
           // exactly like Chrome's own cap.
+          // Generated from core/shared-tables.ts; do not edit by hand.
           const CONNECTION_PROFILES = [
             { type: '4g', downlink: 10, rtt: 50 },
             { type: '4g', downlink: 10, rtt: 50 },
@@ -455,16 +456,16 @@
         // IP-35: both lists come from the shared table when the module is
         // present, so this copy and content/hooks_sensors.js answer the same
         // five entries. The literals stay as the fallback.
-        const PDF_PLUGIN_NAMES =
-          (ssSharedTables && ssSharedTables.pdfPluginNames) || [
-            'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
-            'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
-          ];
-        const PDF_MIME_TYPES =
-          (ssSharedTables && ssSharedTables.pdfMimeTypes) || [
-            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
-            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
-          ];
+        // Generated from core/shared-tables.ts; do not edit by hand.
+        const PDF_PLUGIN_NAMES = [
+          'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+          'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+        ];
+        // Generated from core/shared-tables.ts; do not edit by hand.
+        const PDF_MIME_TYPES = [
+          { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+          { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+        ];
         // Native prototype for the entries, so `instanceof Plugin` and
         // `Object.getPrototypeOf(p) === Plugin.prototype` still hold. Falls back
         // to a plain object when the host has no plugins at all.

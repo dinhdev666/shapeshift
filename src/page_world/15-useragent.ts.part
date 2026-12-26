@@ -36,11 +36,24 @@
         // ~13 majors behind stable, so `pickChromeVersion` answered `null` by
         // design and the ':uabuild' stream never changed the advertised
         // version. `scripts/verify.ts` compares the two arrays.
+        // Generated from core/chrome-versions.ts; do not edit by hand.
         const CHROME_STABLE_VERSIONS = [
-          '144.0.7559.135', '145.0.7632.162', '146.0.7680.180', '147.0.7727.139',
-          '148.0.7778.218', '149.0.7827.201', '150.0.7871.189', '151.0.7922.176',
-          '152.0.7977.85', '153.0.8010.55', '154.0.8037.100', '155.0.8059.86',
-          '156.0.8078.82', '157.0.8103.81', '158.0.8127.109', '159.0.8154.59'
+          '144.0.7559.135',
+          '145.0.7632.162',
+          '146.0.7680.180',
+          '147.0.7727.139',
+          '148.0.7778.218',
+          '149.0.7827.201',
+          '150.0.7871.189',
+          '151.0.7922.176',
+          '152.0.7977.85',
+          '153.0.8010.55',
+          '154.0.8037.100',
+          '155.0.8059.86',
+          '156.0.8078.82',
+          '157.0.8103.81',
+          '158.0.8127.109',
+          '159.0.8154.59'
         ];
         const buildHash = hashString(seed + ':uabuild');
         const realMajorMatch = /Chrome\/(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(navigator.userAgent);
@@ -62,6 +75,7 @@
         // disagreement, which is exactly the SHAPE-11 bug this policy exists to
         // prevent. The constant is named here and
         // scripts/tests/mainworld.ts pins the two together.
+        // Generated from core/chrome-versions.ts; do not edit by hand.
         const CHROME_VERSION_WINDOW = 8;
         const pickChromeVersion = function (hash, hostMajor) {
           let candidates;

@@ -54,8 +54,8 @@
         //
         // hooks_webgl.js carries this identical table (same order, same values)
         // so the ISOLATED mirror agrees with the page.
+        // Generated from core/shared-tables.ts; do not edit by hand.
         const GL_FAMILIES = {
-          // Apple silicon / Metal through ANGLE.
           apple: {
             limits: {
               0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
@@ -69,7 +69,6 @@
               'EXT_color_buffer_float'
             ]
           },
-          // D3D11 through ANGLE (Windows NVIDIA).
           nvidia: {
             limits: {
               0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
@@ -79,7 +78,6 @@
             },
             extensions: ['ANGLE_instanced_arrays', 'WEBGL_compressed_texture_s3tc_srgb']
           },
-          // D3D11 / GCN through ANGLE (Windows AMD).
           amd: {
             limits: {
               0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
@@ -89,7 +87,6 @@
             },
             extensions: ['ANGLE_instanced_arrays']
           },
-          // D3D11 through ANGLE (Windows Intel iGPU).
           intel: {
             limits: {
               0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
@@ -99,7 +96,6 @@
             },
             extensions: ['ANGLE_instanced_arrays']
           },
-          // Mesa / llvmpipe-style OpenGL (Linux).
           mesa: {
             limits: {
               0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
@@ -116,6 +112,7 @@
         // Extensions every desktop family reports, so filtering the host list
         // never empties it. The family-specific entries above are the ones that
         // used to contradict the persona (PVRTC on Windows, S3TC on Metal, ...).
+        // Generated from core/shared-tables.ts; do not edit by hand.
         const GL_COMMON_EXTENSIONS = [
           'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control',
           'EXT_color_buffer_half_float', 'EXT_conservative_depth', 'EXT_depth_clamp',

@@ -172,6 +172,8 @@ pnpm run build        # compile, gate, then package build/ into dist/
 pnpm run bench        # hot-path benchmark (deterministic derivations)
 pnpm run icons        # regenerate images/icon*.png
 pnpm run regen:zones  # rebuild ZONE_SIGNATURES from the host tz database (--check to diff)
+pnpm run regen:tables # regenerate shared ISOLATED/MAIN tables from core one-source data
+pnpm run check:tables # verify generated shared-table copies have not drifted
 pnpm run migrate      # one-shot fp* -> ss* migration (idempotent)
 pnpm run bump         # stamp a new version into manifest.json and package.json
 pnpm run dev          # watch the runtime tree and rebuild dist/ on change
