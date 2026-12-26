@@ -158,6 +158,7 @@ pnpm run verify       # compile, then structural + syntax check of the whole ext
 pnpm run lint         # compile, then the gate in lint mode, ESLint and Prettier
 pnpm test             # compile, the gate, then the core unit tests
 pnpm run typecheck    # tsc --noEmit over every runtime .ts source, then the tooling and the e2e project
+pnpm run typecheck:strict-ui # strict-mode gate for the shared extension-page modules
 pnpm run typecheck:scripts # tsc -p tsconfig.scripts.json over scripts/ + the root configs
 pnpm run typecheck:e2e # tsc -p tsconfig.e2e.json over tests/e2e only
 pnpm run build        # compile, gate, then package build/ into dist/
