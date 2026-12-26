@@ -242,21 +242,32 @@ export async function setSiteEnabled(
   enabled: boolean
 ): Promise<void> {
   const worker = await serviceWorker(context);
-  // I14: write through the same serialized delta protocol the popup uses.
-  const reply = await worker.evaluate(
-    async ({ target, on }) => {
-      return chrome.runtime.sendMessage(
-        on
-          ? { type: 'SS_UPDATE_SITE_SETTING', origin: target, clear: true }
-          : {
-              type: 'SS_UPDATE_SITE_SETTING',
-              origin: target,
-              patch: { enabled: false, reason: 'Paused by test' },
-            }
-      );
-    },
-    { target: origin, on: enabled }
-  );
+  // I14: write through the same serialized delta protocol the popup uses. A
+  // service worker has no receiver for its own runtime.sendMessage, so the
+  // call goes through an extension page and the message reaches its listener.
+  const extensionPage = await context.newPage();
+  let reply: unknown;
+  try {
+    await extensionPage.goto(
+      `chrome-extension://${new URL(worker.url()).host}/options/options.html`
+    );
+    reply = await extensionPage.evaluate(
+      async ({ target, on }) => {
+        return chrome.runtime.sendMessage(
+          on
+            ? { type: 'SS_UPDATE_SITE_SETTING', origin: target, clear: true }
+            : {
+                type: 'SS_UPDATE_SITE_SETTING',
+                origin: target,
+                patch: { enabled: false, reason: 'Paused by test' },
+              }
+        );
+      },
+      { target: origin, on: enabled }
+    );
+  } finally {
+    await extensionPage.close();
+  }
   if (!reply || (reply as { success?: boolean }).success !== true) {
     throw new Error('setSiteEnabled refused: ' + JSON.stringify(reply));
   }
