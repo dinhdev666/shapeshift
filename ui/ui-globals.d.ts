@@ -35,6 +35,9 @@ declare global {
   // ui/dom.js: the toast and the awaited tab reload.
   var toast: (message: string) => void;
   var reloadTab: (tabId: number | null | undefined) => Promise<boolean>;
+  // ui/rotation.js: shared dead-worker fallback and bounded tab reloading.
+  var applyLocalRotationState: () => Promise<void>;
+  var reloadTabsBounded: (tabs: Array<Record<string, any>>, limit?: number) => Promise<number>;
 }
 
 export {};

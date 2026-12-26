@@ -241,41 +241,18 @@
         // zero-parameter wrapper is the native shape (GAP-48).
         offscreenCanvasProto.convertToBlob = function () {
           const args = arguments;
-          let ctx = null;
-          let snapshot = null;
-          function restore () {
-            if (ctx && snapshot) {
-              try { ctx.putImageData(snapshot, 0, 0); } catch (_) { /* ignore */ }
-            }
-            ctx = null;
-            snapshot = null;
-          }
           try {
             globalThis.ssHookTrack('canvasReads');
-            if (offscreenTwoD.has(this)) ctx = origOffscreenGetContext.call(this, '2d');
+            const ctx = offscreenTwoD.has(this) ? origOffscreenGetContext.call(this, '2d') : null;
             if (ctx && rawOffscreenGetImageData) {
               const noised = noisedCopyOf(ctx, this.width, this.height, rawOffscreenGetImageData);
-              snapshot = noised.original;
-              ctx.putImageData(noised.noised, 0, 0);
+              const scratch = new offscreenCanvasCtor(this.width, this.height);
+              const scratchCtx = origOffscreenGetContext.call(scratch, '2d');
+              scratchCtx.putImageData(noised.noised, 0, 0);
+              return origOffscreenConvertToBlob.apply(scratch, args);
             }
           } catch (_) { /* ignore */ }
-          let pending;
-          try {
-            pending = origOffscreenConvertToBlob.apply(this, args);
-          } catch (e) {
-            restore();
-            throw e;
-          }
-          // The encoder reads the noised backing store asynchronously, so the
-          // pristine pixels go back when the promise settles - on either path,
-          // or a rejection would leave the canvas permanently noised.
-          return Promise.resolve(pending).then(function (blob) {
-            restore();
-            return blob;
-          }, function (error) {
-            restore();
-            throw error;
-          });
+          return origOffscreenConvertToBlob.apply(this, args);
         };
       }
 
@@ -302,26 +279,23 @@
       }
 
       canvasProto.toDataURL = function () {
-        let ctx = null;
-        let snapshot = null;
         try {
           globalThis.ssHookTrack('canvasReads');
           // Only read back from a canvas that already has a 2d context; see
           // the twoDContexts note above. Passing willReadFrequently here would
           // also silently switch an existing canvas to software rendering.
-          if (twoDContexts.has(this)) ctx = origGetContext.call(this, '2d');
+          const ctx = twoDContexts.has(this) ? origGetContext.call(this, '2d') : null;
           if (ctx && origGetImageData) {
-            snapshot = noisedCopyOf(ctx, this.width, this.height);
-            ctx.putImageData(snapshot.noised, 0, 0);
+            const snapshot = noisedCopyOf(ctx, this.width, this.height);
+            const scratch = document.createElement('canvas');
+            scratch.width = this.width;
+            scratch.height = this.height;
+            const scratchCtx = origGetContext.call(scratch, '2d');
+            scratchCtx.putImageData(snapshot.noised, 0, 0);
+            return origToDataURL.apply(scratch, arguments);
           }
         } catch (_) { /* ignore */ }
-        try {
-          return origToDataURL.apply(this, arguments);
-        } finally {
-          if (ctx && snapshot) {
-            try { ctx.putImageData(snapshot.original, 0, 0); } catch (_) { /* ignore */ }
-          }
-        }
+        return origToDataURL.apply(this, arguments);
       };
 
       // GAP-30: this wrapper declared no parameters and forwarded only
@@ -342,43 +316,22 @@
         // walk (`Object.keys(canvas)`), and two overlapping toBlob calls on the
         // same canvas overwrote each other's stash, so the second callback
         // restored the wrong snapshot. Keep both in this call's closure.
-        let pendingCtx = null;
-        let pendingSnapshot = null;
-        function restore () {
-          if (pendingCtx && pendingSnapshot) {
-            try { pendingCtx.putImageData(pendingSnapshot, 0, 0); } catch (_) { /* ignore */ }
-          }
-          pendingCtx = null;
-          pendingSnapshot = null;
-        }
         try {
           globalThis.ssHookTrack('canvasReads');
           const ctx = twoDContexts.has(this) ? origGetContext.call(this, '2d') : null;
           if (ctx && origGetImageData) {
             const snapshot = noisedCopyOf(ctx, this.width, this.height);
-            pendingCtx = ctx;
-            pendingSnapshot = snapshot.original;
-            ctx.putImageData(snapshot.noised, 0, 0);
+            const scratch = document.createElement('canvas');
+            scratch.width = this.width;
+            scratch.height = this.height;
+            const scratchCtx = origGetContext.call(scratch, '2d');
+            scratchCtx.putImageData(snapshot.noised, 0, 0);
+            return origToBlob.apply(scratch, args);
           }
         } catch (_) { /* ignore */ }
         // toBlob is asynchronous: the backing store must stay noised until the
         // encoder has read it, then be restored in the callback.
-        const wrappedCallback = typeof args[0] === 'function'
-          ? function (blob) { restore(); return args[0](blob); }
-          : undefined;
-        try {
-          if (!wrappedCallback) return origToBlob.apply(this, args);
-          // Forward the page's own argument list with only the callback
-          // replaced, so `type` AND `quality` reach the native encoder and a
-          // call that passed one argument still passes one.
-          const forwarded = [];
-          for (let i = 0; i < args.length; i++) forwarded.push(args[i]);
-          forwarded[0] = wrappedCallback;
-          return origToBlob.apply(this, forwarded);
-        } catch (e) {
-          restore();
-          throw e;
-        }
+        return origToBlob.apply(this, args);
       };
     });
   });

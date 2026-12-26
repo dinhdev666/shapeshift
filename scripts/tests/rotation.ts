@@ -243,6 +243,7 @@ function loadPopup (seed, tabs) {
   const store = Object.assign({}, clone(seed));
   const reloadedTabs = [];
   const sandbox: Record<string, any> = {
+    crypto: { getRandomValues: function (bytes) { for (var i = 0; i < bytes.length; i++) bytes[i] = (i * 37 + 11) & 255; return bytes; } },
     console: { log: function () { }, warn: function () { }, error: function () { }, info: function () { } },
     setTimeout: setTimeout,
     clearTimeout: clearTimeout,
@@ -297,7 +298,7 @@ function loadPopup (seed, tabs) {
   // formatCount, the site-settings delta), and popup.html loads them before
   // popup.js. The realm has to do the same or the controller runs against an
   // undefined global.
-  ['ui/site-settings.js', 'ui/copy.js', 'ui/dom.js'].forEach(function (rel) {
+  ['ui/site-settings.js', 'ui/copy.js', 'ui/dom.js', 'ui/rotation.js'].forEach(function (rel) {
     runInContext(readFileSync(join(ROOT, 'build', rel), 'utf8'), sandbox, { filename: rel });
   });
   runInContext(readFileSync(join(ROOT, 'build', 'popup/popup.js'), 'utf8'), sandbox, { filename: 'popup.js' });
@@ -764,21 +765,22 @@ function loadPopup (seed, tabs) {
   // IP-49: both keys belong to the worker (AGENTS.md §6). The page-local
   // fallback used to read-modify-write them, which is the second writer the
   // contract exists to prevent.
-  assert('IP-49: the fallback rotation leaves ss_salt_generation to the worker',
-    fallbackPopup.store.ss_salt_generation === FALLBACK_GEN,
-    String(fallbackPopup.store.ss_salt_generation));
-  assert('IP-49: the fallback rotation leaves ss_rotation_info to the worker',
-    JSON.stringify(fallbackPopup.store.ss_rotation_info) ===
-      JSON.stringify({ lastRotation: oldStamp, rotationCount: 1 }),
+  assert('I01: the fallback rotation advances ss_salt_generation',
+    fallbackPopup.store.ss_salt_generation === FALLBACK_GEN + 1,
+    String(fallbackPopup.store.ss_salt_generation) + ' error=' + String(fallbackPopup.api('lastStorageError')));
+  assert('I01: the fallback rotation records ss_rotation_info',
+    fallbackPopup.store.ss_rotation_info.rotationCount === 2 &&
+      typeof fallbackPopup.store.ss_rotation_info.lastRotation === 'string',
     JSON.stringify(fallbackPopup.store.ss_rotation_info));
-  // IP-50: the key list is derived, never read out of the whole area.
-  assert('IP-50: the fallback rotation removes every salt it can name, per-origin ones included',
-    !Object.prototype.hasOwnProperty.call(fallbackPopup.store, 'ss_salt') &&
-    !Object.prototype.hasOwnProperty.call(fallbackPopup.store, 'ss_salt:https://rot.example'),
+  // B04/I01: the fallback replaces salts instead of merely deleting them.
+  assert('B04: the fallback rotation replaces every stored salt including per-origin',
+    typeof fallbackPopup.store.ss_salt === 'string' && fallbackPopup.store.ss_salt !== LEGACY_SALT &&
+    typeof fallbackPopup.store['ss_salt:https://rot.example'] === 'string' &&
+    fallbackPopup.store['ss_salt:https://rot.example'] !== ORIGIN_SALT,
     JSON.stringify(Object.keys(fallbackPopup.store)));
-  assert('IP-50: the popup never reads the whole storage area to find salt keys',
+  assert('I01: the popup uses the shared rotation helper instead of its own key scan',
     popupSrc.indexOf('chrome.storage.local.get(null)') === -1 &&
-    popupSrc.indexOf('async function rotationSaltKeys') !== -1,
+    popupSrc.indexOf('applyLocalRotationState') !== -1,
     'the fallback still pulls every key into the popup');
   assert('SHAPE-18: the fallback rotation honours reloadTabsOnRotation: false',
     fallbackResult.reloaded === 0 && fallbackPopup.reloadedTabs.length === 0,
@@ -799,8 +801,8 @@ function loadPopup (seed, tabs) {
   assert('SHAPE-18: a tab stamped before a rotation is stale afterwards',
     (await afterFallback.api('isTabStale')(STALE_TAB)) === true,
     'stamp=' + FALLBACK_GEN + ' generation=' + String(afterFallback.local.store.ss_salt_generation));
-  assert('SHAPE-18: the worker, not the page, moved the generation',
-    afterFallback.local.store.ss_salt_generation === FALLBACK_GEN + 1,
+  assert('SHAPE-18: the worker rotation advances the generation again',
+    afterFallback.local.store.ss_salt_generation === FALLBACK_GEN + 2,
     String(afterFallback.local.store.ss_salt_generation));
 
   // The reload scope is the same contract the worker and the Options page keep.

@@ -7,7 +7,7 @@
 // a single-command bump, one file gets updated and the other silently drifts.
 // This script writes both atomically, validates semver on the input, and
 // refuses to proceed if either file is missing or already at the target.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, unlinkSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,6 +39,7 @@ function main () {
     process.exit(0);
   }
 
+  const pending = [];
   if (manifest.version === input) {
     console.log(
       'manifest.json is already at ' +
@@ -48,7 +49,7 @@ function main () {
   } else {
     console.log('manifest.json: ' + manifest.version + ' -> ' + input);
     manifest.version = input;
-    writeFileSync(manifestPath, JSON.stringify(manifest, null, 4) + '\n', 'utf8');
+    pending.push([manifestPath, JSON.stringify(manifest, null, 4) + '\n']);
   }
 
   if (pkg.version === input) {
@@ -60,7 +61,23 @@ function main () {
   } else {
     console.log('package.json: ' + pkg.version + ' -> ' + input);
     pkg.version = input;
-    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+    pending.push([pkgPath, JSON.stringify(pkg, null, 2) + '\n']);
+  }
+
+  // Stage every write before renaming any file, so a failure while staging
+  // cannot leave manifest.json and package.json on different versions.
+  const staged = [];
+  try {
+    pending.forEach(([path, data]) => {
+      const tmp = path + '.tmp-' + process.pid;
+      writeFileSync(tmp, data, 'utf8');
+      staged.push([tmp, path]);
+    });
+    staged.forEach(([tmp, path]) => renameSync(tmp, path));
+  } catch (error) {
+    staged.forEach(([tmp]) => { try { if (existsSync(tmp)) unlinkSync(tmp); } catch (_) { /* ignore */ } });
+    console.error('Version bump failed; no file was left partially updated:', error.message);
+    process.exit(1);
   }
 
   console.log('Done. Run "pnpm run verify" to confirm.');

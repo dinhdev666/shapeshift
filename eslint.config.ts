@@ -211,6 +211,8 @@ export default [
         // ui/dom.js: the toast and the awaited tab reload.
         toast: 'readonly',
         reloadTab: 'readonly',
+        applyLocalRotationState: 'readonly',
+        reloadTabsBounded: 'readonly',
       },
     },
   },

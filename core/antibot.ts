@@ -80,7 +80,7 @@
     'script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]';
 
   // The challenge platform's own paths are never a page we protect.
-  const CHALLENGE_PATH_PREFIX: string = '/cdn-cgi/';
+  const CHALLENGE_PATH_PREFIX: string = '/cdn-cgi/challenge-platform/';
   function lower (value: unknown): string {
     return typeof value === 'string' ? value.toLowerCase() : '';
   }
@@ -185,9 +185,9 @@
       return { challenge: true, reason: 'challenge-path' };
     }
 
-    // IP-12: `widget-markup` is a captcha embedded in an ordinary page, not an
-    // interstitial, so it is not a challenge verdict.
-    if (source.markup && source.markup !== 'widget-markup') {
+    // B02: page-writable markup is never sufficient evidence on an ordinary
+    // origin. Only a verified challenge host may use markup as confirmation.
+    if (host === 'challenges.cloudflare.com' && source.markup && source.markup !== 'widget-markup') {
       return { challenge: true, reason: 'challenge-markup' };
     }
 

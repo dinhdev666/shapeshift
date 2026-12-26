@@ -3,9 +3,10 @@
 // IP-74: `dist/` was not reproducible. `scripts/build.ts` copies the tree with
 // `cpSync`, so every file carries the build clock, and the Web Store upload needs
 // a single archive. This module writes that archive with no dependency (the
-// extension ships none, and the tooling only has devDependencies): the ZIP is
-// STORE-only - no compression - and every entry carries the SAME fixed DOS
-// timestamp, so the same `dist/` tree always produces byte-identical bytes.
+// extension ships none, and the tooling only has devDependencies). Entries are
+// DEFLATE-compressed when that is smaller (raw deflate, fixed level), and every
+// entry carries the SAME fixed DOS timestamp, so the same `dist/` tree always
+// produces byte-identical bytes.
 //
 // The layout is the one `unzip`, Windows Explorer and Chrome's own packer all
 // read: a local file header per entry, then the central directory, then the
@@ -13,6 +14,7 @@
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, sep, dirname } from 'node:path';
 import { crc32 } from './crc32.ts';
+import { deflateRawSync } from 'node:zlib';
 
 // 2020-01-01 00:00:00 in DOS form: bits 15-9 year-1980, 8-5 month, 4-0 day.
 const FIXED_DOS_TIME = 0;
@@ -25,6 +27,7 @@ const VERSION = 20;
 // Bit 11: the entry name is UTF-8.
 const FLAG_UTF8 = 0x0800;
 const METHOD_STORE = 0;
+const METHOD_DEFLATE = 8;
 
 /**
  * Every file under `srcDir`, as `/`-separated paths relative to it, sorted.
@@ -65,31 +68,35 @@ export function zipBuffer (srcDir) {
     const data = readFileSync(join(srcDir, rel.split('/').join(sep)));
     const name = Buffer.from(rel, 'utf8');
     const crc = crc32(data);
+    const compressed = deflateRawSync(data, { level: 9 });
+    const useDeflate = compressed.length < data.length;
+    const payload = useDeflate ? compressed : data;
+    const method = useDeflate ? METHOD_DEFLATE : METHOD_STORE;
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(LOCAL_HEADER, 0);
     local.writeUInt16LE(VERSION, 4);
     local.writeUInt16LE(FLAG_UTF8, 6);
-    local.writeUInt16LE(METHOD_STORE, 8);
+    local.writeUInt16LE(method, 8);
     local.writeUInt16LE(FIXED_DOS_TIME, 10);
     local.writeUInt16LE(FIXED_DOS_DATE, 12);
     local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(payload.length, 18);
     local.writeUInt32LE(data.length, 22);
     local.writeUInt16LE(name.length, 26);
     local.writeUInt16LE(0, 28);
-    locals.push(local, name, data);
+    locals.push(local, name, payload);
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(CENTRAL_HEADER, 0);
     central.writeUInt16LE(VERSION, 4);
     central.writeUInt16LE(VERSION, 6);
     central.writeUInt16LE(FLAG_UTF8, 8);
-    central.writeUInt16LE(METHOD_STORE, 10);
+    central.writeUInt16LE(method, 10);
     central.writeUInt16LE(FIXED_DOS_TIME, 12);
     central.writeUInt16LE(FIXED_DOS_DATE, 14);
     central.writeUInt32LE(crc, 16);
-    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(payload.length, 20);
     central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(name.length, 28);
     central.writeUInt16LE(0, 30);
@@ -100,7 +107,7 @@ export function zipBuffer (srcDir) {
     central.writeUInt32LE(offset, 42);
     centrals.push(central, name);
 
-    offset += local.length + name.length + data.length;
+    offset += local.length + name.length + payload.length;
     entries++;
   });
 
