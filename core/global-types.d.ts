@@ -179,6 +179,11 @@ declare global {
     genericFamilies: string[];
     pdfPluginNames: string[];
     pdfMimeTypes: Array<{ type: string; suffixes: string; description: string }>;
+    glFamilies: Record<string, {
+      limits: Record<number, number | number[]>;
+      extensions: string[];
+    }>;
+    glCommonExtensions: string[];
   };
   var ssStatCategories: Array<{ id: string; field: string }>;
   var ssSumStats: (stats: Record<string, number>) => number;

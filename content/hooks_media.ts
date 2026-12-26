@@ -56,9 +56,8 @@
     // IP-35: the family list is the shared one when the module is present, so
     // this copy and page_world_injector.js cannot drift. The literal is the
     // fallback.
-    const CODEC_FAMILIES =
-      (globalThis.ssSharedTables && globalThis.ssSharedTables.codecFamilies) ||
-      ['av01', 'vp9', 'opus'];
+    // Generated from core/shared-tables.ts; do not edit by hand.
+    const CODEC_FAMILIES = (globalThis.ssSharedTables && globalThis.ssSharedTables.codecFamilies) || ['av01', 'vp9', 'opus'];
     const codecRecords = new Map();
     function codecRecordFor (type) {
       const text = typeof type === 'string' ? type : String(type);

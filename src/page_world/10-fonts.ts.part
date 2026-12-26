@@ -17,6 +17,7 @@
         // family only when the persona's own OS ships it. A family outside the
         // list is reported absent by `check()` and measures exactly like
         // `monospace`, so the two answers agree by construction.
+        // Generated from core/shared-tables.ts; do not edit by hand.
         const FONT_FAMILIES = {
           windows: [
             'Arial', 'Arial Black', 'Bahnschrift', 'Calibri', 'Cambria', 'Cambria Math',
@@ -59,6 +60,7 @@
         };
         // Generic families are CSS keywords, not installed fonts: every engine
         // resolves them, so they are never masked.
+        // Generated from core/shared-tables.ts; do not edit by hand.
         const GENERIC_FAMILIES = new Set([
           'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy',
           'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
