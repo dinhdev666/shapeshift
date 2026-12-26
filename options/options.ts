@@ -3876,11 +3876,13 @@ async function main() {
       // only when the user turns those features on, while the click gesture is
       // still active; a refusal leaves the switches on but the features no-op.
       try {
-        const needed: chrome.permissions.ManifestPermission[] = [];
+        const needed: string[] = [];
         if (edited.notifyOnRotation === true) needed.push('notifications');
         if (edited.clearSiteDataOnRotation === true) needed.push('browsingData');
         if (needed.length > 0 && chrome.permissions && typeof chrome.permissions.request === 'function') {
-          await chrome.permissions.request({ permissions: needed });
+          await chrome.permissions.request({
+            permissions: needed as Parameters<typeof chrome.permissions.request>[0]['permissions']
+          });
         }
       } catch (_) { /* optional permission refusal is non-fatal */ }
       // UI-05: a save is a read-modify-write. If the read fails there is no base
