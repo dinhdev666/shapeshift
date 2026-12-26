@@ -103,12 +103,7 @@
       // would otherwise expose.
       'ssJitter', 'ssJitterFull', 'ssJitterExecution', 'ssDefineInterfaceMethod',
       'ssMergeOriginOverrides',
-      'ssHookInstallers', 'ssTestFingerprint', 'ssTestFingerprintReport', 'ssTimingUtils', 'ssStatsTracker',      // P2 7.1: the seed-epoch bump is part of the same namespace and
-      // would otherwise be the only ss* globals visible to Object.keys().
-      // IMP-17(a): the epoch is a SIGNAL only - it is bumped on a config or
-      // salt change and nothing re-derives from it yet, so a rotated identity
-      // is picked up on the next navigation, not on an already-installed hook.
-      'ssBumpSeedEpoch',
+      'ssHookInstallers', 'ssTestFingerprint', 'ssTestFingerprintReport', 'ssTimingUtils', 'ssStatsTracker',
       // Session coherence: core/chrome-versions.js exposes the real-Chrome version
       // table and its picker to the ISOLATED world (page_world_injector.js
       // inlines its own copy for the MAIN world). Both names would otherwise

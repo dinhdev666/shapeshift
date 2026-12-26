@@ -255,8 +255,27 @@ export default [
           varsIgnorePattern: '^_',
         },
       ],
+      // I17: adopt the useful surface of typescript-eslint's recommended set;
+      // explicit `any` and intentional empty object types remain allowed in the
+      // existing tooling and generated fixtures.
+      '@typescript-eslint/ban-ts-comment': 'error',
+      '@typescript-eslint/no-extra-non-null-assertion': 'error',
+      '@typescript-eslint/no-namespace': 'error',
+      '@typescript-eslint/no-non-null-asserted-optional-chain': 'error',
+      '@typescript-eslint/no-require-imports': 'error',
+      '@typescript-eslint/no-unnecessary-type-constraint': 'error',
+      '@typescript-eslint/no-unsafe-declaration-merging': 'error',
+      '@typescript-eslint/no-unsafe-function-type': 'off',
+      '@typescript-eslint/prefer-namespace-keyword': 'error',
+      '@typescript-eslint/no-explicit-any': 'off',
+      '@typescript-eslint/no-empty-object-type': 'off',
+      '@typescript-eslint/no-this-alias': 'off',
       'no-redeclare': 'off',
       '@typescript-eslint/no-redeclare': 'error',
+      // I17: TypeScript-aware correctness rules that tsc alone does not report.
+      '@typescript-eslint/no-misused-new': 'error',
+      '@typescript-eslint/prefer-as-const': 'error',
+      '@typescript-eslint/no-wrapper-object-types': 'error',
     },
   },
 ];

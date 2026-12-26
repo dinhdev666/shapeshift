@@ -1386,6 +1386,31 @@ async function renderDiagnostics() {
     host.appendChild(diagnosticRow('Status', 'Unavailable - reload the extension and try again.'));
     return;
   }
+  // F02: the diagnostics card is what a bug report is written from, so it must
+  // say whether a rotation is actually armed instead of leaving the reader to
+  // infer it from the schedule controls.
+  try {
+    const rotationReply = await chrome.runtime.sendMessage({ type: 'GET_ROTATION_STATUS' });
+    if (!isPaneRenderCurrent('diagnosticsBody', renderToken)) return;
+    const rotationStatus = rotationReply && rotationReply.success ? rotationReply.status : null;
+    if (rotationStatus && typeof rotationStatus === 'object') {
+      const source = typeof rotationStatus.source === 'string' ? rotationStatus.source : 'none';
+      const next = rotationStatus.nextRotation ? new Date(rotationStatus.nextRotation).toLocaleString() : 'not scheduled';
+      host.appendChild(diagnosticRow('Rotation schedule',
+        (rotationStatus.enabled === true ? source + ', next ' + next : 'off') +
+        (rotationStatus.rotateOnStartup === true ? ' (also on startup)' : '')));
+      host.appendChild(diagnosticRow('Rotation alarm', rotationStatus.alarmArmed === true ? 'armed' : 'not armed'));
+      const origins = Array.isArray(rotationStatus.origins) ? rotationStatus.origins : [];
+      if (origins.length > 0) {
+        const labels = origins.map(function (row) {
+          if (!row || typeof row !== 'object') return '';
+          const state = row.paused ? 'paused' : (row.eligible ? 'active' : 'ineligible');
+          return String(row.origin) + ' (' + state + (row.nextRotation ? ', next ' + row.nextRotation : '') + ')';
+        }).filter(Boolean);
+        if (labels.length > 0) host.appendChild(diagnosticRow('Per-origin schedules', labels.join('; ')));
+      }
+    }
+  } catch (_) { /* worker restarting: the rest of the card still renders */ }
   host.appendChild(diagnosticRow('Last load', diagnosticLoadLabel(diagnostics)));
   if (diagnostics.lastFailureAt) {
     host.appendChild(diagnosticRow('Last failure', new Date(diagnostics.lastFailureAt).toLocaleString()));
