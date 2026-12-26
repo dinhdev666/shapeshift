@@ -25,6 +25,9 @@ import { buildInputs, staleBuildFiles } from './lib/staleness.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const LINT = process.argv.includes('--lint');
+const OUT_ARG = process.argv.indexOf('--out');
+const DIST_NAME = OUT_ARG !== -1 && process.argv[OUT_ARG + 1] ? process.argv[OUT_ARG + 1] : 'dist';
+const DIST_ROOT = join(ROOT, DIST_NAME);
 // The packaging build runs this gate *before* it copies the runtime tree into
 // dist/, so the freshness comparison would always fail on a stale dist/ and
 // make the build impossible to run. build.ts passes --no-dist for that first
@@ -3826,7 +3829,7 @@ section('dist freshness');
 // is produced and shipped.
 if (SKIP_DIST) {
   skip('dist/ freshness', '--no-dist');
-} else if (!existsSync(join(ROOT, 'dist'))) {
+} else if (!existsSync(DIST_ROOT)) {
   IN_CI
     ? fail('dist/ matches the runtime sources', 'dist/ does not exist - run node scripts/build.ts (CI must never skip packaging)')
     : skip('dist/ freshness', 'dist/ not built - run node scripts/build.ts to check it');
@@ -3835,7 +3838,7 @@ if (SKIP_DIST) {
   // IMP-77: `srcPath` is for the files that do not come from build/ - the docs
   // are copied from the repository root, so `rt(rel)` would not exist for them.
   const compareDist = (rel, srcPath = null) => {
-    const distPath = join(ROOT, 'dist', rel);
+    const distPath = join(DIST_ROOT, rel);
     if (!existsSync(distPath)) { drift.push(rel + ' missing'); return; }
     if (text(srcPath || rt(rel)) !== text(distPath)) drift.push(rel + ' stale');
   };
@@ -3865,7 +3868,7 @@ if (SKIP_DIST) {
     });
   });
   if (existsSync(rt('_locales'))) {
-    const localesAbs = join(ROOT, 'dist', '_locales');
+    const localesAbs = join(DIST_ROOT, '_locales');
     if (existsSync(localesAbs)) {
       readdirSync(rt('_locales')).forEach((localeDir) => {
         if (!statSync(rt('_locales/' + localeDir)).isDirectory()) return;
@@ -3897,7 +3900,7 @@ if (SKIP_DIST) {
     });
     return out;
   };
-  const distFiles = walkFiles(join(ROOT, 'dist'), '', []);
+  const distFiles = walkFiles(DIST_ROOT, '', []);
   const buildFiles = walkFiles(BUILD, '', []).concat(packagedDocs());
   const extraFiles = distExtraFiles(distFiles, buildFiles);
   if (extraFiles.length > 0) drift.push('not in build/: ' + extraFiles.join(', '));

@@ -276,12 +276,14 @@ function pauseEntry(entry: Record<string, any> | null, patch: Record<string, unk
 // from every site-settings write, instead of a copy per call site.
 async function notifyRotationConfigChanged(): Promise<boolean> {
   try {
-    await chrome.runtime.sendMessage({ type: 'UPDATE_ROTATION_CONFIG' });
+    const reply = await chrome.runtime.sendMessage({ type: 'UPDATE_ROTATION_CONFIG' });
+    if (!reply || reply.success !== true) {
+      toast('Settings saved, but the rotation schedule could not be armed');
+      return false;
+    }
     return true;
   } catch (_) {
-    // The service worker may be asleep or have no listener yet. Chrome wakes it
-    // for storage writes, and the alarm re-arms on the next startup - a missing
-    // listener must not surface as an error to the user.
+    toast('Settings saved, but the rotation schedule could not be armed');
     return false;
   }
 }
@@ -657,15 +659,15 @@ async function reloadTabsForOrigin(origin: string): Promise<number> {
   } catch (_) {
     return 0;
   }
-  let reloaded = 0;
+  const matching: Array<Record<string, any>> = [];
   for (const tab of tabs) {
     if (!tab || tab.id == null || !tab.url) continue;
     let tabOrigin = '';
     try { tabOrigin = new URL(tab.url).origin; } catch (_) { continue; }
     if (tabOrigin !== origin) continue;
-    if (await reloadTab(tab.id)) reloaded++;
+    matching.push({ id: tab.id, url: tab.url });
   }
-  return reloaded;
+  return reloadTabsBounded(matching);
 }
 
 // UI-07: the worker honours reloadTabsOnRotation and rotationReloadScope; the
@@ -688,11 +690,7 @@ async function reloadRotationTabs(): Promise<number> {
   } catch (_) {
     return 0;
   }
-  let reloaded = 0;
-  for (const tab of tabs) {
-    if (tab && /^https?:/i.test(tab.url || '') && (await reloadTab(tab.id))) reloaded++;
-  }
-  return reloaded;
+  return reloadTabsBounded(tabs.map((tab) => ({ id: tab.id, url: tab.url || '' })));
 }
 
 // "N tabs reloaded" / "reload the page to apply" - one wording for every pane, so
@@ -2412,17 +2410,22 @@ async function exportDiagnosticsToFile() {
   const validated = typeof globalThis.ssValidateConfig === 'function'
     ? globalThis.ssValidateConfig(normalized)
     : { valid: normalized, dropped: [] };
-  const payload = {
-    app: 'ShapeShift',
-    kind: 'ssDiagnostics',
-    exportedAt: new Date().toISOString(),
+  let version = 'unknown';
+  try { version = chrome.runtime.getManifest().version; } catch (_) { /* no manifest */ }
+  const base = buildDiagnosticsPayload({
     diagnostics: diagnostics,
+    version: version,
+    scope: await resolveDiagnosticsScope()
+  });
     // FEAT-3: ship the effective config too. A bug report with hook health but
     // no settings could not be reproduced. The config is normalized and
     // validated first, so the file describes exactly what the hooks receive,
     // and ss_salt is never read here - it is the root of every derived
     // identity, so a shared file containing it would clone this machine's
     // fingerprints onto the reporter's browser.
+  const payload: Record<string, any> = {
+    ...base,
+    exportedAt: new Date().toISOString(),
     config: validated.valid
   };
   downloadJson(payload, 'shapeshift-diagnostics.json');
@@ -2758,6 +2761,10 @@ async function renderSites() {
     // The old label named the origin and dropped the visible words entirely.
     rotBtn.setAttribute('aria-label', 'Rotate this site - ' + origin);
     rotBtn.dataset.focusKey = 'sites:' + origin + ':rotate';
+    if (globalThis.ssConfig && globalThis.ssConfig.perOriginFingerprint === false) {
+      rotBtn.disabled = true;
+      rotBtn.title = 'Turn on Per-origin fingerprints to rotate one site';
+    }
     rotBtn.addEventListener('click', async function () {
       // CORE-06: the worker answers {success:false, code} when it refuses, and
       // this handler resolved the reply and toasted a success regardless - so a
@@ -3542,6 +3549,7 @@ function installStorageWatch() {
   return true;
 }
 
+let paneRefreshPending = false;
 function refreshSitePanes() {
   // PROP-27: this runs for every ss_site_settings write, including the page's own
   // action that the user is still standing on. Rebuilding the list under the
@@ -3550,10 +3558,27 @@ function refreshSitePanes() {
   // action handlers re-render their own pane straight after their write, and any
   // other change appears the next time a pane is rendered (a nav click, an action,
   // a reload). Focus is never dropped on the floor to show it sooner.
-  if (focusIsInsidePane('siteList') || focusIsInsidePane('overrideList')) return;
+  if (focusIsInsidePane('siteList') || focusIsInsidePane('overrideList')) {
+    paneRefreshPending = true;
+    return;
+  }
+  paneRefreshPending = false;
   renderSites();
   renderOverrides();
   refreshStats();
+}
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('focusout', function () {
+    if (!paneRefreshPending) return;
+    setTimeout(function () {
+      if (!paneRefreshPending) return;
+      if (focusIsInsidePane('siteList') || focusIsInsidePane('overrideList')) return;
+      paneRefreshPending = false;
+      renderSites();
+      renderOverrides();
+      refreshStats();
+    }, 0);
+  });
 }
 
 function applyExternalConfig(newValue) {
@@ -4018,6 +4043,20 @@ async function main() {
   }
 
   if ($('rotateNowBtn')) {
+    if ($('reloadStaleBtn')) {
+      $('reloadStaleBtn').addEventListener('click', async function () {
+        try {
+          const reply = await chrome.runtime.sendMessage({ type: 'RELOAD_STALE_TABS' });
+          if (!reply || reply.success !== true) {
+            toast('Could not reload stale tabs');
+            return;
+          }
+          toast(reply.reloaded ? reloadSummary(reply.reloaded) : 'No stale tabs to reload');
+        } catch (_) {
+          toast('Could not reload stale tabs');
+        }
+      });
+    }
     $('rotateNowBtn').addEventListener('click', async function () {
       // UI-08: this replaces every per-origin salt in one click and the equally
       // destructive "Reset all" asks first. It asks too.
@@ -4049,16 +4088,9 @@ async function main() {
         return;
       }
       if (!rotated) {
-        // Per-origin salts live under "ss_salt:<origin>", so removing the single
-        // legacy key would no longer rotate anything.
         try {
-          const allSalts = await chrome.storage.local.get(null);
-          const saltKeys = Object.keys(allSalts || {}).filter((k) => k === 'ss_salt' || k.indexOf('ss_salt:') === 0);
-          if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
+          await applyLocalRotationState();
         } catch (_) { /* best effort */ }
-        // IP-49: no counter or generation write happens here - both keys belong
-        // to the worker (AGENTS.md §6). The salts are already gone, so the only
-        // remaining work is the reload.
         // UI-07: the copy on this card used to promise a reload of every open
         // tab while the worker honours reloadTabsOnRotation and
         // rotationReloadScope. This is the one path the page owns, so it reads the

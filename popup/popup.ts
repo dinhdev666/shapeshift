@@ -276,29 +276,7 @@ async function reloadRotationTabs (config: Record<string, any>): Promise<number>
   } catch (_) {
     return 0;
   }
-  let reloaded = 0;
-  for (const tab of tabs) {
-    if (tab && /^https?:/i.test(tab.url || '') && await reloadTab(tab.id)) reloaded++;
-  }
-  return reloaded;
-}
-
-// BUG-04: the salt keys are every `ss_salt` / `ss_salt:*` key the local area
-// actually holds. A per-origin rotation writes an override even for an origin
-// with no settings row, so a list derived from the site-settings map and the
-// protected-origin array missed exactly those keys and a later global rotation
-// kept serving the stale per-origin salt. Enumerating the area is the only
-// complete answer; the Options fallback already did it.
-async function rotationSaltKeys (): Promise<string[]> {
-  const data = await storageGet(null);
-  if (lastStorageError) return [];
-  // The install root is always in the wipe list (removing an absent key is
-  // harmless); every stored per-origin override is enumerated from the area.
-  const keys = ['ss_salt'];
-  Object.keys(data || {}).forEach(function (key) {
-    if (key.indexOf('ss_salt:') === 0 && keys.indexOf(key) === -1) keys.push(key);
-  });
-  return keys;
+  return reloadTabsBounded(tabs);
 }
 
 // BUG-05: an explicit answer is never a dead channel. `worker-timeout` means
@@ -332,21 +310,15 @@ async function runFallbackRotation (config: Record<string, any>): Promise<{ reco
   // per-origin salts are named after the origins it knows.
   let recorded = true;
   try {
-    const saltKeys = await rotationSaltKeys();
-    if (lastStorageError) recorded = false;
-    else if (saltKeys.length) await chrome.storage.local.remove(saltKeys);
+    await applyLocalRotationState();
   } catch (e) {
-    // The salt wipe is best effort; the reload below still happens.
+    // The local rotation write is best effort; the reload below still happens.
     lastStorageError = (e && e.message) || String(e);
     recorded = false;
   }
 
-  // IP-49: the generation bump and the rotation stamp are gone from this path.
-  // AGENTS.md §6 assigns both of those worker-owned keys to the service worker,
-  // precisely so two rotations cannot lose an increment; a page-local
-  // read-modify-write of them - the documented last resort for a dead channel -
-  // was still a second writer. The fallback keeps what only the page can do:
-  // remove the salts and reload the tabs.
+  // The generation bump and rotation stamp live in the shared fallback so a
+  // bfcache restore reloads with the new identity after a dead worker channel.
   const reloaded = await reloadRotationTabs(config || {});
   return { recorded: recorded, reloaded: reloaded };
 }
@@ -385,7 +357,10 @@ function hostOf (tab: chrome.tabs.Tab | null): string {
 // The per-site controls act on `ss_site_settings[origin]`, so on a page with no
 // protectable origin they have nothing to act on. Disabling them says that
 // before the click instead of answering with a refusal afterwards.
-function setProtectableControls (protectable: boolean): void {
+function setProtectableControls (protectable: boolean, perOriginEnabled = true): void {
+  if (perOriginEnabled === true && globalThis.ssConfig && globalThis.ssConfig.perOriginFingerprint === false) {
+    perOriginEnabled = false;
+  }
   const toggle = $('siteToggle');
   if (toggle) {
     toggle.disabled = !protectable;
@@ -400,7 +375,12 @@ function setProtectableControls (protectable: boolean): void {
     }
   }
   const rotate = $('rotateOriginBtn');
-  if (rotate) rotate.disabled = !protectable;
+  if (rotate) {
+    rotate.disabled = !protectable || !perOriginEnabled;
+    if (protectable && !perOriginEnabled) {
+      rotate.title = 'Turn on Per-origin fingerprints to rotate one site';
+    }
+  }
   const label = $('currentSite');
   if (label && !protectable) label.textContent = 'Not a website';
   // POPUP-07: the row label read "CURRENT ORIGIN / Not a website" - the one place

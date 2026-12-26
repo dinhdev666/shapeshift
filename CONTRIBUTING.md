@@ -360,8 +360,8 @@ chore/drop-legacy-namespace
 2. Make your change. Keep commits atomic and conventional.
 3. Run `pnpm run verify`. It must print `PASS - n/n checks passed`.
 4. Complete the manual checklist in [`AGENTS.md`](AGENTS.md) section 8 for any change that touches a hook.
-6. Open the pull request against `main`. In the description, state what changed, why, and how you verified it.
-7. A maintainer reviews. Address feedback with new commits — do not force-push during review.
+5. Open the pull request against `main`. In the description, state what changed, why, and how you verified it.
+6. A maintainer reviews. Address feedback with new commits — do not force-push during review.
 
 A pull request is ready to merge when:
 

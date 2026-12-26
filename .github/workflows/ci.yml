@@ -159,7 +159,7 @@ jobs:
       # the runner's ICU disagree before an e2e assertion does.
       - name: Timezone table matches the host tz database
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
-        run: pnpm run regen:zones -- --check
+        run: pnpm run regen:zones -- --check-tzdb
 
       - name: Upload dist
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
@@ -169,6 +169,14 @@ jobs:
           # `dist` uploads the directory itself so the artifact arrives as a
           # complete unpacked extension tree.
           path: dist
+          if-no-files-found: error
+
+      - name: Upload packaged ZIP
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shapeshift-zip
+          path: shapeshift-*.zip
           if-no-files-found: error
 
   # P5 + P14: browser-level integration tests run as a separate job so they

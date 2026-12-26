@@ -467,7 +467,7 @@
     '#challenge-stage',
     'script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]'
   ];
-  var CHALLENGE_PATH_PREFIX = '/cdn-cgi/';
+  var CHALLENGE_PATH_PREFIX = '/cdn-cgi/challenge-platform/';
 
   // Exact host or any subdomain of a listed host.
   function isChallengeHost(host) {
@@ -522,6 +522,10 @@
       // lost its worker shim.
       if (typeof loc.pathname === 'string' && loc.pathname.indexOf(CHALLENGE_PATH_PREFIX) === 0) return true;
       if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return false;
+      // B02: page-writable markup is never sufficient evidence on an ordinary
+      // origin; only the verified widget host may confirm a challenge by DOM.
+      var markupHost = String(loc.hostname || '').toLowerCase();
+      if (markupHost !== 'challenges.cloudflare.com') return false;
       for (var i = 0; i < CHALLENGE_SELECTORS.length; i++) {
         try {
           if (document.querySelector(CHALLENGE_SELECTORS[i])) return true;

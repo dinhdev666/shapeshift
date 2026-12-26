@@ -1109,9 +1109,12 @@ export async function run (h) {
     const documentStub = makeDocumentStub(created);
     let api = null;
     try {
+      const diagPayloadBlock = sliceBetween(js,
+        '// --- diagnostics payload (FEAT-03) begin ---', '// --- diagnostics payload end ---');
       api = new Function('chrome', 'toast', 'globalThis', 'DEFAULTS',
         'document', 'Blob', 'URL', 'setTimeout',
-        helpersBlock + '\n' + exportBlock + '\n' + reportExportBlock
+        helpersBlock + '\n' + diagPayloadBlock + '\n' + exportBlock + '\n' + reportExportBlock
+        + '\nasync function resolveDiagnosticsScope(){return {origin:null,protected:null,persona:"auto",perOriginFingerprint:null,pausedSites:0,overrides:0};}\n'
         + '\nreturn { exportStatsToFile: exportStatsToFile,'
         + ' exportDiagnosticsToFile: exportDiagnosticsToFile,'
         + ' lastReadError: function () { return lastReadError; } };')(
@@ -2639,7 +2642,8 @@ export async function run (h) {
     reloadOriginBody.length > 0 && reloadOriginBody.indexOf('new URL(tab.url).origin') !== -1,
     'the explicit-port reload fix is missing');
   const reloadOriginApi = new Function('chrome', 'reloadTab',
-    helpersBlock + '\n' + 'async function reloadTabsForOrigin(origin) {' + reloadOriginBody
+    helpersBlock + '\n' + 'async function reloadTabsBounded(tabs){let n=0;for(const t of tabs){if(await reloadTab(t.id))n++;}return n;}\n'
+    + 'async function reloadTabsForOrigin(origin) {' + reloadOriginBody
     + '\nreturn reloadTabsForOrigin;');
   const reloadQueries = [];
   const reloadedIds = [];

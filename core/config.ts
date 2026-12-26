@@ -959,6 +959,9 @@
     !!value && typeof value === 'object' && !Array.isArray(value);
   /** @type {{ persona: string | null, noiseOverrides: Record<string, unknown> | null } | null} */
   let originOverrideRegistration: { persona: string | null; noiseOverrides: Record<string, unknown> | null } | null = null;
+  // B16: keep the pre-override snapshot so clearing an origin's overrides can
+  // republish it immediately rather than leaving stale values in the live object.
+  let originOverrideBase: Record<string, unknown> | null = null;
   const cloneSafeRecord = (value: Record<string, unknown>): Record<string, unknown> => {
     const out = {} as Record<string, unknown>;
     for (const k in value) {
@@ -1108,12 +1111,22 @@
         next = { persona: persona, noiseOverrides: noiseOverrides };
       }
     }
-    originOverrideRegistration = next;
     const live = globalThis.ssConfig;
     if (!isPlainRecord(live)) {
+      originOverrideRegistration = next;
       return { config: live, applied: [], dropped: [], persona: next ? next.persona : null };
     }
-    if (!next) return { config: live, applied: [], dropped: [], persona: null };
+    if (!next) {
+      originOverrideRegistration = null;
+      if (originOverrideBase) {
+        const restored = publishConfig(originOverrideBase);
+        originOverrideBase = null;
+        return { config: restored, applied: [], dropped: [], persona: null };
+      }
+      return { config: live, applied: [], dropped: [], persona: null };
+    }
+    if (!originOverrideRegistration) originOverrideBase = Object.assign({}, live);
+    originOverrideRegistration = next;
     const report = globalThis.ssApplySiteOverrides(live, next);
     return {
       config: publishConfig(report.config),
