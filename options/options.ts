@@ -3880,9 +3880,12 @@ async function main() {
         if (edited.notifyOnRotation === true) needed.push('notifications');
         if (edited.clearSiteDataOnRotation === true) needed.push('browsingData');
         if (needed.length > 0 && chrome.permissions && typeof chrome.permissions.request === 'function') {
-          await chrome.permissions.request({
+          // Do not await: in a headless/automated browser a permission prompt
+          // may never resolve, and the settings save must not depend on it.
+          const request = chrome.permissions.request({
             permissions: needed as Parameters<typeof chrome.permissions.request>[0]['permissions']
           });
+          if (request && typeof request.catch === 'function') request.catch(function () {});
         }
       } catch (_) { /* optional permission refusal is non-fatal */ }
       // UI-05: a save is a read-modify-write. If the read fails there is no base
