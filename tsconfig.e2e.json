@@ -2,7 +2,8 @@
   "//": "Type-check project for the Playwright suite. The runtime project (tsconfig.json) deliberately covers only the shipped .ts sources; the e2e specs run in Node and the browser, so they need the Node globals for `node:path`/`node:url` and the DOM globals for the page-side evaluate callbacks on top of the chrome types the extension itself uses.",
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "types": ["chrome", "node"]
+    "types": ["chrome", "node"],
+    "strict": true
   },
   "include": ["tests/e2e/**/*.ts"],
   "exclude": ["dist/", "build/", "node_modules/"]

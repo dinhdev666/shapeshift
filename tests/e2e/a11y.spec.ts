@@ -59,7 +59,7 @@ async function audit(page: Page) {
   await injectAxe(page);
   const result = await page.evaluate(
     async (rules) =>
-      window.axe.run(document, {
+      (window as any).axe.run(document, {
         runOnly: { type: 'rule', values: rules },
         resultTypes: ['violations'],
       }),
