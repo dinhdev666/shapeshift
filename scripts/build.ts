@@ -80,7 +80,7 @@ function main () {
 
   // 4. Second pass now that dist/ has been rewritten: this is what actually
   // enforces "dist/ matches the compiled runtime tree".
-  runGate([]);
+  runGate(['--out', outName]);
 
   const manifest = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
   console.log(`\nBuilt ShapeShift ${manifest.version} -> ${OUT}`);

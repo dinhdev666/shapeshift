@@ -80,7 +80,9 @@
    */
   function hookTrack (counter: string): void {
     const t = globalThis.ssStatsTracker;
-    if (t && typeof t.increment === 'function') t.increment(counter);
+    if (t && typeof t.increment === 'function') {
+      try { t.increment(counter); } catch (_) { /* a broken tracker never breaks the page */ }
+    }
   }
   globalThis.ssHookTrack = hookTrack;
 
@@ -105,7 +107,9 @@
     // from inside every hooked getter. Check each method is callable, the same
     // guard `hookTrack` applies to `increment`.
     const t = globalThis.ssTimingUtils;
-    if (t && typeof t.randomDelaySync === 'function') t.randomDelaySync();
+    if (t && typeof t.randomDelaySync === 'function') {
+      try { t.randomDelaySync(); } catch (_) { /* timing jitter is best effort */ }
+    }
   }
   globalThis.ssJitter = jitter;
 
@@ -117,8 +121,12 @@
   function jitterFull (): void {
     const t = globalThis.ssTimingUtils;
     if (!t) return;
-    if (typeof t.randomDelaySync === 'function') t.randomDelaySync();
-    if (typeof t.executionJitter === 'function') t.executionJitter();
+    if (typeof t.randomDelaySync === 'function') {
+      try { t.randomDelaySync(); } catch (_) { /* best effort */ }
+    }
+    if (typeof t.executionJitter === 'function') {
+      try { t.executionJitter(); } catch (_) { /* best effort */ }
+    }
   }
   globalThis.ssJitterFull = jitterFull;
 
@@ -130,7 +138,9 @@
    */
   function jitterExecution (): void {
     const t = globalThis.ssTimingUtils;
-    if (t && typeof t.executionJitter === 'function') t.executionJitter();
+    if (t && typeof t.executionJitter === 'function') {
+      try { t.executionJitter(); } catch (_) { /* best effort */ }
+    }
   }
   globalThis.ssJitterExecution = jitterExecution;
 

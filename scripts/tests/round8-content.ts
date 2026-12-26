@@ -429,7 +429,7 @@ export async function run (h: SuiteHost) {
       data.surfaces.forEach((id: string) => {
         if (Object.prototype.hasOwnProperty.call(pinned, id)) samples[id] = pinned[id as keyof typeof pinned];
       });
-      remote.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, samples });
+          remote.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, requestId: data.requestId, samples });
     };
     // The late injection: test_fingerprint loads only now, after content_main.
     inVm(top.sandbox, h.read('content/test_fingerprint.js'), 'test_fingerprint.js');
@@ -474,7 +474,7 @@ export async function run (h: SuiteHost) {
       data.surfaces.forEach((id: string) => {
         samples[id] = id === 'webgl' ? 'webgl-error' : id === 'audio' ? 'no-audio' : 'value';
       });
-      sentinelRemote.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, samples });
+          sentinelRemote.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, requestId: data.requestId, samples });
     };
     top.sandbox.__sentinel = {
       ...pinned,

@@ -51,7 +51,7 @@
   // allocation. None of them carries `g`, so none of them keeps `lastIndex`
   // state between calls.
   const FONT_SIZE_RE = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
-  const FONT_LINE_HEIGHT_GAP_RE = /\s+/;
+  const FONT_LINE_HEIGHT_RE = /^\s*\/\s*[^\s,]+/;
   const CSS_SPACE_RE = /\s+/g;
   const CSS_NUMBER_RE = /-?\d+(?:\.\d+)?/;
   const CSS_MIN_FEATURE_RE = /(^|-)min-/;
@@ -482,7 +482,12 @@
         }
       }
       try {
-        ssPort.postMessage({ type: 'SS_MAIN_SAMPLE_RESULT', protocol: 1, samples: samples });
+        ssPort.postMessage({
+          type: 'SS_MAIN_SAMPLE_RESULT',
+          protocol: 1,
+          requestId: request.requestId,
+          samples: samples
+        });
       } catch (_) { /* a closed port: the report times out and says unavailable */ }
     }
 
@@ -4511,16 +4516,18 @@
           const text = String(font || '');
           const match = FONT_SIZE_RE.exec(text);
           if (!match) return null;
-          const prefix = text.slice(0, match.index + match[0].length);
+          let prefix = text.slice(0, match.index + match[0].length);
           const rest = text.slice(match.index + match[0].length);
           // Everything after the size (optionally after `/line-height`) is the
           // family list.
           const slash = rest.indexOf('/');
           let familyPart = rest;
-          if (slash !== -1) {
-            const afterLineHeight = FONT_LINE_HEIGHT_GAP_RE.exec(rest.slice(slash));
-            familyPart = afterLineHeight ? rest.slice(slash + afterLineHeight.index) : '';
+          const lineHeight = slash === -1 ? null : FONT_LINE_HEIGHT_RE.exec(rest);
+          if (lineHeight) {
+            prefix += lineHeight[0];
+            familyPart = rest.slice(lineHeight[0].length);
           }
+          else if (slash !== -1) familyPart = '';
           const families = familyPart.split(',').map((part) => {
             const trimmed = part.trim();
             if (trimmed.charAt(0) === '"' || trimmed.charAt(0) === "'") {
@@ -7201,10 +7208,10 @@
         const workerPersona = {
           hardwareConcurrency: navCfgForWorker.fuzzHardwareConcurrency !== false && ssNavCores !== null
             ? ssNavCores
-            : (navigator.hardwareConcurrency || 4),
+            : undefined,
           deviceMemory: navCfgForWorker.fuzzDeviceMemory !== false && ssNavMemory !== null
             ? ssNavMemory
-            : (navigator.deviceMemory || 8),
+            : undefined,
           platform: uaSurfaceOn ? navigator.platform : undefined,
           // B5: repeat the page persona's textual surfaces too. Without these a
           // worker realm answered with the host's real UA and languages, which a

@@ -12,7 +12,8 @@
 //
 // Usage:
 //   node scripts/regen-zones.ts          # rewrite both copies in place
-//   node scripts/regen-zones.ts --check  # print the diff and exit non-zero
+//   node scripts/regen-zones.ts --check  # verify mirror consistency (CI gate)
+//   node scripts/regen-zones.ts --check-tzdb # also compare with host tzdb
 //
 // The MAIN world cannot import core/persona.ts, so the injector carries a copy
 // of LOCALE_ZONES and ZONE_SIGNATURES. Keeping that copy correct by hand is what
@@ -88,26 +89,9 @@ for (const zone of sorted) next[zone] = [zoneOffsetMinutes(zone, a), zoneOffsetM
 const lines = Object.keys(next).map((zone) => "    '" + zone + "': [" + next[zone].join(', ') + ']');
 const block = 'const ZONE_SIGNATURES = {\n' + lines.join(',\n') + '\n  };';
 
-if (CHECK) {
-  const current = source.slice(source.indexOf('const ZONE_SIGNATURES = {'),
-    source.indexOf('};', source.indexOf('const ZONE_SIGNATURES = {')) + 2);
-  if (current.trim() === block.trim()) {
-    console.log('ZONE_SIGNATURES is up to date with this host\'s tz database.');
-    process.exit(0);
-  }
-  console.log('ZONE_SIGNATURES differs from this host\'s tz database:');
-  console.log('--- committed');
-  console.log(current);
-  console.log('--- regenerated');
-  console.log(block);
-  process.exit(1);
-}
-
 const start = source.indexOf('const ZONE_SIGNATURES = {');
 const end = source.indexOf('};', start) + 2;
 const nextPersona = source.slice(0, start) + block + source.slice(end);
-writeFileSync(PERSONA, nextPersona);
-console.log('Rewrote ' + Object.keys(next).length + ' zone signatures in core/persona.ts');
 
 // --- the MAIN-world mirror -------------------------------------------------
 // Same two tables, re-indented for the injector's deeper nesting and renamed.
@@ -139,14 +123,15 @@ function mirror (text, name, headerIndent) {
  * @param {string} header - The declaration prefix to find.
  * @returns {string} The block, through its closing brace.
  */
-function personaBlock (header) {
-  const from = nextPersona.indexOf(header);
+function personaBlock (header, personaText = nextPersona) {
+  const from = personaText.indexOf(header);
   if (from === -1) throw new Error('could not find ' + JSON.stringify(header) + ' in core/persona.ts');
-  const to = nextPersona.indexOf('\n  };', from) + '\n  };'.length;
-  return nextPersona.slice(from, to);
+  const to = personaText.indexOf('\n  };', from) + '\n  };'.length;
+  return personaText.slice(from, to);
 }
 
 const injector = readFileSync(INJECTOR, 'utf8');
+const mirrorSource = CHECK ? source : nextPersona;
 
 /**
  * Replace one injector block with a freshly mirrored one.
@@ -175,8 +160,40 @@ for (const [header, name, injectorHeader] of [
   if (at === -1) throw new Error('could not find ' + JSON.stringify(injectorHeader) + ' in the injector');
   const headerIndent = nextInjector.slice(nextInjector.lastIndexOf('\n', at) + 1, at);
   nextInjector = replaceInjectorBlock(
-    nextInjector, injectorHeader, mirror(personaBlock(header), name, headerIndent)
+    nextInjector, injectorHeader, mirror(personaBlock(header, mirrorSource), name, headerIndent)
   );
+}
+
+if (CHECK) {
+  // Default --check is deterministic and host-independent: it checks that the
+  // MAIN-world mirrors still match the committed core/persona.ts tables. The
+  // optional --check-tzdb variant compares the committed table with this
+  // host's tz database and is intentionally not a CI gate.
+  let failed = false;
+  if (nextInjector !== injector) {
+    console.error('MAIN-world persona tables differ from core/persona.ts; run pnpm run regen:zones');
+    failed = true;
+  }
+  if (process.argv.includes('--check-tzdb') && nextPersona !== source) {
+    const current = source.slice(source.indexOf('const ZONE_SIGNATURES = {'),
+      source.indexOf('};', source.indexOf('const ZONE_SIGNATURES = {')) + 2);
+    console.error('ZONE_SIGNATURES differs from this host\'s tz database:');
+    console.error('--- committed');
+    console.error(current);
+    console.error('--- regenerated');
+    console.error(block);
+    failed = true;
+  }
+  if (failed) process.exit(1);
+  console.log('Persona zone tables are up to date.');
+  process.exit(0);
+}
+
+if (nextPersona !== source) {
+  writeFileSync(PERSONA, nextPersona);
+  console.log('Rewrote ' + Object.keys(next).length + ' zone signatures in core/persona.ts');
+} else {
+  console.log('core/persona.ts already matches this host\'s tz database');
 }
 if (nextInjector !== injector) {
   writeFileSync(INJECTOR, nextInjector);
