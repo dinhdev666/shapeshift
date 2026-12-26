@@ -166,6 +166,11 @@
     // (new device AND new session), at the cost of logging the user out. It is
     // therefore opt-in and defaults to false.
     clearSiteDataOnRotation: false,
+    // F03: when storage cannot be read or written, the default mode keeps the
+    // page working on schema defaults. Turning this on refuses to install on
+    // untrusted config/salt instead, so the real fingerprint is never exposed
+    // under a fake-protection pretence.
+    failClosedOnStorageError: false,
     // FEAT-2: profile presets (Light / Balanced / Maximum) adjust multiple
     // surface knobs at once without requiring the user to flip 12 switches.
     // 'balanced' is the default behaviour described above; the other values

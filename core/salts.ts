@@ -271,6 +271,13 @@
       // this extension promises not to have. Persist first, then cache.
       await writeSalt(key, newSalt);
     } catch (e) {
+      // F03: fail-closed mode must not derive from an unpersisted salt, because
+      // the next load would mint a different identity.
+      if (globalThis.ssConfig && globalThis.ssConfig.failClosedOnStorageError === true) {
+        const err = new Error('ShapeShift could not persist a new salt in fail-closed mode');
+        err.name = 'SsSaltWriteError';
+        throw err;
+      }
       logDebug("write failed; using in-memory salt only", e);
       // Storage unavailable: keep the value for this page load only. Every tab
       // in this state derives independently, which is strictly better than

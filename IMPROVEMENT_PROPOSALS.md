@@ -248,7 +248,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Worker đã tính lịch/chu kỳ xoay nhưng UI chẩn đoán chưa hiển thị đầy đủ `alarmArmed`, danh sách origin, thời điểm xoay kế tiếp; người dùng khó biết vì sao xoay không diễn ra.
 - **Hướng xử lý:** Đưa các trường này vào payload chẩn đoán và render thành bảng/mục thời gian rõ ràng; thêm test cho trạng thái alarm bật/tắt và lịch per-origin.
 
-### [ ] F03 — Chế độ fail-closed khi không đọc/ghi được cấu hình hoặc salt
+### [x] F03 — Chế độ fail-closed khi không đọc/ghi được cấu hình hoặc salt
 
 - **Vị trí:** `core/salts.ts:259-280`; `core/config.ts` fallback khi thiếu config.
 - **Vấn đề:** Khi storage lỗi, salt tạm được tạo mới mỗi lần tải và có thể dẫn tới danh tính không ổn định; người dùng không được cảnh báo rõ và không có lựa chọn ưu tiên an toàn.
