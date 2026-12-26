@@ -162,6 +162,7 @@ pnpm run typecheck:strict-ui # strict-mode gate for the shared extension-page mo
 pnpm run typecheck:strict-popup # strict-mode gate for the toolbar popup controller
 pnpm run typecheck:strict-background # strict-mode gate for the service worker
 pnpm run typecheck:strict-core # strict-mode gate for the pure engine modules
+pnpm run typecheck:strict-options # strict-mode gate for the Options page controller
 pnpm run typecheck:scripts # tsc -p tsconfig.scripts.json over scripts/ + the root configs
 pnpm run typecheck:e2e # tsc -p tsconfig.e2e.json over tests/e2e only
 pnpm run build        # compile, gate, then package build/ into dist/
