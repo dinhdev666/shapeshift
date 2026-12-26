@@ -186,7 +186,7 @@
   // Make ssStealth itself non-enumerable
   try {
     const value = globalThis.ssStealth;
-    delete globalThis.ssStealth;
+    delete (globalThis as any).ssStealth;
     // P2: configurable: false made cleanupGlobals() (or any later stage that
     // needs to replace the helper) fail silently forever. It stays
     // non-enumerable, which is the part that actually hides it from the page.

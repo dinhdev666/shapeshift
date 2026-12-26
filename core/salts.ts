@@ -50,7 +50,7 @@
   // where more hex chars add anything - so anything longer is treated exactly
   // like a non-hex value: reported once and repaired by the worker.
   const HEX_SALT_RE = /^[0-9a-f]{32,128}$/i;
-  let corruptSaltReported = null;
+  let corruptSaltReported: string | null = null;
   function isValidSalt (value: unknown): boolean {
     return typeof value === 'string' && HEX_SALT_RE.test(value);
   }
@@ -113,7 +113,7 @@
       }
       crypto.getRandomValues(arr);
     } catch (e) {
-      const err = new Error('ShapeShift could not generate a salt: ' + (e && e.message ? e.message : String(e)));
+      const err = new Error('ShapeShift could not generate a salt: ' + ((e as any) && (e as any).message ? (e as any).message : String(e)));
       err.name = 'SsSaltError';
       logDebug('random source failed', err);
       throw err;
@@ -414,7 +414,7 @@
       // megabyte per origin per realm. The salt is now required to be 32-128 hex;
       // anything else is treated as absent so the regeneration path below
       // repairs it, and the first bad value per context is reported once.
-      let corrupt = null;
+      let corrupt: string | null = null;
       let existing: string | null = null;
       let lastReadError: unknown = null;
       for (let attempt = 1; attempt <= SALT_READ_ATTEMPTS; attempt++) {

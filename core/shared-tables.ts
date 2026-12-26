@@ -146,7 +146,7 @@
   // loaded in a realm where cleanupGlobals() has not run yet.
   try {
     const value = globalThis.ssSharedTables;
-    delete (/** @type {Record<string, unknown>} */ (globalThis)).ssSharedTables;
+    delete (globalThis as any).ssSharedTables;
     Object.defineProperty(globalThis, 'ssSharedTables', {
       value: value,
       writable: true,
