@@ -4,6 +4,9 @@
 (function () {
   'use strict';
 
+  // F05: selected GPU profile shared with the worker shim (set by 07-webgl).
+  let workerGlProfile: any = null;
+
   // P1 (determinism): every value the MAIN world hands the page is now derived
   // from hashString(seed + ':surface:field'), not from a streaming PRNG. A
   // stream advanced once per read, so two reads of the same property disagreed
