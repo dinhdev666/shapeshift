@@ -110,7 +110,7 @@
     // FEAT-1: per-surface protection toggles for canvas, WebGL and audio.
     'enableCanvasProtection', 'enableWebGlProtection', 'enableAudioProtection',
     'useStrongKDF', 'useGaussianNoise', 'autoRotateFingerprint', 'rotateOnStartup',
-    'enableVisualViewportProtection'
+    'enableVisualViewportProtection', 'failClosedOnStorageError'
   ];
   // IMP-81: the OPT-IN top-level booleans. `sanitizeConfig` copies these only
   // when the sender explicitly said `true`, and they are deliberately NOT in
