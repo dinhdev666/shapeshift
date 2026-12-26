@@ -4,7 +4,7 @@
 // ui/, manifest.json, _locales/, images/) for changes and rebuilds dist/ on
 // debounce. Run `pnpm run dev` during development to avoid manually
 // reloading the extension on every edit.
-import { watch, existsSync } from 'node:fs';
+import { watch, existsSync, readdirSync } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -65,6 +65,7 @@ const queue = createRebuildQueue(spawnBuild, {
 const IGNORED_TOP_DIRS = ['dist', 'build', 'node_modules'];
 
 function isRuntimePath (path) {
+  if (path == null) return true;
   const normalised = String(path).split(sep).join('/');
   const first = normalised.split('/')[0];
   if (IGNORED_TOP_DIRS.indexOf(first) !== -1) return false;
@@ -81,15 +82,28 @@ queue.schedule();
 watchPaths.forEach((dir) => {
   try {
     watch(dir, { recursive: true }, (_event, filename) => {
-      if (!isRuntimePath(filename || dir)) return;
+      if (filename != null && !isRuntimePath(filename)) return;
       queue.schedule();
     });
   } catch (_) {
-    // On some Node versions recursive watching of a directory with subdirectories
-    // throws; fall back to non-recursive.
-    watch(dir, (_event, filename) => {
-      if (!isRuntimePath(filename || dir)) return;
-      queue.schedule();
-    });
+    // Fallback for platforms without recursive fs.watch: watch the tree and
+    // every existing subdirectory, adding new directories as they appear.
+    const watchOne = (target) => {
+      try {
+        watch(target, (_event, filename) => {
+          if (filename != null && !isRuntimePath(filename)) return;
+          queue.schedule();
+        });
+      } catch (_) { /* directory vanished */ }
+    };
+    const walk = (target) => {
+      watchOne(target);
+      try {
+        readdirSync(target, { withFileTypes: true }).forEach((entry) => {
+          if (entry.isDirectory()) walk(join(target, entry.name));
+        });
+      } catch (_) { /* unreadable directory */ }
+    };
+    walk(dir);
   }
 });

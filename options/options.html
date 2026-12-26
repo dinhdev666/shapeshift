@@ -112,6 +112,7 @@
           <div class="card-head"><h2>Manual rotation</h2><span class="muted">Force a brand new identity</span></div>
           <p class="muted card-note">Generates a fresh salt, so every site sees a new device. Open tabs reload only when "Reload tabs on rotation" is on, and then only the tabs your "Rotation reload scope" allows - the toast names how many tabs actually reloaded.</p>
           <button class="btn danger" id="rotateNowBtn" type="button">Generate new identity</button>
+          <button class="btn ghost" id="reloadStaleBtn" type="button">Reload stale tabs</button>
           <p class="muted card-note" id="nextRotation">No rotation recorded yet</p>
         </div>
       </section>
@@ -232,6 +233,7 @@
   <script src="../ui/site-settings.js"></script>
   <script src="../ui/copy.js"></script>
   <script src="../ui/dom.js"></script>
+  <script src="../ui/rotation.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

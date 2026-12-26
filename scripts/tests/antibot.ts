@@ -52,9 +52,15 @@ export async function run (h) {
     ],
     [
       'the interstitial markup is skipped',
-      { host: 'example.com', path: '/login', markup: '#challenge-form' },
+      { host: 'challenges.cloudflare.com', path: '/cdn-cgi/challenge-platform/h/b', markup: '#challenge-form' },
       true,
-      'challenge-markup'
+      'widget-frame'
+    ],
+    [
+      'page-controlled markup on an ordinary site is NOT skipped',
+      { host: 'example.com', path: '/login', markup: '#challenge-form' },
+      false,
+      'none'
     ],
     [
       'an ordinary page is NOT skipped',
@@ -113,8 +119,10 @@ export async function run (h) {
     querySelector: (sel) => (sel === selector ? {} : null)
   });
 
-  const live = antiBot.detect(fakeWin('capskip.com', '/captcha-demo/cloudflare-challenge/'), fakeDoc('#challenge-form'));
-  h.assert('detect() sees the interstitial markup', live.challenge === true && live.reason === 'challenge-markup', JSON.stringify(live));
+  const live = antiBot.detect(fakeWin('challenges.cloudflare.com', '/cdn-cgi/challenge-platform/h/b'), fakeDoc('#challenge-form'));
+  h.assert('detect() skips a verified challenge host', live.challenge === true && live.reason === 'widget-frame', JSON.stringify(live));
+  const forged = antiBot.detect(fakeWin('capskip.com', '/captcha-demo/cloudflare-challenge/'), fakeDoc('#challenge-form'));
+  h.assert('detect() ignores page-writable markup on an ordinary host', forged.challenge === false, JSON.stringify(forged));
 
   const clean = antiBot.detect(fakeWin('capskip.com', '/'), fakeDoc('#never-matches'));
   h.assert('detect() leaves an ordinary page alone', clean.challenge === false, JSON.stringify(clean));
@@ -336,9 +344,9 @@ export async function run (h) {
   // protection on every site that uses a captcha - the false-positive direction
   // this suite exists to catch.
   [
-    ['#challenge-form', 'challenge-markup'],
-    ['#challenge-stage', 'challenge-markup'],
-    ['orchestrate-script', 'challenge-markup'],
+    ['#challenge-form', 'none'],
+    ['#challenge-stage', 'none'],
+    ['orchestrate-script', 'none'],
     ['widget-markup', 'none']
   ].forEach(([markup, expected]) => {
     const verdict = antiBot.classify({ host: 'example.test', path: '/login', markup });

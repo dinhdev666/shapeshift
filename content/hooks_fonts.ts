@@ -96,19 +96,22 @@
     // measureText/check call compiled them again. Neither carries `g`, so one
     // hoisted copy per install is the same regex with no per-call allocation.
     const FONT_SIZE_RE = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
-    const FONT_LINE_HEIGHT_GAP_RE = /\s+/;
+    const FONT_LINE_HEIGHT_RE = /^\s*\/\s*[^\s,]+/;
 
     function fontFamilyList (font) {
       const text = String(font || '');
       const match = FONT_SIZE_RE.exec(text);
       if (!match) return null;
-      const prefix = text.slice(0, match.index + match[0].length);
+      let prefix = text.slice(0, match.index + match[0].length);
       const rest = text.slice(match.index + match[0].length);
       const slash = rest.indexOf('/');
       let familyPart = rest;
-      if (slash !== -1) {
-        const afterLineHeight = FONT_LINE_HEIGHT_GAP_RE.exec(rest.slice(slash));
-        familyPart = afterLineHeight ? rest.slice(slash + afterLineHeight.index) : '';
+      const lineHeight = rest.indexOf('/') === -1 ? null : FONT_LINE_HEIGHT_RE.exec(rest);
+      if (lineHeight) {
+        prefix += lineHeight[0];
+        familyPart = rest.slice(lineHeight[0].length);
+      } else if (slash !== -1) {
+        familyPart = '';
       }
       const families = familyPart.split(',').map((part) => {
         const trimmed = part.trim();

@@ -575,6 +575,12 @@ function handleMessage (message, sender, sendResponse) {
       function (status) { return { success: true, status }; });
     return true;
   }
+  if (message.type === 'RELOAD_STALE_TABS') {
+    if (isWebTabSender(sender)) return refuseMessage(sendResponse, 'extension-page-only');
+    respond(reloadStaleTabs(), sendResponse, 'Failed to reload stale tabs:',
+      function (reloaded) { return { success: true, reloaded: reloaded }; });
+    return true;
+  }
 
   if (message.type === 'ROTATE_NOW') {
     // IMP-08: a global rotation replaces every identity at once, so it is an
@@ -3074,20 +3080,8 @@ async function rotateFingerprintNowInner(context?) {
       const tabs = reloadScope === 'all'
         ? await chrome.tabs.query({})
         : await chrome.tabs.query({ active: true });
-      for (const tab of tabs) {
-        // IMP-62: the worker's own reloadable predicate. The inline
-        // `startsWith('chrome://'|'chrome-extension://')` pair answered
-        // "reloadable" for `about:blank`, `devtools://`, `edge://` and a URL
-        // with no scheme at all, so an opted-in rotation reloaded surfaces the
-        // salt guard deliberately leaves alone - and the copy would keep
-        // drifting every time a privileged scheme is added to isReloadable().
-        if (!isReloadable(tab.url)) continue;
-        try {
-          await chrome.tabs.reload(tab.id);
-        } catch (_) {
-          // Tab might not be reloadable, skip
-        }
-      }
+      const reloadable = tabs.filter((tab) => typeof tab.id === 'number' && isReloadable(tab.url));
+      await reloadTabsWithConcurrency(reloadable);
     }
 
     // Send notification
@@ -3198,18 +3192,35 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
   const tabStamps = [];
   let rotatedTabs = 0;
   let preservedStale = 0;
-  allTabs.forEach(function (t) {
-    if (typeof t.id !== 'number') return;
+  // B05: a frame of the rotated origin can live inside a tab whose top-level
+  // URL is a different origin. Ask every frame for its origin and stamp that
+  // whole tab stale so the embedded frame reloads with the new salt too.
+  async function tabContainsOrigin (tabId: number): Promise<boolean> {
+    try {
+      const frames = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: () => {
+          try { return location.origin; } catch (_) { return ''; }
+        }
+      });
+      return frames.some((frame) => frame && frame.result === origin);
+    } catch (_) {
+      return false;
+    }
+  }
+  for (const t of allTabs) {
+    if (typeof t.id !== 'number') continue;
     let tabOrigin = '';
     try { tabOrigin = t.url ? new URL(t.url).origin : ''; } catch (_) { tabOrigin = ''; }
-    if (tabOrigin === origin) { rotatedTabs++; return; }
+    const containsOrigin = tabOrigin === origin || await tabContainsOrigin(t.id);
+    if (containsOrigin) { rotatedTabs++; continue; }
     const stamp = existingStamps ? existingStamps[TAB_STAMP_PREFIX + t.id] : undefined;
     // Already stale from an earlier rotation: re-stamping it at the new
     // generation would silently declare a document current that never picked up
     // the earlier identity.
-    if (typeof stamp === 'number' && stamp < previousGen) { preservedStale++; return; }
+    if (typeof stamp === 'number' && stamp < previousGen) { preservedStale++; continue; }
     tabStamps.push({ key: TAB_STAMP_PREFIX + t.id, tabId: t.id });
-  });
+  }
   // PROP-11: these stamps used to go out as one bare
   // `chrome.storage.session.set(tabStamps)` - outside the per-tab queueTabStamp
   // chain that exists (BUG-11) to stop a stale write landing after a newer one.
@@ -3371,6 +3382,10 @@ function getInstallSalt () {
   if (!installSaltRequest) {
     const generation = installSaltGeneration;
     const request = readStoredInstallSalt().then(function (stored) {
+      // B06: the generation can change while the storage read is in flight.
+      // Re-check after the await so a pre-rotation value is never cached or
+      // returned for a later request.
+      if (installSaltGeneration !== generation) return getInstallSalt();
       if (stored) return { success: true, salt: stored };
       return repairInstallSalt();
     }).catch(function (error) {
@@ -3574,8 +3589,27 @@ async function isTabStale(tabId) {
 }
 
 function isReloadable(url) {
-  return !!url && !url.startsWith('chrome://') && !url.startsWith('chrome-extension://') &&
-    !url.startsWith('devtools://') && !url.startsWith('edge://') && !url.startsWith('about:');
+  return typeof url === 'string' && /^https?:/i.test(url);
+}
+
+// Bounded concurrency keeps a large rotation from opening one reload per tab at
+// once while avoiding a sequential await per tab.
+async function reloadTabsWithConcurrency(tabs, limit = 6) {
+  let index = 0;
+  let reloaded = 0;
+  async function lane() {
+    while (index < tabs.length) {
+      const tab = tabs[index++];
+      try {
+        await chrome.tabs.reload(tab.id);
+        reloaded++;
+      } catch (_) { /* tab disappeared or is not reloadable */ }
+    }
+  }
+  const lanes = [];
+  for (let i = 0; i < Math.min(limit, tabs.length); i++) lanes.push(lane());
+  await Promise.all(lanes);
+  return reloaded;
 }
 
 // Reload every stamped-but-stale tab. Used by the periodic alarm; the activation
@@ -3591,17 +3625,13 @@ async function reloadStaleTabs() {
   // the worker mid-loop.
   const keys = tabs.map((tab) => TAB_STAMP_PREFIX + tab.id);
   const stamps = await chrome.storage.session.get(keys);
-  let reloaded = 0;
+  const stale = [];
   for (const tab of tabs) {
     const stamped = stamps[TAB_STAMP_PREFIX + tab.id];
     if (typeof stamped !== 'number' || stamped >= generation) continue;
-    try {
-      await chrome.tabs.reload(tab.id);
-      reloaded++;
-    } catch (_) {
-      // Tab disappeared mid-loop; skip it.
-    }
+    stale.push(tab);
   }
+  const reloaded = await reloadTabsWithConcurrency(stale);
   return reloaded;
 }
 

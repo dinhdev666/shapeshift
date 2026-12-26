@@ -4114,8 +4114,8 @@ export async function run (h) {
       !('userAgent' in uaOff.persona) && !('appVersion' in uaOff.persona) &&
       !('platform' in uaOff.persona) && !('userAgentData' in uaOff.persona) &&
       // The realm still gets the surfaces the page DOES spoof.
-      typeof uaOff.persona.hardwareConcurrency === 'number' &&
-      typeof uaOff.persona.deviceMemory === 'number',
+      !('hardwareConcurrency' in uaOff.persona) &&
+      !('deviceMemory' in uaOff.persona),
       'persona keys: ' + JSON.stringify(uaOff.persona ? Object.keys(uaOff.persona) : null));
   }
 

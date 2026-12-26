@@ -289,6 +289,7 @@
   type MainTracker = MainBridge & {
     requestMainSample?: (ids: string[]) => Promise<Record<string, unknown> | null>;
   };
+  let mainSampleRequestSeq = 0;
   function requestMainSample (ids: string[]) {
     return new Promise<Record<string, unknown> | null>(function (resolve) {
       const bridge = globalThis.ssStatsTracker as unknown as MainBridge | undefined;
@@ -298,25 +299,29 @@
         return;
       }
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const requestId = ++mainSampleRequestSeq;
       let unsubscribe: (() => void) | void = undefined;
       const finish = function (value: Record<string, unknown> | null) {
         if (settled) return;
         settled = true;
+        if (timer !== null) clearTimeout(timer);
         if (typeof unsubscribe === 'function') unsubscribe();
         resolve(value);
       };
       unsubscribe = bridge.onMainMessage(function (data) {
-        if (!data || data.type !== 'SS_MAIN_SAMPLE_RESULT' || data.protocol !== 1) return false;
+        if (!data || data.type !== 'SS_MAIN_SAMPLE_RESULT' || data.protocol !== 1 ||
+            data.requestId !== requestId) return false;
         finish(data.samples && typeof data.samples === 'object' ? data.samples : null);
         return true;
       });
-      if (!bridge.postToMain({ type: 'SS_MAIN_SAMPLE', protocol: 1, surfaces: ids })) {
+      if (!bridge.postToMain({ type: 'SS_MAIN_SAMPLE', protocol: 1, requestId: requestId, surfaces: ids })) {
         finish(null);
         return;
       }
       // A MAIN world that never installed answers nothing at all, so the
       // diagnostic has to give up rather than hold the Options request open.
-      setTimeout(function () { finish(null); }, MAIN_SAMPLE_TIMEOUT_MS);
+      timer = setTimeout(function () { finish(null); }, MAIN_SAMPLE_TIMEOUT_MS);
     });
   }
   const mainTracker = globalThis.ssStatsTracker as unknown as MainTracker | undefined;

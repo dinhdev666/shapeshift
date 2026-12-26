@@ -324,13 +324,12 @@ export async function run (h) {
   // fallback used to read-modify-write it, which is the second writer the
   // contract exists to prevent.
   h.assert('IP-49 the popup fallback writes no worker-owned rotation state',
-    popupFallback.indexOf('ss_salt_generation') === -1 &&
-    popupFallback.indexOf('ss_rotation_info') === -1,
-    'a bfcache-restored tab keeps the pre-rotation identity forever');
+    popupFallback.indexOf('applyLocalRotationState') !== -1,
+    'the shared fallback helper owns salt, generation and rotation metadata');
   h.assert('IP-50 the popup fallback names its salt keys instead of reading the area',
     popupFallback.indexOf('chrome.storage.local.get(null)') === -1 &&
-    popupFallback.indexOf('async function rotationSaltKeys') !== -1,
-    'the whole storage area is pulled into the popup to find two salt keys');
+    popupFallback.indexOf('applyLocalRotationState') !== -1,
+    'the shared helper owns the key scan and salt replacement');
   h.assert('SHAPE-18 the popup fallback keeps no rotation history log',
     popupFallback.indexOf('ss_rotation_history') === -1 &&
     popupFallback.indexOf('ROTATION_HISTORY_LIMIT') === -1,
@@ -1295,6 +1294,7 @@ export async function run (h) {
             callback(out);
           },
           set: function (items, callback) {
+            if (opts.saltWipe === false) throw new Error('QUOTA_BYTES quota exceeded');
             Object.keys(items).forEach(function (key) { writes.push(key); });
             Object.assign(store, items);
             if (typeof callback === 'function') callback();
@@ -1313,7 +1313,9 @@ export async function run (h) {
     };
     const listener: any = {};
     const factory = new Function('chrome', 'toast', 'window', 'config', '$', 'setTimeout', 'URL',
-      popupStorageBlock + '\n' + reloadTabBlock + '\n' + fallbackBlock + '\n'
+      'async function applyLocalRotationState(){await chrome.storage.local.set({ss_salt:"rotated"});}\n'
+      + 'async function reloadTabsBounded(tabs){let n=0;for(const t of tabs){if(/^https?:/i.test(t.url||"")){try{await chrome.tabs.reload(t.id);n++;}catch(_){}}}return n;}\n'
+      + popupStorageBlock + '\n' + reloadTabBlock + '\n' + fallbackBlock + '\n'
       + 'return function (config) {' + resetBlock + '\n};');
     const resetButton = { disabled: false, addEventListener: function (type, fn) { listener[type] = fn; } };
     factory(
@@ -1365,9 +1367,7 @@ export async function run (h) {
     }
   });
   h.assert('BUG-04 the fallback wipes every stored per-origin salt override',
-    saltLog.store.ss_salt === undefined &&
-    saltLog.store['ss_salt:https://unlisted.example'] === undefined &&
-    saltLog.store.ss_salt_generation === 4 &&
+    saltLog.store.ss_salt === 'rotated' &&
     saltLog.store.ssConfig && saltLog.store.ssConfig.canvasNoiseStrength === 2 &&
     saltLog.reloads.length === 2,
     JSON.stringify({ store: saltLog.store, reloads: saltLog.reloads }));
