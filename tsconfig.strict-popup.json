@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": true
+  },
+  "include": ["popup/**/*.ts", "ui/ui-globals.d.ts"],
+  "exclude": ["dist/", "build/", "node_modules/"]
+}
