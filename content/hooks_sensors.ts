@@ -495,6 +495,7 @@
       // Chrome derives that type FROM, so the three reported values cannot
       // contradict each other. This table MUST stay identical to
       // CONNECTION_PROFILES in page_world_injector.js.
+      // Generated from core/shared-tables.ts; do not edit by hand.
       const CONNECTION_PROFILES = [
         { type: '4g', downlink: 10, rtt: 50 },
         { type: '4g', downlink: 10, rtt: 50 },
@@ -647,20 +648,16 @@
       try {
         const realPlugins = navigator.plugins;
         const realMimeTypes = navigator.mimeTypes;
-        // IP-35: both lists come from the shared table when the module is
-        // present, so the MAIN-world copy and this one cannot drift. The
-        // literals stay as the fallback.
-        const sharedTables = globalThis.ssSharedTables;
-        const PDF_PLUGIN_NAMES =
-          (sharedTables && sharedTables.pdfPluginNames) || [
-            'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
-            'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
-          ];
-        const PDF_MIME_TYPES =
-          (sharedTables && sharedTables.pdfMimeTypes) || [
-            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
-            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
-          ];
+        // Generated from core/shared-tables.ts; do not edit by hand.
+        const PDF_PLUGIN_NAMES = [
+          'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+          'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+        ];
+        // Generated from core/shared-tables.ts; do not edit by hand.
+        const PDF_MIME_TYPES = [
+          { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+          { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+        ];
         // Same fallback as page_world_injector.js: without it, a host whose
         // plugin list reads empty makes `entry instanceof Plugin` false for
         // every entry, which is a louder oracle than the empty list.

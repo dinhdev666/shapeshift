@@ -18,8 +18,8 @@
         // IP-35: the family list is the shared one when the module is present,
         // so this copy and content/hooks_media.js cannot drift. The literal is
         // the fallback.
-        const CODEC_FAMILIES =
-          (ssSharedTables && ssSharedTables.codecFamilies) || ['av01', 'vp9', 'opus'];
+        // Generated from core/shared-tables.ts; do not edit by hand.
+        const CODEC_FAMILIES = (ssSharedTables && ssSharedTables.codecFamilies) || ['av01', 'vp9', 'opus'];
         const codecRecords = new Map();
         // BUG-29: one canonical, call-order-independent decision per codec
         // record. The old nativeCanPlay map was only populated by canPlayType,

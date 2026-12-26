@@ -19,9 +19,10 @@
 // Contract for this file:
 //  - pure data plus ONE pure function: no DOM, no storage, no chrome.*, no
 //    clock, no PRNG - importing it can never change a derived value;
-//  - the tables are copied VERBATIM from the content files, same order and same
-//    spelling, because the pick is `hash % length`: a reordered or resized table
-//    silently re-identifies every origin;
+//  - the ISOLATED and MAIN-world copies are generated from this file by
+//    scripts/generate-shared-tables.ts in the same order and spelling, because
+//    the pick is `hash % length`: a reordered or resized table silently
+//    re-identifies every origin;
 //  - the global is published non-enumerable (core/stealth.js conceals it), so it
 //    does not show up in Object.keys(globalThis).
 (function () {
@@ -131,6 +132,85 @@
     { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
   ];
 
+  // GPU driver-family limits and the desktop-common extension allowlist.
+  // Shared by content/hooks_webgl.ts and the MAIN-world WebGL fragment.
+const GL_FAMILIES = {
+  apple: {
+    limits: {
+      0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+      0x8869: 16, 0x8DFB: 1024, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+      0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+      0x8A30: 65536, 0x8A2E: 24, 0x8D6B: 2147483647
+    },
+    extensions: [
+      'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc',
+      'WEBGL_compressed_texture_etc1', 'WEBGL_compressed_texture_pvrtc',
+      'EXT_color_buffer_float'
+    ]
+  },
+  nvidia: {
+    limits: {
+      0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
+      0x8869: 16, 0x8DFB: 4096, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+      0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+      0x8A30: 65536, 0x8A2E: 84, 0x8D6B: 2147483647
+    },
+    extensions: ['ANGLE_instanced_arrays', 'WEBGL_compressed_texture_s3tc_srgb']
+  },
+  amd: {
+    limits: {
+      0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+      0x8869: 16, 0x8DFB: 4096, 0x8DFC: 32, 0x8B4C: 16, 0x8872: 16,
+      0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+      0x8A30: 65536, 0x8A2E: 36, 0x8D6B: 2147483647
+    },
+    extensions: ['ANGLE_instanced_arrays']
+  },
+  intel: {
+    limits: {
+      0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
+      0x8869: 16, 0x8DFB: 1024, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+      0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+      0x8A30: 65536, 0x8A2E: 24, 0x8D6B: 2147483647
+    },
+    extensions: ['ANGLE_instanced_arrays']
+  },
+  mesa: {
+    limits: {
+      0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+      0x8869: 16, 0x8DFB: 2048, 0x8DFC: 32, 0x8B4C: 16, 0x8872: 16,
+      0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+      0x8A30: 65536, 0x8A2E: 36, 0x8D6B: 2147483647
+    },
+    extensions: [
+      'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc',
+      'WEBGL_compressed_texture_etc1', 'EXT_color_buffer_float'
+    ]
+  }
+};
+// Extensions every desktop family reports, so filtering never empties the
+// list. Must stay identical to GL_COMMON_EXTENSIONS in the MAIN world.
+const GL_COMMON_EXTENSIONS = [
+  'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control',
+  'EXT_color_buffer_half_float', 'EXT_conservative_depth', 'EXT_depth_clamp',
+  'EXT_disjoint_timer_query', 'EXT_float_blend', 'EXT_frag_depth',
+  'EXT_polygon_offset_clamp', 'EXT_render_snorm', 'EXT_shader_texture_lod',
+  'EXT_sRGB', 'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
+  'EXT_texture_filter_anisotropic', 'EXT_texture_mirror_clamp_to_edge',
+  'EXT_texture_norm16', 'KHR_parallel_shader_compile', 'OES_element_index_uint',
+  'OES_fbo_render_sample', 'OES_sample_variables',
+  'OES_shader_multisample_interpolation', 'OES_standard_derivatives',
+  'OES_texture_float', 'OES_texture_float_linear', 'OES_texture_half_float',
+  'OES_texture_half_float_linear', 'OES_vertex_array_object',
+  'WEBGL_blend_func_extended', 'WEBGL_clip_cull_distance',
+  'WEBGL_color_buffer_float', 'WEBGL_compressed_texture_s3tc',
+  'WEBGL_debug_renderer_info', 'WEBGL_debug_shaders', 'WEBGL_depth_texture',
+  'WEBGL_draw_buffers', 'WEBGL_lose_context', 'WEBGL_multi_draw',
+  'WEBGL_polygon_mode', 'WEBGL_provoking_vertex',
+  'WEBGL_render_shared_exponent', 'WEBGL_shader_pixel_local_storage',
+  'WEBGL_stencil_texturing', 'WEBGL_subarray'
+];
+
   globalThis.ssSharedTables = {
     webrtcModes: WEBRTC_MODES,
     effectiveWebrtcMode: effectiveWebrtcMode,
@@ -139,7 +219,9 @@
     fontFamilies: FONT_FAMILIES,
     genericFamilies: GENERIC_FAMILIES,
     pdfPluginNames: PDF_PLUGIN_NAMES,
-    pdfMimeTypes: PDF_MIME_TYPES
+    pdfMimeTypes: PDF_MIME_TYPES,
+    glFamilies: GL_FAMILIES,
+    glCommonExtensions: GL_COMMON_EXTENSIONS
   };
 
   // Publish concealed: core/stealth.js lists the name too, but this file can be

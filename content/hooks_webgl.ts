@@ -111,6 +111,7 @@
     // extensions. Each driver family answers from one table, picked from the
     // renderer string itself so the limits can never describe a different GPU.
     // This table MUST stay identical to GL_FAMILIES in page_world_injector.js.
+    // Generated from core/shared-tables.ts; do not edit by hand.
     const GL_FAMILIES = {
       apple: {
         limits: {
@@ -167,6 +168,7 @@
     };
     // Extensions every desktop family reports, so filtering never empties the
     // list. Must stay identical to GL_COMMON_EXTENSIONS in the MAIN world.
+    // Generated from core/shared-tables.ts; do not edit by hand.
     const GL_COMMON_EXTENSIONS = [
       'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control',
       'EXT_color_buffer_half_float', 'EXT_conservative_depth', 'EXT_depth_clamp',
