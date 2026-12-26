@@ -108,6 +108,7 @@ const GROUPS = {
     { key: 'notifyOnRotation', name: 'Notify on rotation', desc: 'Show a system notification when the identity rotates.' },
     { key: 'reloadTabsOnRotation', name: 'Reload tabs on rotation', desc: 'Refresh the focused tab of each window so it picks up the new identity. Off by default: reloading every tab on every rotation looks like a device change to every site at once.' },
     { key: 'clearSiteDataOnRotation', name: 'Clear site data on rotation', desc: 'Also erase cookies and site storage for the pages you visit, so the new identity gets a fresh session. This logs you out of those sites.' },
+    { key: 'failClosedOnStorageError', name: 'Fail closed on storage errors', desc: 'Do not install protection when settings or the salt cannot be read or saved. The default keeps pages working on safe defaults instead.' },
     // GAP-96: a page can move its fingerprint reads into a service worker, a
     // realm no content script can reach, so the only remedy is to refuse the
     // registration for a protected origin. It is off by default because a site

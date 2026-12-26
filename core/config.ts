@@ -1307,6 +1307,12 @@
       // reportConfigLoadFailure above), then hand back a usable config - a
       // failed read must not leave the page unprotected.
       reportConfigLoadFailure(e);
+      // F03: fail-closed mode refuses to spoof with fallback defaults when the
+      // user has asked for that. The flag is read from the last live config.
+      const liveFlag = globalThis.ssConfig;
+      if (liveFlag && typeof liveFlag === 'object' && liveFlag.failClosedOnStorageError === true) {
+        throw e;
+      }
       // GAP-77: publish in place here too, so a document that fell back to
       // defaults still runs on the same object every installed hook holds.
       return publishConfig(applyRegisteredSiteOverrides(defaultConfig));
