@@ -202,7 +202,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** API epoch được tăng nhưng không có consumer nào đọc; comment mô tả nó như điểm quan sát nhưng thực tế là mã chết, dễ gây hiểu nhầm về cơ chế cache.
 - **Hướng xử lý:** Hoặc công khai getter và dùng ở nơi cần phát hiện thay đổi seed, hoặc xóa API/khai báo/test liên quan để giảm bề mặt trạng thái không cần thiết.
 
-### [ ] I14 — E2E nên ghi qua giao thức production và tránh sleep cứng
+### [x] I14 — E2E nên ghi qua giao thức production và tránh sleep cứng
 
 - **Vị trí:** `tests/e2e/helpers.ts:222-243`, `:260-280`, các `waitForTimeout` tại `:175`, `:350`; `tests/e2e/round8.spec.ts:411`; `tests/e2e/ui.spec.ts:192`.
 - **Vấn đề:** Helper ghi thẳng `ss_site_settings`/`ssConfig` vào storage bỏ qua queue/delta của worker nên không bắt được lỗi merge; nhiều sleep cứng làm test chậm và flaky khi máy tải.
