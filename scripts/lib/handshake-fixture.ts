@@ -7,6 +7,7 @@
 // nothing. The key list is therefore read from the injector itself instead of
 // being repeated in each suite: a boolean added to the injector cannot silently
 // leave a fixture that no longer matches what `content/bootstrap.js` posts.
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,4 +65,37 @@ export function makePortPair (): { local: any; remote: any } {
   local.postMessage = (data) => { if (remote.onmessage) remote.onmessage({ data }); };
   remote.postMessage = (data) => { if (local.onmessage) local.onmessage({ data }); };
   return { local, remote };
+}
+
+
+/**
+ * B01: compute the keyed SHA-256 proof the ISOLATED bootstrap attaches to the
+ * MAIN-world config delivery. Mirrors core/trust.ts.
+ * @param {{config?: object, seed?: unknown}} payload - Delivered payload.
+ * @returns {string} Hex proof.
+ */
+export function mainConfigProof (payload: { config?: Record<string, unknown>; seed?: unknown }): string {
+  function canonicalJson (value: unknown): string | undefined {
+    if (value === null || typeof value !== 'object') {
+      return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+      return '[' + value.map((entry) => {
+        const encoded = canonicalJson(entry);
+        return encoded === undefined ? 'null' : encoded;
+      }).join(',') + ']';
+    }
+    const object = value as Record<string, unknown>;
+    const entries: string[] = [];
+    Object.keys(object).sort().forEach((key) => {
+      const encoded = canonicalJson(object[key]);
+      if (encoded !== undefined) entries.push(JSON.stringify(key) + ':' + encoded);
+    });
+    return '{' + entries.join(',') + '}';
+  }
+  const body = canonicalJson({ config: (payload && payload.config) || {},
+    seed: payload ? payload.seed : undefined });
+  return createHash('sha256')
+    .update('ss-main-config-v1:7f3c9a2e5b814d06a91e6c2f4d8b7305|' + body, 'utf8')
+    .digest('hex');
 }

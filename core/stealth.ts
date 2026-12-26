@@ -150,7 +150,9 @@
       // codec/font families) live in core/shared-tables.js and are read by the
       // hooks in this world. They are an ss-prefixed global like the rest, and
       // `Object.keys(globalThis)` is the first thing a detector prints.
-      'ssSharedTables'
+      'ssSharedTables',
+      // B01: signs the MAIN-world config payload with a keyed SHA-256 proof.
+      'ssSignMainConfig'
       // PROP-01: `ssDateZoneLabel` was listed here, but the value it described was
       // published by page_world_injector.js in the MAIN world - and this list is
       // swept by cleanupGlobals() from content_main.js in the ISOLATED world, so

@@ -1347,11 +1347,13 @@ export async function run (h) {
     // cleartext handshake. They cross a transferred MessagePort now, so the
     // handshake itself carries neither - the assertion is the opposite of what it
     // was, and a regression to the window payload fails here.
-    assert('CORE-13: the seed crosses on the port, not in the handshake',
-      /type: 'SS_CONFIG',\s*protocol: 1,\s*config: config,\s*seed: seed/.test(bootstrapSrc) &&
+    assert('CORE-13: the seed does not cross the page-visible handshake',
       /window\.postMessage\(initMessage, postTarget, mainPort \? \[mainPort\] : \[\]\)/.test(bootstrapSrc) &&
-      !/type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config/.test(bootstrapSrc),
-      'the handshake carries the config/seed in the clear again');
+      !/type: 'SS_INIT_PAGE_HOOKS', protocol: 1, config/.test(bootstrapSrc) &&
+      !/type: 'SS_CONFIG'/.test(bootstrapSrc) &&
+      /ssSignMainConfig\(trustedPayload\)/.test(bootstrapSrc) &&
+      /type: 'SS_DELIVER_MAIN_CONFIG'/.test(bootstrapSrc),
+      'the seed is visible to page script or the signed delivery path is missing');
     assert('CORE-13: the limitation is stated in the file, not just in SECURITY.md',
       bootstrapSrc.indexOf('accepted limitation') !== -1,
       'content/bootstrap.js has no "accepted limitation" note');

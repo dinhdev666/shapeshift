@@ -66,6 +66,7 @@
                 "core/config-schema.js",
                 "core/config.js",
                 "core/hash.js",
+                "core/trust.js",
                 "core/chrome-versions.js",
                 "core/persona.js",
                 "core/prng.js",
