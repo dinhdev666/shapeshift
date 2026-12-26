@@ -375,7 +375,7 @@
       }
       function scaleMemoryBreakdown (entries, targetBytes) {
         let realTotal = 0;
-        const numeric = [];
+        const numeric: number[] = [];
         for (let i = 0; i < entries.length; i++) {
           const entry = entries[i];
           if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
@@ -387,7 +387,7 @@
         const ratio = realTotal > 0 ? targetBytes / realTotal : 0;
         const scaled = entries.map(function (entry) { return scaleMemoryTree(entry, ratio); });
         if (numeric.length > 0) {
-          const remainders = [];
+          const remainders: Array<{ index: number; remainder: number }> = [];
           let summed = 0;
           for (let n = 0; n < numeric.length; n++) {
             const index = numeric[n];

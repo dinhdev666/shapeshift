@@ -126,7 +126,7 @@
     // IMP-39: `parsed` is passed in by the caller that already split the font
     // shorthand, so one `measureText()` parses the request once instead of
     // twice (the second parse was the per-call cost this row is about).
-    function isMaskedFontRequest (font, parsedIn = undefined) {
+    function isMaskedFontRequest (font, parsedIn: any = undefined) {
       const parsed = parsedIn || fontFamilyList(font);
       if (!parsed || parsed.families.length === 0) return false;
       // BUG-32: mask only when EVERY named family is one the persona does not
