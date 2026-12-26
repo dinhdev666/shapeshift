@@ -1438,7 +1438,16 @@ export async function run (h) {
               (keys || []).forEach((k) => { if (store[k] !== undefined) out[k] = store[k]; });
               cb(out);
             },
-            set: (obj, cb) => { writes.push(obj); Object.assign(store, obj); if (cb) cb(); }
+            set: (obj, cb) => {
+              const behavior = options.write ? options.write() : null;
+              if (behavior && behavior.error) {
+                stub.runtime.lastError = { message: behavior.error };
+                cb();
+                stub.runtime.lastError = undefined;
+                return;
+              }
+              writes.push(obj); Object.assign(store, obj); if (cb) cb();
+            }
           },
           onChanged: { addListener: (fn) => { listeners.push(fn); } }
         }
@@ -1485,6 +1494,22 @@ export async function run (h) {
     h.assert('BUG-13: the read failure is reported once on the console',
       failing.warns.some((line) => line.indexOf('refusing to mint') !== -1),
       JSON.stringify(failing.warns));
+
+    const failClosedSalt = makeSaltRealm({
+      store: {},
+      write: () => ({ error: 'QUOTA_BYTES quota exceeded' })
+    });
+    failClosedSalt.box.ssConfig = { failClosedOnStorageError: true };
+    let saltWriteError: any = null;
+    try {
+      await failClosedSalt.box.ssGetSalt('https://closed.test');
+    } catch (e) {
+      saltWriteError = e;
+    }
+    h.assert('F03: fail-closed mode refuses an unpersisted salt instead of using it in memory',
+      !!saltWriteError && saltWriteError.name === 'SsSaltWriteError' &&
+      failClosedSalt.writes.length === 0 && Object.keys(failClosedSalt.store).length === 0,
+      JSON.stringify({ error: saltWriteError && String(saltWriteError), store: failClosedSalt.store }));
 
     const scopedFailing = makeSaltRealm({
       store: { ss_salt: validSalt },

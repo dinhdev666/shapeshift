@@ -548,6 +548,19 @@ export async function run (h) {
     debugOn.warns.filter((line) => line.indexOf('Failed to load stored config') !== -1).length === 1,
     'the log still reads a permanently-false parse-time `config.debug`: ' + JSON.stringify(debugOn.warns));
 
+  // F03: fail-closed mode refuses the defaults fallback.
+  const failClosed = failingConfigRealm(h, { failClosedOnStorageError: true });
+  let failClosedError = null;
+  try {
+    await failClosed.box.ssLoadConfig();
+  } catch (e) {
+    failClosedError = e;
+  }
+  h.assert('F03: fail-closed mode rejects a failed config read instead of using defaults',
+    !!failClosedError &&
+    failClosed.reports.some((m) => m && m.type === 'SS_DIAGNOSTIC' && m.patch.configReadFailed === true),
+    JSON.stringify({ error: failClosedError && String(failClosedError), reports: failClosed.reports }));
+
   // ===========================================================================
   // GAP-37: prototype keys never reach the config.
   // ===========================================================================
