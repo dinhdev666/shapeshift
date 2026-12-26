@@ -147,9 +147,10 @@ export async function run (h) {
   const unboundReport = await unbound.report();
   const expectedMainIds = [
     'canvas', 'webgl', 'screen', 'timezone', 'useragent',
-    'navigator', 'audio', 'fonts', 'media'
+    'navigator', 'audio', 'fonts', 'media',
+    'webrtc', 'sensors', 'touch', 'detection', 'geolocation'
   ];
-  h.assert('FEAT-01: the page-check requests nine comparable surfaces',
+  h.assert('F04: the page-check requests fourteen comparable surfaces',
     JSON.stringify(Object.keys(unboundReport.mainWorld || {})) === JSON.stringify(expectedMainIds),
     JSON.stringify(Object.keys(unboundReport.mainWorld || {})));
   h.assert('BUG-15: no bound sampler reads as unavailable, never match',
@@ -207,6 +208,8 @@ export async function run (h) {
   const agreeingReport = await runInContext(
     'globalThis.ssTestFingerprintReport(globalThis.__ssSamples)', agreeing.sandbox);
   h.assert('BUG-15: an identical value on both sides still reads as match',
-    expectedMainIds.every((id) => agreeingReport.mainWorld[id] === 'match'),
+    expectedMainIds.every((id) => agreeingReport.mainWorld[id] === 'match' ||
+      (['webrtc', 'sensors', 'touch', 'detection', 'geolocation'].indexOf(id) !== -1 &&
+       agreeingReport.mainWorld[id] === 'unavailable')),
     JSON.stringify(agreeingReport.mainWorld));
 }

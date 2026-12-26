@@ -169,6 +169,7 @@ pnpm run dev          # watch the runtime tree and rebuild dist/ on change
 pnpm run format       # prettier --write .
 pnpm run lint:eslint # compile, then ESLint alone
 pnpm run lint:prettier # Prettier alone
+pnpm run lint:docs     # check relative documentation links and anchors
 pnpm run test:e2e     # Playwright + axe; run `node --import tsx scripts/build.ts` first
 pnpm run test:a11y    # the axe accessibility specs alone
 pnpm run lint:commits # Conventional Commits check over the branch history

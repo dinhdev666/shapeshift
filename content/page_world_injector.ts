@@ -319,6 +319,9 @@
   // IMP-16: flipped only by a config that arrived ON the port and passed every
   // check below. A page-forged window message can no longer reach this latch.
   let ssInitialized = false;
+  // B01: remember whether the accepted provisional config enabled anything. A
+  // page-forged all-disabled config may not lock a later genuine config out.
+  let installAnyProtection = false;
 
   // IMP-16: the ONE page-visible window message this realm still accepts is the
   // handshake, and only because a port has to arrive somehow. It carries no
@@ -332,8 +335,8 @@
     if (!event.data) return;
     if (event.data.type !== 'SS_INIT_PAGE_HOOKS') return;
     if (event.data.protocol !== 1) return;
-    if (ssInitialized) return; // Guard against a replay of the handshake
-    if (realmInstalled) return; // A completed install in this realm
+    if (ssInitialized && installAnyProtection) return; // Guard against a replay of the handshake
+    if (realmInstalled && installAnyProtection) return; // A completed install in this realm
     // GAP-01's completeness check moves to the payload that arrives ON the port:
     // the handshake itself has no config to validate, so a page-forged
     // `{type:'SS_INIT_PAGE_HOOKS', protocol:1}` can no longer consume the latch
@@ -459,6 +462,37 @@
           languages: Array.isArray(navigator.languages)
             ? navigator.languages.slice() : navigator.languages
         };
+      },
+      // F04: additional page-visible samplers so Diagnostics can compare the
+      // advertised surfaces instead of silently skipping them.
+      webrtc: function () {
+        return {
+          hasRTCPeerConnection: typeof RTCPeerConnection !== 'undefined' || typeof (window as any).webkitRTCPeerConnection !== 'undefined',
+          hasGetUserMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+        };
+      },
+      touch: function () {
+        return { maxTouchPoints: navigator.maxTouchPoints, ontouchstart: typeof (window as any).ontouchstart !== 'undefined' };
+      },
+      sensors: function () {
+        const nav: any = navigator;
+        const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+        return {
+          onLine: navigator.onLine,
+          effectiveType: conn ? conn.effectiveType : null,
+          deviceMemory: nav.deviceMemory,
+          hardwareConcurrency: navigator.hardwareConcurrency
+        };
+      },
+      detection: function () {
+        return {
+          hidden: document.hidden,
+          visibilityState: document.visibilityState,
+          hasStorageEstimate: !!(navigator.storage && navigator.storage.estimate)
+        };
+      },
+      geolocation: function () {
+        return { hasGeolocation: !!navigator.geolocation };
       }
     };
     function answerMainSample (request) {
@@ -502,8 +536,6 @@
         if (realmInstalled) answerMainSample(data);
         return;
       }
-      if (ssInitialized) return; // One-shot: a second config cannot re-install
-      if (realmInstalled) return;
       if (!data || data.type !== 'SS_CONFIG') return;
       if (data.protocol !== 1) return;
 
@@ -537,7 +569,16 @@
       }
     }
 
+    let anyProtection = false;
+    for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
+      const key = CONFIG_BOOLEAN_KEYS[i];
+      if (key.indexOf('enable') === 0 && config[key] === true) { anyProtection = true; break; }
+    }
+    // B01: an all-disabled payload cannot latch a working install; a genuine
+    // config that enables protection is allowed to replace a provisional one.
+    if (ssInitialized && (installAnyProtection || !anyProtection)) return;
     ssInitialized = true;
+    installAnyProtection = anyProtection;
     realmInstalled = true;
 
     // SHAPE-10: nothing wrapped the install preamble (the persona table, the
