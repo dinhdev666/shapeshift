@@ -8,7 +8,7 @@ export type {};
 // `toast` in scope.
 
 // --- shared page helpers begin ---
-let toastTimer: number | null = null;
+let toastTimer: number | undefined;
 
 /**
  * Show the page's status toast for four seconds.
