@@ -19,7 +19,8 @@
     "eslint.config.ts",
     "playwright.config.ts",
     "scripts/assemble-injector.ts",
-    "scripts/lib/page-world-assembly.ts"
+    "scripts/lib/page-world-assembly.ts",
+    "scripts/generate-shared-tables.ts"
   ],
   "exclude": ["dist/", "build/", "node_modules/"]
 }

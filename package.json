@@ -30,7 +30,7 @@
   "homepage": "https://github.com/dinhdev666/shapeshift",
   "scripts": {
     "compile": "node --disable-warning=ExperimentalWarning --import tsx scripts/compile.ts",
-    "verify": "pnpm run compile && node --import tsx scripts/verify.ts",
+    "verify": "pnpm run compile && node --import tsx scripts/verify.ts && node --import tsx scripts/generate-shared-tables.ts --check",
     "lint": "pnpm run compile && node --import tsx scripts/verify.ts --lint && eslint . && prettier --check .",
     "test": "pnpm run compile && node --import tsx scripts/verify.ts && node --import tsx scripts/test.ts",
     "test:coverage": "c8 --check-coverage --lines 95 --functions 70 --branches 70 --statements 95 --reporter=text-summary --reporter=lcov node --import tsx scripts/test.ts",
@@ -38,6 +38,8 @@
     "bench": "node --import tsx scripts/bench.ts",
     "icons": "node --import tsx scripts/generate-icons.ts",
     "regen:zones": "node --import tsx scripts/regen-zones.ts",
+    "regen:tables": "node --import tsx scripts/generate-shared-tables.ts",
+    "check:tables": "node --import tsx scripts/generate-shared-tables.ts --check",
     "migrate": "node --import tsx scripts/rename-namespace.ts",
     "bump": "node --import tsx scripts/bump-version.ts",
     "prepare": "node --import tsx scripts/install-hooks.ts",

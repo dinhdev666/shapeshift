@@ -29,6 +29,7 @@
       : (globalThis.ssHashString
         ? PERSONA_OS[globalThis.ssHashString((((env.seed >>> 0) || 0)) + ':persona') % PERSONA_OS.length]
         : 'windows');
+    // Generated from core/shared-tables.ts; do not edit by hand.
     const FONT_FAMILIES = {
       windows: [
         'Arial', 'Arial Black', 'Bahnschrift', 'Calibri', 'Cambria', 'Cambria Math',
@@ -69,6 +70,7 @@
         'Ubuntu Mono'
       ]
     };
+    // Generated from core/shared-tables.ts; do not edit by hand.
     const GENERIC_FAMILIES = new Set([
       'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy',
       'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
