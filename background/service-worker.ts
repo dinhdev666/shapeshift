@@ -116,7 +116,7 @@ function respond (promise, sendResponse, label, ok, timeoutMs?) {
     ? timeoutMs
     : RESPOND_TIMEOUT_MS;
   let settled = false;
-  let timer = null;
+  let timer: any = null;
   if (budget > 0) {
     timer = setTimeout(function () {
       if (settled) return;
@@ -702,7 +702,7 @@ function handleMessage (message, sender, sendResponse) {
       // timestamp (P0-2). This goes through the same serialised merge as every
       // other site-settings write (CORE-02), so it cannot revert a concurrent
       // popup/Options edit.
-      let entry = null;
+      let entry: any = null;
       try {
         entry = await mutateSiteSetting(parsedOrigin, function (current) {
           // SHAPE-20: this used to insert `{ lastRotation }` for an origin with
@@ -950,7 +950,7 @@ function writeSessionDiagnostics (diagnostics) {
       if (pending && typeof pending.then === 'function') await pending;
       return diagnostics;
     } catch (e) {
-      console.warn('[ShapeShift] Could not record diagnostics:', e && e.message ? e.message : e);
+      console.warn('[ShapeShift] Could not record diagnostics:', (e as any) && (e as any).message ? (e as any).message : e);
       throw e;
     }
   })();
@@ -1237,7 +1237,7 @@ const SURFACE_LABEL_BLOCKED = ['__proto__', 'constructor', 'prototype', 'hasownp
 const MAX_SURFACE_IDS = 32;
 function sanitizeSurfaceList (value: unknown, pattern: RegExp, stripPrefix?: boolean): string[] | null {
   if (!Array.isArray(value)) return null;
-  const ids = [];
+  const ids: string[] = [];
   for (let i = 0; i < value.length && ids.length < MAX_SURFACE_IDS; i++) {
     const raw = value[i];
     if (typeof raw !== 'string' || !pattern.test(raw)) continue;
@@ -1312,7 +1312,7 @@ const CONFIG_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
 const CONFIG_KEY_BLOCKED = ['__proto__', 'constructor', 'prototype'];
 function diagnosticConfigKeys (value) {
   if (!Array.isArray(value)) return null;
-  const keys = [];
+  const keys: string[] = [];
   for (let i = 0; i < value.length && keys.length < 50; i++) {
     const raw = value[i];
     if (typeof raw !== 'string' || !CONFIG_KEY_RE.test(raw)) continue;
@@ -1439,8 +1439,8 @@ function reportWorkerError (where, error) {
 // re-applying the state the toolbar already showed. The worker remembers what it
 // last set and calls the API only on a change.
 const BADGE_FAILURE_COLOR = '#e5484d';
-let badgeShown = null;
-let badgeColored = null;
+let badgeShown: boolean | null = null;
+let badgeColored: boolean | null = null;
 
 async function updateFailureBadge (diagnostics) {
   const failed = diagnosticCount(diagnostics && diagnostics.failedInstallers) > 0;
@@ -1767,7 +1767,7 @@ async function sweepOrphanInjectStamps () {
   try {
     const all = await chrome.storage.session.get(null);
     if (!all || typeof all !== 'object') return;
-    const stale = [];
+    const stale: any[] = [];
     const now = Date.now();
     for (const key in all) {
       if (key.indexOf(MAIN_INJECT_STAMP_PREFIX) !== 0) continue;
@@ -1792,7 +1792,7 @@ async function pruneMainInjectStamps () {
   try {
     const keys: string[] = Array.from(mainInjectStampKeys);
     const stored = await chrome.storage.session.get(keys);
-    const stale = [];
+    const stale: any[] = [];
     const now = Date.now();
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
@@ -1878,8 +1878,8 @@ function enqueueStats (task) {
 // short (5 s, against the content script's 15 s cadence) so what is lost is
 // bounded by one window.
 const STATS_FLUSH_WINDOW_MS = 5000;
-let pendingStats = null;
-let statsFlushTimer = null;
+let pendingStats: any = null;
+let statsFlushTimer: any = null;
 
 // BUG-18: a `RESET_STATS` and a flush captured before it can cross.
 // `flushStatistics` captures the window and drops it BEFORE it queues the write,
@@ -2546,7 +2546,7 @@ function stampLastRotation (entry) {
 function parsePauseDeadline (entry: any): number | null {
   if (!entry || typeof entry !== 'object' || entry.enabled !== false) return null;
   const until = entry.pausedUntil;
-  let untilMs = null;
+  let untilMs: any = null;
   if (typeof until === 'number' && Number.isFinite(until)) {
     untilMs = until;
   } else if (typeof until === 'string' && until !== '') {
@@ -2565,7 +2565,7 @@ async function sweepExpiredPauses() {
   // Collect first, write later: BUG-10. The old version mutated the snapshot it
   // had just read and wrote the whole map back, so a popup toggle, a persona
   // edit or a rotation that landed during the sweep was silently reverted.
-  const expired = [];
+  const expired: any[] = [];
   Object.keys(store).forEach(function (origin) {
     // BUG-22: `parsePauseDeadline()` already refuses a non-object entry, which
     // is why this path never smeared one - but the write half below
@@ -2681,10 +2681,10 @@ function evaluateRotationSchedule (config, siteSettings, rotationInfo, nowMs) {
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : 0;
   const settings = isPlainObject(siteSettings) ? siteSettings : {};
   const info = isPlainObject(rotationInfo) ? rotationInfo : {};
-  let corruptLastRotation = null;
+  let corruptLastRotation: string | null = null;
   const globalLast = parseRotationTime(info.lastRotation);
   if (info.lastRotation && globalLast === null) corruptLastRotation = String(info.lastRotation);
-  let global = null;
+  let global: any = null;
   if (config && config.autoRotateFingerprint) {
     const hours = rotationIntervalHours(config.rotationIntervalHours);
     const intervalMs = hours * ROTATION_HOUR_MS;
@@ -2697,10 +2697,10 @@ function evaluateRotationSchedule (config, siteSettings, rotationInfo, nowMs) {
       // A profile that never recorded a rotation is due now; the countdown
       // still reports "one interval from now" until that rotation is stamped.
       nextRotationMs: (globalLast === null ? now : globalLast) + intervalMs,
-      due: globalLast === null || now >= dueAtMs - ROTATION_DUE_SKEW_MS
+      due: globalLast === null || now >= dueAtMs! - ROTATION_DUE_SKEW_MS
     };
   }
-  const origins = [];
+  const origins: any[] = [];
   Object.keys(settings).forEach(function (origin) {
     const entry = settings[origin];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
@@ -2726,11 +2726,11 @@ function evaluateRotationSchedule (config, siteSettings, rotationInfo, nowMs) {
       lastRotationMs: lastMs,
       needsAnchor: needsAnchor,
       dueAtMs: dueAtMs,
-      due: valid && !paused && lastMs !== null && now >= dueAtMs - ROTATION_DUE_SKEW_MS,
-      nextRotationMs: valid && !paused ? (lastMs === null ? now + intervalMs : dueAtMs) : null
+      due: valid && !paused && lastMs !== null && now >= dueAtMs! - ROTATION_DUE_SKEW_MS,
+      nextRotationMs: valid && !paused ? (lastMs === null ? now + intervalMs! : dueAtMs) : null
     });
   });
-  let nextAlarmAt = null;
+  let nextAlarmAt: any = null;
   if (global) nextAlarmAt = global.lastRotationMs === null ? now : global.dueAtMs;
   origins.forEach(function (row) {
     if (!row.eligible) return;
@@ -2798,7 +2798,7 @@ async function checkAndRotateFingerprint(): Promise<void> {
     }
     if (!row.due) continue;
 
-    let rotationError = null;
+    let rotationError: any = null;
     try {
       await rotateOriginSalt(origin, context);
       // CORE-02: the timestamp write happens inside the site-settings queue, so
@@ -2998,7 +2998,7 @@ function enqueueRotation(task: () => Promise<any>): Promise<any> {
 // values; hosts that predate it fall back to `get(null)`. Both see every salt,
 // including the ones the profile has no record of.
 async function collectSaltKeys () {
-  let localKeys = null;
+  let localKeys: any = null;
   if (chrome.storage.local && typeof chrome.storage.local.getKeys === 'function') {
     const keys = await chrome.storage.local.getKeys();
     if (Array.isArray(keys)) localKeys = keys;
@@ -3007,7 +3007,7 @@ async function collectSaltKeys () {
     const all = await chrome.storage.local.get(null);
     localKeys = all && typeof all === 'object' ? Object.keys(all) : [];
   }
-  const saltKeys = [];
+  const saltKeys: any[] = [];
   localKeys.forEach(function (key) {
     if (typeof key !== 'string') return;
     if (key !== 'ss_salt' && key.indexOf('ss_salt:') !== 0) return;
@@ -3245,7 +3245,7 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
   // tab id, so the key was only ever a container for the id and every reader had
   // to know that `tabStamps[key]` was a tab id rather than a stamp. The pair is
   // kept as a pair.
-  const tabStamps = [];
+  const tabStamps: any[] = [];
   let rotatedTabs = 0;
   let preservedStale = 0;
   // B05: a frame of the rotated origin can live inside a tab whose top-level
@@ -3286,7 +3286,7 @@ async function rotateOriginSaltInner(origin: string, context?): Promise<void> {
   // touched it. Each stamp now goes through that tab's own chain, and the value
   // it writes is re-read inside the critical section so a report that queued
   // AHEAD of this write is honoured instead of overwritten.
-  const stampWrites = [];
+  const stampWrites: any[] = [];
   tabStamps.forEach(function (target) {
     stampWrites.push(queueTabStamp(target.tabId, async function () {
       const fresh = await chrome.storage.session.get([target.key]);
@@ -3411,7 +3411,7 @@ function isValidSaltHex (value) {
 // lifetime collapses the burst into one storage read; a failed attempt is
 // dropped from the cache so the next frame retries instead of inheriting a
 // rejected promise forever.
-let installSaltRequest = null;
+let installSaltRequest: any = null;
 
 // BUG-19: single-flight is not enough on its own - the READ also has to be
 // outside the rotation queue. A rotation legitimately takes longer than the 2 s
@@ -3662,7 +3662,7 @@ async function reloadTabsWithConcurrency(tabs, limit = 6) {
       } catch (_) { /* tab disappeared or is not reloadable */ }
     }
   }
-  const lanes = [];
+  const lanes: any[] = [];
   for (let i = 0; i < Math.min(limit, tabs.length); i++) lanes.push(lane());
   await Promise.all(lanes);
   return reloaded;
@@ -3681,7 +3681,7 @@ async function reloadStaleTabs() {
   // the worker mid-loop.
   const keys = tabs.map((tab) => TAB_STAMP_PREFIX + tab.id);
   const stamps = await chrome.storage.session.get(keys);
-  const stale = [];
+  const stale: any[] = [];
   for (const tab of tabs) {
     const stamped = stamps[TAB_STAMP_PREFIX + tab.id];
     if (typeof stamped !== 'number' || stamped >= generation) continue;
