@@ -1196,7 +1196,7 @@ export async function run (h) {
   const injectorCode = vh.dropComments(injector);
   h.assert('the realm install latch is closure state, not a page-visible property',
     /let realmInstalled = false;/.test(injectorCode) &&
-      /if \(realmInstalled && installAnyProtection\) return;/.test(injectorCode) &&
+      /if \(ssInitialized && \(installAnyProtection \|\| !anyProtection\)\) return \{ accepted: false, reason: 'latched' \};/.test(injectorCode) &&
       !/__ssRealm/.test(injectorCode) &&
       !/shapeshift-realm-guard/.test(injectorCode),
     'the latch is still an own property of window, so a page can see it');

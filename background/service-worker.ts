@@ -559,6 +559,16 @@ function handleMessage (message, sender, sendResponse) {
     return true;
   }
 
+  // B01: authenticated MAIN-world config delivery. The sender is an extension
+  // content script in the target frame; the page can observe window messages
+  // and transferred ports but cannot observe executeScript arguments.
+  if (message.type === 'SS_DELIVER_MAIN_CONFIG') {
+    respond(deliverMainConfig(sender, message.payload, message.proof), sendResponse,
+      '[ShapeShift] SS_DELIVER_MAIN_CONFIG failed:',
+      function (result) { return result; });
+    return true;
+  }
+
   // BUG-16: Chromium never injects a `world: "MAIN"` content script into a
   // frame whose document has an opaque origin, so an `about:blank`/`srcdoc`
   // iframe kept the real device. The ISOLATED bootstrap in those frames (which
@@ -1805,6 +1815,39 @@ async function pruneMainInjectStamps () {
     if (stale.length > 0) await chrome.storage.session.remove(stale);
   } catch (_) {
     // Best effort.
+  }
+}
+
+async function deliverMainConfig(sender, payload, proof) {
+  if (!sender || !sender.tab || typeof sender.frameId !== 'number') {
+    return { success: false, accepted: false, error: 'no target frame' };
+  }
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+    return { success: false, accepted: false, retry: true, error: 'scripting unavailable' };
+  }
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: sender.tab.id, frameIds: [sender.frameId] },
+      world: 'MAIN',
+      args: [payload, proof],
+      func: (payload, proof) => {
+        const receiver = (globalThis as any).ssDeliverPageHooks;
+        if (typeof receiver !== 'function') {
+          return { accepted: false, retry: true, reason: 'not-ready' };
+        }
+        return receiver(payload, proof);
+      }
+    });
+    const result = results && results[0] && results[0].result;
+    if (result && result.accepted) return { success: true, accepted: true };
+    return {
+      success: false,
+      accepted: false,
+      retry: !!(result && result.retry),
+      reason: result && result.reason
+    };
+  } catch (e) {
+    return { success: false, accepted: false, retry: true, error: errorText(e) };
   }
 }
 
