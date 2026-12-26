@@ -426,6 +426,15 @@ function handleMessage (message, sender, sendResponse) {
     // marks itself (`protocol: 1`, set by content/stats_tracker.js). The
     // ISOLATED install report from content_main.js carries no protocol and is
     // the only report that may describe what was installed or clear a failure.
+    if (sender && sender.tab && message.pageDerived !== true && message.protocol !== 1) {
+      recordTabHealth(sender.tab.id, {
+        origin: normalizeOrigin(sender.tab.url) || null,
+        status: diagnosticCount(message.failed) > 0 ? 'failed' : 'protected',
+        failed: diagnosticCount(message.failed),
+        total: diagnosticCount(message.total),
+        failedSurfaces: sanitizeSurfaceLabels(message.failedSurfaces)
+      });
+    }
     respond(reportHookStatus(message.failed, message.total, message.origin, message.top, message.surfaces, message.failedSurfaces, message.pageDerived === true || message.protocol === 1), sendResponse,
       'Failed to record hook status:',
       function (diagnostics) { return diagnosticsReply(diagnostics); });
@@ -461,6 +470,13 @@ function handleMessage (message, sender, sendResponse) {
     return true;
   }
 
+  if (message.type === 'GET_TAB_HEALTH') {
+    if (isWebTabSender(sender)) return refuseMessage(sendResponse, 'extension-page-only');
+    respond(readTabHealth(), sendResponse, 'Failed to read tab health:',
+      function (tabs) { return { success: true, tabs: tabs }; });
+    return true;
+  }
+
   // IMPROVEMENTS-L3: the Options pane's "Clear diagnostics" used to remove the
   // key straight out of storage.session, which made a second writer of a key the
   // contract assigns to this worker alone (AGENTS.md section 6) and raced an
@@ -489,6 +505,15 @@ function handleMessage (message, sender, sendResponse) {
     // it gets the same two-profile reduction as every other page field: a
     // content script's label is clamped, and an extension page's is kept as it
     // always was.
+    if (sender && sender.tab) {
+      recordTabHealth(sender.tab.id, {
+        origin: normalizeOrigin(reportedOrigin(message.origin, sender)) || null,
+        status: 'failed',
+        failed: 1,
+        total: 0,
+        reason: boundedBootstrapReason(message.reason)
+      });
+    }
     respond(reportBootstrapFailure(message.reason, reportedOrigin(message.origin, sender), isTabSender(sender)), sendResponse,
       'Failed to record bootstrap failure:',
       function (diagnostics) { return diagnosticsReply(diagnostics); });
@@ -868,6 +893,31 @@ function originEnabled (entry: any, now?: number): boolean {
 // and when. Lives in storage.session so it is per-browser-session state, never
 // synced and never written to disk; the badge is the user-visible part.
 const DIAGNOSTICS_KEY = 'ss_diagnostics';
+// F06: per-tab protection state, written only by this worker from ISOLATED
+// reports. Short-lived (one browser session) and keyed by tab id.
+const TAB_HEALTH_KEY = 'ss_tab_health';
+
+async function recordTabHealth (tabId, patch) {
+  if (tabId === null || tabId === undefined) return;
+  try {
+    const stored = await chrome.storage.session.get([TAB_HEALTH_KEY]);
+    const map = stored && stored[TAB_HEALTH_KEY] && typeof stored[TAB_HEALTH_KEY] === 'object'
+      ? Object.assign({}, stored[TAB_HEALTH_KEY]) : {};
+    map[String(tabId)] = Object.assign({}, map[String(tabId)] || {}, patch, {
+      updatedAt: new Date().toISOString()
+    });
+    await chrome.storage.session.set({ [TAB_HEALTH_KEY]: map });
+  } catch (_) { /* health display is best effort */ }
+}
+
+async function readTabHealth () {
+  try {
+    const stored = await chrome.storage.session.get([TAB_HEALTH_KEY]);
+    const map = stored && stored[TAB_HEALTH_KEY] && typeof stored[TAB_HEALTH_KEY] === 'object'
+      ? stored[TAB_HEALTH_KEY] : {};
+    return map;
+  } catch (_) { return {}; }
+}
 
 // CORE-10: three worker paths (hook status, bootstrap failure, worker error)
 // merged into this one session key with their own read-modify-write, so two

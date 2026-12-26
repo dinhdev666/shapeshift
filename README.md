@@ -249,6 +249,7 @@ Because the same inputs always produce the same outputs, a site sees a stable de
 | `ssConfigResetAt` | ISO timestamp of the last deliberate "Reset all", cleared by the next save | options page |
 | `ss_salt_generation` | integer generation counter (local) | service worker (bfcache guard) |
 | `ss_tab_gen_<tabId>` | integer generation stamp (session) | service worker (bfcache guard) |
+| `ss_tab_health` | per-tab protection report (session) | service worker (from isolated hook/bootstrap reports) |
 | `ss_inject_<documentId>` | short-lived injection marker (session) | service worker (dedupes one opaque-origin document) |
 
 An origin missing from `ss_site_settings` is protected; pausing is recorded

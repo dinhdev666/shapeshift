@@ -266,7 +266,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Worker shim hiện chỉ che `navigator`/`Intl`/`Date`; worker dùng OffscreenCanvas, `getImageData`, `convertToBlob` hoặc WebGL có thể quan sát giá trị thật, tạo lệch giữa page và worker.
 - **Hướng xử lý:** Bổ sung patch tương ứng cho OffscreenCanvas/WebGL trong worker shim, dùng cùng seed/PRNG và bảng surface hiện có; thêm test khẳng định giá trị worker khớp page theo cùng config.
 
-### [ ] F06 — Trạng thái bảo vệ theo tab và cảnh báo hook không cài được
+### [x] F06 — Trạng thái bảo vệ theo tab và cảnh báo hook không cài được
 
 - **Vị trí:** `background/service-worker.ts` (theo dõi `ss_tab_gen_*`, diagnostics), `popup/popup.ts`, `options/options.ts`.
 - **Vấn đề:** Diagnostics hiện chủ yếu ở mức phiên/cửa sổ; người dùng khó biết ngay tab nào đang không được bảo vệ do bootstrap/challenge/lỗi hook.

@@ -564,6 +564,33 @@ async function loadDiagnostics (): Promise<void> {
   } catch (_) {
     // diagnostics optional; never break the popup
   }
+  // F06: the aggregate failure count does not say whether THIS tab is the one
+  // without protection. Ask for the worker's sanitised per-tab record and show
+  // a tab-specific warning even when another tab loaded cleanly.
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tabId = tabs && tabs[0] && tabs[0].id;
+    if (tabId !== undefined && tabId !== null) {
+      const res = await chrome.runtime.sendMessage({ type: 'GET_TAB_HEALTH' });
+      const health = res && res.success && res.tabs && res.tabs[String(tabId)];
+      if ($('tabHealthStatus')) {
+        if (!health) {
+          $('tabHealthStatus').textContent = 'No report yet';
+        } else if (health.status === 'protected') {
+          $('tabHealthStatus').textContent = 'Protected';
+        } else {
+          $('tabHealthStatus').textContent = health.reason
+            ? 'Not protected - ' + health.reason
+            : 'Failed hooks: ' + formatCount(health.failed || 1);
+        }
+      }
+      if (health && health.status !== 'protected' && $('failedHooksSection')) {
+        $('failedHooksSection').hidden = false;
+      }
+    }
+  } catch (_) {
+    // tab-status query is optional; never break the popup
+  }
 }
 
 // Feature 5.7: the countdown used to be painted once, the moment the popup
