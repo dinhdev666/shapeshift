@@ -172,7 +172,7 @@ export async function serveFramePage(
 export async function reloadUnprotected(page: Page): Promise<void> {
   await page.reload();
   await page.waitForLoadState('load');
-  await page.waitForTimeout(500);
+  await page.waitForFunction(() => document.readyState === 'complete');
 }
 
 /**
@@ -242,22 +242,24 @@ export async function setSiteEnabled(
   enabled: boolean
 ): Promise<void> {
   const worker = await serviceWorker(context);
-  await worker.evaluate(
+  // I14: write through the same serialized delta protocol the popup uses.
+  const reply = await worker.evaluate(
     async ({ target, on }) => {
-      const stored = await chrome.storage.local.get('ss_site_settings');
-      const store = Object.assign({}, stored.ss_site_settings || {});
-      if (on) {
-        delete store[target];
-      } else {
-        store[target] = Object.assign({}, store[target] || {}, {
-          enabled: false,
-          reason: 'Paused by test',
-        });
-      }
-      await chrome.storage.local.set({ ss_site_settings: store });
+      return chrome.runtime.sendMessage(
+        on
+          ? { type: 'SS_UPDATE_SITE_SETTING', origin: target, clear: true }
+          : {
+              type: 'SS_UPDATE_SITE_SETTING',
+              origin: target,
+              patch: { enabled: false, reason: 'Paused by test' },
+            }
+      );
     },
     { target: origin, on: enabled }
   );
+  if (!reply || (reply as { success?: boolean }).success !== true) {
+    throw new Error('setSiteEnabled refused: ' + JSON.stringify(reply));
+  }
 }
 
 /**
