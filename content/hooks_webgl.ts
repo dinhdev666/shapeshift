@@ -254,7 +254,7 @@
               return nativeGetter.call(this);
             }
           };
-          const wrapper = Object.getOwnPropertyDescriptor(holder, key).get;
+          const wrapper = Object.getOwnPropertyDescriptor(holder, key)!.get;
           Object.defineProperty(PrecisionProto, key, {
             get: wrapper,
             enumerable: desc.enumerable,

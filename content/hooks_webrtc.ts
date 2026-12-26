@@ -141,7 +141,7 @@
               // SDP is CRLF-terminated; split on both terminators and re-emit
               // CRLF so the scrubbed description keeps the native shape.
               const lines = modifiedSdp.split(/\r?\n/);
-              const kept = [];
+              const kept: string[] = [];
               let removed = 0;
               for (const line of lines) {
                 if (/^a=candidate:/.test(line) && (/ typ host( |$)/.test(line) || / typ srflx( |$)/.test(line))) {

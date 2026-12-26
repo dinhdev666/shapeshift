@@ -21,7 +21,7 @@
     touchReads: 0
   };
 
-  let flushTimeout = null;
+  let flushTimeout: any = null;
   // GAP-45: `pagehide` and `beforeunload` both fire on a normal teardown and each
   // one called flushStats(), so a pending batch was posted twice and every
   // counter the popup shows read exactly 2x. The guard is the batch IDENTITY, not
@@ -37,7 +37,7 @@
   // subtracts their counts from the batch it builds, so an overlapping flush
   // cannot re-post (and the worker cannot double-count) a delivery that is still
   // in flight. Usually empty; an entry lives only for one round trip.
-  const inFlightBatches = new Set();
+  const inFlightBatches = new Set<Record<string, number>>();
   // P2: 2 s per tab meant 20 open tabs sent 10 messages/s, each waking the
   // service worker for a storage read-modify-write. 15 s keeps the counters
   // useful while cutting the wakeups by ~7x; beforeunload still flushes.
@@ -65,7 +65,7 @@
 
   function sanitizeHookLabels (value) {
     if (!Array.isArray(value)) return [];
-    const labels = [];
+    const labels: string[] = [];
     for (let i = 0; i < value.length && labels.length < MAX_HOOK_LABELS; i++) {
       const raw = value[i];
       if (typeof raw !== 'string' || !HOOK_LABEL_RE.test(raw)) continue;
@@ -328,13 +328,13 @@
   // openMainBridge() runs, and never a `globalThis` member, so the page cannot
   // name it - only the accessor published on ssStatsTracker can hand out the far
   // end, and it hands it to content/bootstrap.js exactly once.
-  let mainPort = null;
+  let mainPort: MessagePort | null = null;
 
   // FEAT-03: the listeners `onMainMessage` registers, and the request side of
   // the same private channel. Both are deliberately tiny and additive: no
   // message that existed before this change is affected, and a realm that never
   // calls `onMainMessage` folds every message exactly as it did.
-  const mainMessageListeners = [];
+  const mainMessageListeners: Array<(data: any) => boolean | void> = [];
 
   /**
    * Claim MAIN→ISOLATED messages on the private bridge.

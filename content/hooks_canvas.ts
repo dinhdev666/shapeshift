@@ -186,11 +186,11 @@
       // wrapper would stack a second noise pass on top of the first. Null when a
       // previous install already wrapped the reader.
       const rawOffscreenGetImageData = offscreenCtxProto &&
-        offscreenCtxProto.getImageData &&
+        typeof offscreenCtxProto.getImageData === 'function' &&
         !(globalThis.ssStealth && globalThis.ssStealth.isPatched(offscreenCtxProto))
         ? offscreenCtxProto.getImageData
         : null;
-      if (offscreenCtxProto && offscreenCtxProto.getImageData) {
+      if (offscreenCtxProto && typeof offscreenCtxProto.getImageData === 'function') {
         if (globalThis.ssStealth && globalThis.ssStealth.isPatched(offscreenCtxProto)) {
           // already installed
         } else {
@@ -222,7 +222,7 @@
       const offscreenTwoD = new WeakSet();
       const offscreenCanvasCtor = globalThis.OffscreenCanvas;
       if (offscreenCanvasCtor && offscreenCanvasCtor.prototype &&
-          offscreenCanvasCtor.prototype.convertToBlob &&
+          typeof offscreenCanvasCtor.prototype.convertToBlob === 'function' &&
           !(globalThis.ssStealth && globalThis.ssStealth.isPatched(offscreenCanvasCtor.prototype))) {
         if (globalThis.ssStealth) globalThis.ssStealth.markPatched(offscreenCanvasCtor.prototype);
         const offscreenCanvasProto = offscreenCanvasCtor.prototype;
@@ -285,7 +285,7 @@
           // the twoDContexts note above. Passing willReadFrequently here would
           // also silently switch an existing canvas to software rendering.
           const ctx = twoDContexts.has(this) ? origGetContext.call(this, '2d') : null;
-          if (ctx && origGetImageData) {
+          if (ctx && typeof origGetImageData === 'function') {
             const snapshot = noisedCopyOf(ctx, this.width, this.height);
             const scratch = document.createElement('canvas');
             scratch.width = this.width;
@@ -319,7 +319,7 @@
         try {
           globalThis.ssHookTrack('canvasReads');
           const ctx = twoDContexts.has(this) ? origGetContext.call(this, '2d') : null;
-          if (ctx && origGetImageData) {
+          if (ctx && typeof origGetImageData === 'function') {
             const snapshot = noisedCopyOf(ctx, this.width, this.height);
             const scratch = document.createElement('canvas');
             scratch.width = this.width;

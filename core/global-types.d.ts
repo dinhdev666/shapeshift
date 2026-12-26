@@ -100,7 +100,7 @@ declare global {
     major: string; minor: string; build: string; patch: string; full: string
   } | null;
 
-  var ssHookInstallers: Array<(env?: ssHookEnv) => void>;
+  var ssHookInstallers: Array<(env?: any) => void>;
   // SHAPE-36: `unpatchAll()` was declared and never implemented - core/stealth.js
   // exposes isPatched/markPatched/cleanupGlobals, so a consumer
   // calling the declared entry point type-checked and threw.

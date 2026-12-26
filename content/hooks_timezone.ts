@@ -123,7 +123,7 @@
         return flags;
       };
 
-      const LOCALE_PROTOS = [];
+      const LOCALE_PROTOS: Array<{ name: string; proto: any; resolvedLocale: any }> = [];
       for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
         const ctorName = INTL_LOCALE_CONSTRUCTORS[i];
         const ctor = Intl[ctorName];

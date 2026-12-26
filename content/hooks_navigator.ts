@@ -30,7 +30,7 @@
     const safeWrap = (fn) => globalThis.ssHookWrap(fn, SURFACE, false);
 
     function defineGetter (obj, prop, getter, fallbackObj) {
-      let resistantGetter = null;
+      let resistantGetter: (() => any) | null = null;
       try {
         // Wrap getter with timing resistance
         resistantGetter = function() {
@@ -69,7 +69,7 @@
         // built out of the patch (AGENTS.md §3 rule 5).
         const nativeDescriptor = Object.getOwnPropertyDescriptor(obj, prop);
         Object.defineProperty(obj, prop, {
-          get: resistantGetter,
+          get: resistantGetter!,
           configurable: true,
           enumerable: nativeDescriptor ? nativeDescriptor.enumerable : false
         });
@@ -97,7 +97,7 @@
           }
         }
         if (globalThis.ssConfig && globalThis.ssConfig.debug) {
-          console.log('[shapeshift][navigator] could not patch', prop, e && e.message ? e.message : String(e));
+          console.log('[shapeshift][navigator] could not patch', prop, ((e as any) && (e as any).message ? (e as any).message : String(e)));
         }
       }
     }

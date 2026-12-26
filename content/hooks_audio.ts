@@ -37,7 +37,7 @@
       if (st === undefined) {
         const init = globalThis.ssFnvInit;
         const upd = globalThis.ssFnvUpdate;
-        st = (init && upd) ? upd(init(), seed + ':audio:ch:' + channel + ':') : null;
+        st = (typeof init === 'function' && typeof upd === 'function') ? upd(init(), seed + ':audio:ch:' + channel + ':') : null;
         prefixCache[channel] = st;
       }
       return st;
@@ -75,7 +75,7 @@
 
     function sampleNoise (channel, index) {
       const upd = globalThis.ssFnvUpdate;
-      const prefix = upd ? channelPrefix(channel) : null;
+      const prefix = typeof upd === 'function' ? channelPrefix(channel) : null;
       if (prefix === null) {
         const hash = globalThis.ssHashString;
         if (!hash) return noise(strength);
@@ -195,7 +195,7 @@
       };
 
       function makeView (live, base) {
-        let snapshot = null;
+        let snapshot: Float32Array | null = null;
         const methodCache = new Map();
         const leafCache = new Map();
 

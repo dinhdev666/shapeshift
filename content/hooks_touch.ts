@@ -177,7 +177,7 @@
       // touch/persona features this hook owns are evaluated: anything the
       // evaluator cannot parse exactly is left to the native MediaQueryList.
       function splitTopLevel (text, separator) {
-        const parts = [];
+        const parts: string[] = [];
         let depth = 0;
         let start = 0;
         for (let i = 0; i < text.length; i++) {
