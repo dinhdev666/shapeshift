@@ -1,0 +1,23 @@
+{
+  "//": "Strict-mode gate for the Node tooling modules already converted. Files under scripts/tests/ and the remaining tooling entry points listed in AGENTS.md section 7 are temporary exceptions until converted; tsconfig.scripts.json still type-checks them at the base level.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "types": ["node"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "include": [
+    "scripts/check-doc-links.ts",
+    "scripts/install-hooks.ts",
+    "scripts/lib/brand-spec.ts",
+    "scripts/lib/crc32.ts",
+    "scripts/lib/out-guard.ts",
+    "scripts/lib/watch-queue.ts",
+    "eslint.config.ts",
+    "playwright.config.ts"
+  ],
+  "exclude": ["dist/", "build/", "node_modules/"]
+}
