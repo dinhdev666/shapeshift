@@ -119,7 +119,7 @@
   // validates a COPY simply gets no carry-over, which is correct: that copy
   // never went through the guard.
   /** @type {WeakMap<object, string[]>} */
-  const normalizeRefusedKeys = new WeakMap();
+  const normalizeRefusedKeys = new WeakMap<object, string[]>();
 
   // Config schema version (Architecture §4). Storing the version lets a future
   // release migrate an old ssConfig instead of silently reading keys that no
@@ -171,7 +171,7 @@
     // because the migration step below may RETURN a different object, so the
     // carrier is attached to whatever object actually leaves this function.
     /** @type {string[]} */
-    const refused = [];
+    const refused: string[] = [];
     const refuse = (key: string): void => { if (refused.indexOf(key) === -1) refused.push(key); };
     // GAP-37: skip the names that would set a prototype instead of a key (the
     // Import path reaches this line with a JSON.parsed object that can carry
@@ -557,7 +557,7 @@
     } catch (_) { /* diagnostics are best-effort */ }
   };
 
-  let corruptPauseReported = null;
+  let corruptPauseReported: any = null;
   /**
    * Best-effort: report an unusable `pausedUntil` for the Diagnostics pane.
    * @param {unknown} raw - The stored pausedUntil value that failed to parse.
@@ -590,7 +590,7 @@
   // corruption is not swallowed by the first - the gate sits on the signature,
   // not on "have I ever reported".
   const MAX_REPORTED_INVALID_KEYS = 12;
-  let invalidKeysReported = null;
+  let invalidKeysReported: any = null;
   /**
    * Best-effort: report the keys ssValidateConfig refused, once per signature.
    * @param {string[]} dropped - Every dropped key, in discovery order.
@@ -617,7 +617,7 @@
    * @param {number} [now] - Epoch ms, injectable for tests.
    * @returns {boolean} True when protection is on for this origin.
    */
-  globalThis.ssOriginEnabled = function (entry: Record<string, unknown> | undefined, now?: number): boolean {
+  globalThis.ssOriginEnabled = function (entry: any, now?: number): boolean {
     // No entry at all is the normal, protected state (AGENTS.md §6).
     if (!entry || typeof entry !== 'object') return true;
     if (entry.enabled !== false) return true;
@@ -627,7 +627,7 @@
     // never silently lifted because the timestamp failed to parse. It is
     // reported instead, so the UI can explain the stuck pause.
     const until = entry.pausedUntil;
-    let untilMs = null;
+    let untilMs: number | null = null;
     if (typeof until === 'number' && Number.isFinite(until)) {
       untilMs = until;
     } else if (typeof until === 'string' && until !== '') {
@@ -691,7 +691,7 @@
     /** @type {Record<string, unknown>} */
     const valid = {} as Record<string, unknown>;
     /** @type {string[]} */
-    const dropped = [];
+    const dropped: string[] = [];
     // PROP-07/PROP-20: the keys ssNormalizeConfig refused are not visible to the
     // loop below - it deletes a shadowed alias and never copies an unsafe name -
     // so they enter the report here, from the carrier the normaliser left on this
@@ -847,7 +847,7 @@
    * @returns {{config: Record<string, unknown>, applied: string[], dropped: string[]}}
    *   The patched config plus which keys were applied and which were refused.
    */
-  globalThis.ssMergeOriginOverrides = function (base: Record<string, unknown>, overrides: Record<string, unknown>): {
+  globalThis.ssMergeOriginOverrides = function (base: Record<string, unknown>, overrides: any): {
     config: Record<string, unknown>;
     applied: string[];
     dropped: string[];
@@ -861,9 +861,9 @@
     // prototype.
     for (const k in src) { if (isSafeConfigKey(k)) out[k] = src[k]; }
     /** @type {string[]} */
-    const applied = [];
+    const applied: string[] = [];
     /** @type {string[]} */
-    const dropped = [];
+    const dropped: string[] = [];
     if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
       return { config: out, applied, dropped };
     }
@@ -1220,7 +1220,7 @@
    */
   const configRevision = (value: unknown): string | null => {
     try {
-      return revisionOf(value, 0, new Set());
+      return revisionOf(value, 0, new Set<object>());
     } catch (_) {
       return null;
     }
@@ -1234,7 +1234,7 @@
    *   validated: {valid: Record<string, unknown>,
    *   dropped: string[]}}} ConfigMemo */
   /** @type {ConfigMemo|null} */
-  let configMemo = null;
+  let configMemo: { revision: string | null; normalized: Record<string, unknown>; validated: { valid: Record<string, unknown>; dropped: string[] } } | null = null;
 
   /**
    * Load stored config from chrome.storage.local, merge with defaults.
@@ -1275,7 +1275,7 @@
         };
       }
       const validated = configMemo.validated;
-      const merged = /** @type {Record<string, unknown>} */ ({});
+      const merged: Record<string, unknown> = {};
       for (const k in defaultConfig) merged[k] = cloneGroup(defaultConfig[k]);
       for (const key in validated.valid) {
         const v = validated.valid[key];
