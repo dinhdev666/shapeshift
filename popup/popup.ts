@@ -62,7 +62,7 @@ type StorageData = Record<string, any>;
 
 type Protectable = boolean | 'unavailable';
 
-const $ = function (id: string): PopupElement | null { return document.getElementById(id) as PopupElement | null; };
+const $ = function (id: string): PopupElement { return document.getElementById(id) as PopupElement; };
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 function svgIcon (path: string): SVGSVGElement {
@@ -83,7 +83,7 @@ function svgIcon (path: string): SVGSVGElement {
 
 // IMP-08: the last storage failure, so a caller can toast the real reason
 // instead of a generic message. Set by storageSet(), read immediately after.
-let lastStorageError = null;
+let lastStorageError: string | null = null;
 
 // BUG-41: a raw storage read is data, not a promise about its shape. A string,
 // number or array stored under ss_site_settings would otherwise be spread into
@@ -127,7 +127,7 @@ function storageGet (keys: string | string[] | Record<string, unknown> | null): 
         resolve(r || {});
       });
     } catch (e) {
-      lastStorageError = (e && e.message) || String(e);
+      lastStorageError = (e && (e as any).message) || String(e);
       resolve({});
     }
   });
@@ -150,7 +150,7 @@ function storageSet (items: Record<string, unknown>): Promise<boolean> {
         resolve(true);
       });
     } catch (e) {
-      lastStorageError = (e && e.message) || String(e);
+      lastStorageError = (e && (e as any).message) || String(e);
       resolve(false);
     }
   });
@@ -183,7 +183,7 @@ async function writeSiteSettingsLocally (origins: Record<string, SsSiteSettingDe
           resolve(true);
         });
       } catch (e) {
-        lastStorageError = (e && e.message) || String(e);
+        lastStorageError = (e && (e as any).message) || String(e);
         resolve(false);
       }
     });
@@ -203,7 +203,7 @@ async function writeSiteSettingsLocally (origins: Record<string, SsSiteSettingDe
 async function writeSiteSettings (next: Record<string, any>, previous: Record<string, any>): Promise<boolean> {
   const origins = siteSettingDeltas(next, previous);
   if (Object.keys(origins).length === 0) return true;
-  let response = null;
+  let response: any = null;
   try {
     response = await new Promise(function (resolve) {
       chrome.runtime.sendMessage({ type: 'SS_UPDATE_SITE_SETTING', updates: origins }, function (reply) {
@@ -214,7 +214,7 @@ async function writeSiteSettings (next: Record<string, any>, previous: Record<st
       });
     });
   } catch (e) {
-    lastStorageError = (e && e.message) || String(e);
+    lastStorageError = (e && (e as any).message) || String(e);
     response = null;
   }
   if (response && response.success === true) {
@@ -268,7 +268,7 @@ function originEnabled (entry) {
 
 async function reloadRotationTabs (config: Record<string, any>): Promise<number> {
   if (config.reloadTabsOnRotation === false) return 0;
-  let tabs = [];
+  let tabs: any[] = [];
   try {
     tabs = config.rotationReloadScope === 'all'
       ? await chrome.tabs.query({})
@@ -313,7 +313,7 @@ async function runFallbackRotation (config: Record<string, any>): Promise<{ reco
     await applyLocalRotationState();
   } catch (e) {
     // The local rotation write is best effort; the reload below still happens.
-    lastStorageError = (e && e.message) || String(e);
+    lastStorageError = (e && (e as any).message) || String(e);
     recorded = false;
   }
 
@@ -597,8 +597,8 @@ async function loadDiagnostics (): Promise<void> {
 // opened, so it froze for as long as the popup stayed open. renderRotation()
 // is now split out of loadRotation() and re-run on a timer, so the label and
 // the progress bar actually tick.
-let rotationStatus = null;
-let rotationTimer = null;
+let rotationStatus: any = null;
+let rotationTimer: any = null;
 
 // --- rotation strip rendering (P-1) begin ---
 function renderRotation (): void {
@@ -790,7 +790,7 @@ async function main (): Promise<void> {
               resolve(true);
             });
           } catch (e) {
-            lastStorageError = (e && e.message) || String(e);
+            lastStorageError = (e && (e as any).message) || String(e);
             resolve(false);
           }
         });
