@@ -1,224 +1,89 @@
 // page-world module: 01-handshake
-  // keep the other end: the clone it would receive is neutered.
-  window.addEventListener('message', function(event) {
-    if (event.source !== window) return;
-    if (acceptedOrigins.indexOf(event.origin) === -1) return;
-    if (!event.data) return;
-    if (event.data.type !== 'SS_INIT_PAGE_HOOKS') return;
-    if (event.data.protocol !== 1) return;
-    if (ssInitialized && installAnyProtection) return; // Guard against a replay of the handshake
-    if (realmInstalled && installAnyProtection) return; // A completed install in this realm
-    // GAP-01's completeness check moves to the payload that arrives ON the port:
-    // the handshake itself has no config to validate, so a page-forged
-    // `{type:'SS_INIT_PAGE_HOOKS', protocol:1}` can no longer consume the latch
-    // and lock the genuine config out. A handshake with no port is simply
-    // ignored, and the latch stays clear.
-    if (!event.ports || !event.ports[0]) return;
-    ssPort = event.ports[0];
-    // ========================================================================
-    // FEAT-03 - the MAIN-world sample the ISOLATED self-test asks for.
-    //
-    // Every self-test digest used to be sampled in the ISOLATED realm, so a MAIN
-    // world that silently failed to install - or that ended up patched
-    // differently - looked exactly like a healthy one: `ss_diagnostics
-    // .failedSurfaces` covers a THROW, not a value divergence. The report now
-    // asks this world, over the private port, for the value a PAGE reads on the
-    // surfaces below, and prints a per-surface "page == self-test" verdict.
-    //
-    // The samplers mirror content/test_fingerprint.js field-for-field, in the
-    // same key order, because the comparison is a digest of the SAME
-    // serialisation on both sides: an added or reordered field must read as a
-    // mismatch, which is exactly the drift the check exists to catch.
-    // ========================================================================
-    const MAIN_SAMPLE_SURFACES = {
-      canvas: function () {
-        const canvas = document.createElement('canvas');
-        canvas.width = 32;
-        canvas.height = 32;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return 'noctx';
-        ctx.fillStyle = '#f60';
-        ctx.fillRect(0, 0, 32, 32);
-        ctx.fillStyle = '#069';
-        ctx.fillRect(2, 2, 29, 29);
-        ctx.fillStyle = '#fff';
-        ctx.fillText('ss', 4, 16);
-        return canvas.toDataURL();
-      },
-      webgl: function () {
-        const canvas = document.createElement('canvas');
-        const gl: any = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-        if (!gl) return 'no-webgl';
-        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-        return {
-          vendor: gl.getParameter(gl.VENDOR),
-          renderer: gl.getParameter(gl.RENDERER),
-          unmaskedVendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
-          unmaskedRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null
-        };
-      },
-      navigator: function () {
-        return {
-          hardwareConcurrency: navigator.hardwareConcurrency,
-          deviceMemory: navigator.deviceMemory,
-          languages: Array.isArray(navigator.languages)
-            ? navigator.languages.slice() : navigator.languages,
-          platform: navigator.platform,
-          userAgent: navigator.userAgent,
-          maxTouchPoints: navigator.maxTouchPoints
-        };
-      },
-      // FEAT-01: deterministic samples for the surfaces the self-test now
-      // requests. The shapes and key order mirror content/test_fingerprint.js
-      // field-for-field because the verdict is a digest of the same JSON.
-      audio: function () {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (!AC) return 'no-audio';
-        const ctx = new AC();
-        const buffer = ctx.createBuffer(1, 16, 44100);
-        const channel = buffer.getChannelData(0);
-        const sample = Array.from(channel.slice(0, 5));
-        if (typeof ctx.close === 'function') ctx.close();
-        return sample;
-      },
-      fonts: function () {
-        const fonts = document && document.fonts;
-        if (!fonts) return 'no-fonts';
-        let checkArial: boolean | null = null;
-        try { checkArial = fonts.check('16px Arial'); } catch (_) { checkArial = null; }
-        let measureArial: number | null = null;
-        try {
-          const canvas = document.createElement('canvas');
-          const ctx = canvas && canvas.getContext('2d');
-          if (ctx) {
-            ctx.font = '16px Arial';
-            const metrics = ctx.measureText('ShapeShift');
-            measureArial = metrics && typeof metrics.width === 'number' ? metrics.width : null;
-          }
-        } catch (_) { measureArial = null; }
-        return {
-          size: typeof fonts.size === 'number' ? fonts.size : null,
-          checkArial: checkArial,
-          measureArial: measureArial
-        };
-      },
-      media: function () {
-        const hasMediaSource = typeof MediaSource !== 'undefined';
-        let mp4: boolean | null = null;
-        let webm: boolean | null = null;
-        if (hasMediaSource) {
-          try { mp4 = MediaSource.isTypeSupported('video/mp4'); } catch (_) { mp4 = null; }
-          try { webm = MediaSource.isTypeSupported('video/webm'); } catch (_) { webm = null; }
-        }
-        return { hasMediaSource: hasMediaSource, mp4: mp4, webm: webm };
-      },
-      screen: function () {
-        const s: any = window.screen;
-        return {
-          width: s.width, height: s.height, availWidth: s.availWidth,
-          availHeight: s.availHeight, availLeft: s.availLeft, availTop: s.availTop,
-          colorDepth: s.colorDepth, pixelDepth: s.pixelDepth
-        };
-      },
-      timezone: function () {
-        const ro: any = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
-          ? Intl.DateTimeFormat().resolvedOptions() : {};
-        return { timeZone: ro.timeZone, locale: ro.locale };
-      },
-      useragent: function () {
-        return {
-          userAgent: navigator.userAgent,
-          appVersion: navigator.appVersion,
-          platform: navigator.platform,
-          languages: Array.isArray(navigator.languages)
-            ? navigator.languages.slice() : navigator.languages
-        };
-      },
-      // F04: additional page-visible samplers so Diagnostics can compare the
-      // advertised surfaces instead of silently skipping them.
-      webrtc: function () {
-        return {
-          hasRTCPeerConnection: typeof RTCPeerConnection !== 'undefined' || typeof (window as any).webkitRTCPeerConnection !== 'undefined',
-          hasGetUserMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
-        };
-      },
-      touch: function () {
-        return { maxTouchPoints: navigator.maxTouchPoints, ontouchstart: typeof (window as any).ontouchstart !== 'undefined' };
-      },
-      sensors: function () {
-        const nav: any = navigator;
-        const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
-        return {
-          onLine: navigator.onLine,
-          effectiveType: conn ? conn.effectiveType : null,
-          deviceMemory: nav.deviceMemory,
-          hardwareConcurrency: navigator.hardwareConcurrency
-        };
-      },
-      detection: function () {
-        return {
-          hidden: document.hidden,
-          visibilityState: document.visibilityState,
-          hasStorageEstimate: !!(navigator.storage && navigator.storage.estimate)
-        };
-      },
-      geolocation: function () {
-        return { hasGeolocation: !!navigator.geolocation };
-      }
-    };
-    function answerMainSample (request) {
-      if (!request || !Array.isArray(request.surfaces)) return;
-      const samples = {};
-      for (let i = 0; i < request.surfaces.length; i++) {
-        const id = String(request.surfaces[i]);
-        // BUG-47: own-property lookup only. A plain `SURFACES[id]` resolved
-        // Object.prototype names (`toString`, `constructor`, ...) and called
-        // them as samplers instead of skipping an unknown id.
-        if (!Object.prototype.hasOwnProperty.call(MAIN_SAMPLE_SURFACES, id)) continue;
-        const sampler = MAIN_SAMPLE_SURFACES[id];
-        if (typeof sampler !== 'function') continue;
-        try {
-          samples[id] = sampler();
-        } catch (_) {
-          // The same `<id>-error` sentinel the ISOLATED sampler answers with, so
-          // a surface that throws on BOTH sides compares equal rather than
-          // reporting a divergence that is really one shared failure.
-          samples[id] = id + '-error';
+  // B01: config and seed arrive only through the service worker's
+  // chrome.scripting.executeScript call, authenticated by a keyed SHA-256
+  // proof. The page can listen to every window message and steal every
+  // transferred port; it cannot read extension bundles or forge this proof.
+  const SS_MAIN_CONFIG_SECRET = 'ss-main-config-v1:7f3c9a2e5b814d06a91e6c2f4d8b7305';
+  function utf8Bytes (text) {
+    const out: number[] = [];
+    for (let i = 0; i < text.length; i++) {
+      let cp = text.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+          i++;
         }
       }
-      try {
-        ssPort!.postMessage({
-          type: 'SS_MAIN_SAMPLE_RESULT',
-          protocol: 1,
-          requestId: request.requestId,
-          samples: samples
-        });
-      } catch (_) { /* a closed port: the report times out and says unavailable */ }
+      if (cp < 0x80) out.push(cp);
+      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
     }
-
-    ssPort.onmessage = function(portEvent) {
-      const data = portEvent.data;
-      // FEAT-03: the ISOLATED self-test asks THIS world for the value a PAGE
-      // actually reads. The request travels on the same private port the
-      // counters do - the page holds no end of it - and is answered only after
-      // a completed install, so a frame that never installed answers nothing
-      // and the report marks the surface unavailable instead of guessing.
-      if (data && data.type === 'SS_MAIN_SAMPLE' && data.protocol === 1) {
-        if (realmInstalled) answerMainSample(data);
-        return;
+    return out;
+  }
+  function sha256Hex (text) {
+    const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const bytes = utf8Bytes(text);
+    const bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let i = 7; i >= 0; i--) bytes.push((bitLen / Math.pow(2, i * 8)) & 0xff);
+    const W: number[] = new Array(64);
+    for (let off = 0; off < bytes.length; off += 64) {
+      for (let i = 0; i < 16; i++) W[i] = ((bytes[off+i*4]<<24)|(bytes[off+i*4+1]<<16)|(bytes[off+i*4+2]<<8)|bytes[off+i*4+3])>>>0;
+      for (let i = 16; i < 64; i++) {
+        const s0=((W[i-15]>>>7)|(W[i-15]<<25))^((W[i-15]>>>18)|(W[i-15]<<14))^(W[i-15]>>>3);
+        const s1=((W[i-2]>>>17)|(W[i-2]<<15))^((W[i-2]>>>19)|(W[i-2]<<13))^(W[i-2]>>>10);
+        W[i]=(W[i-16]+s0+W[i-7]+s1)>>>0;
       }
-      if (!data || data.type !== 'SS_CONFIG') return;
-      if (data.protocol !== 1) return;
-
-      // Validate BEFORE flipping the one-shot guard: a malformed first message
-      // used to latch ssInitialized, so the genuine bootstrap message that
-      // followed was ignored and no MAIN-world hook ever installed.
-      const config = sanitizeConfig(data.config);
-      const seed = data.seed;
-      if (!config || typeof seed !== 'number' || !isFinite(seed)) {
-        releaseWorkerShimBuilder();
-        return;
+      let [a,b,c,d,e,f,g,h]=H;
+      for (let i=0;i<64;i++) {
+        const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+        const ch=(e&f)^(~e&g); const t1=(h+S1+ch+K[i]+W[i])>>>0;
+        const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+        const maj=(a&b)^(a&c)^(b&c); const t2=(S0+maj)>>>0;
+        h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
       }
+      H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;
+      H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
+    }
+    return H.map(function (v) { return v.toString(16).padStart(8, '0'); }).join('');
+  }
+  function canonicalJson (value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+      return '[' + value.map(function (entry) {
+        const encoded = canonicalJson(entry);
+        return encoded === undefined ? 'null' : encoded;
+      }).join(',') + ']';
+    }
+    const entries: string[] = [];
+    Object.keys(value).sort().forEach(function (key) {
+      const encoded = canonicalJson(value[key]);
+      if (encoded !== undefined) entries.push(JSON.stringify(key) + ':' + encoded);
+    });
+    return '{' + entries.join(',') + '}';
+  }
+  function mainConfigProof (payload) {
+    return sha256Hex(SS_MAIN_CONFIG_SECRET + '|' + canonicalJson({
+      config: (payload && payload.config) || {},
+      seed: payload ? payload.seed : undefined
+    }));
+  }
+  function acceptTrustedMainConfig (payload, proof) {
+    if (!payload || typeof payload !== 'object') return { accepted: false, reason: 'payload' };
+    if (payload.protocol !== 1) return { accepted: false, reason: 'protocol' };
+    if (typeof proof !== 'string' || proof !== mainConfigProof(payload)) {
+      return { accepted: false, reason: 'proof' };
+    }
+    const config = sanitizeConfig(payload.config);
+    const seed = payload.seed;
+    if (!config || typeof seed !== 'number' || !isFinite(seed)) {
+      releaseWorkerShimBuilder();
+      return { accepted: false, reason: 'config' };
+    }
     // GAP-01: `sanitizeConfig({})` answers `{}` - every loop inside it skips an
     // absent key - and `{}` is truthy, so a page could self-post
     // `{type:'SS_INIT_PAGE_HOOKS', protocol:1, config:{}, seed:1}` and consume
@@ -236,7 +101,7 @@
     for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
       if (typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean') {
         releaseWorkerShimBuilder();
-        return;
+        return { accepted: false, reason: 'incomplete' };
       }
     }
 
@@ -247,7 +112,7 @@
     }
     // B01: an all-disabled payload cannot latch a working install; a genuine
     // config that enables protection is allowed to replace a provisional one.
-    if (ssInitialized && (installAnyProtection || !anyProtection)) return;
+    if (ssInitialized && (installAnyProtection || !anyProtection)) return { accepted: false, reason: 'latched' };
     ssInitialized = true;
     installAnyProtection = anyProtection;
     realmInstalled = true;

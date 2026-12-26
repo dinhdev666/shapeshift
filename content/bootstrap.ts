@@ -743,17 +743,19 @@
       // path and leave the other answering an older payload. It is a builder, not
       // a shared object: each call still produces a fresh message, exactly as the
       // two inline literals did.
-      const buildConfigMessage = () => ({
-        type: 'SS_CONFIG',
+      const trustedPayload = {
         protocol: 1,
         config: config,
         seed: seed
-      });
+      };
+      const trustedProof = typeof globalThis.ssSignMainConfig === 'function'
+        ? globalThis.ssSignMainConfig(trustedPayload)
+        : '';
       const tracker = globalThis.ssStatsTracker;
       const mainPort = typeof MessageChannel === 'undefined' || !tracker ||
         typeof tracker.openMainBridge !== 'function'
         ? null
-        : tracker.openMainBridge(buildConfigMessage());
+        : tracker.openMainBridge();
       const initMessage = {
         type: 'SS_INIT_PAGE_HOOKS',
         protocol: 1
@@ -766,8 +768,40 @@
       // a port (IMP-16's direction).
       window.postMessage(initMessage, postTarget, mainPort ? [mainPort] : []);
 
+      // B01: config and seed travel ONLY through the service worker and a
+      // chrome.scripting.executeScript call authenticated by a keyed proof.
+      // The page cannot intercept executeScript arguments or forge the proof.
+      const RETRY_DELAYS = [0, 120, 350, 800, 1500];
+      let configDelivered = false;
+      let configAttempt = 0;
+      const deliverConfig = function () {
+        if (configDelivered) return;
+        try {
+          if (typeof chrome === 'undefined' || !chrome.runtime ||
+              typeof chrome.runtime.sendMessage !== 'function') return;
+          chrome.runtime.sendMessage({
+            type: 'SS_DELIVER_MAIN_CONFIG',
+            payload: trustedPayload,
+            proof: trustedProof
+          }, function (response) {
+            if (chrome.runtime.lastError) { /* retry below */ }
+            if (response && response.accepted) {
+              configDelivered = true;
+              if (config.debug) {
+                console.log('[shapeshift][bootstrap] Delivered config to MAIN world through the extension channel');
+              }
+              return;
+            }
+            if (configAttempt < RETRY_DELAYS.length) {
+              setTimeout(deliverConfig, RETRY_DELAYS[configAttempt++]);
+            }
+          });
+        } catch (_) { /* unit harness without runtime messaging */ }
+      };
+      deliverConfig();
+
       if (config.debug) {
-        console.log('[shapeshift][bootstrap] Sent config to page-world injector over a private port');
+        console.log('[shapeshift][bootstrap] Sent stats bridge to page-world injector');
       }
 
       // BUG-16: Chromium does not inject a `world: "MAIN"` content script into
@@ -785,7 +819,6 @@
             if (chrome.runtime.lastError) { /* worker gone; the posts below still run */ }
           });
         } catch (_) { /* no runtime (unit harness): retries below still run */ }
-        const RETRY_DELAYS = [0, 120, 350, 800, 1500];
         RETRY_DELAYS.forEach(function (delay) {
           setTimeout(function () {
             try {
@@ -794,8 +827,9 @@
               // MAIN world a dead end and the handshake would be lost for good.
               const retry = !tracker || typeof tracker.openMainBridge !== 'function'
                 ? null
-                : tracker.openMainBridge(buildConfigMessage());
+                : tracker.openMainBridge();
               window.postMessage(initMessage, postTarget, retry ? [retry] : []);
+              deliverConfig();
             } catch (_) { /* detached */ }
           }, delay);
         });

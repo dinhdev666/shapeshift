@@ -29,6 +29,7 @@ import { HOSTS, SEED } from '../lib/fixtures.ts';
 // the same handshake mainworld.ts does and reuses its port stub rather than
 // keeping a second spelling of it.
 import { makePortPair } from './mainworld.ts';
+import { mainConfigProof } from '../lib/handshake-fixture.ts';
 
 export const name = 'shared persona record';
 
@@ -325,12 +326,8 @@ function buildInjectorRealm (root, config, host?, seed?, withZone?) {
       data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 },
       ports: [pair.remote]
     });
-    pair.local.postMessage({
-      type: 'SS_CONFIG',
-      protocol: 1,
-      config: config,
-      seed: handshakeSeed
-    });
+    const payload = { protocol: 1, config, seed: handshakeSeed };
+    (innerGlobal as any).ssDeliverPageHooks(payload, mainConfigProof(payload));
   };
   return { sandbox, dispatch, logs };
 }
