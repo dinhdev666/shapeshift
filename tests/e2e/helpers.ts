@@ -323,9 +323,9 @@ export async function canvasFingerprint(page: Page): Promise<string> {
     canvas.height = 50;
     document.body.appendChild(canvas);
     const ctx = canvas.getContext('2d');
-    ctx.textBaseline = 'top';
-    ctx.font = '14px Arial';
-    ctx.fillText('ShapeShift fingerprint probe', 2, 2);
+    ctx!.textBaseline = 'top';
+    ctx!.font = '14px Arial';
+    ctx!.fillText('ShapeShift fingerprint probe', 2, 2);
     return canvas.toDataURL();
   });
 }
