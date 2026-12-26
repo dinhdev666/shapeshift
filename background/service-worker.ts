@@ -820,6 +820,9 @@ chrome.commands.onCommand.addListener((command) => {
         if (entry && entry.rotationHours != null) await rearmRotationAlarm('shortcut toggle');
 
         try {
+          if (!chrome.notifications || typeof chrome.notifications.create !== 'function') {
+            throw new Error('notifications permission not granted');
+          }
           await chrome.notifications.create(PROTECTION_NOTIFICATION_ID, {
             type: 'basic',
             iconUrl: 'images/icon48.png',
@@ -3087,6 +3090,9 @@ async function rotateFingerprintNowInner(context?) {
     // in the Options copy.
     if (cfg.clearSiteDataOnRotation === true) {
       try {
+        if (!chrome.browsingData || typeof chrome.browsingData.remove !== 'function') {
+          throw new Error('browsingData permission not granted');
+        }
         // A1: this call used to pass only `originTypes: { unprotectedWeb: true }`,
         // which means "every site in the profile". One opt-in rotation therefore
         // signed the user out of every service and dropped the whole HTTP cache,

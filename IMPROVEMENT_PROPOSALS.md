@@ -154,7 +154,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** `pnpm run typecheck` pass nhưng không bắt lỗi nullability hoặc `any` ngầm, làm giảm giá trị của việc chuyển sang TypeScript.
 - **Hướng xử lý:** Bật tối thiểu `noImplicitAny`; sau đó bật `strict` theo từng thư mục/ưu tiên (`core`, `ui`, `background`, `content`, `scripts`) với danh sách ngoại lệ tạm thời nếu cần. Thêm gate CI theo mức đã đạt.
 
-### [ ] I06 — Siết CSP và giảm quyền xin cấp phát
+### [x] I06 — Siết CSP và giảm quyền xin cấp phát
 
 - **Vị trí:** `manifest.json:11-19`, `manifest.json:145-147`.
 - **Vấn đề:** CSP chưa có `default-src`/`connect-src 'none'`, nên tuyên bố offline chủ yếu dựa vào kỷ luật mã. Đồng thời `browsingData` và `notifications` được xin vô điều kiện dù chỉ dùng cho tính năng người dùng bật.
