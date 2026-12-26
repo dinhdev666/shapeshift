@@ -3124,7 +3124,7 @@ section('storage contract');
 // remaining use is the startup sweep that removes it from a profile that still
 // holds the old array. It stays in this set so that sweep is a known key rather
 // than a contract violation.
-const ALLOWED_KEYS = new Set(['ssConfig', 'ss_salt', 'ss_salt:', 'ss_stats', 'ss_site_settings', 'ss_rotation_info', 'ss_rotation_history', 'ss_diagnostics', 'ss_salt_generation', 'ssConfigResetAt']);
+const ALLOWED_KEYS = new Set(['ssConfig', 'ss_salt', 'ss_salt:', 'ss_stats', 'ss_site_settings', 'ss_rotation_info', 'ss_rotation_history', 'ss_diagnostics', 'ss_salt_generation', 'ss_tab_health', 'ssConfigResetAt']);
 // Keys constructed by appending a variable suffix (e.g. ss_tab_gen_<tabId>).
 // SHAPE-29: 'ss_inject_' was missing while background/service-worker.js wrote
 // `MAIN_INJECT_STAMP_PREFIX + documentId`, i.e. `ss_inject_<documentId>`. The
