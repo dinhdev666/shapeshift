@@ -115,6 +115,11 @@
           // which is what the page also reports.
           locale: languageSurfaceOn ? (persona.locale || workerLanguages[0]) : undefined,
           timeZone: zoneSurfaceOn ? persona.zone : undefined,
+          // F05: worker-realm canvas/WebGL mirror the page's seed and GPU profile.
+          canvas: config.enableCanvasProtection
+            ? { seed: seed, strength: config.canvasNoiseStrength ?? 2 }
+            : undefined,
+          webgl: config.enableWebGlProtection ? workerGlProfile : undefined,
           zoneLabel: zoneSurfaceOn && typeof ssDateZoneLabel === 'string' ? ssDateZoneLabel : '',
           // IMP-05: the per-offset labels, so the shim can answer the label that
           // matches the date it is asked about instead of the install instant.
