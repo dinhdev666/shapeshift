@@ -1,0 +1,290 @@
+// page-world module: 10-fonts
+    // ========================================================================
+    // FONT HOOKS (MAIN world)
+    // ========================================================================
+    if (config.enableFontProtection) {
+      try {
+        const fontSeed = seed >>> 0;
+        const CanvasProto = CanvasRenderingContext2D.prototype;
+
+        // FEAT-01 / ORACLE-14 (font-list masking): the installed-font list is
+        // one of the most identifying surfaces left, and the two hooks below
+        // disagreed with each other. `check()` flipped 10 % of the host's
+        // answers absent -> present, so a macOS persona claimed `Segoe UI`
+        // while `measureText` still measured the FALLBACK width for it - a
+        // combination no real machine produces, and the disagreement itself is
+        // the oracle. Instead of inventing fonts, the surfaces now report a
+        // family only when the persona's own OS ships it. A family outside the
+        // list is reported absent by `check()` and measures exactly like
+        // `monospace`, so the two answers agree by construction.
+        const FONT_FAMILIES = {
+          windows: [
+            'Arial', 'Arial Black', 'Bahnschrift', 'Calibri', 'Cambria', 'Cambria Math',
+            'Candara', 'Comic Sans MS', 'Consolas', 'Constantia', 'Corbel', 'Courier New',
+            'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Gadugi', 'Georgia',
+            'HoloLens MDL2 Assets', 'Impact', 'Ink Free', 'Javanese Text', 'Leelawadee UI',
+            'Lucida Console', 'Lucida Sans Unicode', 'Malgun Gothic', 'Marlett',
+            'Microsoft Himalaya', 'Microsoft JhengHei', 'Microsoft New Tai Lue',
+            'Microsoft PhagsPa', 'Microsoft Sans Serif', 'Microsoft Tai Le',
+            'Microsoft YaHei', 'Microsoft Yi Baiti', 'MingLiU-ExtB', 'Mongolian Baiti',
+            'MS Gothic', 'MV Boli', 'Myanmar Text', 'Nirmala UI', 'Palatino Linotype',
+            'Segoe MDL2 Assets', 'Segoe Print', 'Segoe Script', 'Segoe UI',
+            'Segoe UI Emoji', 'Segoe UI Historic', 'Segoe UI Symbol', 'SimSun',
+            'Sitka', 'Sylfaen', 'Symbol', 'Tahoma', 'Times New Roman', 'Trebuchet MS',
+            'Verdana', 'Webdings', 'Wingdings', 'Yu Gothic'
+          ],
+          mac: [
+            'American Typewriter', 'Andale Mono', 'Apple Chancery', 'Apple Color Emoji',
+            'Apple SD Gothic Neo', 'Apple Symbols', 'AppleGothic', 'AppleMyungjo',
+            'Arial', 'Arial Black', 'Arial Hebrew', 'Arial Narrow', 'Arial Rounded MT Bold',
+            'Avenir', 'Avenir Next', 'Avenir Next Condensed', 'Baskerville', 'Big Caslon',
+            'Bodoni 72', 'Bradley Hand', 'Brush Script MT', 'Chalkboard',
+            'Chalkboard SE', 'Chalkduster', 'Cochin', 'Comic Sans MS', 'Copperplate',
+            'Courier New', 'Didot', 'Futura', 'Geneva', 'Georgia', 'Gill Sans',
+            'Helvetica', 'Helvetica Neue', 'Herculanum', 'Hoefler Text', 'Impact',
+            'Lucida Grande', 'Luminari', 'Marker Felt', 'Menlo', 'Monaco',
+            'Noteworthy', 'Optima', 'Palatino', 'Papyrus', 'Phosphate', 'Rockwell',
+            'Savoye LET', 'SignPainter', 'Skia', 'Snell Roundhand', 'Tahoma',
+            'Times New Roman', 'Trattatello', 'Trebuchet MS', 'Verdana',
+            'Zapfino'
+          ],
+          linux: [
+            'Bitstream Vera Sans', 'Cantarell', 'DejaVu Sans', 'DejaVu Sans Mono',
+            'DejaVu Serif', 'Droid Sans', 'FreeMono', 'FreeSans', 'FreeSerif',
+            'Liberation Mono', 'Liberation Sans', 'Liberation Serif', 'Nimbus Mono PS',
+            'Nimbus Roman', 'Nimbus Sans', 'Noto Color Emoji', 'Noto Sans',
+            'Noto Sans Mono', 'Noto Serif', 'Ubuntu', 'Ubuntu Condensed',
+            'Ubuntu Mono'
+          ]
+        };
+        // Generic families are CSS keywords, not installed fonts: every engine
+        // resolves them, so they are never masked.
+        const GENERIC_FAMILIES = new Set([
+          'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy',
+          'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded',
+          'math', 'emoji', 'fangsong', 'inherit', 'initial', 'unset', 'revert'
+        ]);
+        // IP-35: the live tables are the ones core/shared-tables.js publishes on
+        // `globalThis.ssSharedTables` (best-effort here - the manifest injects
+        // this file alone), so the ISOLATED font hook and this copy index ONE
+        // list. The literals above stay as the fallback and as the IMP-93 parity
+        // block scripts/tests/hooks-shapes.ts compares.
+        const fontTable = (ssSharedTables && ssSharedTables.fontFamilies) || FONT_FAMILIES;
+        const GENERIC = new Set(
+          (ssSharedTables && ssSharedTables.genericFamilies) || GENERIC_FAMILIES
+        );
+        const ALLOWED_FONTS = new Set();
+        const OS_FONTS = fontTable[personaOs] || fontTable.windows;
+        for (let i = 0; i < OS_FONTS.length; i++) {
+          ALLOWED_FONTS.add(OS_FONTS[i].toLowerCase());
+        }
+
+        // Split a CSS `font` shorthand around the family list. The size/weight
+        // prefix is kept verbatim so the substituted font is still valid CSS.
+        function fontFamilyList (font) {
+          const text = String(font || '');
+          const match = FONT_SIZE_RE.exec(text);
+          if (!match) return null;
+          let prefix = text.slice(0, match.index + match[0].length);
+          const rest = text.slice(match.index + match[0].length);
+          // Everything after the size (optionally after `/line-height`) is the
+          // family list.
+          const slash = rest.indexOf('/');
+          let familyPart = rest;
+          const lineHeight = slash === -1 ? null : FONT_LINE_HEIGHT_RE.exec(rest);
+          if (lineHeight) {
+            prefix += lineHeight[0];
+            familyPart = rest.slice(lineHeight[0].length);
+          }
+          else if (slash !== -1) familyPart = '';
+          const families = familyPart.split(',').map((part) => {
+            const trimmed = part.trim();
+            if (trimmed.charAt(0) === '"' || trimmed.charAt(0) === "'") {
+              return trimmed.slice(1, trimmed.charAt(trimmed.length - 1) === trimmed.charAt(0) ? -1 : undefined);
+            }
+            return trimmed;
+          }).filter(Boolean);
+          return { prefix: prefix, families: families };
+        }
+
+        // BUG-32: mask a stack only when NO candidate resolves first on the
+        // persona. A generic keyword (`monospace`, `sans-serif`) or a family
+        // the persona's OS actually ships is resolvable by the engine before
+        // any later disallowed family, so `12px monospace, "Missing"` and
+        // `20px Arial, "Segoe UI", sans-serif` must keep their native answer.
+        // Only a stack whose every non-empty candidate is disallowed is masked.
+        //
+        // IMP-40: this used to re-parse the shorthand itself, so measureText
+        // parsed `this.font` twice per call (once directly, once through here).
+        // The family list is now passed in, and the caller parses once.
+        function isMaskedFontList (families) {
+          if (!families || families.length === 0) return false;
+          let sawCandidate = false;
+          for (let i = 0; i < families.length; i++) {
+            const name = families[i].trim().toLowerCase();
+            if (!name) continue;
+            sawCandidate = true;
+            if (GENERIC.has(name)) return false;
+            if (ALLOWED_FONTS.has(name)) return false;
+          }
+          return sawCandidate;
+        }
+        // One switch for both font entry points below (measureText and check):
+        // the two used to read the same expression twice.
+        const maskFontList = !config.fonts || config.fonts.maskFontList !== false;
+        if (CanvasProto.measureText) {
+          const origMeasureText = CanvasProto.measureText;
+          // Round 6 (H): this used to return a fabricated TextMetrics with
+          // twelve OWN properties, so `Object.getOwnPropertyNames(
+          // ctx.measureText('x')).length === 0` - true natively - became an
+          // oracle. It also applied +-1 % width noise that hooks_fonts.js
+          // deliberately refuses ("noise made measureText() disagree with a real
+          // device"), so the same call answered two widths depending on the
+          // world. Return the native metrics and only count the read - except
+          // for a masked family, which is measured through the substitute
+          // (FEAT-01) so the width agrees with check() instead of leaking a font
+          // the persona's OS does not ship.
+          CanvasProto.measureText = function measureText (_text) {
+            // P2 4.4: the ISOLATED font hook counted fontReads, but measureText
+            // is only ever observed here, so the counter never moved. Report it.
+            bumpStat('fontReads');
+            // IMP-40: the shorthand is parsed once and the family list is
+            // reused, instead of once here and once inside the mask check.
+            const parsed = maskFontList ? fontFamilyList(this.font) : null;
+            if (parsed && isMaskedFontList(parsed.families)) {
+              // Re-measure through the fallback with the ORIGINAL font
+              // restored afterwards: the context is shared page state, so
+              // leaving the substitute in place would corrupt later draws.
+              const original = this.font;
+              try {
+                this.font = parsed.prefix + ' monospace';
+                // BUG-28: forward the argument list verbatim so a zero-argument
+                // call throws the native required-argument TypeError.
+                return origMeasureText.apply(this, arguments);
+              } catch (_) {
+                /* fall through to the native measurement */
+              } finally {
+                try { this.font = original; } catch (_) { /* ignore */ }
+              }
+            }
+            return origMeasureText.apply(this, arguments);
+          };
+        }
+
+        if (document.fonts && document.fonts.check) {
+          const origCheck = document.fonts.check;
+          // Round 6 (D): same own-enumerable-property problem as navigator -
+          // `Object.getOwnPropertyNames(document.fonts)` is [] natively.
+          //
+          // GAP-69: `check(font, text)` is defined on `FontFaceSet.prototype`
+          // with `text` OPTIONAL (`optional DOMString text = " "`), so a native
+          // reports `document.fonts.check.length === 1` and the instance owns
+          // nothing at all. The two-parameter function below answered 2, which
+          // is a one-expression arity tell beside the prototype's own
+          // `[Symbol.iterator]` that this block already installs correctly.
+          // Native arity, optional argument read from `arguments`, defined on
+          // the prototype with the native `enumerable` flag.
+          const fontsProtoForCheck = Object.getPrototypeOf(document.fonts);
+          if (fontsProtoForCheck) {
+            Object.defineProperty(fontsProtoForCheck, 'check', {
+              value: function check (font) {
+                bumpStat('fontReads');
+                // BUG-28: `font` is required; a zero-argument call must throw
+                // the native TypeError instead of being converted from
+                // explicit undefined values.
+                if (arguments.length === 0) return origCheck.apply(this, arguments);
+                // FEAT-01: a family the persona's OS does not ship is reported
+                // ABSENT - the same answer the substituted measurement gives. The
+                // old 10 % false -> true flip is gone: it claimed a font whose
+                // width was still the fallback width, which is exactly the
+                // ORACLE-14 disagreement.
+                if (maskFontList) {
+                  const parsed = fontFamilyList(font);
+                  if (parsed && isMaskedFontList(parsed.families)) return false;
+                }
+                return origCheck.apply(this, arguments);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(fontsProtoForCheck, 'check'),
+              configurable: true
+            });
+          }
+        }
+
+        // P1 4.1: the ISOLATED font hook also shuffled `document.fonts`
+        // iteration, but an ISOLATED patch is invisible to the page, so the
+        // real order stayed readable. Patch the PROTOTYPE here (not the
+        // instance) so no own symbol appears on document.fonts - the native
+        // iterator lives on FontFaceSet.prototype, and a page that calls
+        // Object.getOwnPropertySymbols(document.fonts) must still see [].
+        // The live set is read on every iteration and permuted with the same
+        // (seed, index, family) key as the ISOLATED copy, so the two worlds
+        // agree and repeat iterations of an unchanged set are identical.
+        if (document.fonts) {
+          const FontFaceSetProto = Object.getPrototypeOf(document.fonts);
+          const origFontsIterator = FontFaceSetProto && FontFaceSetProto[Symbol.iterator];
+          if (origFontsIterator) {
+            let fontIteratorProto = null;
+            Object.defineProperty(FontFaceSetProto, Symbol.iterator, {
+              // P2 5.3: named `values` exactly like the native accessor this
+              // replaces, so the toString guard can answer the real
+              // `function values() { [native code] }` shape instead of the
+              // anonymous closure source.
+              value: function values () {
+                const realIterator = origFontsIterator.call(this);
+                const live: any[] = Array.from(realIterator);
+                if (!fontIteratorProto) {
+                  try { fontIteratorProto = Object.getPrototypeOf(realIterator); } catch (_) { /* none */ }
+                }
+                for (let i = live.length - 1; i > 0; i--) {
+                  const j = hashString(fontSeed + ':fontorder:' + i + ':' + live[i].family) % (i + 1);
+                  const tmp = live[i]; live[i] = live[j]; live[j] = tmp;
+                }
+                // BUG-24: transplanting an Array Iterator onto
+                // %FontFaceSetIteratorPrototype% made every `for...of` throw
+                // Illegal invocation in real Chromium because the prototype's
+                // `next` brand-checks internal slots an array iterator does not
+                // have. Build a native-shaped iterable over the snapshot
+                // instead: an object on the real iterator prototype (so
+                // toStringTag and prototype identity look native), with its
+                // own intercepted `next`/Symbol.iterator so no brand-checked
+                // native method is ever invoked on it.
+                let index = 0;
+                const nextFn = nativeShapedMember('next', function () {
+                  if (index >= live.length) return { value: undefined, done: true };
+                  const value = live[index++];
+                  return { value: value, done: false };
+                }, 'method');
+                registerNative(null, 'next', nextFn);
+                let iteratorProxy = null;
+                const selfFn = nativeShapedMember(Symbol.iterator, function values () {
+                  return iteratorProxy;
+                }, 'method');
+                registerNative(null, Symbol.iterator, selfFn);
+                const iteratorTarget = fontIteratorProto
+                  ? Object.create(fontIteratorProto)
+                  : {};
+                const iteratorBoundMembers = new Map();
+                iteratorProxy = new Proxy(iteratorTarget, {
+                  get (target, prop) {
+                    if (prop === 'next') return nextFn;
+                    if (prop === Symbol.iterator) return selfFn;
+                    const value = Reflect.get(target, prop, target);
+                    return stableBoundMember(target, prop, value, iteratorBoundMembers);
+                  }
+                });
+                return iteratorProxy;
+              },
+              writable: true,
+              enumerable: nativeEnumerable(FontFaceSetProto, Symbol.iterator),
+              configurable: true
+            });
+          }
+        }
+
+        log('[shapeshift][page][fonts] Hooks installed');
+      } catch (e) {
+        failSurface('fonts', e);
+      }
+    }
+

@@ -22,6 +22,7 @@ import { readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isCompilableOut } from './out-guard.ts';
+import { assemblePageWorldInjector, PAGE_WORLD_DIR, PAGE_WORLD_OUTPUT } from './page-world-assembly.ts';
 
 export const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
@@ -168,7 +169,7 @@ function stripTypes (source, filename) {
   try {
     return collapseAnnotationPadding(stripTypeScriptTypes(source, { mode: 'strip' }));
   } catch (e) {
-    e.message = filename + ': ' + e.message;
+    (e as Error).message = filename + ': ' + (e as Error).message;
     throw e;
   }
 }
@@ -213,6 +214,15 @@ export function compileRuntime (options) {
     }
   };
   for (const dir of RUNTIME_DIRS) walk(dir);
+  // I03: the MAIN-world injector is assembled from ordered surface fragments
+  // rather than shipped as one mega-file. The assembled text is type-stripped
+  // exactly like every other runtime source, so build/ still holds a single
+  // content/page_world_injector.js the manifest can load.
+  const assembled = assemblePageWorldInjector(root);
+  const injectorTarget = join(outDir, PAGE_WORLD_OUTPUT);
+  mkdirSync(dirname(injectorTarget), { recursive: true });
+  writeFileSync(injectorTarget, stripTypes(assembled.source, PAGE_WORLD_DIR + '/*.ts.part'));
+  files++;
   console.log('Compiled ' + files + ' TypeScript file' + (files === 1 ? '' : 's') + ' -> ' + outDir);
   return { files, outDir };
 }

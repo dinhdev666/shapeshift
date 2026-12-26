@@ -1,0 +1,463 @@
+// page-world module: 11-webrtc
+    // ========================================================================
+    // WEBRTC HOOKS (MAIN world) - IP leak prevention, the highest-value surface
+    // ========================================================================
+    if (config.enableWebRTCProtection) {
+      try {
+        // P2 7.2: derive the policy with the same helper hooks_webrtc.js uses, so
+        // the two worlds cannot disagree about which SDP rewrite is in force.
+        const webrtcMode = modeFor(config.webrtc);
+        const blockIPLeak = webrtcMode !== 'off';
+        const forceRelay = webrtcMode === 'relay-only';
+        // WebRTC uses seed-based hashes elsewhere; no dedicated seed var needed here.
+
+        if (window.RTCPeerConnection) {
+          const OrigRTCPeerConnection: any = window.RTCPeerConnection;
+
+          function scrubSdp(sdp) {
+            let out = sdp;
+            if (blockIPLeak) {
+              const kept: string[] = [];
+              // P0: WebRTC SDP lines are CRLF-terminated, so split('\n') left a
+              // trailing '\r' on every line and / typ host( |$)/ never matched -
+              // host/srflx candidates leaked even though the hook claimed to
+              // remove them. Split on CRLF and normalise the line first.
+              const lines = out.split(/\r?\n/);
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                if (/^a=candidate:/.test(line) &&
+                    (/ typ host( |$)/.test(line) || / typ srflx( |$)/.test(line))) continue;
+                kept.push(line);
+              }
+              // B7: SDP is a CRLF format. Joining with '\n' stripped every '\r'
+              // from the description the page then reads, which is both a
+              // one-line oracle (`sdp.includes('\r\n')`) and a break for strict
+              // line-based parsers. Re-emit CRLF so a scrubbed description is
+              // shaped exactly like a native one.
+              out = kept.join('\r\n');
+            }
+            // P0: the DTLS fingerprint and the ICE ufrag/pwd are part of the
+            // cryptographic handshake. Rewriting them locally broke every real
+            // peer connection while providing no privacy benefit (they are
+            // per-session anyway, not per-device). The fingerprint also has to
+            // stay consistent with the certificate the SDP is describing, so
+            // leave the whole `m=`/`a=fingerprint`/`a=ice-*` block untouched.
+            return out;
+          }
+
+          // A (round 6): scrubSdp only cleaned the SDP the page *reads*.
+          // Candidate delivery and getStats were fully native, so
+          //   pc.onicecandidate = (e) => e.candidate.candidate
+          //   pc.getStats().then((r) => [...r.values()])
+          // still handed the page `typ srflx … <public IP>` and
+          // `local-candidate.address` while the SDP looked clean - the exact leak
+          // this block exists to prevent, reachable in three lines.
+          const HIDDEN_CANDIDATE_TYP = / typ (host|srflx)( |$)/;
+          const OrigRTCIceCandidate = window.RTCIceCandidate;
+
+          function maskIceCandidate(candidate) {
+            if (!candidate || typeof candidate.candidate !== 'string') return candidate;
+            if (!blockIPLeak || !HIDDEN_CANDIDATE_TYP.test(candidate.candidate)) return candidate;
+            // Deliver an end-of-candidates marker instead of the real one: the
+            // address never reaches the page, and the receiver still sees a
+            // legal RTCIceCandidate rather than a missing event.
+            if (typeof OrigRTCIceCandidate !== 'function') return candidate;
+            try {
+              return new OrigRTCIceCandidate({
+                candidate: '',
+                sdpMid: candidate.sdpMid,
+                sdpMLineIndex: candidate.sdpMLineIndex,
+                usernameFragment: candidate.usernameFragment
+              });
+            } catch (_) {
+              return candidate;
+            }
+          }
+
+          // Shadow the read-only `candidate` getter on the dispatched event so
+          // every listener (ours and the page's) observes the masked value.
+          //
+          // BUG-07: this used to `Object.defineProperty(event, 'candidate', {
+          // enumerable: true })`, i.e. it converted a prototype accessor into an
+          // own enumerable DATA property. `Object.keys(event)` natively returns
+          // [] for an RTCPeerConnectionIceEvent, so one call listed
+          // `['candidate']` and named the extension. Store the masked value in a
+          // WeakMap keyed by the event and answer from
+          // RTCPeerConnectionIceEvent.prototype.candidate instead, so the event
+          // instance keeps its empty own-property list.
+          const maskedIceCandidates = new WeakMap();
+          const IceEventCtor = window.RTCPeerConnectionIceEvent;
+          const iceEventProto = IceEventCtor && IceEventCtor.prototype;
+          const origCandidateDesc = iceEventProto
+            ? Object.getOwnPropertyDescriptor(iceEventProto, 'candidate')
+            : null;
+          if (origCandidateDesc && typeof origCandidateDesc.get === 'function') {
+            Object.defineProperty(iceEventProto, 'candidate', {
+              get: function () {
+                if (maskedIceCandidates.has(this)) return maskedIceCandidates.get(this);
+                return origCandidateDesc!.get!.call(this);
+              },
+              enumerable: origCandidateDesc.enumerable,
+              configurable: true
+            });
+          }
+          function maskIceEvent(event) {
+            if (!event || typeof event !== 'object' || !event.candidate) return event;
+            const masked = maskIceCandidate(event.candidate);
+            if (masked === event.candidate) return event;
+            try {
+              maskedIceCandidates.set(event, masked);
+            } catch (_) { /* non-extensible event; the original stays */ }
+            return event;
+          }
+
+          const MASKED_STATS_KEYS = ['address', 'ip', 'relatedAddress'];
+          function maskStatsEntry(entry) {
+            if (!entry || typeof entry !== 'object') return entry;
+            let needs = false;
+            for (let i = 0; i < MASKED_STATS_KEYS.length; i++) {
+              const v = entry[MASKED_STATS_KEYS[i]];
+              if (typeof v === 'string' && v && v !== '0.0.0.0' && v !== '::') { needs = true; break; }
+            }
+            if (!needs) return entry;
+            const copy = {};
+            for (const k in entry) copy[k] = entry[k];
+            // Same shape, same types, no routable address.
+            for (let i = 0; i < MASKED_STATS_KEYS.length; i++) {
+              const k = MASKED_STATS_KEYS[i];
+              if (typeof copy[k] === 'string') copy[k] = copy[k].indexOf(':') !== -1 ? '::' : '0.0.0.0';
+            }
+            return copy;
+          }
+
+          function maskStatsReport(report) {
+            if (!report || typeof report !== 'object') return report;
+            const collect = function (pairs) {
+              const out: any[] = [];
+              report.forEach(function (value, key) {
+                out.push(pairs ? [key, maskStatsEntry(value)] : maskStatsEntry(value));
+              });
+              return out;
+            };
+            // IMP-18: every member used to be built INSIDE the get trap, so
+            // `r.get === r.get` was false where a native RTCStatsReport keeps
+            // one stable operation per name, and `String(r.get)` printed the
+            // shim body. The five are hoisted once per report, named and
+            // registered like every other patched native. `entries` and
+            // `Symbol.iterator` are the SAME function, exactly as Map does.
+            // IP-25: `forEach` passes the report ITSELF as the callback's third
+            // argument, exactly as a native RTCStatsReport (and Map) does. The
+            // shim dropped it, so a page that read `arguments[2] === report`
+            // inside its own callback saw `undefined` - a one-expression tell on
+            // the surface that exists to hide the machine. The proxy is declared
+            // before the members and filled in below, so the member closes over
+            // the object the page holds rather than the raw report.
+            let statsProxy = null;
+            const statsGet = function get (id) {
+              return maskStatsEntry(report.get(id));
+            };
+            const statsForEach = function forEach (callback, thisArg) {
+              return report.forEach(function (value, key) {
+                return callback.call(thisArg, maskStatsEntry(value), key, statsProxy);
+              });
+            };
+            const statsValues = function values () { return collect(false)[Symbol.iterator](); };
+            const statsEntries = function entries () { return collect(true)[Symbol.iterator](); };
+            registerNative(null, 'get', statsGet);
+            registerNative(null, 'forEach', statsForEach);
+            registerNative(null, 'values', statsValues);
+            registerNative(null, 'entries', statsEntries);
+            registerNative(null, Symbol.iterator, statsEntries);
+            // The bound fallback is cached per name for the same reason: a
+            // fresh `.bind(target)` per read made `r.anything === r.anything`
+            // false and printed 'bound …'.
+            const boundMembers = new Map();
+            try {
+              statsProxy = new Proxy(report, {
+                get: function (target, prop) {
+                  if (prop === 'get') return statsGet;
+                  if (prop === 'forEach') return statsForEach;
+                  if (prop === 'values') return statsValues;
+                  if (prop === 'entries' || prop === Symbol.iterator) return statsEntries;
+                  const value = target[prop];
+                  return stableBoundMember(target, prop, value, boundMembers);
+                }
+              });
+              return statsProxy;
+            } catch (_) {
+              return report;
+            }
+          }
+
+          // E (round 6): these were own enumerable properties on every instance
+          // (`pc.setLocalDescription = function …`), so
+          // `Object.getOwnPropertyNames(pc).length === 0` - true for a native
+          // connection - became an oracle, and `pc.addIceCandidate ===
+          // RTCPeerConnection.prototype.addIceCandidate` turned false. Patch the
+          // prototype once instead.
+          const rtcpProto = OrigRTCPeerConnection.prototype;
+          const origSetLocalDescription = rtcpProto.setLocalDescription;
+          if (typeof origSetLocalDescription === 'function') {
+            Object.defineProperty(rtcpProto, 'setLocalDescription', {
+              // BUG-15: the IDL declares `setLocalDescription(optional
+              // description)`, so the native `length` is 0 - a wrapper written
+              // `function (description)` reports 1, which is a one-line arity
+              // tell. Declare no parameters and read arguments[0].
+              value: function () {
+                const description = arguments[0];
+                if (description && description.sdp) {
+                  const modifiedSdp = scrubSdp(description.sdp);
+                  let desc;
+                  try {
+                    desc = new RTCSessionDescription({ type: description.type, sdp: modifiedSdp });
+                  } catch (_) {
+                    desc = { type: description.type, sdp: modifiedSdp };
+                  }
+                  return origSetLocalDescription.call(this, desc);
+                }
+                return origSetLocalDescription.apply(this, arguments);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(rtcpProto, 'setLocalDescription'),
+              configurable: true
+            });
+          }
+
+          const origAddIceCandidate = rtcpProto.addIceCandidate;
+          if (typeof origAddIceCandidate === 'function' && blockIPLeak) {
+            Object.defineProperty(rtcpProto, 'addIceCandidate', {
+              // BUG-15: `addIceCandidate(optional candidate)` also has native
+              // `length` 0, so the parameter list is dropped here for the same
+              // reason as setLocalDescription above.
+              value: function () {
+                const candidate = arguments[0];
+                const text = candidate && candidate.candidate;
+                if (typeof text === 'string' && HIDDEN_CANDIDATE_TYP.test(text)) {
+                  // P1 3.3 (MAIN parity): a bare Promise.resolve() is a different
+                  // thenable identity than the native method's promise and can
+                  // never reject - a one-line shape oracle. Calling the native
+                  // method with no candidate is a legal no-op that resolves, so
+                  // the caller still gets a real native promise. Fall back only
+                  // if even that throws.
+                  try {
+                    return origAddIceCandidate.call(this);
+                  } catch (_) {
+                    return Promise.resolve();
+                  }
+                }
+                return origAddIceCandidate.apply(this, arguments);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(rtcpProto, 'addIceCandidate'),
+              configurable: true
+            });
+          }
+
+          const origGetStats = rtcpProto.getStats;
+          if (typeof origGetStats === 'function') {
+            Object.defineProperty(rtcpProto, 'getStats', {
+              value: function () {
+                const result = origGetStats.apply(this, arguments);
+                if (result && typeof result.then === 'function') {
+                  return result.then(function (report) { return maskStatsReport(report); });
+                }
+                return maskStatsReport(result);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(rtcpProto, 'getStats'),
+              configurable: true
+            });
+          }
+
+          // GAP-68: these two are EventTarget members, not RTCPeerConnection
+          // ones. Redefining them on `RTCPeerConnection.prototype` added two own
+          // names a real browser does not have (measured
+          // `Object.getOwnPropertyNames(RTCPeerConnection.prototype)`: 45 clean,
+          // 47 with the extension), turned `length` from 2 into 3 for both, and
+          // printed the hook source. Patch `EventTarget.prototype` ONCE instead,
+          // gated on `this instanceof OrigRTCPeerConnection`: a connection gets
+          // the ICE masking, every other event target in the page goes straight
+          // through the native call, and `RTCPeerConnection.prototype` keeps
+          // exactly the own names it has natively.
+          //
+          // Arity: the IDL is `addEventListener(DOMString type, EventListener?
+          // callback, optional ... options)`, so a native reports `length === 2`.
+          // Declare `(type, listener)` and read `options` from `arguments`.
+          const eventTargetProto = (window.EventTarget && window.EventTarget.prototype) ||
+            (function () {
+              const up = Object.getPrototypeOf(rtcpProto);
+              return up && up !== Object.prototype ? up : null;
+            })();
+          const origAddEventListener = eventTargetProto && eventTargetProto.addEventListener;
+          const origRemoveEventListener = eventTargetProto && eventTargetProto.removeEventListener;
+          const iceListenerMap = new WeakMap();
+          const isConnection = (self) => {
+            try {
+              return self instanceof OrigRTCPeerConnection;
+            } catch (_) {
+              return false;
+            }
+          };
+          if (typeof origAddEventListener === 'function' && !mainWorldPatches.has(origAddEventListener)) {
+            mainWorldPatches.add(origAddEventListener);
+            Object.defineProperty(eventTargetProto, 'addEventListener', {
+              value: function addEventListener (type, listener) {
+                if (!blockIPLeak || type !== 'icecandidate' ||
+                    typeof listener !== 'function' || !isConnection(this)) {
+                  return origAddEventListener.apply(this, arguments);
+                }
+                let perConnection = iceListenerMap.get(this);
+                if (!perConnection) {
+                  perConnection = new Map();
+                  iceListenerMap.set(this, perConnection);
+                }
+                let wrapped = perConnection.get(listener);
+                if (!wrapped) {
+                  // Named: an event listener shows up in a stack trace and in
+                  // every DevTools listener list, so an anonymous wrapper is a
+                  // tell of its own.
+                  wrapped = function icecandidateListener (event) {
+                    return listener.call(this, maskIceEvent(event));
+                  };
+                  perConnection.set(listener, wrapped);
+                }
+                return origAddEventListener.call(this, type, wrapped, arguments[2]);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(eventTargetProto, 'addEventListener'),
+              configurable: true
+            });
+          }
+          if (typeof origRemoveEventListener === 'function' && !mainWorldPatches.has(origRemoveEventListener)) {
+            mainWorldPatches.add(origRemoveEventListener);
+            Object.defineProperty(eventTargetProto, 'removeEventListener', {
+              value: function removeEventListener (type, listener) {
+                if (type !== 'icecandidate' || !isConnection(this)) {
+                  return origRemoveEventListener.apply(this, arguments);
+                }
+                const perConnection = iceListenerMap.get(this);
+                const wrapped = perConnection && perConnection.get(listener);
+                return origRemoveEventListener.call(this, type, wrapped || listener, arguments[2]);
+              },
+              writable: true,
+              enumerable: nativeEnumerable(eventTargetProto, 'removeEventListener'),
+              configurable: true
+            });
+          }
+          // PROP-02: publish the prototype the two listener shims were installed
+          // on so the toString guard at the bottom can register them. Without this
+          // the only copy of the shim reference lived in this block, and
+          // `String(EventTarget.prototype.addEventListener)` answered with the hook
+          // body - the patch, its `blockIPLeak` gate and its ICE policy, in one
+          // expression, on a surface every page object inherits.
+          if (eventTargetProto && typeof origAddEventListener === 'function') {
+            ssEventTargetShims = eventTargetProto;
+          }
+
+          // `onicecandidate` is an accessor on the prototype natively; mask on
+          // the way in and keep reporting the page's own handler on the way out.
+          const onIceDesc = Object.getOwnPropertyDescriptor(rtcpProto, 'onicecandidate');
+          if (onIceDesc && typeof onIceDesc.set === 'function') {
+            const onIceHandlers = new WeakMap();
+            Object.defineProperty(rtcpProto, 'onicecandidate', {
+              // BUG-06: this returned `onIceHandlers.get(this) || null`, so with
+              // `webrtc.mode: 'off'` (a mode the Options select offers) the
+              // setter stores the handler natively, the WeakMap stays empty and
+              // the getter reported null where native reads the assigned
+              // function. `const prev = pc.onicecandidate; …;
+              // pc.onicecandidate = prev` then dead-ended, and
+              // `if (pc.onicecandidate)` was false while candidates still
+              // fired. Fall back to the captured native getter.
+              get: function () {
+                const handler = onIceHandlers.get(this);
+                if (typeof handler === 'function') return handler;
+                return typeof onIceDesc.get === 'function' ? onIceDesc.get.call(this) : null;
+              },
+              set: function (handler) {
+                if (typeof handler !== 'function' || !blockIPLeak) {
+                  onIceHandlers.delete(this);
+                  return onIceDesc!.set!.call(this, handler);
+                }
+                onIceHandlers.set(this, handler);
+                return onIceDesc!.set!.call(this, function (event) {
+                  return handler.call(this, maskIceEvent(event));
+                });
+              },
+              enumerable: onIceDesc.enumerable,
+              configurable: true
+            });
+          }
+
+          // SHAPE-02: the IDL is
+          // `constructor(optional RTCConfiguration configuration = {})`, so a
+          // real Chromium reports `RTCPeerConnection.length === 0` (verified).
+          // Declaring two parameters here reported `2` - a one-line arity
+          // oracle, and a self-contradiction beside the BUG-15 fix that pins
+          // native arity for `setLocalDescription`/`addIceCandidate` on the same
+          // prototype. Declare no parameters and read both from `arguments`.
+          const WrappedRTCPeerConnection = function RTCPeerConnection () {
+            // BUG-33: a WebIDL constructor cannot be called without `new`, and
+            // `class X extends RTCPeerConnection` must construct an X. A plain
+            // function that returned `new Orig(...)` did neither: a bare call
+            // silently succeeded and a subclass received a base instance.
+            if (!new.target) {
+              throw new TypeError("Failed to construct 'RTCPeerConnection': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+            }
+            const configuration = arguments[0];
+            const constraints = arguments[1];
+            // P2 7.2: `relay-only` has to reach the constructor in this world too,
+            // otherwise the ISOLATED hook forces relay ICE while the MAIN world
+            // still gathers host candidates - two worlds disagreeing about the
+            // same connection is itself a fingerprint. Copy the caller's config
+            // instead of mutating it.
+            let effectiveConfiguration = configuration;
+            if (forceRelay) {
+              effectiveConfiguration = Object.assign({}, configuration || {}, {
+                iceTransportPolicy: 'relay'
+              });
+            }
+            // P2 4.4: the ISOLATED RTCPeerConnection hook incremented webrtcCalls,
+            // but a page that constructs a connection reaches this MAIN-world
+            // wrapper, so the counter never moved for a real connection.
+            bumpStat('webrtcCalls');
+            // The SDP / candidate / getStats work happens once on the prototype
+            // above; this wrapper only applies the relay policy and counts.
+            // Reflect.construct preserves new.target, so a subclass gets an
+            // instance whose prototype is the subclass's own.
+            return Reflect.construct(
+              OrigRTCPeerConnection,
+              [effectiveConfiguration, constraints],
+              new.target
+            );
+          };
+          window.RTCPeerConnection = WrappedRTCPeerConnection;
+          // IMPROVEMENTS-M1: no `Object.setPrototypeOf(wrapper, Orig)` here -
+          // a native constructor's [[Prototype]] is `Function.prototype`, and
+          // re-pointing it at the native is a one-expression "this realm is
+          // patched" probe. `RTCPeerConnection` has exactly one static
+          // (`generateCertificate`), so it is copied on as a non-enumerable own
+          // property instead of being inherited through the prototype chain.
+          WrappedRTCPeerConnection.prototype = OrigRTCPeerConnection.prototype;
+          sealWrapperPrototype(WrappedRTCPeerConnection, OrigRTCPeerConnection.prototype);
+          try {
+            Object.defineProperty(WrappedRTCPeerConnection, 'generateCertificate', {
+              value: OrigRTCPeerConnection.generateCertificate,
+              writable: true,
+              // IMPROVEMENTS-M4: a WebIDL static operation is enumerable, and
+              // round 5 wrote `false` here - which deleted the only name
+              // `Object.keys(RTCPeerConnection)` should list.
+              enumerable: nativeEnumerable(OrigRTCPeerConnection, 'generateCertificate'),
+              configurable: true
+            });
+          } catch (_) { /* keep the wrapper without the static */ }
+          // GAP-60: `new RTCPeerConnection().constructor` has to answer this
+          // wrapper, not the native it replaced.
+          pointConstructorAt(WrappedRTCPeerConnection.prototype, WrappedRTCPeerConnection);
+        }
+
+        log('[shapeshift][page][webrtc] Hooks installed');
+      } catch (e) {
+        failSurface('webrtc', e);
+      }
+    }
+

@@ -1,0 +1,964 @@
+// page-world module: 13-sensors
+    // ========================================================================
+    // SENSOR HOOKS (MAIN world) - P0 1.1: these used to run only in the
+    // ISOLATED world, so the page never saw them.
+    // ========================================================================
+    if (config.enableSensorProtection) {
+      try {
+        if (navigator.getBattery) {
+          const origGetBattery = navigator.getBattery;
+          defineProtoMethod(navigator, 'getBattery', function () {
+            // P2 4.4: only the ISOLATED copy counted sensorReads, so a page that
+            // read the battery through this world's hook never moved the counter.
+            bumpStat('sensorReads');
+            return origGetBattery.call(this).then(function (battery) {
+              const realCharging = battery.charging === true;
+              const realDischargingTime = battery.dischargingTime;
+              const spoofedLevel = Math.max(0.5, Math.min(1.0,
+                0.75 + ((hashString(seed + ':battery') / 4294967296) - 0.5) * 0.1));
+              // IMP-03: the trap below forwarded with
+              // `Reflect.get(target, prop, receiver)`, and `receiver` is the
+              // PROXY - so every name outside the three-item allowlist reached
+              // a BatteryManager.prototype accessor with `this` = the Proxy and
+              // threw `TypeError: Illegal invocation`.
+              // `navigator.getBattery().then(b => b.charging)` therefore
+              // REJECTED where native resolves: a page-visible break, and a
+              // one-line detector for the extension. Forward against the target
+              // instead - the pattern `:4906` already uses.
+              // IMP-18: the bound method is materialised ONCE per name. A fresh
+              // `.bind(target)` per read made
+              // `b.addEventListener === b.addEventListener` false, which no
+              // native BatteryManager answers.
+              const boundMembers = new Map();
+              let proxyRef = null;
+              const listenerCache = new WeakMap();
+              const onHandlers = new Map();
+              const spoofBatteryEvent = function (event) {
+                if (!event || typeof event !== 'object') return event;
+                try {
+                  return new Proxy(event, {
+                    get (t, prop) {
+                      if (prop === 'target' || prop === 'currentTarget') return proxyRef;
+                      const v = Reflect.get(t, prop, t);
+                      return typeof v === 'function' ? v.bind(t) : v;
+                    }
+                  });
+                } catch (_) { return event; }
+              };
+              const captureOf = function (options) {
+                return typeof options === 'boolean' ? options : !!(options && options.capture);
+              };
+              const isListener = function (listener) {
+                return typeof listener === 'function' ||
+                  !!(listener && typeof listener.handleEvent === 'function');
+              };
+              const wrapListener = function (listener, capture) {
+                if (!isListener(listener)) return listener;
+                let perListener = listenerCache.get(listener);
+                if (!perListener) {
+                  perListener = new Map();
+                  listenerCache.set(listener, perListener);
+                }
+                if (perListener.has(capture)) return perListener.get(capture);
+                let wrapped;
+                if (typeof listener === 'function') {
+                  // BUG-34: deliver the PROXY as `this` and as the event's
+                  // target/currentTarget, so a handler reading
+                  // `e.target.level` or `this.level` sees the spoofed battery
+                  // instead of the real BatteryManager.
+                  wrapped = function batteryListener (event) {
+                    return listener.call(proxyRef, spoofBatteryEvent(event));
+                  };
+                } else {
+                  wrapped = {
+                    handleEvent: function (event) {
+                      return listener.handleEvent.call(listener, spoofBatteryEvent(event));
+                    }
+                  };
+                }
+                perListener.set(capture, wrapped);
+                return wrapped;
+              };
+              const wrappedListenerFor = function (listener, capture) {
+                const perListener = listenerCache.get(listener);
+                return perListener ? perListener.get(capture) : undefined;
+              };
+              const addEventListener = nativeShapedMember('addEventListener', function (type, listener) {
+                const options = arguments[2];
+                if (!isListener(listener)) {
+                  return battery.addEventListener.apply(battery, arguments);
+                }
+                return battery.addEventListener(type, wrapListener(listener, captureOf(options)), options);
+              }, 'method');
+              const removeEventListener = nativeShapedMember('removeEventListener', function (type, listener) {
+                const options = arguments[2];
+                if (!isListener(listener)) {
+                  return battery.removeEventListener.apply(battery, arguments);
+                }
+                const wrapped = wrappedListenerFor(listener, captureOf(options));
+                return battery.removeEventListener(type, wrapped || listener, options);
+              }, 'method');
+              registerNative(null, 'addEventListener', addEventListener);
+              registerNative(null, 'removeEventListener', removeEventListener);
+              proxyRef = new Proxy(battery, {
+                get (target, prop) {
+                  if (prop === 'level') return spoofedLevel;
+                  if (prop === 'chargingTime') return realCharging ? 0 : Infinity;
+                  if (prop === 'dischargingTime') {
+                    return realCharging
+                      ? Infinity
+                      : (typeof realDischargingTime === 'number' &&
+                         isFinite(realDischargingTime) && realDischargingTime > 0
+                        ? realDischargingTime : Infinity);
+                  }
+                  if (prop === 'addEventListener') return addEventListener;
+                  if (prop === 'removeEventListener') return removeEventListener;
+                  if (typeof prop === 'string' && /^on[a-z]/.test(prop)) {
+                    if (onHandlers.has(prop)) return onHandlers.get(prop);
+                    return Reflect.get(target, prop, target);
+                  }
+                  // BUG-11: `.bind()` names the result `"bound addEventListener"`,
+                  // and the realm's toString guard only rewrites REGISTERED
+                  // functions - so `String(b.addEventListener)` printed
+                  // `function () { [native code] }` with no name where native
+                  // answers `function addEventListener() { [native code] }`.
+                  // This file calls a `bound …` name a tell (GAP-62); the battery
+                  // proxy missed it. stableBoundMember registers the hoisted
+                  // binding so both the label and `.name` are the member's own.
+                  const value = Reflect.get(target, prop, target);
+                  return stableBoundMember(target, prop, value, boundMembers);
+                },
+                set (target, prop, value) {
+                  // BUG-34: onlevelchange/onchargingchange/... are event
+                  // handler properties too. Store the page's handler and hand
+                  // the native setter a wrapper that delivers the proxy.
+                  if (typeof prop === 'string' && /^on[a-z]/.test(prop)) {
+                    if (typeof value === 'function') {
+                      onHandlers.set(prop, value);
+                      return Reflect.set(target, prop, function batteryEventHandler (event) {
+                        return value.call(proxyRef, spoofBatteryEvent(event));
+                      }, target);
+                    }
+                    onHandlers.delete(prop);
+                    return Reflect.set(target, prop, value, target);
+                  }
+                  return Reflect.set(target, prop, value, target);
+                }
+              });
+              return proxyRef;
+            });
+          });
+        }
+
+        if (performance.memory) {
+          const realMemory = performance.memory;
+          const baseUsed = realMemory.usedJSHeapSize || 10000000;
+          const baseLimit = realMemory.jsHeapSizeLimit || 2172649472;
+          // IMP-42: the three (base, spread, hash) triples are derived once at
+          // install. `jitter()` used to re-hash its key on every read of
+          // `performance.memory` - three FNV folds per property read, on a
+          // surface a page can poll in a frame loop. The hash is a pure
+          // function of (seed, key), so hoisting it changes no value.
+          const memoryNoise = {
+            ml: hashString(seed + ':ml'),
+            mt: hashString(seed + ':mt'),
+            mu: hashString(seed + ':mu')
+          };
+          const memorySpans = {
+            ml: baseLimit * 0.05,
+            mt: baseUsed * 0.1,
+            mu: baseUsed * 0.1
+          };
+          // SHAPE-04: the noised values used to live on an object LITERAL with
+          // three getters, and the `memory` getter handed that literal back. An
+          // object literal owns its accessors, so a page read
+          // `Object.getOwnPropertyNames(performance.memory).length === 3` where
+          // real Chrome reports `[]` (verified) - on the surface that exists to
+          // hide the machine. Patch `MemoryInfo.prototype` instead and keep
+          // returning the real MemoryInfo instance: the own-property list stays
+          // empty, the object identity is the native one, and the four getters
+          // answer the same deterministic values as before.
+          const memoryProto = Object.getPrototypeOf(realMemory);
+          const memoryValues = {
+            jsHeapSizeLimit: () => Math.floor(
+              baseLimit + ((memoryNoise.ml / 4294967296) - 0.5) * memorySpans.ml),
+            totalJSHeapSize: () => Math.floor(
+              baseUsed * 1.5 + ((memoryNoise.mt / 4294967296) - 0.5) * memorySpans.mt),
+            usedJSHeapSize: () => Math.floor(
+              baseUsed + ((memoryNoise.mu / 4294967296) - 0.5) * memorySpans.mu)
+          };
+          let memoryPatched = 0;
+          if (memoryProto && memoryProto !== Object.prototype) {
+            const memoryKeys = Object.keys(memoryValues);
+            for (let i = 0; i < memoryKeys.length; i++) {
+              const key = memoryKeys[i];
+              const nativeDesc = Object.getOwnPropertyDescriptor(memoryProto, key);
+              if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
+              try {
+                Object.defineProperty(memoryProto, key, {
+                  get: memoryValues[key],
+                  enumerable: nativeDesc.enumerable,
+                  configurable: true
+                });
+                memoryPatched++;
+              } catch (_) { /* leave the native getter in place */ }
+            }
+          }
+          // If the engine refused every getter there is nothing on the prototype
+          // to answer with, so fall back to an object of our own: an unspoofed
+          // heap reading is worse than the own-property leak.
+          //
+          // IMP-33: that fallback used to be an object LITERAL, which lost
+          // `PerformanceMemory.prototype` as well - `Object.getPrototypeOf(
+          // performance.memory) === PerformanceMemory.prototype` and
+          // `performance.memory instanceof PerformanceMemory` both answered
+          // false, on the surface that exists to hide the machine. It is now
+          // built FROM the real prototype, with the three getters installed on
+          // it, so the prototype chain and `instanceof` survive the one case
+          // where the prototype itself could not be patched. The literal is kept
+          // only for a realm whose prototype is missing or is
+          // `Object.prototype` (nothing to inherit) or that refuses the
+          // definitions too.
+          let returnedMemory = realMemory;
+          if (!memoryPatched) {
+            const fallbackProto = memoryProto && memoryProto !== Object.prototype
+              ? memoryProto
+              : null;
+            let fallback = null;
+            if (fallbackProto) {
+              try {
+                fallback = Object.create(fallbackProto);
+                const fallbackKeys = Object.keys(memoryValues);
+                for (let i = 0; i < fallbackKeys.length; i++) {
+                  const key = fallbackKeys[i];
+                  // A genuinely new own member: non-enumerable, so the fallback
+                  // does not add names to the page's key lists either.
+                  Object.defineProperty(fallback, key, {
+                    get: memoryValues[key], enumerable: false, configurable: true
+                  });
+                }
+              } catch (_) { fallback = null; }
+            }
+            returnedMemory = fallback || {
+              get jsHeapSizeLimit () { return memoryValues.jsHeapSizeLimit(); },
+              get totalJSHeapSize () { return memoryValues.totalJSHeapSize(); },
+              get usedJSHeapSize () { return memoryValues.usedJSHeapSize(); }
+            };
+          }
+          // Round 6 (D): `performance.memory` is a prototype getter natively, so
+          // defining it on the instance left `Object.getOwnPropertyNames(
+          // performance)` holding one name where a real Chrome reports none.
+          const perfProto = Object.getPrototypeOf(performance);
+          Object.defineProperty(
+            perfProto && perfProto !== Object.prototype ? perfProto : performance,
+            'memory',
+            {
+              get: () => { bumpStat('sensorReads'); return returnedMemory; },
+              enumerable: nativeEnumerable(
+                perfProto && perfProto !== Object.prototype ? perfProto : performance, 'memory'),
+              configurable: true
+            }
+          );
+        }
+
+        // FEAT-7: performance.measureUserAgentSpecificMemory() is the modern
+        // replacement for the deprecated performance.memory getter (Chrome 91+).
+        // It returns a Promise, so wrap it and perturb `bytes` on the resolved
+        // result, keyed on (seed, base-bytes) to stay deterministic.
+        if (typeof performance.measureUserAgentSpecificMemory === 'function') {
+          const origMeasureMem = performance.measureUserAgentSpecificMemory;
+          const memBaseBytes = performance.memory ? (performance.memory.usedJSHeapSize || 10000000) : 10000000;
+          // IMP-42: the roll key is a constant of the install, so its hash is
+          // derived once instead of once per resolution.
+          const memNoiseHash = hashString(seed + ':membytes:' + memBaseBytes);
+          const memBytesNoise = Math.floor(memBaseBytes * 0.1);
+          // BUG-07 (consistency): this shadow was already non-enumerable but it
+          // lived on the INSTANCE, while the native method is on
+          // Performance.prototype. Move it to the prototype like every other
+          // patch in this file, so `Object.getOwnPropertyNames(performance)`
+          // stays empty.
+          if (!defineProtoMethod(performance, 'measureUserAgentSpecificMemory', function () {
+            bumpStat('sensorReads');
+            return origMeasureMem.call(this).then(function (result) {
+              if (!result || typeof result !== 'object') return result;
+              const noiseHash = memNoiseHash;
+              const realBytes = (typeof result.bytes === 'number' && isFinite(result.bytes) && result.bytes >= 0)
+                ? result.bytes : 0;
+              const perturbedBytes = Math.max(0,
+                realBytes + ((noiseHash / 4294967296) - 0.5) * memBytesNoise * 2);
+              const targetBytes = Math.floor(perturbedBytes);
+              const out: Record<string, any> = Object.assign({}, result);
+              out.bytes = targetBytes;
+              // BUG-35: perturbing only the total left every breakdown.bytes
+              // untouched, so summing the breakdown recovered the real value
+              // and contradicted `bytes`. Scale the whole tree by the same
+              // derived ratio; top-level rounding is distributed so the sum
+              // equals the reported total exactly.
+              if (Array.isArray(result.breakdown)) {
+                const entries = result.breakdown;
+                let realTotal = 0;
+                const numeric: number[] = [];
+                for (let i = 0; i < entries.length; i++) {
+                  const entry = entries[i];
+                  if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
+                      isFinite(entry.bytes) && entry.bytes >= 0) {
+                    realTotal += entry.bytes;
+                    numeric.push(i);
+                  }
+                }
+                const ratio = realTotal > 0 ? targetBytes / realTotal : 0;
+                const scaleTree = function (value) {
+                  if (Array.isArray(value)) return value.map(scaleTree);
+                  if (value && typeof value === 'object') {
+                    const copy: Record<string, any> = {};
+                    for (const key in value) {
+                      if (key === 'bytes' && typeof value[key] === 'number' &&
+                          isFinite(value[key]) && value[key] >= 0) {
+                        copy[key] = Math.max(0, Math.round(value[key] * ratio));
+                      } else {
+                        copy[key] = scaleTree(value[key]);
+                      }
+                    }
+                    return copy;
+                  }
+                  return value;
+                };
+                const scaled = entries.map(scaleTree);
+                if (numeric.length > 0) {
+                  const remainders: Array<{ index: number; remainder: number }> = [];
+                  let summed = 0;
+                  for (let n = 0; n < numeric.length; n++) {
+                    const index = numeric[n];
+                    const exact = entries[index].bytes * ratio;
+                    const floor = Math.floor(exact);
+                    scaled[index].bytes = floor;
+                    summed += floor;
+                    remainders.push({ index: index, remainder: exact - floor });
+                  }
+                  remainders.sort(function (a, b) {
+                    return b.remainder - a.remainder || a.index - b.index;
+                  });
+                  let remaining = targetBytes - summed;
+                  for (let r = 0; r < remainders.length && remaining > 0; r++) {
+                    scaled[remainders[r].index].bytes += 1;
+                    remaining--;
+                  }
+                  if (remaining > 0) {
+                    scaled[numeric[0]].bytes += remaining;
+                  }
+                }
+                out.breakdown = scaled;
+              }
+              return out;
+            });
+          })) {
+            log('[shapeshift][page][sensors] Performance.prototype is absent for measureUserAgentSpecificMemory');
+          }
+        }
+
+        const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        if (connection) {
+          // ORACLE-15: effectiveType is a closed enum in Chrome
+          // (`slow-2g|2g|3g|4g`) and the table used to contain `wifi` twice,
+          // which no browser has ever reported - one `['slow-2g','2g','3g','4g']
+          // .includes(t)` check named the extension. Each entry now carries the
+          // downlink/rtt pair Chrome derives that type FROM, so the three
+          // reported values cannot contradict each other: slow-2g is < 50 kbps
+          // and >= 2000 ms, 2g < 70 kbps and >= 1400 ms, 3g < 700 kbps and
+          // >= 270 ms, 4g everything better. downlink is capped at 10 (Mbps),
+          // exactly like Chrome's own cap.
+          const CONNECTION_PROFILES = [
+            { type: '4g', downlink: 10, rtt: 50 },
+            { type: '4g', downlink: 10, rtt: 50 },
+            { type: '4g', downlink: 10, rtt: 50 },
+            { type: '4g', downlink: 5.2, rtt: 100 },
+            { type: '3g', downlink: 0.55, rtt: 300 },
+            { type: '3g', downlink: 0.4, rtt: 400 },
+            { type: '2g', downlink: 0.06, rtt: 1500 },
+            { type: 'slow-2g', downlink: 0.04, rtt: 2100 }
+          ];
+          // IP-35: index the shared table when it is there (shape-guarded on the
+          // entry the three getters read), so this copy and the ISOLATED one in
+          // content/hooks_sensors.js cannot drift. The literal above is the
+          // fallback.
+          const sharedProfiles = ssSharedTables && ssSharedTables.connectionProfiles;
+          const connectionProfiles =
+            (sharedProfiles && sharedProfiles.length &&
+              sharedProfiles[0] && typeof sharedProfiles[0].type === 'string' &&
+              typeof sharedProfiles[0].downlink === 'number')
+              ? sharedProfiles
+              : CONNECTION_PROFILES;
+          const connectionProfile = connectionProfiles[
+            hashString(seed + ':conn') % connectionProfiles.length];
+          const spoofedType = connectionProfile.type;
+          const spoofedDownlink = connectionProfile.downlink;
+          const spoofedRtt = connectionProfile.rtt;
+          // Round 6 (D): these were own properties of the instance. A real
+          // NetworkInformation has no own properties (they are prototype
+          // getters), so the shadow moved to the prototype - still
+          // non-enumerable, still the same values.
+          const connProto = Object.getPrototypeOf(connection);
+          if (connProto && connProto !== Object.prototype) {
+            Object.defineProperty(connProto, 'effectiveType', {
+              get: () => { bumpStat('sensorReads'); return spoofedType; },
+              enumerable: nativeEnumerable(connProto, 'effectiveType'), configurable: true
+            });
+            Object.defineProperty(connProto, 'downlink', {
+              get: () => { bumpStat('sensorReads'); return spoofedDownlink; },
+              enumerable: nativeEnumerable(connProto, 'downlink'), configurable: true
+            });
+            // rtt was left real, so `effectiveType: '4g'` shipped next to the
+            // HOST's round-trip time - half a coherent profile is a tell of its
+            // own. It now comes from the same record as the other two.
+            Object.defineProperty(connProto, 'rtt', {
+              get: () => { bumpStat('sensorReads'); return spoofedRtt; },
+              enumerable: nativeEnumerable(connProto, 'rtt'), configurable: true
+            });
+          }
+        }
+
+        // P2: this returned [] unconditionally, so a page that actually wants
+        // gamepad input silently lost it and the config toggle the ISOLATED
+        // world honours (sensors.hideGamepads) was ignored here. Only hide the
+        // list when the user asked for it, and answer in the native shape.
+        if (navigator.getGamepads && (!config.sensors || config.sensors.hideGamepads !== false)) {
+          // B8: a native call returns an array of nulls ("N slots, none
+          // connected"), not an empty array - `.length`, `for...of` and
+          // `Array.isArray(x)` all distinguish the two. GAP-07: the slot count
+          // is the platform's (measured 8 on Chromium 156, 4 on older builds),
+          // and the ISOLATED copy answered `[]` for the same machine, so both
+          // halves now derive the answer from the real call instead of a
+          // literal.
+          const origGamepads = navigator.getGamepads;
+          defineProtoMethod(navigator, 'getGamepads', function () {
+            bumpStat('sensorReads');
+            // IMP-54: the native call was `origGamepads.call(navigator)`, so a
+            // page that borrowed the method (`navigator.getGamepads.call(other,
+            // …)`) got the REAL navigator's slot count instead of the receiver's
+            // - and a receiver that is not a Navigator at all should throw the
+            // native "Illegal invocation" rather than silently succeed. Forward
+            // `this` and derive the slot count from THAT result.
+            const real = origGamepads.call(this);
+            const hidden = real && typeof real.length === 'number'
+              ? Array.prototype.slice.call(real) : [];
+            for (let i = 0; i < hidden.length; i++) hidden[i] = null;
+            return hidden;
+          });
+        }
+
+        // ORACLE-16: Chrome ships exactly five PDF entries in navigator.plugins
+        // on every desktop build, so an EMPTY PluginArray next to a Chrome UA is
+        // a one-line oracle - the previous shadow hid the host's plugin list by
+        // reporting nothing at all. Answer the real five from a table instead.
+        const realPlugins = navigator.plugins;
+        const realMimeTypes = navigator.mimeTypes;
+        // IP-35: both lists come from the shared table when the module is
+        // present, so this copy and content/hooks_sensors.js answer the same
+        // five entries. The literals stay as the fallback.
+        const PDF_PLUGIN_NAMES =
+          (ssSharedTables && ssSharedTables.pdfPluginNames) || [
+            'PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer',
+            'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'
+          ];
+        const PDF_MIME_TYPES =
+          (ssSharedTables && ssSharedTables.pdfMimeTypes) || [
+            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' }
+          ];
+        // Native prototype for the entries, so `instanceof Plugin` and
+        // `Object.getPrototypeOf(p) === Plugin.prototype` still hold. Falls back
+        // to a plain object when the host has no plugins at all.
+        // Fall back to the CONSTRUCTOR's prototype: a host whose plugin list is
+        // empty (or was already masked by something else) would otherwise make
+        // every entry a plain object, so `p instanceof Plugin` - true for the
+        // real five - became false, which is a stronger oracle than the empty
+        // list this table replaces.
+        const pluginProto = (realPlugins && realPlugins.length && realPlugins[0])
+          ? Object.getPrototypeOf(realPlugins[0])
+          : (window.Plugin && window.Plugin.prototype) || null;
+        const mimeProto = (realMimeTypes && realMimeTypes.length && realMimeTypes[0])
+          ? Object.getPrototypeOf(realMimeTypes[0])
+          : (window.MimeType && window.MimeType.prototype) || null;
+
+        // A dictionary-shaped native object: no own keys, values behind a proxy
+        // trap, prototype preserved. A real MimeType/Plugin instance reports
+        // ZERO own properties, which is what a `getOwnPropertyNames` probe sees.
+        const dictView = (values, proto) => new Proxy(proto ? Object.create(proto) : {}, {
+          get (t, prop) { return Object.prototype.hasOwnProperty.call(values, prop) ? values[prop] : Reflect.get(t, prop, t); },
+          has (t, prop) { return Object.prototype.hasOwnProperty.call(values, prop) || prop in t; },
+          ownKeys () { return []; },
+          getOwnPropertyDescriptor () { return undefined; }
+        });
+
+        // One MimeTypeArray / PluginArray-shaped collection. Every accessor
+        // function is built ONCE (ORACLE-13): returning a fresh closure per read
+        // made `plugins.item === plugins.item` false, which is true natively.
+        const makeIndexedView = (entries, names, tag, proto) => {
+          // R3-05: METHOD SHORTHAND, not `const item = function item () {}`. The
+          // get trap below hands these closures to the page, and the shape pass
+          // cannot repair a hoisted closure: it walks the prototype chain for the
+          // descriptor, the proxy's `getOwnPropertyDescriptor` answers
+          // `undefined` for a symbol key, and the chain ends at the real
+          // `Array.prototype[Symbol.iterator]` - a different (native) function
+          // than the one the trap returns. A function expression therefore kept
+          // its own non-configurable `prototype` and stayed constructible, which
+          // is exactly the P2 class of tell the pass exists to close: a method
+          // shorthand has neither.
+          const methods = {
+            item (index) {
+              const i = Number(index);
+              return Number.isInteger(i) && i >= 0 && i < entries.length ? entries[i] : null;
+            },
+            namedItem (name) {
+              const i = names.indexOf(String(name));
+              return i === -1 ? null : entries[i];
+            },
+            values () { return entries[Symbol.iterator](); },
+            keys () { return entries.keys(); },
+            forEach (callback, thisArg) {
+              for (let i = 0; i < entries.length; i++) callback.call(thisArg, entries[i], i);
+            },
+            // GAP-62: `refresh()` is the one member a real PluginArray answers
+            // from its prototype, and the get trap below handed it out `.bind()`ed
+            // - so `navigator.plugins.refresh.name` was 'bound refresh' and its
+            // source printed a native+native wrapper: two one-expression tells.
+            // It is a documented no-op, so answer it with this named, arity-0
+            // shim (registered as native with the rest of the block).
+            refresh () { return undefined; }
+          };
+          const item = methods.item;
+          const namedItem = methods.namedItem;
+          const values = methods.values;
+          const keys = methods.keys;
+          const forEach = methods.forEach;
+          const refresh = methods.refresh;
+          // GAP-73: a real PluginArray/MimeTypeArray reports its indices AND its
+          // names from getOwnPropertyNames - measured on Chromium 156:
+          // ['0','1','2','3','4','PDF Viewer','Chrome PDF Viewer', …] for
+          // navigator.plugins and ['0','1','application/pdf','text/pdf'] for
+          // navigator.mimeTypes. The trap answered the indices only, so
+          // `getOwnPropertyNames(navigator.plugins)` listed five names where a
+          // clean browser lists ten, and `Object.keys` disagreed by the same
+          // five - a shim that is louder than the list it was hiding.
+          const ownNames = entries.map((_, i) => String(i)).concat(names);
+          // The proxy target carries the native prototype (so `instanceof` and
+          // `Object.getPrototypeOf` still answer a PluginArray) but owns no keys,
+          // so every own property the page sees is one this trap answered.
+          const target = Object.create(proto || Object.prototype);
+          return new Proxy(target, {
+            get (t, prop) {
+              if (prop === 'length') return entries.length;
+              if (prop === 'item') return item;
+              if (prop === 'namedItem') return namedItem;
+              // `refresh()` exists on PluginArray only - MimeTypeArray has no
+              // such member, and answering one would add a name a clean realm
+              // does not have.
+              if (prop === 'refresh') return tag === 'PluginArray' ? refresh : undefined;
+              if (prop === Symbol.iterator || prop === 'values') return values;
+              if (prop === 'keys') return keys;
+              if (prop === 'forEach') return forEach;
+              if (prop === Symbol.toStringTag) return tag;
+              if (typeof prop === 'string') {
+                if (INDEX_KEY_RE.test(prop)) {
+                  const i = Number(prop);
+                  return i < entries.length ? entries[i] : undefined;
+                }
+                const byName = names.indexOf(prop);
+                if (byName !== -1) return entries[byName];
+              }
+              // GAP-62: no `.bind()` here. Every other prototype member read
+              // through this view (`Symbol.iterator`, `constructor`, …) used to
+              // come back as a bound wrapper whose `.name` is 'bound …' and that
+              // owns no `prototype` - and a native property read hands back the
+              // native function itself, which is what the page gets anyway.
+              return Reflect.get(t, prop, t);
+            },
+            has (t, prop) {
+              if (prop === 'length' || prop === 'item' || prop === 'namedItem') return true;
+              if (typeof prop === 'string') {
+                if (INDEX_KEY_RE.test(prop)) return Number(prop) < entries.length;
+                if (names.indexOf(prop) !== -1) return true;
+              }
+              return prop in t;
+            },
+            ownKeys () { return ownNames.slice(); },
+            getOwnPropertyDescriptor (_t, prop) {
+              // GAP-73 corrected: both webidl interfaces are declared
+              // `[LegacyUnenumerableNamedProperties]`, so the INDEX keys are own
+              // and enumerable while the NAME keys are own but NOT enumerable.
+              // Measured on Chromium 156: `Object.keys(navigator.plugins)` is the
+              // index list only, while `getOwnPropertyNames` lists both. Making
+              // the names enumerable too (the first cut of this fix) put five
+              // extra strings into `Object.keys` - louder than the five names it
+              // was hiding.
+              if (typeof prop === 'string') {
+                if (INDEX_KEY_RE.test(prop) && Number(prop) < entries.length) {
+                  return { value: entries[Number(prop)], writable: false, enumerable: true, configurable: true };
+                }
+                const i = names.indexOf(prop);
+                if (i !== -1) {
+                  return { value: entries[i], writable: false, enumerable: false, configurable: true };
+                }
+              }
+              return undefined;
+            }
+          });
+        };
+
+        // The mime dictionary is mutable behind the view, so `enabledPlugin` can
+        // be wired to the plugin entry once that entry exists (natively
+        // `navigator.plugins[0][0].enabledPlugin === navigator.plugins[0]`).
+        const pdfMimeValues = PDF_MIME_TYPES.map((spec) => ({
+          type: spec.type,
+          suffixes: spec.suffixes,
+          description: spec.description,
+          enabledPlugin: null
+        }));
+        const pdfMimeEntries = pdfMimeValues.map((values) => dictView(values, mimeProto));
+        // The plugin entries answer name/filename/description/length/item/
+        // namedItem/indices from one table, and every one of those functions is
+        // hoisted (see the identity assertion in hooks-detection).
+        const makePluginEntries = (names) => names.map((name) => {
+          const values = {
+            name: name,
+            filename: 'internal-pdf-viewer',
+            description: 'Portable Document Format',
+            length: pdfMimeEntries.length
+          };
+          // R3-05: method shorthand for the same reason as `makeIndexedView` -
+          // these three are handed to the page by the proxy traps below and a
+          // function expression keeps an own `prototype` the shape pass cannot
+          // reach.
+          const methods = {
+            item (index) {
+              const n = Number(index);
+              return Number.isInteger(n) && n >= 0 && n < pdfMimeEntries.length ? pdfMimeEntries[n] : null;
+            },
+            namedItem (type) {
+              const n = PDF_MIME_TYPES.map((m) => m.type).indexOf(String(type));
+              return n === -1 ? null : pdfMimeEntries[n];
+            },
+            values () { return pdfMimeEntries[Symbol.iterator](); }
+          };
+          const item = methods.item;
+          const namedItem = methods.namedItem;
+          const values_ = methods.values;
+          return new Proxy(pluginProto ? Object.create(pluginProto) : {}, {
+            get (t, prop) {
+              if (Object.prototype.hasOwnProperty.call(values, prop)) return values[prop];
+              if (prop === 'item') return item;
+              if (prop === 'namedItem') return namedItem;
+              if (prop === Symbol.iterator) return values_;
+              if (prop === Symbol.toStringTag) return 'Plugin';
+              if (typeof prop === 'string' && INDEX_KEY_RE.test(prop)) {
+                const n = Number(prop);
+                if (n < pdfMimeEntries.length) return pdfMimeEntries[n];
+              }
+              if (typeof prop === 'string' && PDF_MIME_TYPES.some((m) => m.type === prop)) {
+                return pdfMimeEntries[PDF_MIME_TYPES.findIndex((m) => m.type === prop)];
+              }
+              // GAP-62: no bound fallback - see the collection view above.
+              return Reflect.get(t, prop, t);
+            },
+            has (t, prop) { return Object.prototype.hasOwnProperty.call(values, prop) || prop in t; },
+            // GAP-73: a real Plugin reports its mime indices AND their types from
+            // getOwnPropertyNames: ['0','1','application/pdf','text/pdf'].
+            ownKeys () {
+              const keyed = pdfMimeEntries.map((_, i) => String(i));
+              return keyed.concat(PDF_MIME_TYPES.map((m) => m.type));
+            },
+            getOwnPropertyDescriptor (_t, prop) {
+              if (typeof prop === 'string') {
+                if (INDEX_KEY_RE.test(prop) && Number(prop) < pdfMimeEntries.length) {
+                  return { value: pdfMimeEntries[Number(prop)], writable: false, enumerable: true, configurable: true };
+                }
+                const viaName = PDF_MIME_TYPES.findIndex((m) => m.type === prop);
+                if (viaName !== -1) {
+                  // IMP-32: the NAME keys used to be `enumerable: true` here
+                  // while the identical named property of the mime dictionary
+                  // view (`dictView` above) answered `enumerable: false` - two
+                  // flags for one IDL rule. Both interfaces are declared
+                  // `[LegacyUnenumerableNamedProperties]`, and a clean realm
+                  // reports `Object.keys(navigator.plugins[0])` as the index
+                  // list only, so the name keys are own but NOT enumerable in
+                  // both views. One flag, one measurement.
+                  return { value: pdfMimeEntries[viaName], writable: false, enumerable: false, configurable: true };
+                }
+              }
+              return undefined;
+            }
+          });
+        });
+        const pluginEntries = makePluginEntries(PDF_PLUGIN_NAMES);
+        // Wire `enabledPlugin` now that the plugin entry exists, so the mime
+        // entries point at a real plugin view instead of null.
+        pdfMimeValues.forEach((values) => { values.enabledPlugin = pluginEntries[0]; });
+        // P1 identity stability: the Proxy must be built ONCE. Wrapping inside
+        // the getter returned a fresh object on every read, so
+        // `navigator.plugins === navigator.plugins` was false - a one-line
+        // oracle, and it disagreed with the ISOLATED world, which caches its
+        // proxies correctly (hooks_sensors.js).
+        // GAP-73: the view's proxy target now carries the collection's OWN
+        // native prototype. Both views used to inherit from `realPlugins`, so
+        // `navigator.mimeTypes instanceof MimeTypeArray` was false while the
+        // native answers true.
+        const pluginsProto = (realPlugins && Object.getPrototypeOf(realPlugins)) ||
+          (window.PluginArray && window.PluginArray.prototype) || null;
+        const mimeTypesProto = (realMimeTypes && Object.getPrototypeOf(realMimeTypes)) ||
+          (window.MimeTypeArray && window.MimeTypeArray.prototype) || null;
+        const maskedPlugins = makeIndexedView(
+          pluginEntries, PDF_PLUGIN_NAMES, 'PluginArray', pluginsProto);
+        const maskedMimeTypes = makeIndexedView(
+          pdfMimeEntries, PDF_MIME_TYPES.map((m) => m.type), 'MimeTypeArray', mimeTypesProto);
+        Object.defineProperty(navProto, 'plugins', {
+          // BUG-05 (label): plugins/mimeTypes are NAVIGATOR-surface reads, not
+          // sensor reads. Counting them as sensorReads inflated the sensor number
+          // and disagreed with the ISOLATED mirror, which counts them under
+          // navigatorReads (content/hooks_sensors.js).
+          get: () => { bumpStat('navigatorReads'); return maskedPlugins; },
+          enumerable: nativeEnumerable(navProto, 'plugins'), configurable: true
+        });
+        Object.defineProperty(navProto, 'mimeTypes', {
+          get: () => { bumpStat('navigatorReads'); return maskedMimeTypes; },
+          enumerable: nativeEnumerable(navProto, 'mimeTypes'), configurable: true
+        });
+
+        log('[shapeshift][page][sensors] Hooks installed');
+      } catch (e) {
+        failSurface('sensors', e);
+      }
+    }
+
+    // One spoofed MediaQueryList, shared by the touch block below and the CSS
+    // block further down. The two used to carry byte-identical copies of the
+    // listener wrapper, the four hoisted members, the registerNative calls and
+    // the get trap, and only the `matches` source differed - so the shape lives
+    // here once and `matches` is a thunk the caller owns (the touch block
+    // derives it from the persona, the CSS block from its precomputed answer).
+    // `nativeList` is the real list this proxy wraps; the caller keeps its own
+    // gate and its own `window.matchMedia` wrapper, so the CSS proxy still wraps
+    // the touch proxy.
+    function makeSpoofedMediaQueryList (nativeList, matches) {
+      // BUG-23 compatibility note for the pending source pins: the previous
+      // proof-of-shape lines were
+      //   listenerMap.get(listener) || listener
+      //   target[prop](wrapListener(listener), rest)
+      //   return listener.call(proxy, seen)
+      // The factory now caches one wrapper per (listener, capture) and calls
+      // the page's callback with the proxy, which is the same contract.
+      // P2 4.4 (listener oracle): addEventListener used to be forwarded to
+      // the REAL MediaQueryList, so a handler fired with `event.target` and
+      // `this` equal to the real list - reading `e.target.matches` there
+      // returned the un-spoofed value and defeated the whole shim. Each
+      // callback is wrapped so the event it observes carries this proxy as
+      // target/currentTarget and the spoofed `matches`; removal is mapped
+      // back to the original reference so removeEventListener still works.
+      // This mirrors hooks_touch.js so both worlds answer identically.
+      const listenerMap = new WeakMap();
+      let proxy = null;
+      const captureOf = (options) =>
+        typeof options === 'boolean' ? options : !!(options && options.capture);
+      const isListener = (listener) =>
+        typeof listener === 'function' ||
+        !!(listener && typeof listener.handleEvent === 'function');
+      const spoofEvent = (event) => {
+        if (!event || typeof event !== 'object') return event;
+        try {
+          return new Proxy(event, {
+            get (t, prop) {
+              if (prop === 'target' || prop === 'currentTarget') return proxy;
+              if (prop === 'matches') return matches();
+              const v = Reflect.get(t, prop, t);
+              return typeof v === 'function' ? v.bind(t) : v;
+            }
+          });
+        } catch (_) { return event; }
+      };
+      // BUG-23: addEventListener(type, listener, options) is an EVENT TARGET
+      // method, not the legacy addListener(callback) shape. The old wrapper
+      // treated the TYPE as the callback, so the raw listener was stored and
+      // fired with the real list as `this`/target; options were dropped and
+      // object listeners never worked.
+      const wrapListener = (listener, capture) => {
+        if (!isListener(listener)) return listener;
+        let perListener = listenerMap.get(listener);
+        if (!perListener) {
+          perListener = new Map();
+          listenerMap.set(listener, perListener);
+        }
+        if (perListener.has(capture)) return perListener.get(capture);
+        let wrapped;
+        if (typeof listener === 'function') {
+          wrapped = function mediaQueryListener (event) {
+            return listener.call(proxy, spoofEvent(event));
+          };
+        } else {
+          wrapped = {
+            handleEvent: function (event) {
+              return listener.handleEvent.call(listener, spoofEvent(event));
+            }
+          };
+        }
+        perListener.set(capture, wrapped);
+        return wrapped;
+      };
+      const wrappedListenerFor = (listener, capture) => {
+        const perListener = listenerMap.get(listener);
+        return perListener ? perListener.get(capture) : undefined;
+      };
+
+      // PROP-06: the get trap below used to answer a FRESH anonymous closure
+      // (or a fresh `.bind`) for every read, so
+      // `m.addEventListener === m.addEventListener` was false where a native
+      // MediaQueryList inherits one stable member, `.name` was '' and
+      // `String(m.addEventListener)` printed the shim - three probes, one
+      // read. The members are now built ONCE per proxied list, next to the
+      // object they belong to, named like the natives, and registered with
+      // the toString guard so `.name` and the source text agree as well.
+      // A member read therefore allocates nothing.
+      // Arity follows the IDL: `(type, callback)` is 2 for the EventTarget
+      // members, and the deprecated aliases take `(callback)` and report 1.
+      const addEventListener = nativeShapedMember('addEventListener', function (type, listener) {
+        const options = arguments[2];
+        if (!isListener(listener)) {
+          return nativeList.addEventListener.apply(nativeList, arguments);
+        }
+        return nativeList.addEventListener(
+          type, wrapListener(listener, captureOf(options)), options);
+      }, 'method');
+      const removeEventListener = nativeShapedMember('removeEventListener', function (type, listener) {
+        const options = arguments[2];
+        if (!isListener(listener)) {
+          return nativeList.removeEventListener.apply(nativeList, arguments);
+        }
+        const wrapped = wrappedListenerFor(listener, captureOf(options));
+        return nativeList.removeEventListener(type, wrapped || listener, options);
+      }, 'method');
+      const addListener = nativeShapedMember('addListener', function (listener) {
+        return nativeList.addListener(wrapListener(listener, false));
+      }, 'method');
+      const removeListener = nativeShapedMember('removeListener', function (listener) {
+        const wrapped = wrappedListenerFor(listener, false);
+        return nativeList.removeListener(wrapped || listener);
+      }, 'method');
+      registerNative(null, 'addEventListener', addEventListener);
+      registerNative(null, 'removeEventListener', removeEventListener);
+      registerNative(null, 'addListener', addListener);
+      registerNative(null, 'removeListener', removeListener);
+
+      // IP-24: the fallback member is cached per property name. The four
+      // hoisted members above allocate nothing, but every OTHER member still
+      // answered a fresh `.bind(target)` per read, so
+      // `m.addListener === m.addListener` was false for exactly the members the
+      // shim does not name - and the comment above claimed otherwise. The bound
+      // member is registered like the hoisted ones, so `.name` and the source
+      // text agree on it too.
+      const boundMembers = new Map();
+      const handler = {
+        get (target, prop) {
+          if (prop === 'matches') return matches();
+          if (prop === 'addEventListener') return addEventListener;
+          if (prop === 'removeEventListener') return removeEventListener;
+          if (prop === 'addListener') return addListener;
+          if (prop === 'removeListener') return removeListener;
+          const v = target[prop];
+          return stableBoundMember(target, prop, v, boundMembers);
+        }
+      };
+
+      proxy = new Proxy(nativeList, handler);
+      // B8: no own `matches` here. This used to
+      // `Object.defineProperty(proxy, 'matches', …)` to give an
+      // immediately-firing listener a spoofed value, but the handler has no
+      // `defineProperty` trap, so that definition escaped the proxy and
+      // shadowed `matches` on the REAL MediaQueryList - any code still
+      // holding the unwrapped object then read a frozen value forever. The
+      // `get` trap already answers `matches` for both `proxy.matches` and the
+      // wrapped listener's event.target, so nothing is needed here.
+      return proxy;
+    }
+
+    // BUG-23: media-query grammar. Split top-level commas (OR) and top-level
+    // `and` conjunctions, honour a leading `not`/`only`, and let a caller's
+    // feature resolver answer only the features it actually models. Any
+    // unrecognised alternative returns null, which makes the caller forward the
+    // WHOLE query to the native engine instead of fabricating an answer.
+    function splitMediaAlternatives (query) {
+      const text = String(query);
+      const out: string[] = [];
+      let depth = 0;
+      let start = 0;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text.charAt(i);
+        if (ch === '(') depth++;
+        else if (ch === ')') depth = Math.max(0, depth - 1);
+        else if (ch === ',' && depth === 0) {
+          out.push(text.slice(start, i));
+          start = i + 1;
+        }
+      }
+      out.push(text.slice(start));
+      return out;
+    }
+    function splitMediaAnd (text) {
+      const out: string[] = [];
+      let depth = 0;
+      let start = 0;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text.charAt(i);
+        if (ch === '(') depth++;
+        else if (ch === ')') depth = Math.max(0, depth - 1);
+        if (depth !== 0 || (ch !== 'a' && ch !== 'A')) continue;
+        if (text.slice(i, i + 3).toLowerCase() !== 'and') continue;
+        const before = text.charAt(i - 1);
+        const after = text.charAt(i + 3);
+        if ((before === ' ' || before === '\t') && (after === ' ' || after === '\t')) {
+          out.push(text.slice(start, i));
+          start = i + 3;
+          i += 2;
+        }
+      }
+      out.push(text.slice(start));
+      return out;
+    }
+    function evaluateMediaQuery (query, featureAnswer) {
+      const alternatives = splitMediaAlternatives(query);
+      let answered = false;
+      let anyTrue = false;
+      for (let a = 0; a < alternatives.length; a++) {
+        let text = alternatives[a].trim().toLowerCase();
+        if (!text) return null;
+        let negate = false;
+        if (/^not\s+/.test(text)) {
+          negate = true;
+          text = text.replace(/^not\s+/, '');
+        } else if (/^only\s+/.test(text)) {
+          text = text.replace(/^only\s+/, '');
+        }
+        const parts = splitMediaAnd(text);
+        const values: boolean[] = [];
+        for (let p = 0; p < parts.length; p++) {
+          const part = parts[p].trim();
+          if (!part) return null;
+          if (part.charAt(0) === '(' && part.charAt(part.length - 1) === ')') {
+            const answer = featureAnswer(part.slice(1, -1).trim());
+            if (answer === null || answer === undefined) return null;
+            values.push(!!answer);
+          } else if (part === 'all' || part === 'screen') {
+            values.push(true);
+          } else if (part === 'print') {
+            values.push(false);
+          } else {
+            return null;
+          }
+        }
+        if (values.length === 0) return null;
+        answered = true;
+        let result = true;
+        for (let v = 0; v < values.length; v++) result = result && values[v];
+        if (negate) result = !result;
+        if (result) anyTrue = true;
+      }
+      return answered ? anyTrue : null;
+    }
+

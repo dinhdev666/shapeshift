@@ -1,0 +1,78 @@
+// page-world module: 05-navigator
+    // ========================================================================
+    // NAVIGATOR HOOKS
+    // ========================================================================
+    // Shared with the worker shim further down: a worker realm that advertises
+    // a different core count or memory class than the page is a one-round-trip
+    // oracle, so both must repeat the SAME derived values instead of drawing
+    // from two independent hash streams (P1 world-split).
+    let ssNavCores: number | null = null;
+    let ssNavMemory = null;
+    // BUG-04: the spoofed language list, published by the user-agent block below
+    // for the same reason as the two values above - the worker shim has to
+    // repeat the page's locale instead of the host's.
+    let ssNavLanguages: readonly string[] | null = null;
+    // PROP-01: the long zone label the Date hook substitutes, read by the worker
+    // block below so both realms name the same zone. It used to be published as
+    // `globalThis.ssDateZoneLabel` - a plain assignment in the MAIN world, so an
+    // own ENUMERABLE property of the page's window. One
+    // `Object.keys(window).filter(k => k.startsWith('ss'))` then answered
+    // `['ssDateZoneLabel']` on every site, naming the extension outright, and
+    // `window.ssDateZoneLabel` handed the page the persona's zone for free.
+    // `cleanupGlobals()` in core/stealth.js could never reach it: that runs from
+    // content_main.js in the ISOLATED world and sweeps the isolated global
+    // object. It is closure state now, on the same footing as the values above.
+    let ssDateZoneLabel = '';
+    // IMP-05: the same labels keyed by UTC offset, so the worker realm answers
+    // the label that matches the DATE it is asked about, not the one that matched
+    // the install instant.
+    let ssDateZoneLabels = {};
+    // IMPROVEMENTS-M2: the two high-entropy client hints the page answers with
+    // persona values (`platformVersion`, `fullVersionList`). They are closure
+    // state for the same reason as the zone labels above: the worker shim needs
+    // them when it builds `workerPersona`, and the only other way to get them
+    // would be an async `getHighEntropyValues()` call per worker construction.
+    let ssUadPlatformVersion = '';
+    let ssUadFullVersionList: any[] | null = null;
+    let ssUadFullVersion = '';
+    if (config.enableNavigatorFuzz) {
+      try {
+        // FEAT-02/ORACLE-01: both values are read off the persona record, so
+        // this world and hooks_navigator.js cannot derive two different
+        // machines for one identity. The core count keeps its host-relative
+        // step (a 16-core claim from a dual-core laptop is measurable through
+        // scheduling); `deviceMemory` is now picked from the legal
+        // 0.25/0.5/1/2/4/8 set instead of being fuzzed from the real value,
+        // which used to emit 14-18 - a number Chrome cannot report.
+        const fuzzedConcurrency = persona.cores;
+        const fuzzedMemory = persona.memory;
+        // Published for the worker shim, which must repeat these exact numbers
+        // rather than re-fuzz the already-spoofed navigator getters.
+        ssNavCores = fuzzedConcurrency;
+        ssNavMemory = fuzzedMemory;
+
+        // configurable: true so a later stage (or a user re-init) can redefine
+        // the property; a non-configurable descriptor here permanently blocked
+        // every other hook from touching deviceMemory.
+        if (config.navigator?.fuzzHardwareConcurrency !== false) {
+          Object.defineProperty(navProto, 'hardwareConcurrency', {
+            get: () => { bumpStat('navigatorReads'); return fuzzedConcurrency; },
+            enumerable: nativeEnumerable(navProto, 'hardwareConcurrency'),
+            configurable: true
+          });
+        }
+
+        if (config.navigator?.fuzzDeviceMemory !== false && 'deviceMemory' in navigator) {
+          Object.defineProperty(navProto, 'deviceMemory', {
+            get: () => { bumpStat('navigatorReads'); return fuzzedMemory; },
+            enumerable: nativeEnumerable(navProto, 'deviceMemory'),
+            configurable: true
+          });
+        }
+
+        log('[shapeshift][page][navigator] Hooks installed, HC:', fuzzedConcurrency, 'Memory:', fuzzedMemory);
+      } catch (e) {
+        failSurface('navigator', e);
+      }
+    }
+

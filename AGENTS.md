@@ -36,7 +36,7 @@ content/                      Content scripts (ISOLATED world unless noted)
   test_fingerprint.ts           Self-test harness (diagnostic only; injected on demand by
                                 the Diagnostics pane, never listed in manifest.json)
   content_main.ts               Installs all registered hooks
-  page_world_injector.ts        MAIN world: page-visible patches + bridge
+  page_world_injector.ts        GENERATED MAIN-world bundle, assembled from src/page_world/*.ts.part
   worker_shim.ts                MAIN world: worker-realm shim
   content-globals.d.ts          Ambient types for the globals content/ publishes
 popup/                        Toolbar popup — status, per-site toggle, rotation
@@ -52,6 +52,7 @@ scripts/                      Node utilities (verify, compile, test, bench, buil
   tests/                        Node unit suites, one per area (discovered by scripts/lib/suites.ts)
 _locales/en/                  Message catalog the manifest's __MSG_*__ tokens resolve against
 images/                       Icon assets (16/32/48/128) + icon.png master + logo.svg
+src/page_world/                 Ordered MAIN-world injector fragments (assembled by scripts/assemble-injector.ts)
 tests/                        Playwright/axe specs only; its sole directory is e2e/
   e2e/                          Browser specs against dist/ (`pnpm run test:e2e`)
 .github/workflows/            CI: the gate, ESLint, Prettier, typecheck, bench, e2e, commit lint

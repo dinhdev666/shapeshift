@@ -1,0 +1,556 @@
+// page-world module: 07-webgl
+    // ========================================================================
+    // WEBGL HOOKS
+    // ========================================================================
+    // FEAT-1: check new enableWebGlProtection first, fall back to legacy flag.
+    if (config.enableWebGlProtection) {
+      try {
+        const jitter = config.webglJitter ?? 2;
+        // P0: parameters whose exact value IS the fingerprint (hardware limits,
+        // precision bits) must not be shifted by a constant, or MAX_TEXTURE_SIZE
+        // reports 16386 instead of 16384 and contradicts the same value read
+        // from the ISOLATED world.
+        const INTEGER_LIMIT_PARAMS = new Set([
+          0x0D33 /* MAX_TEXTURE_SIZE */, 0x851C /* MAX_3D_TEXTURE_SIZE */,
+          0x8073 /* MAX_ARRAY_TEXTURE_LAYERS */, 0x8869 /* MAX_VERTEX_ATTRIBS */,
+          0x8B4D /* MAX_COMBINED_UNIFORM_BLOCKS */, 0x8DFB /* MAX_ELEMENT_INDEX */,
+          0x8B4C /* MAX_UNIFORM_BLOCK_SIZE */, 0x0D3A /* MAX_VIEWPORT_DIMS */
+        ]);
+        // P0: every gl.getParameter integer query (MAX_TEXTURE_IMAGE_UNITS,
+        // MAX_RENDERBUFFER_SIZE, MAX_VARYING_VECTORS, ...) must stay an integer.
+        // The previous formula returned a fraction for every parameter outside
+        // the eight-entry set above, so a single integer probe exposed the shim
+        // immediately. Decide by the *returned value*, not by the enum: a whole
+        // number stays whole, and a float/array/string is never rounded.
+        const isIntegerValue = (v) => typeof v === 'number' && Number.isInteger(v);
+        const maskVendors = config.maskWebGLVendorStrings !== false;
+        const shuffleExt = config.shuffleWebGLExtensions !== false;
+        // P0: real GPU vendor/renderer strings never contain an extension
+        // namespace, and appending one both leaked the extension name into
+        // page-readable output and was itself a one-line fingerprint. Pick a
+        // plausible real pair deterministically from the seed instead.
+        // P2 7.2 (coherent persona): each entry is tagged with the OS family it
+        // can actually come from, and only the entries matching the shared
+        // ':persona' pick are eligible. A D3D11/ANGLE renderer behind MacIntel -
+        // or a Mesa renderer behind Win32 - is a combination no real machine
+        // produces, which is a stronger fingerprint than any single real value.
+        // hooks_webgl.js holds this identical list in this identical order with
+        // the identical filter, so both worlds still answer with the same pair.
+        // BUG-30: the table and pick are hoisted to the install preamble so the
+        // client hints derive architecture from this exact GPU persona.
+        const gpuPersona = personaGpu;
+        const GPU_VENDOR_STRING = gpuPersona.vendor;
+        const GPU_RENDERER_STRING = gpuPersona.renderer;
+
+        // ORACLE-11 (limits + extension coherence): UNMASKED_RENDERER_WEBGL was
+        // a persona while MAX_VERTEX_UNIFORM_VECTORS, MAX_TEXTURE_SIZE,
+        // MAX_RENDERBUFFER_SIZE, MAX_VIEWPORT_DIMS and the whole extension list
+        // were passed through from the HOST. An "Apple M1" renderer reporting
+        // D3D11-only extensions, or a machine whose limit vector belongs to the
+        // real GPU, is a contradiction no real device produces - and it is a
+        // single getParameter call away. Each family now answers from one
+        // table, keyed off the renderer string itself so the limits can never
+        // describe a different GPU than the name next to them.
+        //
+        // hooks_webgl.js carries this identical table (same order, same values)
+        // so the ISOLATED mirror agrees with the page.
+        const GL_FAMILIES = {
+          // Apple silicon / Metal through ANGLE.
+          apple: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+              0x8869: 16, 0x8DFB: 1024, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 24, 0x8D6B: 2147483647
+            },
+            extensions: [
+              'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc',
+              'WEBGL_compressed_texture_etc1', 'WEBGL_compressed_texture_pvrtc',
+              'EXT_color_buffer_float'
+            ]
+          },
+          // D3D11 through ANGLE (Windows NVIDIA).
+          nvidia: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
+              0x8869: 16, 0x8DFB: 4096, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 84, 0x8D6B: 2147483647
+            },
+            extensions: ['ANGLE_instanced_arrays', 'WEBGL_compressed_texture_s3tc_srgb']
+          },
+          // D3D11 / GCN through ANGLE (Windows AMD).
+          amd: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+              0x8869: 16, 0x8DFB: 4096, 0x8DFC: 32, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 36, 0x8D6B: 2147483647
+            },
+            extensions: ['ANGLE_instanced_arrays']
+          },
+          // D3D11 through ANGLE (Windows Intel iGPU).
+          intel: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [32767, 32767],
+              0x8869: 16, 0x8DFB: 1024, 0x8DFC: 30, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 24, 0x8D6B: 2147483647
+            },
+            extensions: ['ANGLE_instanced_arrays']
+          },
+          // Mesa / llvmpipe-style OpenGL (Linux).
+          mesa: {
+            limits: {
+              0x0D33: 16384, 0x851C: 16384, 0x84E8: 16384, 0x0D3A: [16384, 16384],
+              0x8869: 16, 0x8DFB: 2048, 0x8DFC: 32, 0x8B4C: 16, 0x8872: 16,
+              0x8B4D: 32, 0x8DFD: 1024, 0x8073: 2048, 0x88FF: 2048,
+              0x8A30: 65536, 0x8A2E: 36, 0x8D6B: 2147483647
+            },
+            extensions: [
+              'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc',
+              'WEBGL_compressed_texture_etc1', 'EXT_color_buffer_float'
+            ]
+          }
+        };
+        // Extensions every desktop family reports, so filtering the host list
+        // never empties it. The family-specific entries above are the ones that
+        // used to contradict the persona (PVRTC on Windows, S3TC on Metal, ...).
+        const GL_COMMON_EXTENSIONS = [
+          'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control',
+          'EXT_color_buffer_half_float', 'EXT_conservative_depth', 'EXT_depth_clamp',
+          'EXT_disjoint_timer_query', 'EXT_float_blend', 'EXT_frag_depth',
+          'EXT_polygon_offset_clamp', 'EXT_render_snorm', 'EXT_shader_texture_lod',
+          'EXT_sRGB', 'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
+          'EXT_texture_filter_anisotropic', 'EXT_texture_mirror_clamp_to_edge',
+          'EXT_texture_norm16', 'KHR_parallel_shader_compile', 'OES_element_index_uint',
+          'OES_fbo_render_sample', 'OES_sample_variables',
+          'OES_shader_multisample_interpolation', 'OES_standard_derivatives',
+          'OES_texture_float', 'OES_texture_float_linear', 'OES_texture_half_float',
+          'OES_texture_half_float_linear', 'OES_vertex_array_object',
+          'WEBGL_blend_func_extended', 'WEBGL_clip_cull_distance',
+          'WEBGL_color_buffer_float', 'WEBGL_compressed_texture_s3tc',
+          'WEBGL_debug_renderer_info', 'WEBGL_debug_shaders', 'WEBGL_depth_texture',
+          'WEBGL_draw_buffers', 'WEBGL_lose_context', 'WEBGL_multi_draw',
+          'WEBGL_polygon_mode', 'WEBGL_provoking_vertex',
+          'WEBGL_render_shared_exponent', 'WEBGL_shader_pixel_local_storage',
+          'WEBGL_stencil_texturing', 'WEBGL_subarray'
+        ];
+        // The family is a pure function of the renderer string, so the name a
+        // page reads and the limits/extensions it reads beside it always belong
+        // to the same GPU.
+        function glFamilyOf (renderer) {
+          const name = String(renderer || '');
+          if (name.indexOf('Apple,') !== -1) return 'apple';
+          if (name.indexOf('NVIDIA') !== -1) return 'nvidia';
+          if (name.indexOf('AMD') !== -1) return 'amd';
+          if (name.indexOf('Mesa') !== -1) return 'mesa';
+          return 'intel';
+        }
+        const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
+        const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
+        // BUG-27: getExtension() is ASCII case-insensitive in Chromium
+        // (`getExtension('WEBGL_LOSE_CONTEXT')` returns the extension), so the
+        // allowlist check folds names to upper case while the native call still
+        // receives the coerced, case-preserving string.
+        const GL_ALLOWED_EXTENSIONS_UPPER = new Set();
+        GL_ALLOWED_EXTENSIONS.forEach((name) => GL_ALLOWED_EXTENSIONS_UPPER.add(name.toUpperCase()));
+        // IMP-41: the four vendor/renderer enums and the filtered parameter list
+        // used to be rebuilt inside getParameter on EVERY call - two literals, a
+        // four-element array and a `.filter` closure per read, on the surface a
+        // WebGL fingerprinter hammers. They are constants of the API, not of the
+        // context, so they are built once per install. `gl.VENDOR` / `gl.RENDERER`
+        // are the prototype constants 0x1F00 / 0x1F01 on every context, and the
+        // UNMASKED_* pair is read by literal for the reason below.
+        const GL_VENDOR = 0x1F00;
+        const GL_RENDERER = 0x1F01;
+        const GL_UNMASKED_VENDOR = 0x9245;
+        const GL_UNMASKED_RENDERER = 0x9246;
+        const GL_VENDOR_PARAMS = [
+          GL_VENDOR, GL_RENDERER, GL_UNMASKED_VENDOR, GL_UNMASKED_RENDERER
+        ].filter((v) => typeof v === 'number' && v > 0);
+        // Enums whose value is a hardware limit rather than a measured number.
+        function webglPersonaLimit (p) {
+          return Object.prototype.hasOwnProperty.call(GL_FAMILY.limits, p)
+            ? GL_FAMILY.limits[p] : undefined;
+        }
+        // Per-context cache so repeated getParameter calls on the same context
+        // agree (stability), while the PRNG stream still varies per identity.
+        const webglValueCache = new WeakMap();
+        // IMP-36: the readPixels noise table. `byteNoise()` used to build
+        // `seed + ':webgl:readPixels:' + index + ':'` and fold it from scratch
+        // for EVERY byte - ~8.3 million string builds and ~90 million character
+        // folds for one 1920x1080 RGBA read, in the page's own thread. The
+        // canvas hook (GAP-87) already solved exactly this: fold the constant
+        // prefix once, derive 256 noise points from it, and let a fixed integer
+        // mix pick the slot. The sequence stays a pure function of (seed,
+        // absolute index) - two reads of the same buffer agree and a reload
+        // reproduces them - so nothing drifts and no per-byte allocation is
+        // left. Both WebGL prototypes share the table: it is keyed on the seed
+        // alone, not on the context.
+        const readPixelsPrefixState =
+          fnvUpdate(FNV_OFFSET, String(seed) + ':webgl:readPixels:');
+        const READPIXELS_NOISE_TABLE = new Float64Array(256);
+        for (let i = 0; i < 256; i++) {
+          READPIXELS_NOISE_TABLE[i] =
+            ((fnvUpdate(readPixelsPrefixState, i + ':') / 4294967296) - 0.5) * 2;
+        }
+        function readPixelsByteNoise (index) {
+          return READPIXELS_NOISE_TABLE[lowbias32(index) & 0xff];
+        }
+        // Prototypes whose readPixels is already patched. A WeakSet keeps
+        // the guard off the prototype itself: an own enumerable property
+        // like `__ss_readPixels` is page-visible state the extension should
+        // never leave behind.
+        const readPixelsPatchedProtos = new WeakSet();
+        // IMP-41: the filtered+permuted extension list per context, so a page
+        // that polls getSupportedExtensions() does not re-run the hash per
+        // element on every call. A WeakMap keeps the context collectable.
+        const glExtensionCache = new WeakMap();
+
+        function webglJitterNumber(p, value) {
+          // P0: integer-valued queries must stay integer, and the eight
+          // hardware-limit params above must stay exact.
+          if (INTEGER_LIMIT_PARAMS.has(p) || isIntegerValue(value)) return value;
+          // Perturb only within a small relative band so derived quantities
+          // (aspect ratios, unit scales) stay internally consistent. Key the
+          // jitter on (seed, param, value) so both worlds agree and the same
+          // (context, param) always returns the same shifted value.
+          let cache = webglValueCache.get(this);
+          if (!cache) {
+            cache = new Map();
+            webglValueCache.set(this, cache);
+          }
+          // IMP-92: the cache is keyed on (param, value) - the same pair the
+          // hash below folds - and it used to be READ with `cache.has(p)`. A
+          // second getParameter(p) whose real value had changed therefore
+          // returned the first call's shifted number, so the answer depended on
+          // read ORDER rather than on the value: a one-call oracle for a page
+          // that can make the driver report two different numbers for one enum.
+          const key = p + ':' + value;
+          if (cache.has(key)) return cache.get(key);
+          const hashVal = hashString(seed + ':wgl:' + key);
+          const out = value + ((hashVal % 1000) / 1000 - 0.5) * jitter;
+          cache.set(key, out);
+          return out;
+        }
+
+        function webglJitterString(p) {
+          // Report the same persona pair as the ISOLATED world and WebGPU,
+          // derived from the shared ':gpu' key. The previous "real string +
+          // (X)" suffix leaked the actual GPU, so one identity reported two
+          // different renderers depending on which world was read.
+          //
+          // B1: gl.VENDOR (0x1F00) and gl.RENDERER (0x1F01) are the MASKED
+          // constants - every real Chrome returns the literals "WebKit" and
+          // "WebKit WebGL" for them. The "Google Inc. (NVIDIA)" / "ANGLE (...)"
+          // shape only ever appears for UNMASKED_VENDOR_WEBGL (0x9245) and
+          // UNMASKED_RENDERER_WEBGL (0x9246). Answering the masked enums with the
+          // unmasked shape produced a pair no browser emits, which is a stronger
+          // signal than the GPU name it was trying to hide.
+          if (p === 0x1F00) return 'WebKit';
+          if (p === 0x1F01) return 'WebKit WebGL';
+          const isRenderer = (this && p === this.RENDERER) || p === 0x9246;
+          return isRenderer ? GPU_RENDERER_STRING : GPU_VENDOR_STRING;
+        }
+
+        function patchWebGL(proto) {
+          if (!proto || !proto.getParameter) return;
+          const origGetParameter = proto.getParameter;
+
+          proto.getParameter = function getParameter (p) {
+            bumpStat('webglCalls');
+            // BUG-27 / BUG-28: WebIDL coerces the GLenum argument with
+            // ToUint32 before the native operation runs. Comparing the RAW
+            // argument let `"37446"` or `{valueOf(){return 37446}}` bypass every
+            // numeric branch and return the real renderer; an omitted argument
+            // must still throw the native TypeError, so it is forwarded as-is.
+            if (arguments.length === 0) return origGetParameter.apply(this, arguments);
+            const pname = (+p) >>> 0;
+            const value = origGetParameter.call(this, pname);
+
+            // ORACLE-11: a hardware limit must describe the persona GPU, not
+            // the host. MAX_VIEWPORT_DIMS is the one limit that comes back as
+            // an array, so it is answered before the numeric branch.
+            if (pname === 0x0D3A) {
+              const dims = webglPersonaLimit(pname);
+              if (dims) return new Int32Array(dims);
+            }
+            if (typeof value === 'number') {
+              const limit = webglPersonaLimit(pname);
+              if (limit !== undefined) return limit;
+              return webglJitterNumber.call(this, pname, value);
+            }
+
+            // P1: read the UNMASKED_* params by their literal enum values.
+            // `gl.UNMASKED_VENDOR_WEBGL` is only defined once the
+            // WEBGL_debug_renderer_info extension has been enabled on that
+            // context, so the previous `filter(Boolean)` silently dropped both
+            // and left the real GPU string exposed through 0x9245 / 0x9246 -
+            // which is exactly what fingerprinters read. IMP-41: the list is
+            // GL_VENDOR_PARAMS, hoisted to install scope.
+            if (maskVendors && GL_VENDOR_PARAMS.indexOf(pname) !== -1 &&
+                typeof value === 'string') {
+              return webglJitterString.call(this, pname, value);
+            }
+
+            return value;
+          };
+
+          // P2 7.2 (readPixels): a page can call readPixels(0,0,1,1,RGBA,UNSIGNED_INT,
+          // buf) to read back a single pixel and probe the GPU's actual blending,
+          // dithering, and format-conversion path — a stable, cross-context
+          // hardware fingerprint that getParameter never reveals. Add a seed-keyed
+          // ±1 byte perturbation (scaled down for float formats) so the value is
+          // stable across reads on the same origin but varies per identity.
+          if (proto.readPixels && !readPixelsPatchedProtos.has(proto)) {
+            readPixelsPatchedProtos.add(proto);
+            const origReadPixels = proto.readPixels;
+            // GAP-04: the noise key was the position inside the DESTINATION
+            // array (`i`), so the same physical pixel got different noise
+            // depending on where the read started: `readPixels(0,0,W,H)` and
+            // `readPixels(10,10,1,1)` disagreed about that pixel, where a real
+            // GPU returns identical bytes however the region is cropped (the
+            // canvas path already keys on the absolute offset - B2). It also
+            // looped over `buf.length`, so bytes the driver never wrote were
+            // noised too and a pre-filled buffer's untouched tail changed.
+            // Key on the absolute pixel/component and only touch what the call
+            // covers.
+            // IMP-36: one table read per byte instead of a string build and a
+            // full FNV fold. See READPIXELS_NOISE_TABLE above.
+            const byteNoise = readPixelsByteNoise;
+            // Components per pixel come from the FORMAT, not from the buffer
+            // length: a destination larger than the read rectangle is legal (the
+            // driver only fills `w * h * components`), so dividing by the pixel
+            // count would stretch the coverage over the untouched tail.
+            function componentsForFormat (format) {
+              switch (format) {
+                case 0x1907: /* RGB */ return 3;
+                case 0x1908: /* RGBA */
+                case 0x8D99: /* RGBA_INTEGER */
+                case 0x84F9: /* DEPTH_STENCIL */
+                case 0x8C41: /* RGB10_A2 */ return 4;
+                case 0x190A: /* LUMINANCE_ALPHA */
+                case 0x8227: /* RG */
+                case 0x8228: /* RG_INTEGER */ return 2;
+                case 0x1909: /* LUMINANCE */
+                case 0x1906: /* ALPHA */
+                case 0x1902: /* DEPTH_COMPONENT */
+                case 0x1903: /* RED */
+                case 0x8D94: /* RED_INTEGER */
+                case 0x8CDF: /* RED_INTEGER (packed) */ return 1;
+                default: return 4;
+              }
+            }
+            proto.readPixels = function(x, y, w, h, format, type, pixels) {
+              bumpStat('webglCalls');
+              const result = origReadPixels.call(this, x, y, w, h, format, type, pixels);
+              if (result === undefined && pixels && pixels.length > 0) {
+                const buf = pixels;
+                const width = w | 0;
+                const height = h | 0;
+                const requested = componentsForFormat(format);
+                // Never cover more than the buffer holds, and shrink if the
+                // buffer is smaller than the requested rectangle.
+                let perPixel = requested;
+                if (width > 0 && height > 0) {
+                  const available = Math.floor(buf.length / (width * height));
+                  perPixel = Math.max(1, Math.min(requested, available || 1));
+                }
+                const covered = Math.max(0, Math.min(buf.length, width * height * perPixel));
+                const baseX = x | 0;
+                const baseY = y | 0;
+                // Absolute key for element i of the destination rectangle.
+                const keyFor = function (i) {
+                  if (width <= 0 || perPixel <= 0) return i;
+                  const pixel = Math.floor(i / perPixel);
+                  const component = i - pixel * perPixel;
+                  const px = baseX + (pixel % width);
+                  const py = baseY + Math.floor(pixel / width);
+                  return ((py * 8192 + px) * perPixel) + component;
+                };
+                if (buf instanceof Uint8Array || buf instanceof Uint8ClampedArray) {
+                  for (let i = 0; i < covered; i++) {
+                    let v = buf[i] + byteNoise(keyFor(i));
+                    if (v < 0) v = 0;
+                    else if (v > 255) v = 255;
+                    buf[i] = v;
+                  }
+                } else if (buf instanceof Float32Array) {
+                  for (let i = 0; i < covered; i++) {
+                    buf[i] += byteNoise(keyFor(i)) * 0.001;
+                  }
+                } else if (buf instanceof Int32Array || buf instanceof Int16Array || buf instanceof Int8Array) {
+                  for (let i = 0; i < covered; i++) {
+                    buf[i] += Math.floor(byteNoise(keyFor(i)));
+                  }
+                } else if (buf instanceof Uint16Array || buf instanceof Uint32Array) {
+                  // BUG-16: WebGL2 legal readback types also include
+                  // Uint16Array (HALF_FLOAT, UNSIGNED_SHORT, RGBA16UI, ...) and
+                  // Uint32Array. Those destinations received no perturbation at
+                  // all, so `readPixels(..., gl.HALF_FLOAT, dst16)` recovered the
+                  // exact stable GPU bytes the block exists to hide. The same
+                  // deterministic table is applied, wrapped inside the element
+                  // range so the destination stays a legal value for its type -
+                  // for a half-float readback the LSB is what carries the
+                  // entropy, which is exactly what a fingerprint reads.
+                  const wrap = buf instanceof Uint16Array ? 0xffff : 0xffffffff;
+                  for (let i = 0; i < covered; i++) {
+                    buf[i] = (buf[i] + Math.floor(byteNoise(keyFor(i)))) & wrap;
+                  }
+                }
+              }
+              return result;
+            };
+            // Non-enumerable so the page's prototype walkers don't discover it.
+            try {
+              Object.defineProperty(proto, 'readPixels', {
+                value: proto.readPixels, configurable: true, writable: true,
+                enumerable: nativeEnumerable(proto, 'readPixels')
+              });
+            } catch (_) { /* ignore - already non-enumerable */ }
+          }
+
+          // Extension shuffling lives here (P1 2.23 / Security 3). It used to be
+          // applied by a second, separately injected page-world script that
+          // wrapped these same prototypes a second time, so numeric parameters
+          // were jittered twice and the suffix was applied on top of an already
+          // suffixed string. One patch site, one jitter.
+          //
+          // ORACLE-11: the SET was always the host's, so it named the real GPU
+          // through the extensions only one driver family reports (PVRTC is
+          // Apple, sRGB S3TC is D3D11, ...). Every returned name must now be in
+          // the persona family's allowlist; the filter runs whether or not
+          // shuffling is enabled, because the contradiction is the leak and the
+          // order is only a tell. The result stays a SUBSET of the native list,
+          // so `getExtension(name)` can never disagree with it.
+          if (proto.getSupportedExtensions) {
+            const origGetSupportedExtensions = proto.getSupportedExtensions;
+            // IMP-41: the permutation used to be recomputed on every call - a
+            // filter plus a hashString per element plus a Fisher-Yates pass, per
+            // read, on a list a page may poll. The native list is a property of
+            // the CONTEXT, so the filtered+permuted result is cached per context
+            // in a WeakMap and only rebuilt when the native list changes shape.
+            // A fresh array is handed back each call: returning the cached one
+            // would make `gl.getSupportedExtensions() ===
+            // gl.getSupportedExtensions()` true where a real context answers a
+            // new array every time.
+            proto.getSupportedExtensions = function () {
+              const list = origGetSupportedExtensions.call(this);
+              if (!Array.isArray(list)) return list;
+              let cached = glExtensionCache.get(this);
+              if (cached && cached.source.length === list.length) {
+                let same = true;
+                for (let i = 0; i < list.length; i++) {
+                  if (cached.source[i] !== list[i]) { same = false; break; }
+                }
+                if (same) return cached.out.slice();
+              }
+              const out = list.filter((name) => GL_ALLOWED_EXTENSIONS.has(name));
+              if (shuffleExt) {
+                // P0: a plain .reverse() produced the same fixed order on every
+                // machine - a strong deterministic tell no real browser emits.
+                // Deterministically permute with a seed-keyed Fisher-Yates pass
+                // so the SET stays identical to the native one and only the
+                // order varies per install.
+                for (let i = out.length - 1; i > 0; i--) {
+                  const j = hashString(seed + ':wglext:' + i + ':' + out[i]) % (i + 1);
+                  const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+                }
+              }
+              glExtensionCache.set(this, { source: list.slice(), out: out });
+              return out.slice();
+            };
+          }
+
+          // BUG-27: getSupportedExtensions() returns only the persona-allowed
+          // subset, but getExtension(name) was never wrapped in MAIN, so asking
+          // for an extension omitted from that list still returned the real
+          // object - one call exposed the contradiction. Both now consult the
+          // same allowlist, and the name is coerced once like WebIDL does
+          // (boxed strings and stringifying objects included; Symbol throws like
+          // the native operation; an omitted argument forwards to its TypeError).
+          if (proto.getExtension) {
+            const origGetExtension = proto.getExtension;
+            proto.getExtension = function getExtension (name) {
+              if (arguments.length === 0 || typeof name === 'symbol') {
+                return origGetExtension.apply(this, arguments);
+              }
+              let coerced;
+              try {
+                coerced = String(name);
+              } catch (_) {
+                return origGetExtension.apply(this, arguments);
+              }
+              if (!GL_ALLOWED_EXTENSIONS_UPPER.has(coerced.toUpperCase())) return null;
+              return origGetExtension.call(this, coerced);
+            };
+          }
+        }
+
+        if (window.WebGLRenderingContext) patchWebGL(WebGLRenderingContext.prototype);
+        if (window.WebGL2RenderingContext) patchWebGL(WebGL2RenderingContext.prototype);
+
+        // ORACLE-12: a real WebGLShaderPrecisionFormat has ZERO own properties -
+        // rangeMin / rangeMax / precision are accessors on
+        // WebGLShaderPrecisionFormat.prototype - so
+        // `Object.getOwnPropertyNames(r).length` was 0 natively and 3 here. The
+        // returned object is now an empty object on the native prototype and
+        // the values travel in a WeakMap read by wrapped prototype getters,
+        // which keeps the object indistinguishable from the native one:
+        // no own keys, the real prototype, `instanceof` true, and native values
+        // for any object that did not come from this hook.
+        const precProto = window.WebGLShaderPrecisionFormat &&
+          window.WebGLShaderPrecisionFormat.prototype;
+        const precisionShadows = new WeakMap();
+        if (precProto) {
+          for (const key of ['rangeMin', 'rangeMax', 'precision']) {
+            try {
+              const desc = Object.getOwnPropertyDescriptor(precProto, key);
+              if (!desc || typeof desc.get !== 'function') continue;
+              const nativeGetter = desc.get;
+              Object.defineProperty(precProto, key, {
+                get: function () {
+                  const held = precisionShadows.get(this);
+                  if (held && Object.prototype.hasOwnProperty.call(held, key)) return held[key];
+                  return nativeGetter.call(this);
+                },
+                // Keep the native descriptor flags: IDL attributes on a
+                // prototype are enumerable and configurable.
+                enumerable: desc.enumerable,
+                configurable: true
+              });
+            } catch (_) { /* a locked prototype leaves the value real */ }
+          }
+        }
+        for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+          if (!Ctor || !Ctor.prototype || !Ctor.prototype.getShaderPrecisionFormat) continue;
+          const origPrecisionFormat = Ctor.prototype.getShaderPrecisionFormat;
+          Ctor.prototype.getShaderPrecisionFormat = function getShaderPrecisionFormat (shaderType, precisionType) {
+            // BUG-28: forward the argument list verbatim, so a zero-argument
+            // call throws the native required-argument TypeError instead of
+            // being converted from two explicit undefined values.
+            const real = origPrecisionFormat.apply(this, arguments);
+            if (!real || typeof real.precision !== 'number') return real;
+            const shifted = real.precision > 0 &&
+              (hashString(seed + ':wglprec:' + shaderType + ':' + precisionType) % 2) === 1
+              ? real.precision - 1
+              : real.precision;
+            const out = Object.create(Object.getPrototypeOf(real));
+            // A WeakMap holds the triple, so the object itself carries no own
+            // property for a page to enumerate - which is the whole item.
+            precisionShadows.set(out, {
+              rangeMin: real.rangeMin,
+              rangeMax: real.rangeMax,
+              precision: shifted
+            });
+            return out;
+          };
+        }
+
+        log('[shapeshift][page][webgl] Hooks installed');
+      } catch (e) {
+        failSurface('webgl', e);
+      }
+    }
+

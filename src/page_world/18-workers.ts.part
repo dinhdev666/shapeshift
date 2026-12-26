@@ -1,0 +1,580 @@
+// page-world module: 18-workers
+    // ========================================================================
+    // WORKER + JS VISIBILITY-MEDIA FINGERPRINTING (P2 7.3)
+    //
+    // Two surfaces were still fully native:
+    //  1. worker realms (Worker, SharedWorker and the AudioWorklet global
+    //     scope) each start from the untouched host values, so a page could
+    //     compare its spoofed persona against the original a worker reports;
+    //  2. JS-visible media queries - matchMedia() and that same object read
+    //     through CSS.supports() were answered by the style engine, so a single
+    //     probe bypassed every JS hook.
+    //
+    // COVERAGE, PLAINLY: this closes only the JS path. `@media` rules inside a
+    // <style> sheet, `@supports`, and any query a stylesheet applies are still
+    // answered by the browser's real device state and CANNOT be patched from
+    // JS - no content script can rewrite the style engine. So a page that
+    // fingerprints by measuring computed styles (the `@media (prefers-…)` /
+    // `@container` technique) still reads the host values. This block narrows
+    // the window, it does not close it, and the earlier wording here claimed
+    // otherwise.
+    //
+    // Both paths answer from the same seed as every other surface: one profile
+    // per load, derived with hashString, never a streaming PRNG.
+    // ========================================================================
+    if (config.enableDetectionResistance) {
+      try {
+        // --- worker realms -------------------------------------------------
+        const WORKER_GLOBALS = ['Worker', 'SharedWorker'];
+        // P1 (world split): this used its own ':worker:cpu' / ':worker:mem'
+        // streams, so a page that spawned a worker and compared the two realms
+        // saw a different core count and memory class - the exact
+        // contradiction the shim exists to remove. Repeat the values the page
+        // hook already derived; reading navigator.hardwareConcurrency here
+        // would re-fuzz an already-spoofed getter and diverge the other way.
+        const navCfgForWorker = config.navigator || {};
+        // BUG-04 (worker half): this used to copy the REAL navigator.languages
+        // into the shim, so a worker realm answered the host locale while the
+        // page answered the spoofed one - the exact one-round-trip oracle the
+        // shim exists to remove, and it undid the navigator language hook for
+        // every site that spawns a worker. Repeat the list the page hook
+        // published (`ssNavLanguages`) and only fall back to the live accessors
+        // when that hook is switched off.
+        const workerLanguages = ssNavLanguages && ssNavLanguages.length
+          ? ssNavLanguages.slice()
+          : (Array.isArray(navigator.languages) && navigator.languages.length
+            ? navigator.languages.slice()
+            : [navigator.language || 'en-US']);
+        // P2 (effective persona): the shim mirrors what THIS PAGE actually
+        // spoofs, so a surface the page left native must reach the worker as
+        // `undefined` and be skipped, not as the host value it already reports.
+        // Two consequences the earlier unconditional copy got wrong:
+        //  - with `enableUserAgentProtection` off (the default), the page's
+        //    `navigator.userAgent` IS the real one, so copying it re-declared a
+        //    native accessor in the worker realm with an identical value for no
+        //    benefit - and put a JS closure where the engine had a native, which
+        //    is the shape this round exists to remove;
+        //  - with `navigator.shuffleLanguages` off (the default) the language
+        //    list is the host's, so the same applies to `language`/`languages`.
+        // BUG-08: this was `config.enableUserAgentProtection !== false`, and the
+        // reachable config always carries this key as a BOOLEAN (the payload
+        // completeness check above refuses a payload that omits any
+        // CONFIG_BOOLEAN_KEYS entry), so on the shipped default the old
+        // expression already answered `false`. The predicate is written as the
+        // install gate's own (`=== true`) anyway: it is the gate the page's UA
+        // block uses, it states the intent the comment above describes, and it
+        // cannot drift from that gate if the completeness list ever changes. The
+        // two spellings are equivalent on every payload that can reach here.
+        const uaSurfaceOn = config.enableUserAgentProtection === true;
+        // IMP-29: this used to be `shuffleLanguages !== false` alone, so with
+        // `shuffleLanguages: true` + `enableUserAgentProtection: false` the
+        // worker advertised `locale: persona.locale` while the page's own
+        // `navigator.language` and `Intl` stayed native - a one-round-trip
+        // oracle between two realms of the same document. The page's gate is
+        // the three-condition `languageSpoofEnabled` above (UA protection on,
+        // shuffleLanguages not off, and a coherent persona locale to publish),
+        // and the worker now reads that same predicate instead of a second,
+        // looser copy of it. `ssNavLanguages` is published under exactly the
+        // same condition, so the list is present whenever this is true.
+        const languageSurfaceOn = languageSpoofEnabled;
+        // The zone surface is what the page's timezone block actually installs:
+        // it needs the toggle AND a persona locale to pair the zone with.
+        const zoneSurfaceOn = zoneSpoofEnabled;
+        const workerPersona = {
+          hardwareConcurrency: navCfgForWorker.fuzzHardwareConcurrency !== false && ssNavCores !== null
+            ? ssNavCores
+            : undefined,
+          deviceMemory: navCfgForWorker.fuzzDeviceMemory !== false && ssNavMemory !== null
+            ? ssNavMemory
+            : undefined,
+          platform: uaSurfaceOn ? navigator.platform : undefined,
+          // B5: repeat the page persona's textual surfaces too. Without these a
+          // worker realm answered with the host's real UA and languages, which a
+          // page can read back in one round-trip.
+          userAgent: uaSurfaceOn ? navigator.userAgent : undefined,
+          appVersion: uaSurfaceOn ? navigator.appVersion : undefined,
+          language: languageSurfaceOn ? workerLanguages[0] : undefined,
+          languages: languageSurfaceOn ? workerLanguages : undefined,
+          // GAP-70: the worker realm used to answer the host's real locale and
+          // zone while the page answered the persona - a one-round-trip oracle
+          // in two lines. The locale and zone come from the same persona record
+          // the navigator accessors use, and the long zone label is the value the
+          // Date hook derived, so the worker answers exactly what the page
+          // advertises. PROP-01: that label is closure state
+          // (`ssDateZoneLabel`), not a property of the page's window.
+          // The locale and zone fields follow the SAME gates as the page's own
+          // surfaces, and there is exactly one predicate for the locale:
+          // `languageSpoofEnabled` (see the navigator block), which is the gate
+          // the page's Date locale and Intl bundle also use. IMPROVEMENTS-H1: the
+          // comment here used to claim `persona.locale` is null whenever
+          // `navigator.shuffleLanguages` is off - it is not, it is assigned in
+          // the timezone block regardless - and the page's Date half was gated on
+          // that field alone, so the page formatted dates in the persona locale
+          // beside a host `navigator.language` while a worker answered the host
+          // locale for both. `undefined` leaves the realm's native member alone,
+          // which is what the page also reports.
+          locale: languageSurfaceOn ? (persona.locale || workerLanguages[0]) : undefined,
+          timeZone: zoneSurfaceOn ? persona.zone : undefined,
+          zoneLabel: zoneSurfaceOn && typeof ssDateZoneLabel === 'string' ? ssDateZoneLabel : '',
+          // IMP-05: the per-offset labels, so the shim can answer the label that
+          // matches the date it is asked about instead of the install instant.
+          zoneLabels: zoneSurfaceOn && ssDateZoneLabels && typeof ssDateZoneLabels === 'object'
+            ? ssDateZoneLabels
+            : {},
+          // IMP-06: the worker realm kept the host's client hints. WorkerNavigator
+          // exposes `userAgentData`, so `postMessage(navigator.userAgentData)` from
+          // a blob worker returned the real platform and brand list beside a
+          // spoofed UA string in the same realm. Read from the navigator this page
+          // already patched (this block runs after the navigator installer) and
+          // repeat the three members a fingerprint reads.
+          userAgentData: (function () {
+            // P2 (effective persona): only when the page spoofs the client hints.
+            // With the UA surface off, `navigator.userAgentData` is the host's
+            // real object, so copying it would redeclare a native accessor with
+            // the value it already returns.
+            if (!uaSurfaceOn) return undefined;
+            try {
+              const uad = navigator.userAgentData;
+              if (!uad) return null;
+              const brands: Array<{ brand: string; version: string }> = [];
+              const list = uad.brands || [];
+              for (let i = 0; i < list.length; i++) {
+                brands.push({ brand: String(list[i].brand), version: String(list[i].version) });
+              }
+              const workerHints = personaHighEntropyHints();
+              return {
+                brands: brands,
+                mobile: !!uad.mobile,
+                platform: String(uad.platform || ''),
+                // IMPROVEMENTS-M2: the page overrides these two as well, so a
+                // worker that copied only the real ones answered a different
+                // platform beside the same brand list.
+                platformVersion: ssUadPlatformVersion,
+                fullVersionList: ssUadFullVersionList,
+                // BUG-30 (worker realm): the page's own high-entropy answer and
+                // the worker must describe the same machine.
+                architecture: workerHints.architecture,
+                bitness: workerHints.bitness,
+                wow64: workerHints.wow64,
+                uaFullVersion: ssUadFullVersion
+              };
+            } catch (_) { return null; }
+          })()
+        };
+        // P4: the worker shim template now lives in content/worker_shim.js,
+        // which defines globalThis.ssBuildWorkerShim. That file is injected
+        // before page_world_injector.js (see manifest.json MAIN-world scripts)
+        // and is independently testable by test.ts.
+        //
+        // GAP-46: that global is a named, non-native function on `window`, and
+        // calling it returned the complete list of navigator fields this
+        // extension fakes inside a worker - the extension's own inventory, in
+        // every frame, for the whole life of the document. It is a one-shot
+        // hand-off from worker_shim.js, so the text is built here and the
+        // property is removed immediately: `Object.getOwnPropertyNames(window)`
+        // returns to its native shape and the shim itself (classic below, module
+        // via its own shim URL) keeps working because both are built from the
+        // captured string.
+        const WORKER_SHIM = typeof globalThis.ssBuildWorkerShim === 'function'
+          ? globalThis.ssBuildWorkerShim(workerPersona)
+          : '';
+        try { delete (globalThis as any).ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
+        // GAP-02: the module branch imports the shim as its own module so it is
+        // evaluated before the page's module.
+        // BUG-14: every `new Worker(...)`/`new SharedWorker(...)` allocated a
+        // fresh bootstrap blob and object URL, and `URL.revokeObjectURL` did not
+        // appear anywhere under content/ - the browser kept every one of them
+        // alive until document unload, so a page that creates workers in a loop
+        // grew MAIN-world memory without bound (the same class of leak this repo
+        // already bounds for device ids and native codecs).
+        //
+        // A bootstrap URL is consumed ONCE, by the worker's own script fetch, and
+        // a module worker's shim URL is consumed by that same fetch. Both are
+        // revoked on a bounded timer that outlasts the worker's startup:
+        // revocation stops FUTURE fetches of a URL, it does not abort one already
+        // in flight, so the delay is exactly the safety margin for "the fetch has
+        // started". The delay is named here rather than inlined so the margin is
+        // reviewable. Each module worker gets its OWN shim URL - reusing one
+        // memoized URL across workers is what would make revoking it a bug once a
+        // second worker arrives after the timer fired.
+        const BLOB_REVOKE_DELAY_MS = 2000;
+        const pendingBlobUrls: string[] = [];
+        let blobRevokeTimer: any = null;
+        const scheduleBlobRevoke = function (url) {
+          if (!url) return;
+          pendingBlobUrls.push(url);
+          // The timer is RE-ARMED per URL, so every URL gets the full grace
+          // period measured from its own construction. A single batch timer
+          // would revoke a worker created just before it fired after a few
+          // milliseconds - the one ordering that could break a real page.
+          try {
+            if (blobRevokeTimer) clearTimeout(blobRevokeTimer);
+            blobRevokeTimer = setTimeout(function () {
+              blobRevokeTimer = null;
+              const urls = pendingBlobUrls.splice(0, pendingBlobUrls.length);
+              for (let i = 0; i < urls.length; i++) {
+                try { URL.revokeObjectURL(urls[i]); } catch (_) { /* nothing left to revoke */ }
+              }
+            }, BLOB_REVOKE_DELAY_MS);
+          } catch (_) {
+            // A realm with no timer cannot bound the lifetime without risking the
+            // worker's own fetch, so the URLs are left to the document.
+            pendingBlobUrls.length = 0;
+          }
+        };
+        const blobUrlFor = (url, isModule) => {
+          // B5: a relative worker URL cannot be resolved against a `blob:` base
+          // (`new URL('./w.js', 'blob:https://a.com/u')` throws), so embedding it
+          // verbatim made importScripts fail and the worker never ran its script.
+          // Resolve against the document first.
+          let absolute = String(url);
+          try { absolute = new URL(absolute, document.baseURI).href; } catch (_) { /* keep as-is */ }
+          // GAP-02: the module branch imports the shim as its own module so it is
+          // evaluated before the page's module. Built per module worker, because
+          // a memoized URL could not be revoked while a later worker might still
+          // import it.
+          const shimModuleUrl = isModule
+            ? URL.createObjectURL(new Blob([WORKER_SHIM], { type: 'text/javascript' }))
+            : null;
+          // IMP-02: a module worker cannot call importScripts, so the bootstrap
+          // used to bail out and hand the page the REAL realm - which is exactly
+          // the oracle this shim exists to close, and modern bundlers emit
+          // `{ type: 'module' }` workers by default. Build the bootstrap as a
+          // module instead: static `import` of the absolute worker URL, then the
+          // shim body. content/worker_shim.js is a plain statement list, so it is
+          // valid in module scope without changes.
+          const prelude = isModule
+            ? 'import ' + JSON.stringify(absolute) + ';'
+            : 'importScripts(' + JSON.stringify(absolute) + ');';
+          // GAP-02: `importScripts()` (and a static `import`) executes the WHOLE
+          // page script before the next statement runs, so appending the shim
+          // after the prelude meant the page's worker read the real
+          // `navigator.userAgent` / `hardwareConcurrency` on its first line and
+          // the shim only installed afterwards. A three-line worker defeated it.
+          // The shim goes first: as a statement list ahead of `importScripts`,
+          // and - because a module's imports are evaluated in source order - as
+          // its own module imported before the page's URL.
+          const bootstrap = isModule
+            ? 'import ' + JSON.stringify(shimModuleUrl) + ';' + String.fromCharCode(10) + prelude
+            : WORKER_SHIM + String.fromCharCode(10) + prelude;
+          const bootstrapUrl = URL.createObjectURL(new Blob([bootstrap], { type: 'text/javascript' }));
+          // BUG-14: both URLs the worker will fetch are queued for revocation
+          // once the constructor has handed them over.
+          scheduleBlobRevoke(bootstrapUrl);
+          scheduleBlobRevoke(shimModuleUrl);
+          return bootstrapUrl;
+        };
+        for (let i = 0; i < WORKER_GLOBALS.length; i++) {
+          const name = WORKER_GLOBALS[i];
+          const Orig = window[name];
+          if (typeof Orig !== 'function') continue;
+          // GAP-46: with no shim text there is nothing to install. Leaving the
+          // native constructor in place keeps the realm honest, where an empty
+          // shim would silently drop the persona the surface advertises.
+          if (!WORKER_SHIM) continue;
+          // GAP-31: the wrapper is registered with the toString guard and the
+          // native IDL arity below. It used to be an anonymous function
+          // expression, so `Worker.name` was 'Wrapped', `Worker.length` was 2
+          // where the IDL says 1, and `String(Worker)` printed this source -
+          // comments included. `.name === 'Wrapped'` needs no product knowledge
+          // at all, and the printed source named the shim and its purpose.
+          //
+          // `new Worker(url, options)`: `options` is `[optional]` in the IDL, so
+          // it does not count towards `length`. Read it from `arguments`.
+          const Wrapped = function (url) {
+            const options = arguments[1];
+            // IMP-02: module workers used to be passed through unshimmed because
+            // the bootstrap called importScripts, which a module worker cannot
+            // run. They now get a module bootstrap (`import "<url>"` + the shim)
+            // and are constructed with the caller's own options plus
+            // `type: 'module'`, so bundler-emitted workers keep the persona.
+            const isModule = !!(options && options.type === 'module');
+            const moduleOptions = Object.assign({}, options || {}, { type: 'module' });
+            try {
+              return new Orig(blobUrlFor(url, isModule), isModule ? moduleOptions : options);
+            } catch (_) {
+              // B5: a strict CSP (`worker-src 'self'` / `script-src 'self'`)
+              // rejects a blob: worker, so this constructor used to throw a
+              // SecurityError into page code on a call the native path accepted.
+              // Degrade to the native URL instead of breaking the page.
+              return new Orig(url, options);
+            }
+          };
+          try {
+            // IMPROVEMENTS-M1: this used to call
+            // `Object.setPrototypeOf(Wrapped, Orig)` so the wrapper inherited the
+            // native's statics. A WebIDL constructor's own [[Prototype]] is
+            // `Function.prototype`, so the call replaced it with the native
+            // constructor object and `Object.getPrototypeOf(Worker) ===
+            // Function.prototype` - true in a clean Chromium, false here - became
+            // a one-expression detector on a default-on surface. `Worker` and
+            // `SharedWorker` declare no statics, so there is nothing to inherit:
+            // the prototype is shared (instanceof, member lookup) and the statics
+            // are simply absent, exactly as they are natively.
+            Wrapped.prototype = Orig.prototype;
+            sealWrapperPrototype(Wrapped, Orig.prototype);
+            // GAP-60: sharing the native prototype is what keeps `instanceof`
+            // and the member lookup honest; `constructor` on it has to name the
+            // wrapper, exactly as it names the native on a clean realm.
+            pointConstructorAt(Wrapped.prototype, Wrapped);
+          } catch (_) { /* keep the plain wrapper */ }
+          try {
+            Object.defineProperty(window, name, {
+              value: Wrapped, enumerable: false, configurable: true, writable: true
+            });
+          } catch (_) { /* leave the native constructor in place */ }
+        }
+        // P1 (worklet clock): this block used to redefine
+        // AudioWorkletGlobalScope.prototype.currentTime as `this.__ssTime || 0`.
+        // currentTime is the audio clock a processor schedules against, not a
+        // fingerprint - pinning it to 0 froze every time-driven processor, and
+        // the `__ssTime` own property was itself an oracle. An
+        // AudioWorkletGlobalScope has no navigator, so there is no page persona
+        // to repeat there either: the realm keeps its native clock.
+        const AudioWorkletCtor = window.AudioWorkletNode;
+        if (AudioWorkletCtor && navigator.audioWorklet) {
+          log('[shapeshift][page][worker] AudioWorklet realm left on its native clock');
+        }
+
+        // --- CSS-level probes ---------------------------------------------
+        // IMP-05: the four user-preference families were the only ones answered,
+        // so the display-capability families were still fully native - and those
+        // are the ones that disagree LOUDLY with a spoofed devicePixelRatio.
+        // A page reading a Windows persona with a pixel ratio of 2 was told
+        // `color-gamut: srgb` by the JS hook and `p3` by the hardware, or read a
+        // `dynamic-range: standard` display on a machine the persona claims is a
+        // wide-gamut Retina panel. The values below are derived from the SAME
+        // `ssSpoofedPixelRatio` the page sees through window.devicePixelRatio, so
+        // the two surfaces can no longer contradict each other.
+        //
+        // Queries are compared with whitespace removed, because the same probe
+        // arrives in three shapes: `(color-gamut: p3)` from matchMedia,
+        // `(color-gamut:p3)` from a minified sheet, and `color-gamut:p3` from
+        // `CSS.supports('color-gamut', 'p3')` - which concatenates the two
+        // arguments without a space. Before, only the spaced form matched and the
+        // other two fell through to the native answer.
+        const cssNormalize = (value) => String(value).toLowerCase().replace(CSS_SPACE_RE, '');
+        // First numeric literal in a media-feature value: `1920px` -> 1920,
+        // `2dppx` -> 2, `1.5` -> 1.5. null when there is none.
+        const cssNumber = (value) => {
+          const m = String(value).match(CSS_NUMBER_RE);
+          return m ? parseFloat(m[0]) : null;
+        };
+        // `ssSpoofedPixelRatio` is null when the screen block did not run (screen
+        // protection off); a real low-DPI display is then the honest answer.
+        const narrowColorGamut = ssSpoofedPixelRatio !== null && ssSpoofedPixelRatio > 1;
+        // ORACLE-05: the panel the page was told it has, or null when the screen
+        // block did not run - in that case the native media queries are the
+        // honest answer and panelAnswer() returns null rather than guessing.
+        const panel = ssSpoofedScreen;
+        const panelDpr = ssSpoofedPixelRatio !== null ? ssSpoofedPixelRatio : 1;
+        const CSS_MEDIA_PROFILES: Array<[string, boolean]> = [
+          ['prefers-color-scheme:dark', hashString(seed + ':css:scheme') % 2 === 0],
+          // The inverse is answered explicitly: a page that reads both spellings
+          // must never get `false` twice for the same family.
+          ['prefers-color-scheme:light', hashString(seed + ':css:scheme') % 2 !== 0],
+          ['prefers-reduced-motion:reduce', hashString(seed + ':css:motion') % 4 === 0],
+          ['prefers-reduced-motion:no-preference', hashString(seed + ':css:motion') % 4 !== 0],
+          ['prefers-contrast:more', hashString(seed + ':css:contrast') % 8 === 0],
+          ['prefers-contrast:no-preference', hashString(seed + ':css:contrast') % 8 !== 0],
+          ['prefers-reduced-transparency:reduce', hashString(seed + ':css:transparency') % 8 === 0],
+          ['prefers-reduced-transparency:no-preference',
+            hashString(seed + ':css:transparency') % 8 !== 0],
+          ['prefers-reduced-data:reduce', hashString(seed + ':css:data') % 8 === 0],
+          ['prefers-reduced-data:no-preference', hashString(seed + ':css:data') % 8 !== 0],
+          // `srgb` is true on every display made this decade; `rec2020` is true on
+          // none of them. Only `p3` tracks the panel, and it tracks the spoofed
+          // ratio rather than the real one.
+          ['color-gamut:srgb', true],
+          ['color-gamut:p3', narrowColorGamut],
+          ['color-gamut:rec2020', false],
+          ['dynamic-range:standard', true],
+          ['dynamic-range:high', narrowColorGamut],
+          // Forced colours and inversion are accessibility settings a persona
+          // cannot infer, and both are rare: answer the common state and let the
+          // OS never contradict it, because these two are also readable from
+          // computed styles.
+          ['forced-colors:none', true],
+          ['forced-colors:active', false],
+          ['inverted-colors:none', true],
+          ['inverted-colors:inverted', false]
+        ];
+        const cssAnswer = (query) => {
+          const lower = cssNormalize(query);
+          for (let i = 0; i < CSS_MEDIA_PROFILES.length; i++) {
+            const key = CSS_MEDIA_PROFILES[i][0];
+            let at = lower.indexOf(key);
+            // Boundary check: `dynamic-range` must not match inside
+            // `video-dynamic-range`, a different feature with its own value.
+            while (at !== -1) {
+              const prev = at === 0 ? '' : lower.charAt(at - 1);
+              if (!/[a-z0-9-]/.test(prev)) return CSS_MEDIA_PROFILES[i][1];
+              at = lower.indexOf(key, at + 1);
+            }
+          }
+          return null;
+        };
+        // ORACLE-05: the PANEL families. `device-width`, `device-height`,
+        // `device-aspect-ratio`, `resolution` and the -webkit- pixel-ratio
+        // aliases were answered entirely natively, so the loudest contradiction
+        // a spoofed screen can produce was one matchMedia call away: JS reports
+        // a 2560x1440 panel at ratio 2 while the style engine reports the real
+        // 1512x982 at 2. These features are NUMERIC, so they cannot live in the
+        // boolean table above - the comparison is computed against the spoofed
+        // panel instead, from the same `ssSpoofedScreen`/`ssSpoofedPixelRatio`
+        // the page reads through `screen` and `window.devicePixelRatio`.
+        //
+        // `CSS.supports()` is deliberately NOT extended: it reports whether a
+        // feature/value is SUPPORTED, not whether it currently matches, so
+        // answering it with the panel state would be a new inconsistency rather
+        // than a fix.
+        const PANEL_FEATURES = [
+          '-webkit-min-device-pixel-ratio', '-webkit-max-device-pixel-ratio',
+          '-webkit-device-pixel-ratio',
+          'min-device-aspect-ratio', 'max-device-aspect-ratio', 'device-aspect-ratio',
+          'min-device-width', 'max-device-width', 'device-width',
+          'min-device-height', 'max-device-height', 'device-height',
+          'min-resolution', 'max-resolution', 'resolution'
+        ];
+        const panelCompare = (feature, actual, probe) => {
+          // `min-*` reads "at least this much", `max-*` "at most", and an
+          // unprefixed feature is an exact match. The epsilon keeps a float
+          // ratio (`(resolution: 2dppx)` against 2) from failing on 2.0000001.
+          const eps = 0.001;
+          if (CSS_MIN_FEATURE_RE.test(feature)) return actual >= probe - eps;
+          if (CSS_MAX_FEATURE_RE.test(feature)) return actual <= probe + eps;
+          return Math.abs(actual - probe) <= eps;
+        };
+        const panelValue = (feature, value) => {
+          if (!panel) return null;
+          if (feature.indexOf('device-pixel-ratio') !== -1) {
+            const ratio = cssNumber(value);
+            return ratio === null ? null : panelCompare(feature, panelDpr, ratio);
+          }
+          if (feature.indexOf('aspect-ratio') !== -1) {
+            const parts = String(value).split('/');
+            const probe = parts.length === 2
+              ? parseFloat(parts[0]) / parseFloat(parts[1])
+              : parseFloat(value);
+            if (!isFinite(probe)) return null;
+            return panelCompare(feature, panel.width / panel.height, probe);
+          }
+          if (feature.indexOf('resolution') !== -1) {
+            const num = cssNumber(value);
+            if (num === null) return null;
+            // Absolute units: 1dppx == 96dpi, and dpcm is per centimetre.
+            let dppx = num;
+            if (CSS_DPCM_RE.test(value)) dppx = num * 2.54 / 96;
+            else if (CSS_DPI_RE.test(value)) dppx = num / 96;
+            return panelCompare(feature, panelDpr, dppx);
+          }
+          const num = cssNumber(value);
+          if (num === null) return null;
+          return panelCompare(feature, feature.indexOf('height') !== -1 ? panel.height : panel.width, num);
+        };
+        // BUG-23: resolve ONE parenthesized feature condition, not a substring
+        // of the whole query. The evaluator below handles comma-OR, `and` and
+        // `not`; anything this table does not model returns null so the whole
+        // query goes to the native engine.
+        const cssFeatureAnswer = (condition) => {
+          const normalized = cssNormalize(condition);
+          if (!normalized) return null;
+          const profile = cssAnswer(normalized);
+          if (profile !== null) return profile;
+          if (!panel) return null;
+          for (let i = 0; i < PANEL_FEATURES.length; i++) {
+            const feature = PANEL_FEATURES[i];
+            if (normalized.indexOf(feature + ':') === 0) {
+              return panelValue(feature, normalized.slice(feature.length + 1));
+            }
+          }
+          return null;
+        };
+
+        if (window.CSS && typeof CSS.supports === 'function') {
+          const origSupports = CSS.supports;
+          // GAP-48: `CSS.supports(property, value)` is one IDL call that accepts
+          // EITHER `(conditionText)` or `(property, value)`, so a native
+          // `CSS.supports` reports `length === 1`; the two-parameter wrapper
+          // reported 2. Declare the first and read the second from `arguments`.
+          CSS.supports = function (a) {
+            const b = arguments[1];
+            const probe = b === undefined ? a : (String(a) + ':' + String(b));
+            const answer = cssAnswer(probe);
+            if (answer !== null) return answer;
+            return origSupports.apply(this, arguments);
+          };
+        }
+        const priorMatchMedia = window.matchMedia;
+        window.matchMedia = function matchMedia (query) {
+          const result = priorMatchMedia.call(this, query);
+          const answer = evaluateMediaQuery(query, cssFeatureAnswer);
+          if (answer === null) return result;
+          return makeSpoofedMediaQueryList(result, () => answer);
+        };
+        log('[shapeshift][page][css] Worker + CSS hooks installed');
+      } catch (e) {
+        failSurface('css', e);
+      }
+    }
+
+    // ========================================================================
+    // SERVICE WORKER BLOCK (IMP-81) - opt-in.
+    //
+    // A service worker is the one realm no content script can reach: a page
+    // that moves its fingerprint reads into a `register()`ed worker reads the
+    // host values there (GAP-71), and no MAIN-world patch can follow it. The
+    // gap cannot be closed by shaping that realm, only by refusing to let the
+    // protected origin create one - which is what this block does, and only
+    // when the user turned the switch on (`blockServiceWorkers`, off by
+    // default).
+    //
+    // WHAT A PAGE OBSERVES, AND WHY IT IS THIS SHAPE:
+    //  - the patch is `ServiceWorkerContainer.prototype.register`, never an own
+    //    property of `navigator.serviceWorker`: a real container owns nothing,
+    //    and an own member would be listed by `getOwnPropertyNames`;
+    //  - the replacement copies the descriptor flags it replaces (native
+    //    prototype members are ENUMERABLE), keeps the IDL arity (`register` is
+    //    `length === 1`) and answers `[native code]` through the registry tail;
+    //  - a blocked call returns a REJECTED PROMISE carrying a `SecurityError`
+    //    `DOMException`, which is exactly what Chromium hands a page when the
+    //    document's permissions policy denies service workers. It does not
+    //    throw synchronously and it does not return a promise that never
+    //    settles, so an offline-capable site fails the way it already knows how
+    //    to handle instead of hanging on `register()` or on
+    //    `navigator.serviceWorker.ready`;
+    //  - `getRegistration` / `getRegistrations` / `ready` / `controller` are
+    //    untouched: only creating a registration is refused, so a worker this
+    //    origin registered before the switch went on keeps working.
+    //
+    // REVERSIBLE: the whole block is gated on the opt-in key, so with the
+    // switch off (the default) not one descriptor is touched.
+    // ========================================================================
+    if (config.blockServiceWorkers === true) {
+      try {
+        const container = navigator.serviceWorker;
+        // An insecure context has no `serviceWorker` at all, and there is then
+        // nothing to refuse: `register` is already unreachable.
+        if (container && typeof container.register === 'function') {
+          // One formal parameter, because the IDL declares
+          // `register(scriptURL, optional options)` and `length` counts only the
+          // required one - a wrapper that declared both would report 2.
+          const refuseRegister = function (_scriptURL) {
+            return Promise.reject(serviceWorkerPolicyError());
+          };
+          if (defineProtoMethod(container, 'register', refuseRegister)) {
+            // The toString guard's registry, so `String(register)` answers the
+            // native source like every other shim in this file.
+            registerNative(container, 'register');
+            log('[shapeshift][page][serviceWorker] Service worker registration blocked');
+          } else {
+            log('[shapeshift][page][serviceWorker] ServiceWorkerContainer.prototype.register is not patchable');
+          }
+        } else {
+          log('[shapeshift][page][serviceWorker] No service worker container in this realm');
+        }
+      } catch (e) {
+        failSurface('serviceWorker', e);
+      }
+    }
+

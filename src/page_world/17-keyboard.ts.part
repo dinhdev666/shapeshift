@@ -1,0 +1,183 @@
+// page-world module: 17-keyboard
+    // ========================================================================
+    // KEYBOARD + VIEWPORT HOOKS (P2 7.3)
+    //
+    // navigator.keyboard.getLayoutMap() resolved to the HOST keyboard layout, a
+    // locale tell nothing else covered: a German layout behind an en-US user
+    // agent is a one-line contradiction. The layout is chosen from the same seed
+    // as every other persona, and the resolved object stays a real
+    // KeyboardLayoutMap (a Proxy over the native result) so `instanceof` and the
+    // whole Map surface keep working.
+    //
+    // visualViewport was left fully native, so a page could read the untouched
+    // accessors (owner/patch-state oracle). It is re-asserted on
+    // VisualViewport.prototype with the REAL values - rewriting the viewport
+    // breaks every scroll-driven layout, exactly like screen.orientation.
+    // ========================================================================
+    if (config.enableKeyboardProtection) {
+      try {
+        // Weighted, OS-coherent layout: QWERTY dominates (~70%), QWERTZ and
+        // AZERTY are regional minorities, Dvorak is niche (~5%). macOS skews
+        // even harder toward QWERTY. A page reading both the persona OS and the
+        // keyboard layout must never see a contradiction (e.g. QWERTZ behind a
+        // Mac). Derived from the same seed so it is stable per origin.
+        const kbdRoll = hashString(seed + ':kbd') % 100;
+        let layout;
+        if (personaOs === 'mac') {
+          layout = kbdRoll < 80 ? 'QWERTY'
+            : (kbdRoll < 90 ? 'QWERTZ'
+              : (kbdRoll < 97 ? 'AZERTY' : 'Dvorak'));
+        } else {
+          layout = kbdRoll < 70 ? 'QWERTY'
+            : (kbdRoll < 85 ? 'QWERTZ'
+              : (kbdRoll < 95 ? 'AZERTY' : 'Dvorak'));
+        }
+        const KEYBOARD_LAYOUTS = {
+          QWERTY: ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'],
+          QWERTZ: ['qwertzuiop', 'asdfghjkl', 'yxcvbnm'],
+          AZERTY: ['azertyuiop', 'qsdfghjklm', 'wxcvbn'],
+          Dvorak: ['pyfgcrl', 'aoeuidhtns', 'qjkxbmwvz']
+        };
+        const kb = navigator.keyboard;
+        if (kb && typeof kb.getLayoutMap === 'function') {
+          // PROP-06: the map's `get` trap answered a FRESH arrow function per read,
+          // so `map.get === map.get` was false where a native KeyboardLayoutMap
+          // inherits ONE `get` from ReadOnlyMap/Map, `.name` was '' and
+          // `String(map.get)` printed the shim. The map members are hoisted here,
+          // named and registered with the toString guard; the pairs they read
+          // travel in a WeakMap keyed on the proxy, so a member read allocates
+          // nothing. `Symbol.iterator` answers the SAME function as `entries`,
+          // exactly as Map.prototype does.
+          const layoutPairs = new WeakMap();
+          const noPairs = new Map();
+          function layoutSource (receiver) {
+            return layoutPairs.get(receiver) || noPairs;
+          }
+          function get (code) {
+            return layoutSource(this).get(code);
+          }
+          function has (code) {
+            return layoutSource(this).has(code);
+          }
+          function keys () {
+            return layoutSource(this).keys();
+          }
+          function values () {
+            return layoutSource(this).values();
+          }
+          function entries () {
+            return layoutSource(this).entries();
+          }
+          registerNative(null, 'get', get);
+          registerNative(null, 'has', has);
+          registerNative(null, 'keys', keys);
+          registerNative(null, 'values', values);
+          registerNative(null, 'entries', entries);
+          // A symbol key has no printable name, so this only adds the function to
+          // the native set: `String(map[Symbol.iterator])` then answers from
+          // `.name`, which is `entries` - the name V8 prints for
+          // `Map.prototype[Symbol.iterator]` too.
+          registerNative(null, Symbol.iterator, entries);
+
+          const origGetLayoutMap = kb.getLayoutMap;
+          // BUG-07: this was `kb.getLayoutMap = function () {…}`, an own
+          // ENUMERABLE property on the Keyboard instance, while the native method
+          // lives on Keyboard.prototype and the instance owns nothing. Define it
+          // on the prototype (non-enumerable) instead; Keyboard.prototype is
+          // guarded because `window.Keyboard` is absent in some embedders.
+          if (!defineProtoMethod(kb, 'getLayoutMap', function () {
+            return origGetLayoutMap.call(this).then(function (realMap) {
+              // Rebuild the map from the chosen layout while keeping the native
+              // prototype: a plain Object would lose `instanceof` and the Map
+              // methods, which is itself a fingerprint.
+              const rows = KEYBOARD_LAYOUTS[layout] || KEYBOARD_LAYOUTS.QWERTY;
+              const codes = ['KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP',
+                'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL',
+                'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM'];
+              const flat = rows.join('');
+              let realSet: Set<any> | null = null;
+              try { realSet = new Set(realMap.values()); } catch (_) { /* ignore */ }
+              const shadow = Object.create(Object.getPrototypeOf(realMap));
+              const pairs = new Map();
+              for (let i = 0; i < codes.length && i < flat.length; i++) {
+                // The native map's own value wins when it already reports this
+                // code, so real keyboards are only ever relabelled on top.
+                pairs.set(codes[i], flat[i]);
+              }
+              if (realSet) {
+                realMap.forEach(function (value, code) {
+                  if (!pairs.has(code)) pairs.set(code, value);
+                });
+              }
+              // BUG-13: the fallback used to be
+              // `typeof v === 'function' ? v.bind(target) : v`, so any member not
+              // hoisted above it (the `maplike` `forEach`, for one) got a FRESH
+              // binding per read - `map.forEach !== map.forEach` where a native
+              // KeyboardLayoutMap keeps one stable operation per name - with the
+              // name `bound forEach`. Memoise the binding per name and register
+              // it natively, exactly like the sibling proxies (the stats report,
+              // the client-hint proxy, the media-query list) already do.
+              const boundMembers = new Map();
+              // BUG-13: `forEach` is the one maplike member the hoisted set above
+              // does not name, and the generic fallback bound it to the SHADOW
+              // object - which is not a real Map, so `map.forEach(cb)` threw
+              // `Method Map.prototype.forEach called on an incompatible receiver`.
+              // It runs on the real `pairs` Map, is built once per layout map,
+              // and is registered like the five hoisted members, so its identity,
+              // name, arity and source text are the native ones too. The IDL arity
+              // is 1 - `thisArg` has a default, so it does not count.
+              const forEach = function (callback) {
+                const thisArg = arguments.length > 1 ? arguments[1] : undefined;
+                pairs.forEach(callback, thisArg);
+              };
+              registerNative(null, 'forEach', forEach);
+              const proxy = new Proxy(shadow, {
+                get (target, prop) {
+                  if (prop === 'get') return get;
+                  if (prop === 'has') return has;
+                  if (prop === 'size') return pairs.size;
+                  if (prop === 'keys') return keys;
+                  if (prop === 'values') return values;
+                  if (prop === 'entries') return entries;
+                  if (prop === 'forEach') return forEach;
+                  if (prop === Symbol.iterator) return entries;
+                  const v = Reflect.get(target, prop, target);
+                  return stableBoundMember(target, prop, v, boundMembers);
+                }
+              });
+              // The hoisted members resolve the pairs from here, keyed on the
+              // proxy the page holds.
+              layoutPairs.set(proxy, pairs);
+              // Preserve the native prototype chain for instanceof checks.
+              try { Object.setPrototypeOf(proxy, Object.getPrototypeOf(realMap)); } catch (_) { /* ignore */ }
+              return proxy;
+            });
+          })) {
+            log('[shapeshift][page][kbd] Keyboard.prototype is absent, layout left native');
+          }
+        }
+
+        log('[shapeshift][page][kbd] Hooks installed, layout:', layout);
+      } catch (e) {
+        failSurface('kbd', e);
+      }
+    }
+
+    // IMP-1 (round 2): VisualViewport protection is its own surface and must
+    // be gated on `enableVisualViewportProtection`, not on keyboard protection.
+    // Re-asserting the accessors on VisualViewport.prototype keeps the real
+    // values (scroll-driven layout is unchanged) while printing a native
+    // accessor shape so pages cannot detect the wrapper.
+    if (config.enableVisualViewportProtection) {
+      try {
+        const viewport = window.visualViewport;
+        const VisualViewportCtor = window.VisualViewport;
+        if (viewport && VisualViewportCtor && VisualViewportCtor.prototype) {
+          neutralizeAccessors(VisualViewportCtor, VISUAL_VIEWPORT_FIELDS);
+        }
+        log('[shapeshift][page][viewport] Hooks installed');
+      } catch (e) {
+        failSurface('viewport', e);
+      }
+    }
+
