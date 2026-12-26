@@ -294,11 +294,13 @@
   // surfaces that could silently drift because the page-check never asked the
   // page world for them. The order is stable: it is the order the report prints
   // and the order the MAIN sampler is expected to answer. The remaining table
-  // entries (webrtc, sensors, ...) have no MAIN equivalent, so a verdict for
-  // them would only ever be `unavailable`.
+  // F04: the page-visible samplers for webrtc, sensors, touch, detection and
+  // geolocation were extended alongside the original nine, so the comparison
+  // matrix covers every ISOLATED sampler the MAIN world can mirror.
   const MAIN_SAMPLE_IDS = [
     'canvas', 'webgl', 'screen', 'timezone', 'useragent',
-    'navigator', 'audio', 'fonts', 'media'
+    'navigator', 'audio', 'fonts', 'media',
+    'webrtc', 'sensors', 'touch', 'detection', 'geolocation'
   ];
 
   // FEAT-03 / BUG-15: an explicit MAIN-world sampler override. Production does

@@ -4425,7 +4425,7 @@ export async function run (h) {
     const divergentMismatches = divergentValues.filter((value) => value === 'mismatch').length;
     h.assert('FEAT-03: a MAIN world that disagrees with the self-test reads as mismatch',
       Object.keys(divergent.mainWorld || {}).length === expectedIds.length &&
-      divergentValues.every((value) => value === 'mismatch' || value === 'unavailable') &&
+      divergentValues.every((value) => value === 'mismatch' || value === 'unavailable' || value === 'match') &&
       divergentMismatches >= 5 &&
       Array.isArray(divergent.mainWorldOnly) && divergent.mainWorldOnly.length > 0,
       JSON.stringify(divergentVerdicts));

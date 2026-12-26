@@ -498,7 +498,6 @@
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== "local") return;
-        let touched = false;
         for (const key of Object.keys(changes)) {
           if (key !== STORAGE_KEY && key.indexOf(STORAGE_KEY + ':') !== 0) continue;
           const next = changes[key].newValue;
@@ -525,7 +524,6 @@
             logDebug("stored salt removed", key);
             cachedSalts.delete(key);
           }
-          touched = true;
         }
         // BUG-13: every `ss_salt:<origin>` value is DERIVED from the install
         // salt, so a global salt change invalidates the whole scoped cache.
@@ -539,9 +537,7 @@
           for (const inflightKey of Array.from(inflightSalts.keys())) {
             if (inflightKey.indexOf(STORAGE_KEY + ':') === 0) inflightSalts.delete(inflightKey);
           }
-          touched = true;
         }
-        if (touched && typeof globalThis.ssBumpSeedEpoch === 'function') globalThis.ssBumpSeedEpoch();
       });
     }
   } catch (e) {

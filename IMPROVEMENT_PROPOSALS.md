@@ -160,7 +160,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** CSP chưa có `default-src`/`connect-src 'none'`, nên tuyên bố offline chủ yếu dựa vào kỷ luật mã. Đồng thời `browsingData` và `notifications` được xin vô điều kiện dù chỉ dùng cho tính năng người dùng bật.
 - **Hướng xử lý:** Thêm `default-src 'none'; connect-src 'none'` cùng các nguồn local cần thiết (`script-src 'self'`, `style-src 'self'`, `img-src 'self' data:`...). Cân nhắc chuyển quyền xóa dữ liệu/thông báo sang `optional_permissions`, xin khi người dùng bật tính năng. Kiểm tra lại bằng test manifest và e2e.
 
-### [ ] I07 — Giảm cấp phát trong vòng KDF
+### [x] I07 — Giảm cấp phát trong vòng KDF
 
 - **Vị trí:** `core/hash.ts:99-116`.
 - **Vấn đề:** `mixString()` tạo chuỗi trong mỗi vòng lặp (tới 1000 vòng), lặp lại cho từng frame/realm ở document-start.
@@ -196,7 +196,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Các helper chỉ kiểm tra `typeof` trước khi gọi; nếu tracker hoặc đồng hồ bị thay bằng hàm ném lỗi, exception sẽ thoát qua getter đã patch và làm hỏng trang hoặc lộ dấu vết.
 - **Hướng xử lý:** Bọc từng lời gọi trong `try/catch` và giữ nguyên giá trị trả về của hook; thêm test với tracker/timing ném lỗi.
 
-### [ ] I13 — Xử lý `seedEpoch` hiện chỉ tăng mà không được đọc
+### [x] I13 — Xử lý `seedEpoch` hiện chỉ tăng mà không được đọc
 
 - **Vị trí:** `core/hash.ts:191-192`, `:219`; các nơi tăng `core/config.ts:1369`, `core/salts.ts:544`; khai báo `core/global-types.d.ts:51`, `core/stealth.ts:111`; test `scripts/tests/config.ts:1447`.
 - **Vấn đề:** API epoch được tăng nhưng không có consumer nào đọc; comment mô tả nó như điểm quan sát nhưng thực tế là mã chết, dễ gây hiểu nhầm về cơ chế cache.
@@ -220,13 +220,13 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Mọi entry dùng `METHOD_STORE`, làm artifact Web Store phình to không cần thiết dù nội dung JS/CSS/icon rất nén tốt.
 - **Hướng xử lý:** Dùng `zlib.deflateRawSync` với mức nén cố định để giữ tính reproducible; kiểm tra CRC/size và test giải nén.
 
-### [ ] I17 — Bổ sung bộ luật TypeScript hữu ích cho ESLint
+### [x] I17 — Bổ sung bộ luật TypeScript hữu ích cho ESLint
 
 - **Vị trí:** `eslint.config.ts:233-258`, vùng runtime `:36-47`.
 - **Vấn đề:** Cấu hình scripts gần như chỉ bắt biến thừa và redeclare; không bật các luật recommended của typescript-eslint nên nhiều lỗi logic/kiểu phổ biến lọt qua ESLint (dù tsc bắt được một phần).
 - **Hướng xử lý:** Kế thừa `tseslint.configs.recommended` cho scripts/tests, xử lý dần các cảnh báo; giữ nguyên phân tách runtime build JS như thiết kế hiện tại.
 
-### [ ] I18 — Kiểm tra liên kết tài liệu tự động
+### [x] I18 — Kiểm tra liên kết tài liệu tự động
 
 - **Vị trí:** `scripts/verify.ts:1730-1915`.
 - **Vấn đề:** Gate tài liệu chỉ chặn các cụm từ cũ; link tương đối hoặc anchor hỏng trong README/CONTRIBUTING/SECURITY có thể tồn tại lâu mà không bị phát hiện.
@@ -242,7 +242,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Sau khi salt/xoay thay đổi, người dùng không có cách chủ động reload các tab đang giữ thế hệ cũ ngoài việc chờ guard hoặc thao tác từng tab.
 - **Hướng xử lý:** Thêm nút trong Options (và có thể popup) gửi message worker thực thi `reloadStaleTabs()`, trả về số tab đã reload/lỗi; hiển thị kết quả và test trạng thái không có tab stale.
 
-### [ ] F02 — Hiển thị trạng thái lịch xoay và alarm trong Diagnostics
+### [x] F02 — Hiển thị trạng thái lịch xoay và alarm trong Diagnostics
 
 - **Vị trí:** `background/service-worker.ts:986-1005`, `:2621+`, `:2776+`; `options/options.ts:604-632` và vùng Diagnostics.
 - **Vấn đề:** Worker đã tính lịch/chu kỳ xoay nhưng UI chẩn đoán chưa hiển thị đầy đủ `alarmArmed`, danh sách origin, thời điểm xoay kế tiếp; người dùng khó biết vì sao xoay không diễn ra.
@@ -254,7 +254,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Khi storage lỗi, salt tạm được tạo mới mỗi lần tải và có thể dẫn tới danh tính không ổn định; người dùng không được cảnh báo rõ và không có lựa chọn ưu tiên an toàn.
 - **Hướng xử lý:** Thêm tùy chọn “fail closed” (không spoof nếu không có salt/config tin cậy) cạnh chế độ “dùng mặc định an toàn” hiện tại, kèm diagnostics và test cho cả hai hành vi.
 
-### [ ] F04 — Mở rộng ma trận self-test và đối chiếu hai world
+### [x] F04 — Mở rộng ma trận self-test và đối chiếu hai world
 
 - **Vị trí:** `content/page_world_injector.ts:359-463`; `content/content_main.ts:292-320`; `content/test_fingerprint.ts`.
 - **Vấn đề:** `MAIN_SAMPLE_SURFACES` chỉ phủ 9 surface; nhiều bề mặt quảng cáo như WebRTC, mediaDevices, touch, sensors, detection, pin, WebGL2 chưa có mẫu đối chiếu, nên lỗi lệch giữa self-test và page thực có thể bị bỏ qua.

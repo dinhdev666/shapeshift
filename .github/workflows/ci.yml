@@ -121,6 +121,9 @@ jobs:
       - name: Structural verification + lint rules
         run: node --import tsx scripts/verify.ts --lint
 
+      - name: Documentation links resolve
+        run: pnpm run lint:docs
+
       - name: Unit tests
         run: node --import tsx scripts/test.ts
 

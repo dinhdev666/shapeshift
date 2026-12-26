@@ -45,10 +45,6 @@ declare global {
   // globals that actually exist.
   var ssDeriveStrongSeedAsync: (baseSalt: string, origin: string, iterations?: number) => Promise<number>;
   var ssDeriveSurfaceSeedAsync: (baseSalt: string, origin: string, surfaceId: string, iterations?: number) => Promise<number>;
-  // IP-21: `bumpSeedEpoch()` RETURNS the new epoch (core/hash.js:
-  // `function bumpSeedEpoch (): number`). Declaring `void` described a call whose
-  // result a typed caller could not read.
-  var ssBumpSeedEpoch: () => number;
   var ssFnvInit: () => number;
   var ssFnvUpdate: (hash: number, str: string) => number;
 
