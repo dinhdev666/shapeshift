@@ -3872,6 +3872,22 @@ async function main() {
   if ($('saveBtn')) {
     $('saveBtn').addEventListener('click', async function () {
       const edited = collect();
+      // I06: notifications and site-data clearing are optional permissions. Ask
+      // only when the user turns those features on, while the click gesture is
+      // still active; a refusal leaves the switches on but the features no-op.
+      try {
+        const needed: string[] = [];
+        if (edited.notifyOnRotation === true) needed.push('notifications');
+        if (edited.clearSiteDataOnRotation === true) needed.push('browsingData');
+        if (needed.length > 0 && chrome.permissions && typeof chrome.permissions.request === 'function') {
+          // Do not await: in a headless/automated browser a permission prompt
+          // may never resolve, and the settings save must not depend on it.
+          const request = chrome.permissions.request({
+            permissions: needed as Parameters<typeof chrome.permissions.request>[0]['permissions']
+          });
+          if (request && typeof request.catch === 'function') request.catch(function () {});
+        }
+      } catch (_) { /* optional permission refusal is non-fatal */ }
       // UI-05: a save is a read-modify-write. If the read fails there is no base
       // to modify, and writing this page's snapshot would replace a config we
       // never saw with defaults.

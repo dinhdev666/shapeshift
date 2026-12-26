@@ -11,9 +11,11 @@
     "permissions": [
         "storage",
         "alarms",
-        "notifications",
-        "browsingData",
         "scripting"
+    ],
+    "optional_permissions": [
+        "notifications",
+        "browsingData"
     ],
     "host_permissions": [
         "<all_urls>"
