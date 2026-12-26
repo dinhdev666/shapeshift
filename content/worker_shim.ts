@@ -553,7 +553,7 @@
     try {
       var desc = Object.getOwnPropertyDescriptor(globalThis, 'ssBuildWorkerShim');
       if (!desc || desc.value !== builder) return;
-      delete globalThis.ssBuildWorkerShim;
+      delete (globalThis as any).ssBuildWorkerShim;
     } catch (_) { /* non-configurable: nothing else to do */ }
   }
 

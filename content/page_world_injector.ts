@@ -309,13 +309,13 @@
   // the base is captured once and reused - but it is captured HERE, in the
   // closure, instead of on the realm object the page can name. Nothing else in
   // the file may publish it.
-  let realNavBase = null;
+  let realNavBase: { cores: number; memory: number } | null = null;
 
   // IMP-16: the ISOLATED world's private end of the bridge. It is created at
   // document_start and transferred in the handshake, so from here on the config,
   // the seed, the counters and the failure list travel on a port the page holds
   // no end of. `null` until the handshake lands.
-  let ssPort = null;
+  let ssPort: MessagePort | null = null;
   // IMP-16: flipped only by a config that arrived ON the port and passed every
   // check below. A page-forged window message can no longer reach this latch.
   let ssInitialized = false;
@@ -413,9 +413,9 @@
       fonts: function () {
         const fonts = document && document.fonts;
         if (!fonts) return 'no-fonts';
-        let checkArial = null;
+        let checkArial: boolean | null = null;
         try { checkArial = fonts.check('16px Arial'); } catch (_) { checkArial = null; }
-        let measureArial = null;
+        let measureArial: number | null = null;
         try {
           const canvas = document.createElement('canvas');
           const ctx = canvas && canvas.getContext('2d');
@@ -433,8 +433,8 @@
       },
       media: function () {
         const hasMediaSource = typeof MediaSource !== 'undefined';
-        let mp4 = null;
-        let webm = null;
+        let mp4: boolean | null = null;
+        let webm: boolean | null = null;
         if (hasMediaSource) {
           try { mp4 = MediaSource.isTypeSupported('video/mp4'); } catch (_) { mp4 = null; }
           try { webm = MediaSource.isTypeSupported('video/webm'); } catch (_) { webm = null; }
@@ -516,7 +516,7 @@
         }
       }
       try {
-        ssPort.postMessage({
+        ssPort!.postMessage({
           type: 'SS_MAIN_SAMPLE_RESULT',
           protocol: 1,
           requestId: request.requestId,
@@ -630,7 +630,7 @@
     // the toString mask needs the same set, so the shape pass at the end of the
     // install and the mask cover exactly the same members by construction - a
     // surface cannot be masked and left constructible, or vice versa.
-    const nativeShapedTargets = [];
+    const nativeShapedTargets: Array<{ obj: any; key: any; ctor?: boolean }> = [];
     // A wrapper that is MEANT to be constructed (`Worker`, `SharedWorker`,
     // RTCPeerConnection, the Intl constructors) must keep its `prototype`: the
     // shape pass that strips the own `prototype` off every other replacement
@@ -737,7 +737,7 @@
     // register the two listener shims it installed. Null on a realm
     // where that block did not run, in which case the natives stay unregistered
     // and unlabelled - which is correct, because they are the real ones.
-    let ssEventTargetShims = null;
+    let ssEventTargetShims: any = null;
 
     // P2 (statistics §7.1): the ISOLATED hooks already increment
     // ssStatsTracker, but every hook that lives in this file was invisible to
@@ -764,7 +764,7 @@
     // (plus pagehide/beforeunload), cutting the message rate by orders of
     // magnitude while keeping the counters real-time enough for the popup.
     const statBuffer = new Map();
-    let statFlushTimer = null;
+    let statFlushTimer: any = null;
     const STAT_FLUSH_MS = 500;
 
     function flushStatBuffer() {
@@ -778,7 +778,7 @@
         counts[key] = value;
       });
       try {
-        ssPort.postMessage({
+        ssPort!.postMessage({
           type: 'SS_STAT',
           protocol: 1,
           counts: counts
@@ -831,12 +831,12 @@
       'serviceWorker'
     ];
     const SURFACE_COUNT = MAIN_SURFACES.length;
-    const surfaceFailures = [];
+    const surfaceFailures: string[] = [];
     function failSurface(label, error) {
       if (surfaceFailures.indexOf(label) === -1) surfaceFailures.push(label);
       log('[shapeshift][page][' + label + '] Failed:', error);
       try {
-        ssPort.postMessage({
+        ssPort!.postMessage({
           type: 'HOOK_STATUS',
           protocol: 1,
           failed: surfaceFailures.length,
@@ -921,7 +921,7 @@
     // the prototype does not have at all, is left exactly as the engine has it.
     function neutralizeAccessors (ctor, fields) {
       for (const prop of fields) {
-        const desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
+        const desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop) as PropertyDescriptor & { get: () => any };
         if (!desc || typeof desc.get !== 'function') continue;
         Object.defineProperty(ctor.prototype, prop, {
           get: function () { return desc.get.call(this); },
@@ -956,7 +956,7 @@
               }
               // Anything we did not produce (a live track's own info object, a
               // real fix object, a future native path) keeps its real value.
-              return nativeDesc.get.call(this);
+              return nativeDesc!.get!.call(this);
             },
             enumerable: nativeDesc.enumerable,
             configurable: true
@@ -1087,7 +1087,7 @@
           ? { get [key]() { return impl.call(this); } }
           : { [key]() { return impl.apply(this, arguments); } });
       const fn = isAccessor
-        ? Object.getOwnPropertyDescriptor(holder, key)[kind]
+        ? Object.getOwnPropertyDescriptor(holder, key)![kind]
         : holder[key];
       // R3-05: `'' + Symbol.iterator` throws, and the shorthand form would name
       // a symbol-keyed member `[Symbol.iterator]` where V8 names the native one
@@ -1244,7 +1244,7 @@
           remaining++;
         }
       }
-      if (config.debug && (reshaped > 0 || remaining > 0)) {
+      if (config && config.debug && (reshaped > 0 || remaining > 0)) {
         console.log('[shapeshift][page][shape] reshaped ' + reshaped + ', still constructible ' + remaining);
       }
     }
@@ -1443,7 +1443,7 @@
     // those hosts and silently skipped the country filter, which is how a Saigon
     // address kept answering Asia/Phnom_Penh. `personaZoneKey` maps either
     // spelling onto the table entry; the alias index is built only on a miss.
-    let personaAliasIndex = null;
+    let personaAliasIndex: Record<string, string> | null = null;
     function personaCanonicalName(zone) {
       try {
         return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
@@ -1697,7 +1697,7 @@
       const screenObj: any = (window && window.screen) ? window.screen : {};
       const cores = (realNavBase && realNavBase.cores) || nav.hardwareConcurrency || 4;
       if (!realNavBase) realNavBase = { cores: cores, memory: nav.deviceMemory || 8 };
-      let zone = null;
+      let zone: string | null = null;
       try { zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (_) { zone = null; }
       return {
         cores: Math.max(1, Math.round(Number(cores) || 4)),
@@ -1784,7 +1784,7 @@
       // zone can never contradict the real getTimezoneOffset() the page reads -
       // and the hash is keyed on the seed alone. The locale then comes from the
       // zone's own region, so the pair is one a real machine has.
-      const eligible = [];
+      const eligible: string[] = [];
       if (typeof host.offsetA === 'number' && typeof host.offsetB === 'number') {
         for (let i = 0; i < PERSONA_ALL_ZONES.length; i++) {
           const sig = personaZoneSignatures[PERSONA_ALL_ZONES[i]];
@@ -1800,15 +1800,15 @@
       let pool = eligible;
       const hostCountry = host.zone ? personaZoneCountry(host.zone) : null;
       if (hostCountry) {
-        const sameCountry = [];
+        const sameCountry: string[] = [];
         for (let i = 0; i < eligible.length; i++) {
           if (personaZoneCountry(eligible[i]) === hostCountry) sameCountry.push(eligible[i]);
         }
         if (sameCountry.length > 0) pool = sameCountry;
       }
-      let zone = null;
-      let locale = null;
-      let zones = [];
+      let zone: any = null;
+      let locale: any = null;
+      let zones: string[] = [];
       if (pool.length > 0) {
         zone = pool[hashString(seedU + ':tz') % pool.length];
         // BUG-03: the locale is a FUNCTION of the zone, so the seed is NOT
@@ -1982,14 +1982,14 @@
     // value is computed inside the screen block. Publish it here so the profile
     // table reads the value the page actually sees instead of re-deriving (and
     // possibly disagreeing with) it.
-    let ssSpoofedPixelRatio = null;
+    let ssSpoofedPixelRatio: number | null = null;
     // ORACLE-05: the same rule for the panel ITSELF. `device-width`,
     // `device-height`, `device-aspect-ratio` and `resolution` used to fall
     // through to the style engine and answer the real panel, which is the
     // loudest possible contradiction of a spoofed screen. They are computed from
     // this pair instead, so every media feature in the table agrees with the
     // screen and pixel ratio the page reads through JS.
-    let ssSpoofedScreen = null;
+    let ssSpoofedScreen: { width: number; height: number } | null = null;
 
     // P1 5.3 (own-property leak): real Chrome keeps every navigator field as an
     // accessor on Navigator.prototype; the instance's own property list is
@@ -2190,7 +2190,7 @@
           if (!scratch) return null;
           // The scratch is created per call and never stored on the page's
           // element, so nothing is left behind on an object the page can walk.
-          let ctx = null;
+          let ctx: any = null;
           try { ctx = scratch.getContext('2d'); } catch (_) { ctx = null; }
           if (!ctx || typeof ctx.putImageData !== 'function') return null;
           // BUG-20: NEVER probe the source with getContext('2d'). A canvas that
@@ -2262,7 +2262,7 @@
         // pixels into a new ImageBitmap without going through getImageData, so
         // it bypasses the per-context pixel hook. Hoist the original method so
         // both patches can read raw pixels and apply pixelNoise once.
-        let origOffscreenGetImageData = null;
+        let origOffscreenGetImageData: Function | null = null;
         const offscreenProto = window.OffscreenCanvasRenderingContext2D &&
           window.OffscreenCanvasRenderingContext2D.prototype;
         if (offscreenProto && offscreenProto.getImageData) {
@@ -2274,7 +2274,7 @@
             // `getImageData(..., { colorSpace: 'display-p3' })` was silently
             // answered in the default colour space - a legal call that behaved
             // differently with the extension loaded.
-            const imgData = origOffscreenGetImageData.apply(this, arguments);
+            const imgData = origOffscreenGetImageData!.apply(this, arguments);
             const data = imgData.data;
             // B2: same absolute-offset keying as the HTML canvas path above.
             const canvasWidth = (this && this.canvas && this.canvas.width) || w;
@@ -2518,7 +2518,7 @@
             if (typeof setter === 'function') desc.set = setter;
             Object.defineProperty(obj, prop, desc);
           } catch (e) {
-            log(`[shapeshift][page][screen] Failed to define ${prop}:`, e.message);
+            log(`[shapeshift][page][screen] Failed to define ${prop}:`, (e as any).message);
           }
         }
 
@@ -2593,12 +2593,12 @@
     // a different core count or memory class than the page is a one-round-trip
     // oracle, so both must repeat the SAME derived values instead of drawing
     // from two independent hash streams (P1 world-split).
-    let ssNavCores = null;
+    let ssNavCores: number | null = null;
     let ssNavMemory = null;
     // BUG-04: the spoofed language list, published by the user-agent block below
     // for the same reason as the two values above - the worker shim has to
     // repeat the page's locale instead of the host's.
-    let ssNavLanguages = null;
+    let ssNavLanguages: readonly string[] | null = null;
     // PROP-01: the long zone label the Date hook substitutes, read by the worker
     // block below so both realms name the same zone. It used to be published as
     // `globalThis.ssDateZoneLabel` - a plain assignment in the MAIN world, so an
@@ -2620,7 +2620,7 @@
     // them when it builds `workerPersona`, and the only other way to get them
     // would be an async `getHighEntropyValues()` call per worker construction.
     let ssUadPlatformVersion = '';
-    let ssUadFullVersionList = null;
+    let ssUadFullVersionList: any[] | null = null;
     let ssUadFullVersion = '';
     if (config.enableNavigatorFuzz) {
       try {
@@ -2933,7 +2933,7 @@
           } catch (_) { /* a throwing options getter reaches the native call */ }
           return flags;
         };
-        const LOCALE_PROTOS = [];
+        const LOCALE_PROTOS: Array<{ name: string; proto: any; resolvedLocale: any }> = [];
         for (let i = 0; i < INTL_LOCALE_CONSTRUCTORS.length; i++) {
           const ctor = Intl[INTL_LOCALE_CONSTRUCTORS[i]];
           if (ctor && ctor.prototype) {
@@ -3750,7 +3750,7 @@
                     if (held && Object.prototype.hasOwnProperty.call(held, key)) {
                       return held[key];
                     }
-                    return infoDesc.get.call(this);
+                    return infoDesc!.get!.call(this);
                   },
                   // Keep the native descriptor flags: IDL attributes on a
                   // prototype are enumerable and configurable.
@@ -3771,7 +3771,7 @@
           // `navigator.plugins`/`userAgentData` (P1 identity stability), and
           // the native getter is read only on the first call.
           const adapterInfoCache = new WeakMap();
-          const origInfoDesc = Object.getOwnPropertyDescriptor(GPUAdapterCtor.prototype, 'info');
+          const origInfoDesc = Object.getOwnPropertyDescriptor(GPUAdapterCtor.prototype, 'info') as (PropertyDescriptor & { get: () => any }) | undefined;
           if (origInfoDesc && typeof origInfoDesc.get === 'function') {
             Object.defineProperty(GPUAdapterCtor.prototype, 'info', {
               get: function () {
@@ -4778,7 +4778,7 @@
           function scrubSdp(sdp) {
             let out = sdp;
             if (blockIPLeak) {
-              const kept = [];
+              const kept: string[] = [];
               // P0: WebRTC SDP lines are CRLF-terminated, so split('\n') left a
               // trailing '\r' on every line and / typ host( |$)/ never matched -
               // host/srflx candidates leaked even though the hook claimed to
@@ -4856,7 +4856,7 @@
             Object.defineProperty(iceEventProto, 'candidate', {
               get: function () {
                 if (maskedIceCandidates.has(this)) return maskedIceCandidates.get(this);
-                return origCandidateDesc.get.call(this);
+                return origCandidateDesc!.get!.call(this);
               },
               enumerable: origCandidateDesc.enumerable,
               configurable: true
@@ -4894,7 +4894,7 @@
           function maskStatsReport(report) {
             if (!report || typeof report !== 'object') return report;
             const collect = function (pairs) {
-              const out = [];
+              const out: any[] = [];
               report.forEach(function (value, key) {
                 out.push(pairs ? [key, maskStatsEntry(value)] : maskStatsEntry(value));
               });
@@ -5137,10 +5137,10 @@
               set: function (handler) {
                 if (typeof handler !== 'function' || !blockIPLeak) {
                   onIceHandlers.delete(this);
-                  return onIceDesc.set.call(this, handler);
+                  return onIceDesc!.set!.call(this, handler);
                 }
                 onIceHandlers.set(this, handler);
-                return onIceDesc.set.call(this, function (event) {
+                return onIceDesc!.set!.call(this, function (event) {
                   return handler.call(this, maskIceEvent(event));
                 });
               },
@@ -5476,7 +5476,7 @@
               get: function label () {
                 const realLabel = origLabelGet.call(this);
                 if (!realLabel) return realLabel;
-                let key = null;
+                let key: string | null = null;
                 try {
                   const settings = origGetSettings ? origGetSettings.call(this) : null;
                   if (settings && typeof settings.deviceId === 'string' && settings.deviceId) {
@@ -5801,7 +5801,7 @@
               if (Array.isArray(result.breakdown)) {
                 const entries = result.breakdown;
                 let realTotal = 0;
-                const numeric = [];
+                const numeric: number[] = [];
                 for (let i = 0; i < entries.length; i++) {
                   const entry = entries[i];
                   if (entry && typeof entry === 'object' && typeof entry.bytes === 'number' &&
@@ -5829,7 +5829,7 @@
                 };
                 const scaled = entries.map(scaleTree);
                 if (numeric.length > 0) {
-                  const remainders = [];
+                  const remainders: Array<{ index: number; remainder: number }> = [];
                   let summed = 0;
                   for (let n = 0; n < numeric.length; n++) {
                     const index = numeric[n];
@@ -6389,7 +6389,7 @@
     // WHOLE query to the native engine instead of fabricating an answer.
     function splitMediaAlternatives (query) {
       const text = String(query);
-      const out = [];
+      const out: string[] = [];
       let depth = 0;
       let start = 0;
       for (let i = 0; i < text.length; i++) {
@@ -6405,7 +6405,7 @@
       return out;
     }
     function splitMediaAnd (text) {
-      const out = [];
+      const out: string[] = [];
       let depth = 0;
       let start = 0;
       for (let i = 0; i < text.length; i++) {
@@ -6440,7 +6440,7 @@
           text = text.replace(/^only\s+/, '');
         }
         const parts = splitMediaAnd(text);
-        const values = [];
+        const values: boolean[] = [];
         for (let p = 0; p < parts.length; p++) {
           const part = parts[p].trim();
           if (!part) return null;
@@ -6498,7 +6498,7 @@
         // contract: a patch that deletes a native accessor and keeps no copy of
         // it can never be undone, and a second install (or a persona that does
         // have touch) then runs against a realm the first one already broke.
-        const hiddenTouchHandlers = [];
+        const hiddenTouchHandlers: Array<{ holder: any; key: string; desc: PropertyDescriptor }> = [];
         if (shouldHaveTouch) {
           restoreTouchHandlers();
           if (!('ontouchstart' in window)) {
@@ -6742,7 +6742,7 @@
           const greaseSlot = (greaseHash >>> 8) % 3;
           // Everything the persona lists that is not a grease brand, in order.
           const realBrands = persona.brands.filter((b) => b.indexOf('Not') !== 0);
-          const brands = [];
+          const brands: Array<{ brand: string; version: string }> = [];
           // IMP-04: the persona brands used to be indexed with `brands.length`,
           // and that length counts the grease entry too - so `greaseSlot === 1`
           // produced [Chromium, <grease>, Chromium]: one brand twice and no
@@ -6802,7 +6802,7 @@
             // leaked uaFullVersion/model/architecture from the host and passed
             // through future high-entropy keys nobody has classified yet.
             const nativePromise = realUAD.getHighEntropyValues.apply(realUAD, arguments);
-            let requested = [];
+            let requested: string[] = [];
             try {
               const list = arguments[0];
               if (list) {
@@ -6959,7 +6959,7 @@
           bumpStat('fontReads');
           const voices = origGetVoices.call(this);
           if (!voices || !voices.length) return voices;
-          let filtered = null;
+          let filtered: any[] | null = null;
           if (wantedPrefixes.length) {
             filtered = [];
             for (let i = 0; i < voices.length; i++) {
@@ -7079,7 +7079,7 @@
                 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL',
                 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM'];
               const flat = rows.join('');
-              let realSet = null;
+              let realSet: Set<any> | null = null;
               try { realSet = new Set(realMap.values()); } catch (_) { /* ignore */ }
               const shadow = Object.create(Object.getPrototypeOf(realMap));
               const pairs = new Map();
@@ -7302,7 +7302,7 @@
             try {
               const uad = navigator.userAgentData;
               if (!uad) return null;
-              const brands = [];
+              const brands: Array<{ brand: string; version: string }> = [];
               const list = uad.brands || [];
               for (let i = 0; i < list.length; i++) {
                 brands.push({ brand: String(list[i].brand), version: String(list[i].version) });
@@ -7344,7 +7344,7 @@
         const WORKER_SHIM = typeof globalThis.ssBuildWorkerShim === 'function'
           ? globalThis.ssBuildWorkerShim(workerPersona)
           : '';
-        try { delete globalThis.ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
+        try { delete (globalThis as any).ssBuildWorkerShim; } catch (_) { /* non-configurable: nothing else to do */ }
         // GAP-02: the module branch imports the shim as its own module so it is
         // evaluated before the page's module.
         // BUG-14: every `new Worker(...)`/`new SharedWorker(...)` allocated a
@@ -7364,8 +7364,8 @@
         // memoized URL across workers is what would make revoking it a bug once a
         // second worker arrives after the timer fired.
         const BLOB_REVOKE_DELAY_MS = 2000;
-        const pendingBlobUrls = [];
-        let blobRevokeTimer = null;
+        const pendingBlobUrls: string[] = [];
+        let blobRevokeTimer: any = null;
         const scheduleBlobRevoke = function (url) {
           if (!url) return;
           pendingBlobUrls.push(url);
@@ -7612,6 +7612,7 @@
           return Math.abs(actual - probe) <= eps;
         };
         const panelValue = (feature, value) => {
+          if (!panel) return null;
           if (feature.indexOf('device-pixel-ratio') !== -1) {
             const ratio = cssNumber(value);
             return ratio === null ? null : panelCompare(feature, panelDpr, ratio);
@@ -7770,7 +7771,7 @@
         // so isTypeSupported's answer depended on which API ran first.
         function codecRecordFor (type) {
           const text = String(type);
-          let family = null;
+          let family: string | null = null;
           for (let i = 0; i < CODEC_FAMILIES.length; i++) {
             if (text.indexOf(CODEC_FAMILIES[i]) !== -1) { family = CODEC_FAMILIES[i]; break; }
           }
@@ -8288,7 +8289,7 @@
                 if (out.usageDetails && typeof out.usageDetails === 'object' &&
                     !Array.isArray(out.usageDetails)) {
                   const details = out.usageDetails;
-                  const keys = [];
+                  const keys: string[] = [];
                   let realTotal = 0;
                   for (const key in details) {
                     if (!Object.prototype.hasOwnProperty.call(details, key)) continue;
@@ -8301,7 +8302,7 @@
                   if (keys.length > 0) {
                     const ratio = realTotal > 0 ? usage / realTotal : 0;
                     const scaled: Record<string, any> = Object.assign({}, details);
-                    const remainders = [];
+                    const remainders: Array<{ key: string; remainder: number }> = [];
                     let summed = 0;
                     for (let k = 0; k < keys.length; k++) {
                       const key = keys[k];

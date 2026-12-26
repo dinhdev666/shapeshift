@@ -5,7 +5,7 @@
   // self-test listener and the stable MAIN-sample request must be published in
   // every frame that loaded this file (it runs at document_start), because
   // test_fingerprint.js is injected much later, on demand, by Diagnostics.
-  const installReady = !!(ready && installers.length);
+  const installReady = !!ready && installers.length > 0;
 
   // GAP-42: the ss-prefixed surface id for one registered installer. The id and
   // the label a hooks_*.js file pushes to ssHookFailures are one string: every
@@ -130,8 +130,8 @@
     // folded into sets of surface ids first, and a label only counts as a
     // swallowed failure when the installer that threw is not already counted.
     const pushedLabels = Array.isArray(globalThis.ssHookFailures) ? globalThis.ssHookFailures : [];
-    const thrownSurfaceIds = [];
-    const swallowedSurfaceIds = [];
+    const thrownSurfaceIds: string[] = [];
+    const swallowedSurfaceIds: string[] = [];
     let unnamedFailures = 0;
     for (let i = 0; i < installers.length; i++) {
       if (installedFlag[i]) continue;
@@ -159,7 +159,7 @@
     const reportedSurfaceIds = pushedLabels.map(function (label) {
       return 'ss-' + String(label).toLowerCase();
     });
-    const installedSurfaces = [];
+    const installedSurfaces: string[] = [];
     for (let i = 0; i < installers.length; i++) {
       if (!installedFlag[i]) continue;
       const id = surfaceId(installers[i]);

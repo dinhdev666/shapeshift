@@ -395,7 +395,7 @@
       // Real Chrome always advertises both brands plus exactly one grease entry,
       // so advance a counter that only the non-grease slots touch.
       let personaBrandIndex = 0;
-      const brands = [];
+      const brands: Array<{ brand: string; version: string }> = [];
       for (let i = 0; i < 3; i++) {
         if (i === greaseSlot) {
           brands.push({ brand: greaseLabel, version: greaseVersion });
@@ -431,7 +431,7 @@
       const getHighEntropyValues = function getHighEntropyValues (_hints) {
         globalThis.ssJitter();
         const nativePromise = origUserAgentData.getHighEntropyValues.apply(origUserAgentData, arguments);
-        let requested = [];
+        let requested: string[] = [];
         try {
           const list = arguments[0];
           if (list) {

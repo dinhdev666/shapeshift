@@ -120,7 +120,7 @@
 
           // IMP-19: Chromium names this accessor `get <prop>` (e.g.
           // `get width`); an anonymous wrapper is a one-descriptor tell.
-          const wrapper = function () {
+          const wrapper = function (this: any) {
             // Track statistics.
             // BUG-04: this was the open-coded tracker guard content/hook_support.js
             // exists to prevent - and it is not equivalent to `ssHookTrack`: a realm
@@ -141,7 +141,7 @@
             get: wrapper
           });
         } catch (e) {
-          log(`[shapeshift][screen] Failed to define ${prop}:`, e.message);
+          log(`[shapeshift][screen] Failed to define ${prop}:`, (e as any).message);
         }
       }
 
