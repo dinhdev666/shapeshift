@@ -1866,7 +1866,7 @@ assert('every suite ran', suiteResult.failed.length === 0, suiteResult.failed.jo
 // instead - deleting, renaming or adding a suite is a deliberate edit to this
 // list, which is the one place that says what the suite set is.
 const EXPECTED_SUITES = [
-  'antibot', 'audio', 'commits', 'config', 'determinism', 'hooks-detection', 'hooks-mirrors',
+  'antibot', 'ast-contracts', 'audio', 'commits', 'config', 'determinism', 'hooks-detection', 'hooks-mirrors',
   'hooks-shapes', 'mainworld', 'meta', 'options', 'persona', 'rotation', 'round8-content', 'selftest',
   'sensors', 'stats', 'ui-contract', 'worker-state'
 ];
