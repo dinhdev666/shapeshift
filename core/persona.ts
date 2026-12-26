@@ -408,7 +408,7 @@
   // once per realm: it asks `Intl` for the canonical name of every table zone
   // (the same pure call `zoneOffsetMinutes` already makes) and answers the
   // written name back. No clock, no RNG, no network.
-  let aliasIndex = null;
+  let aliasIndex: Record<string, string> | null = null;
   function canonicalName (zone: string): string | null {
     try {
       return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
@@ -482,7 +482,7 @@
     const choices = ZONE_LOCALES[zone];
     if (!choices || choices.length === 0) return null;
     const country = zoneCountry(zone);
-    const sameCountry = [];
+    const sameCountry: string[] = [];
     if (country) {
       for (let i = 0; i < choices.length; i++) {
         if (localeRegion(choices[i]) === country) sameCountry.push(choices[i]);
@@ -715,7 +715,7 @@
   // Per-zone DST signature, resolved once per realm. It is a property of the tz
   // database, not of the clock, so memoising it cannot make two derivations on
   // the same machine disagree.
-  let zoneSignatureCache = null;
+  let zoneSignatureCache: Record<string, { a: number | null; b: number | null }> | null = null;
 
   function zoneSignatures (): Record<string, { a: number | null; b: number | null }> {
     if (zoneSignatureCache) return zoneSignatureCache;
@@ -749,7 +749,7 @@
   // record after the hooks ran. The hints are now captured ONCE per realm and
   // reused; a caller that wants a synthetic machine still passes it through
   // the `host` option to createPersona(), which bypasses the cache.
-  let hostHints = null;
+  let hostHints: ssPersonaHostHints | null = null;
   function readHost (): ssPersonaHostHints {
     if (hostHints) return hostHints;
     // The JSDoc type is the narrowing `tsc --noEmit` needs: the `|| {}` fallback
@@ -768,7 +768,7 @@
     const num = function (value: unknown, fallback: number): number {
       return typeof value === 'number' && isFinite(value) ? value : fallback;
     };
-    let zone = null;
+    let zone: string | null = null;
     try {
       zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || null;
     } catch (_) {
@@ -922,8 +922,8 @@
     // contradict the real `getTimezoneOffset()` on any date the page probes.
     // The hash is keyed on the seed alone; the host only filters, which is why
     // a January load and a July load from the same machine agree.
-    const signatures = zoneSignatures();
-    const eligible = [];
+    const signatures: Record<string, { a: number | null; b: number | null }> = zoneSignatures();
+    const eligible: string[] = [];
     if (typeof host.offsetA === 'number' && typeof host.offsetB === 'number') {
       for (let i = 0; i < ALL_ZONES.length; i++) {
         const sig = signatures[ALL_ZONES[i]];
@@ -940,16 +940,16 @@
     let pool = eligible;
     const hostCountry = host.zone ? zoneCountry(host.zone) : null;
     if (hostCountry) {
-      const sameCountry = [];
+      const sameCountry: string[] = [];
       for (let i = 0; i < eligible.length; i++) {
         if (zoneCountry(eligible[i]) === hostCountry) sameCountry.push(eligible[i]);
       }
       if (sameCountry.length > 0) pool = sameCountry;
     }
 
-    let zone = null;
-    let locale = null;
-    let zones = [];
+    let zone: string | null = null;
+    let locale: string | null = null;
+    let zones: string[] = [];
     if (pool.length > 0) {
       zone = pool[(hash ? hash(seedU + ':tz') : 0) % pool.length];
       // IP-06/BUG-08: the locale is a FUNCTION of the zone, so the seed is NOT
