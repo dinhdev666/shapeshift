@@ -3876,7 +3876,7 @@ async function main() {
       // only when the user turns those features on, while the click gesture is
       // still active; a refusal leaves the switches on but the features no-op.
       try {
-        const needed: string[] = [];
+        const needed: chrome.permissions.ManifestPermission[] = [];
         if (edited.notifyOnRotation === true) needed.push('notifications');
         if (edited.clearSiteDataOnRotation === true) needed.push('browsingData');
         if (needed.length > 0 && chrome.permissions && typeof chrome.permissions.request === 'function') {
