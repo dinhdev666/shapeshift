@@ -145,6 +145,7 @@
           return 'intel';
         }
         const GL_FAMILY = GL_FAMILIES[glFamilyOf(GPU_RENDERER_STRING)];
+        workerGlProfile = { vendor: GPU_VENDOR_STRING, renderer: GPU_RENDERER_STRING, limits: GL_FAMILY.limits };
         const GL_ALLOWED_EXTENSIONS = new Set(GL_COMMON_EXTENSIONS.concat(GL_FAMILY.extensions));
         // BUG-27: getExtension() is ASCII case-insensitive in Chromium
         // (`getExtension('WEBGL_LOSE_CONTEXT')` returns the extension), so the
