@@ -153,7 +153,7 @@ type StorageData = Record<string, any>;
 // ui/ui-globals.d.ts. This controller keeps no copy of the shape.
 type FlatConfig = Record<string, any>;
 
-function $(id: string): OptionsElement | null { return document.getElementById(id) as OptionsElement | null; }
+function $(id: string): OptionsElement { return document.getElementById(id) as OptionsElement; }
 
 // --- storage helpers (IMP-08) begin ---
 // IMP-08: a chrome.storage write can fail (quota, I/O error, a locked profile)
@@ -208,7 +208,7 @@ function get(keys: string | string[] | Record<string, unknown> | null): Promise<
         resolve(x || {});
       });
     } catch (e) {
-      lastReadError = (e && e.message) || String(e);
+      lastReadError = ((e as any) && (e as any).message) || String(e);
       resolve({});
     }
   });
@@ -226,7 +226,7 @@ function runStorageWrite(write: (done: () => void) => void, resolve: (value: boo
       resolve(message === '');
     });
   } catch (e) {
-    lastStorageError = (e && e.message) || String(e);
+    lastStorageError = ((e as any) && (e as any).message) || String(e);
     resolve(false);
   }
 }
@@ -362,7 +362,7 @@ async function readSiteSettingsForWrite (): Promise<{
 // queue. `previous` is optional: pass the snapshot the caller mutated and the
 // delta is exact; omit it and the entry is sent as a patch.
 async function writeSiteSettings(next: Record<string, any>, previous?: Record<string, any>): Promise<boolean> {
-  const origins = siteSettingDeltas(next, previous);
+  const origins = siteSettingDeltas(next, previous || null);
   lastSiteSettingsDropped = [];
   if (Object.keys(origins).length === 0) return true;
   const response = await requestSiteSettingUpdate(origins);
@@ -645,7 +645,7 @@ function buildDiagnosticsPayload(input: Record<string, any>): DiagnosticsPayload
 // came back.
 async function reloadTabsForOrigin(origin: string): Promise<number> {
   if (!origin) return 0;
-  let tabs = [];
+  let tabs: chrome.tabs.Tab[] = [];
   try {
     tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
       // BUG-48: a match pattern cannot carry an explicit port, so
@@ -682,7 +682,7 @@ async function reloadRotationTabs(): Promise<number> {
     : (settings.ssConfig || {});
   const merged = Object.assign({}, DEFAULTS, flatStored);
   if (merged.reloadTabsOnRotation === false) return 0;
-  let tabs = [];
+  let tabs: chrome.tabs.Tab[] = [];
   try {
     tabs = await new Promise<chrome.tabs.Tab[]>(function (resolve) {
       if (merged.rotationReloadScope === 'all') chrome.tabs.query({}, function (list) { resolve(list || []); });
@@ -1176,10 +1176,10 @@ function collect(): Record<string, any> {
       for (let j = 0; j < select.options.length; j++) {
         if (select.options[j].value === select.value) { valid = true; break; }
       }
-      config[el.dataset.key] = valid ? select.value :
-        (DEFAULTS && DEFAULTS[el.dataset.key] !== undefined ? DEFAULTS[el.dataset.key] : select.value);
+      config[el.dataset.key!] = valid ? select.value :
+        (DEFAULTS && DEFAULTS[el.dataset.key!] !== undefined ? DEFAULTS[el.dataset.key!] : select.value);
     } else {
-      config[el.dataset.key] = el.dataset.kind === 'number' ? clampNumber(el.dataset.key, el.value) : el.checked;
+      config[el.dataset.key!] = el.dataset.kind === 'number' ? clampNumber(el.dataset.key!, el.value) : el.checked;
     }
   }
   return config;
@@ -1289,7 +1289,7 @@ async function refreshRotationStatus(): Promise<void> {
     }
   } catch (e) {
     rotationStatusData = null;
-    rotationStatusError = (e && e.message) || 'the background worker did not answer';
+    rotationStatusError = ((e as any) && (e as any).message) || 'the background worker did not answer';
   }
   renderRotationStatus();
 }
@@ -1375,7 +1375,7 @@ async function renderDiagnostics() {
   // state. State it plainly, before any per-load record, so it is never mistaken
   // for a green tick.
   host.appendChild(diagnosticRow('First visit', 'An origin\'s first load exposes native values for ~30 ms before the hooks install'));
-  let diagnostics = null;
+  let diagnostics: any = null;
   try {
     const res = await chrome.runtime.sendMessage({ type: 'GET_DIAGNOSTICS' });
     if (res && res.success) diagnostics = res.diagnostics;
@@ -1583,7 +1583,7 @@ async function renderDiagnostics() {
         });
       });
     } catch (e) {
-      lastStorageError = (e && e.message) || String(e);
+      lastStorageError = ((e as any) && (e as any).message) || String(e);
       cleared = false;
     }
     if (!cleared) {
@@ -1702,6 +1702,10 @@ async function renderSelfTest(): Promise<void> {
     host.appendChild(diagnosticRow('Meanwhile', 'The real values below were sampled on this machine and need no page.'));
     return;
   }
+  if (tab.id == null) {
+    host.appendChild(diagnosticRow('Status', 'Not installed on this tab - reload it and run the test again.'));
+    return;
+  }
 
   // IMP-52: the sampler is no longer a content script (it built canvases and
   // AudioContexts at document_start in every frame), so it is injected here,
@@ -1714,7 +1718,7 @@ async function renderSelfTest(): Promise<void> {
     });
   } catch (_) { /* the tab refuses injection - the status below says so */ }
 
-  let response = null;
+  let response: any = null;
   try {
     response = await chrome.tabs.sendMessage(tab.id, { type: 'SS_RUN_SELF_TEST' });
   } catch (_) { /* no content script answered */ }
@@ -1732,7 +1736,7 @@ async function renderSelfTest(): Promise<void> {
   // it works. Ask the shared predicate, exactly like the popup and the Sites pane.
   let tabPaused = false;
   try {
-    const origin = new URL(tab.url).origin;
+    const origin = new URL(tab.url as string).origin;
     const store = (await get(['ss_site_settings'])).ss_site_settings || {};
     tabPaused = !globalThis.ssOriginEnabled(store[origin]);
   } catch (_) { /* unparseable url - treat as protected */ }
@@ -2312,8 +2316,9 @@ function renderImportReview(pending: any, errorMessage: string): void {
     renderImportReview(null, '');
     // P10-1: surface dropped/invalid keys so an import never silently loses
     // settings.
-    toast(result.dropped.length > 0
-      ? 'Import applied, dropped: ' + result.dropped.join(', ')
+    const droppedKeys = result.dropped || [];
+    toast(droppedKeys.length > 0
+      ? 'Import applied, dropped: ' + droppedKeys.join(', ')
       : 'Import applied - reloading');
     reloadPageInternally();
   });
@@ -2387,7 +2392,7 @@ async function readSessionDiagnostics (): Promise<{
     });
     diagnostics = (stored && stored.ss_diagnostics) || {};
   } catch (e) {
-    error = (e && e.message) || String(e);
+    error = ((e as any) && (e as any).message) || String(e);
   }
   return { diagnostics: diagnostics, error: error };
 }
@@ -2546,9 +2551,9 @@ async function resolveDiagnosticsScope(): Promise<Omit<DiagnosticsPayload['scope
   }
   Object.keys(store).forEach(function (origin) {
     const entry = validSiteEntry(store[origin]) || {};
-    if (!globalThis.ssOriginEnabled(entry)) scope.pausedSites++;
+    if (!globalThis.ssOriginEnabled(entry)) scope.pausedSites = (scope.pausedSites || 0) + 1;
     if (entry.rotationHours != null || sitePersonaValue(entry) || (entry.noiseOverrides && Object.keys(entry.noiseOverrides).length > 0)) {
-      scope.overrides++;
+      scope.overrides = (scope.overrides || 0) + 1;
     }
   });
   return scope;
@@ -2560,7 +2565,7 @@ async function copyDiagnosticsToClipboard() {
   try {
     await navigator.clipboard.writeText(text);
   } catch (e) {
-    return { ok: false, reason: (e && e.message) || 'the clipboard is unavailable' };
+    return { ok: false, reason: ((e as any) && (e as any).message) || 'the clipboard is unavailable' };
   }
   return { ok: true, payload: payload };
 }
@@ -2811,7 +2816,7 @@ async function renderSites() {
       // this handler resolved the reply and toasted a success regardless - so a
       // rotation that never happened read exactly like one that did. The usual
       // refusal is per-origin fingerprints being off, which is fixable here.
-      let response = null;
+      let response: any = null;
       try {
         response = await new Promise((resolve, reject) => {
           chrome.runtime.sendMessage({ type: 'ROTATE_ORIGIN', origin }, function (reply) {
@@ -3072,7 +3077,7 @@ async function renderOverrides() {
   overrides.forEach(function (origin) {
     const item = document.createElement('div');
     item.className = 'site-item';
-    const parts = [];
+    const parts: string[] = [];
     const e = store[origin];
     // UI-13: "rotate every 0.5h" and "persona: mac" were storage values printed
     // verbatim. Hours read as prose and the persona is named the way the Identity
@@ -3465,12 +3470,12 @@ function sampleRealWebGLRenderer() {
 }
 
 function sampleRealValues() {
-  const rows = [];
+  const rows: Array<{ label: any; value: string }> = [];
   function push(label, value) { rows.push({ label: label, value: String(value) }); }
   push('User agent', navigator.userAgent || 'unknown');
   push('Platform', navigator.platform || 'unknown');
   push('CPU cores', navigator.hardwareConcurrency != null ? navigator.hardwareConcurrency : 'not reported');
-  push('Device memory', navigator.deviceMemory != null ? navigator.deviceMemory + ' GB' : 'not reported');
+  push('Device memory', (navigator as any).deviceMemory != null ? (navigator as any).deviceMemory + ' GB' : 'not reported');
   const languages = Array.isArray(navigator.languages) && navigator.languages.length
     ? navigator.languages.join(', ')
     : navigator.language;
@@ -3752,7 +3757,7 @@ async function main() {
       }
       const panels = document.querySelectorAll('.panel');
       for (let i = 0; i < panels.length; i++) panels[i].classList.toggle('active', panels[i].id === 'panel-' + target);
-      const meta = TITLES[target] || ['', ''];
+      const meta = (TITLES as Record<string, string[]>)[target as string] || ['', ''];
       if ($('panelTitle')) $('panelTitle').textContent = meta[0];
       if ($('panelSub')) $('panelSub').textContent = meta[1];
       if (moveFocusToPanel) {
@@ -4046,8 +4051,8 @@ async function main() {
   if ($('copyDiagnosticsBtn')) {
     $('copyDiagnosticsBtn').addEventListener('click', async function () {
       const result = await copyDiagnosticsToClipboard();
-      if (!result.ok) {
-        toast('Could not copy diagnostics: ' + result.reason);
+      if (!result.ok || !result.payload) {
+        toast('Could not copy diagnostics: ' + (result.reason || 'unknown error'));
         return;
       }
       toast('Diagnostics copied as JSON (' + result.payload.version + ')');
@@ -4068,7 +4073,7 @@ async function main() {
         renderImportReview(pending, '');
         toast('Review the changes, then apply the import');
       } catch (e) {
-        const reason = (e && e.message) || 'invalid file';
+        const reason = ((e as any) && (e as any).message) || 'invalid file';
         renderImportReview(null, reason);
         toast('Import failed: ' + reason);
       }
