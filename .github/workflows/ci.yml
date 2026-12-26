@@ -127,6 +127,18 @@ jobs:
       - name: Unit tests
         run: node --import tsx scripts/test.ts
 
+      - name: Coverage thresholds
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        run: pnpm run test:coverage
+
+      - name: Upload coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          if-no-files-found: error
+
       # P1: ESLint + Prettier as separate steps so failures are clearly
       # attributed to formatting/style vs. structural issues.
       - name: ESLint

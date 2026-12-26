@@ -272,7 +272,7 @@ Tài liệu này tổng hợp kết quả rà soát toàn bộ repository ShapeS
 - **Vấn đề:** Diagnostics hiện chủ yếu ở mức phiên/cửa sổ; người dùng khó biết ngay tab nào đang không được bảo vệ do bootstrap/challenge/lỗi hook.
 - **Hướng xử lý:** Lưu trạng thái cài đặt theo tab/frame (đã sanitise), hiển thị cảnh báo trong popup cho tab hiện tại và danh sách tab lỗi trong Options; bổ sung test cho tab bình thường, tab challenge và tab lỗi storage.
 
-### [ ] F07 — Đo độ phủ test và ngưỡng tối thiểu trong CI
+### [x] F07 — Đo độ phủ test và ngưỡng tối thiểu trong CI
 
 - **Vị trí:** `package.json:31-51`; `.github/workflows/ci.yml:124-125`.
 - **Vấn đề:** Chưa có công cụ coverage/threshold; bộ test lớn nhưng nhánh mới không có test vẫn được pass mà không có tín hiệu.
