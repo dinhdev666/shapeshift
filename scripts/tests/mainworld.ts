@@ -1365,6 +1365,24 @@ function buildWorkerRealm (h, hostValues, persona) {
  * @param {{read: Function}} h - Host harness.
  * @returns {object} The contextified realm, with the report on its global.
  */
+
+/**
+ * F05: build a worker realm with the page suite's canvas/WebGL stubs and
+ * install the generated worker shim into it.
+ * @param {{read: Function}} h - Host harness.
+ * @param {object} persona - Worker persona with canvas and webgl profiles.
+ * @returns {object} The installed worker realm.
+ */
+function buildGraphicsWorkerRealm (h, persona) {
+  const sandbox: any = buildRealm(undefined).sandbox;
+  sandbox.__persona = persona;
+  createContext(sandbox);
+  runInContext(h.read('content/worker_shim.js'), sandbox, { filename: 'worker_shim.js' });
+  runInContext(runInContext('ssBuildWorkerShim(__persona)', sandbox), sandbox,
+    { filename: 'worker-persona.js' });
+  return sandbox;
+}
+
 function buildSelfTestRealm (h) {
   const sandbox: Record<string, any> = {
     console: { log: () => {}, warn: () => {}, error: () => {} },
@@ -5424,6 +5442,41 @@ export async function run (h) {
       Object.keys(samples.navigator || {}).join(',') ===
       'hardwareConcurrency,deviceMemory,languages,platform,userAgent,maxTouchPoints',
       JSON.stringify(samples.navigator));
+  }
+
+  // F05: worker-realm OffscreenCanvas and WebGL answer with the page's seed,
+  // noise and GPU profile so a worker cannot be used as a fidelity oracle.
+  {
+    const f05 = installInjector(h.ROOT, Object.assign({}, CONFIG));
+    f05.dispatch();
+    const f05w = f05.sandbox;
+    const pageCanvas = new f05w.OffscreenCanvas(2, 2);
+    const pageCtx = pageCanvas.getContext('2d');
+    pageCtx.fillRect(0, 0, 2, 2);
+    const pagePixels = Array.from(pageCtx.getImageData(0, 0, 2, 2).data);
+    const pageGl = new f05w.OffscreenCanvas(1, 1).getContext('webgl');
+    const pageVendor = pageGl.getParameter(0x9245);
+    const pageRenderer = pageGl.getParameter(0x9246);
+    const pageLimit = pageGl.getParameter(0x0D33);
+    const worker = buildGraphicsWorkerRealm(h, {
+      language: 'en-US', timeZone: 'UTC', platform: 'Win32',
+      canvas: { seed: SEED, strength: 2 },
+      webgl: { vendor: pageVendor, renderer: pageRenderer, limits: { 0x0D33: pageLimit } }
+    });
+    const wc = new worker.OffscreenCanvas(2, 2);
+    const wctx = wc.getContext('2d');
+    wctx.fillRect(0, 0, 2, 2);
+    const workerPixels = Array.from(wctx.getImageData(0, 0, 2, 2).data);
+    h.assert('F05: worker OffscreenCanvas pixels match the page under the same seed',
+      JSON.stringify(workerPixels) === JSON.stringify(pagePixels),
+      'page=' + JSON.stringify(pagePixels) + ' worker=' + JSON.stringify(workerPixels));
+    const workerGl = new worker.OffscreenCanvas(1, 1).getContext('webgl');
+    h.assert('F05: worker WebGL vendor, renderer and limits match the page profile',
+      workerGl.getParameter(0x9245) === pageVendor &&
+      workerGl.getParameter(0x9246) === pageRenderer &&
+      workerGl.getParameter(0x0D33) === pageLimit,
+      JSON.stringify({ vendor: workerGl.getParameter(0x9245),
+        renderer: workerGl.getParameter(0x9246), limit: workerGl.getParameter(0x0D33) }));
   }
 
   // BUG-14: the page-visible worker-shim builder is deleted on success, on a
