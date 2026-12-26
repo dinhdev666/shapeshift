@@ -1,0 +1,282 @@
+// page-world module: 12-media-devices
+    // ========================================================================
+    // MEDIA DEVICE HOOKS (MAIN world) - P0: enumerateDevices used to live only
+    // in the ISOLATED world, so the page kept seeing the real deviceId /
+    // groupId / label triple that is a stable cross-site identifier.
+    // ========================================================================
+    if (config.enableMediaDeviceProtection && navigator.mediaDevices &&
+        navigator.mediaDevices.enumerateDevices) {
+      try {
+        const randomizeIds = !config.mediaDevices || config.mediaDevices.randomizeDeviceIds !== false;
+        const spoofLabels = !config.mediaDevices || config.mediaDevices.spoofDeviceLabels !== false;
+        const origEnumerateDevices = navigator.mediaDevices.enumerateDevices;
+
+        // Deterministic 32-bit FNV-1a. The device list is copied into new
+        // plain records so the native MediaDeviceInfo objects the UA hands
+        // back are never mutated in place. The hex helper this block used is
+        // gone with the 'ss-' prefix (ORACLE-07): `base64UrlFromHash()` below
+        // folds the same FNV-1a constants directly into the native encoding.
+        // ORACLE-07: a native MediaDeviceInfo.deviceId is a base64url string of
+        // a SHA-256 (43 characters, no padding, no vendor prefix). This used to
+        // emit 'ss-' + 8 hex digits and 'ss-group-' + 8 hex digits, so one
+        // `.deviceId.startsWith('ss-')` - or a single length check - named the
+        // extension. The same hash tuple now expands to 256 bits and is encoded
+        // in the native alphabet, so the id has the native length and shape
+        // while staying a pure function of (seed, device).
+        const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+        function base64UrlFromHash (value) {
+          // Eight independent FNV folds over the SAME key give 32 bytes; the
+          // derivation stays deterministic (no PRNG stream, no clock).
+          const bytes = new Uint8Array(32);
+          for (let word = 0; word < 8; word++) {
+            const h = hashString(value + '#' + word);
+            bytes[word * 4] = h & 0xff;
+            bytes[word * 4 + 1] = (h >>> 8) & 0xff;
+            bytes[word * 4 + 2] = (h >>> 16) & 0xff;
+            bytes[word * 4 + 3] = (h >>> 24) & 0xff;
+          }
+          let out = '';
+          for (let i = 0; i < bytes.length; i += 3) {
+            const b0 = bytes[i];
+            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+            out += B64URL[b0 >>> 2];
+            out += B64URL[((b0 & 0x03) << 4) | (b1 >>> 4)];
+            if (i + 1 < bytes.length) out += B64URL[((b1 & 0x0f) << 2) | (b2 >>> 6)];
+            if (i + 2 < bytes.length) out += B64URL[b2 & 0x3f];
+          }
+          return out;
+        }
+
+        // One derivation per surface, shared by enumerateDevices() and
+        // MediaStreamTrack.getSettings() (ORACLE-21), so a page cannot learn
+        // the real id from a live track after the list was masked.
+        //
+        // IMP-43: the derivation costs eight FNV folds plus a base64 encode, and
+        // it ran again for every device on every enumerateDevices() call and
+        // again per getSettings(). The result is a pure function of
+        // (seed, kind, deviceId), so it is memoised. The map is bounded: a page
+        // that can invent device ids (a fake track's settings, a forged list)
+        // must not be able to grow MAIN-world memory for the life of the
+        // document, so the memo is dropped once it passes 256 entries - which
+        // costs nothing but a re-derivation.
+        const deviceIdMemo = new Map();
+        const spoofDeviceIdFor = (kind, deviceId) => {
+          const key = kind + ':' + deviceId;
+          const held = deviceIdMemo.get(key);
+          if (held !== undefined) return held;
+          const out = base64UrlFromHash(seed + ':dev:' + kind + ':' + deviceId);
+          if (deviceIdMemo.size >= 256) deviceIdMemo.clear();
+          deviceIdMemo.set(key, out);
+          return out;
+        };
+        const spoofGroupIdFor = (groupId) =>
+          base64UrlFromHash(seed + ':grp:' + groupId);
+
+        const genericLabels = {
+          audioinput: ['Microphone', 'Default Microphone', 'Internal Microphone'],
+          audiooutput: ['Speaker', 'Default Speaker', 'Internal Speaker'],
+          videoinput: ['Camera', 'Default Camera', 'Built-in Camera']
+        };
+
+        // SHAPE-04: the masked fields of every copied MediaDeviceInfo are kept
+        // here and answered by the prototype accessors installed below, so the
+        // copies carry no own property at all - the native shape.
+        const deviceShadows = new WeakMap();
+        // Keys whose prototype accessor answers from the shadow map. A key the
+        // engine refused falls back to an own accessor on the copy: an
+        // unobservable field would be worse than the leak SHAPE-04 fixed.
+        installShadowedGetters(
+          window.MediaDeviceInfo && window.MediaDeviceInfo.prototype,
+          MEDIA_DEVICE_FIELDS, deviceShadows);
+        // BUG-25: the slotless Object.create(prototype) copies had no internal
+        // MediaDeviceInfo slots, so the native toJSON() threw Illegal invocation
+        // (and JSON.stringify with it). The proxy below wraps the real branded
+        // device and shadows the four fields, and toJSON answers from the same
+        // shadow map - never from the real object's slots.
+        const deviceInfoProto = window.MediaDeviceInfo && window.MediaDeviceInfo.prototype;
+        const origDeviceToJSON = deviceInfoProto && typeof deviceInfoProto.toJSON === 'function'
+          ? deviceInfoProto.toJSON : null;
+        const mediaDeviceToJSON = function toJSON () {
+          const held = deviceShadows.get(this);
+          if (held) {
+            return {
+              deviceId: held.deviceId,
+              groupId: held.groupId,
+              kind: held.kind,
+              label: held.label
+            };
+          }
+          if (origDeviceToJSON) return origDeviceToJSON.call(this);
+          return {
+            deviceId: this.deviceId,
+            groupId: this.groupId,
+            kind: this.kind,
+            label: this.label
+          };
+        };
+        if (deviceInfoProto) {
+          try {
+            Object.defineProperty(deviceInfoProto, 'toJSON', {
+              value: mediaDeviceToJSON,
+              writable: true,
+              enumerable: nativeEnumerable(deviceInfoProto, 'toJSON'),
+              configurable: true
+            });
+            registerNative(null, 'toJSON', mediaDeviceToJSON);
+          } catch (_) { /* locked prototype: proxies still answer toJSON */ }
+        }
+
+        defineProtoMethod(navigator.mediaDevices, 'enumerateDevices', function () {
+          return origEnumerateDevices.call(this).then(function (devices) {
+            return devices.map(function (device) {
+              const kind = device.kind;
+              let deviceId = device.deviceId;
+              let groupId = device.groupId;
+              let label = device.label;
+
+              if (randomizeIds && deviceId) {
+                deviceId = spoofDeviceIdFor(kind, deviceId);
+                if (groupId) groupId = spoofGroupIdFor(groupId);
+              }
+              if (spoofLabels && label) {
+                const labels = genericLabels[kind] || ['Device'];
+                label = labels[hashString(seed + ':label:' + (device.deviceId || kind)) % labels.length];
+              }
+
+              // BUG-25: wrap the REAL branded MediaDeviceInfo in a Proxy
+              // instead of Object.create(prototype). The proxy keeps the
+              // native prototype/instanceof and an empty own-property list,
+              // while every masked field comes from the shadow map, so
+              // toJSON() and JSON.stringify() work and never expose the real
+              // deviceId/groupId/label.
+              const shadowed = {
+                deviceId: deviceId,
+                groupId: groupId,
+                kind: kind,
+                label: label
+              };
+              const boundMembers = new Map();
+              const out = new Proxy(device, {
+                get (target, prop) {
+                  if (typeof prop === 'string' &&
+                      Object.prototype.hasOwnProperty.call(shadowed, prop)) {
+                    return shadowed[prop];
+                  }
+                  if (prop === 'toJSON') return mediaDeviceToJSON;
+                  const value = Reflect.get(target, prop, target);
+                  return stableBoundMember(target, prop, value, boundMembers);
+                },
+                // A real MediaDeviceInfo owns no property at all. A test host
+                // that stores its slots as own `__…` fields must not become
+                // page-visible through the proxy; real engines have nothing to
+                // hide here.
+                ownKeys (target) {
+                  return Reflect.ownKeys(target).filter(
+                    (key) => typeof key !== 'string' || key.indexOf('__') !== 0);
+                },
+                getOwnPropertyDescriptor (target, prop) {
+                  if (typeof prop === 'string' && prop.indexOf('__') === 0) return undefined;
+                  return Reflect.getOwnPropertyDescriptor(target, prop);
+                }
+              });
+              try {
+                deviceShadows.set(out, shadowed);
+              } catch (_) { /* ignore */ }
+              return out;
+            });
+          });
+        });
+
+        // ORACLE-21: enumerateDevices() above reports a masked id, but a LIVE
+        // MediaStreamTrack kept answering its getSettings() with the REAL
+        // deviceId - so `getUserMedia()` then `track.getSettings().deviceId`
+        // recovered the identifier the list had just hidden (and disagreed
+        // with the list, which is itself the oracle). getSettings() is
+        // synchronous, so the kind the list keys on is taken from the track
+        // itself ('audio' -> 'audioinput', 'video' -> 'videoinput'), which
+        // makes the two answers byte-identical by construction.
+        const TrackProto = window.MediaStreamTrack && window.MediaStreamTrack.prototype;
+        if (TrackProto) {
+          const origGetSettings = typeof TrackProto.getSettings === 'function'
+            ? TrackProto.getSettings : null;
+          const origGetCapabilities = typeof TrackProto.getCapabilities === 'function'
+            ? TrackProto.getCapabilities : null;
+          const TRACK_KINDS = { audio: 'audioinput', video: 'videoinput' };
+          if (origGetSettings && randomizeIds) {
+            TrackProto.getSettings = function getSettings () {
+              bumpStat('sensorReads');
+              const settings = origGetSettings.call(this);
+              if (!settings) return settings;
+              const out: Record<string, any> = {};
+              // A MediaTrackSettings dictionary is a plain object in every real
+              // browser, and the native method hands back a fresh one per call,
+              // so copying it keeps the per-call identity contract.
+              for (const key in settings) out[key] = settings[key];
+              const kind = TRACK_KINDS[this.kind] || this.kind;
+              if (typeof settings.deviceId === 'string' && settings.deviceId) {
+                out.deviceId = spoofDeviceIdFor(kind, settings.deviceId);
+              }
+              if (typeof settings.groupId === 'string' && settings.groupId) {
+                out.groupId = spoofGroupIdFor(settings.groupId);
+              }
+              return out;
+            };
+          }
+          // BUG-25: getCapabilities() exposed the real deviceId/groupId beside
+          // the masked getSettings() answer. Mask them with the same helpers.
+          if (origGetCapabilities && randomizeIds) {
+            TrackProto.getCapabilities = function getCapabilities () {
+              bumpStat('sensorReads');
+              const caps = origGetCapabilities.call(this);
+              if (!caps) return caps;
+              const out: Record<string, any> = {};
+              for (const key in caps) out[key] = caps[key];
+              const kind = TRACK_KINDS[this.kind] || this.kind;
+              if (typeof caps.deviceId === 'string' && caps.deviceId) {
+                out.deviceId = spoofDeviceIdFor(kind, caps.deviceId);
+              }
+              if (typeof caps.groupId === 'string' && caps.groupId) {
+                out.groupId = spoofGroupIdFor(caps.groupId);
+              }
+              return out;
+            };
+          }
+          // BUG-25: the live track's `label` is a prototype getter and leaked
+          // the real hardware name while enumerateDevices() reported a generic
+          // one. Derive the same generic label from the real deviceId (or the
+          // track id when settings expose none), so both surfaces agree.
+          const labelDesc = Object.getOwnPropertyDescriptor(TrackProto, 'label');
+          if (spoofLabels && labelDesc && typeof labelDesc.get === 'function') {
+            const origLabelGet = labelDesc.get;
+            Object.defineProperty(TrackProto, 'label', {
+              get: function label () {
+                const realLabel = origLabelGet.call(this);
+                if (!realLabel) return realLabel;
+                let key: string | null = null;
+                try {
+                  const settings = origGetSettings ? origGetSettings.call(this) : null;
+                  if (settings && typeof settings.deviceId === 'string' && settings.deviceId) {
+                    key = settings.deviceId;
+                  }
+                } catch (_) { /* fall through to the track id */ }
+                if (!key) {
+                  try { key = this.id; } catch (_) { key = null; }
+                }
+                if (!key) key = String(realLabel);
+                const kind = TRACK_KINDS[this.kind] || this.kind;
+                const labels = genericLabels[kind] || ['Device'];
+                return labels[hashString(seed + ':label:' + key) % labels.length];
+              },
+              enumerable: labelDesc.enumerable,
+              configurable: true
+            });
+          }
+        }
+
+        log('[shapeshift][page][mediaDevices] Hooks installed');
+      } catch (e) {
+        failSurface('mediaDevices', e);
+      }
+    }
+

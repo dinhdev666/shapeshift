@@ -1,0 +1,619 @@
+// page-world module: 09-audio
+    // ========================================================================
+    // AUDIO HOOKS
+    // ========================================================================
+    // FEAT-1: check new enableAudioProtection first, fall back to legacy flag.
+    if (config.enableAudioProtection) {
+      try {
+        const audioNoiseStrength = config.audioNoiseStrength ?? 1e-7;
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+
+        if (AudioContext) {
+          const audioSeed = seed >>> 0;
+          const origGetChannelData = AudioBuffer.prototype.getChannelData;
+          // ORACLE-06: captured before either copy method is replaced, so the
+          // argument-validation path can still defer to the native method.
+          const origCopyFromChannel = AudioBuffer.prototype.copyFromChannel;
+          const origCopyToChannel = AudioBuffer.prototype.copyToChannel;
+          // B3: the native call returns the buffer's LIVE Float32Array, and
+          // writing into it is the documented way to fill an AudioBuffer. This
+          // shim used to hand back a fresh copy, so `buf.getChannelData(0).set(…)`
+          // and `arr[i] = v` silently did nothing - pages that *generate* audio
+          // (synths, impulse responses, worklet feeds) got silence - and
+          // `a === b.getChannelData(0)`, true natively, was false here: a
+          // one-line oracle. Keep the live array and perturb on READ instead, so
+          // writes reach the real buffer while reads stay spoofed.
+          //
+          // B3 (parity): the noise is folded from the per-index state
+          // `fold(prefix, i)` - the same formula hooks_audio.js already uses -
+          // instead of a chained fold, which disagreed with the ISOLATED world
+          // for every index after 0.
+          // BUG-08 (bypass): the noise only applied to integer-index reads and
+          // every other property was bound to the RAW array:
+          //   const value = target[prop];
+          //   return typeof value === 'function' ? value.bind(target) : value;
+          // so `[...view]`, `Float32Array.from(view)`, `new Float32Array(view)`,
+          // `view.subarray()`, `view.slice()` and `view.forEach()` all returned
+          // UN-noised samples - the whole audio surface was defeated by two
+          // lines. Symmetrically, `view[i] = v; view[i] === v` was false (true on
+          // a real Float32Array) because reads added noise unconditionally.
+          //
+          // Every path that reads element values now goes through the same
+          // per-index read: the iterator, values/entries, forEach, at, subarray,
+          // slice and a noised snapshot for the array-producing methods
+          // (map/filter/join/includes/...). Page writes are tracked per ABSOLUTE
+          // index in one bitmap shared with every subarray view, so a written
+          // index reads back exactly what was written - and is visible through
+          // the parent view, native aliasing included - while every untouched
+          // index stays noised.
+          //
+          // The noise is still a pure per-index fold, so nothing here drifts
+          // between two reads of the same sample.
+          //
+          // IMP-37: that fold used to build `String(index)` and hash it for
+          // EVERY sample - 1024..32768 elements per analyser array, at visualiser
+          // frame rates, in the page's thread. The prefix is constant per
+          // channel, so 256 noise points are derived from it once and a fixed
+          // integer mix picks the slot: the value stays a pure function of
+          // (seed, channel, absolute index) with no per-sample allocation.
+          function audioNoiseTable (prefixState, scale, suffix) {
+            const table = new Float64Array(256);
+            for (let i = 0; i < 256; i++) {
+              table[i] =
+                ((fnvUpdate(prefixState, i + suffix) / 4294967296) - 0.5) * scale;
+            }
+            return table;
+          }
+          function audioTableNoise (table, index) {
+            return table[lowbias32(index) & 0xff];
+          }
+          // BUG-21: WebIDL converts every channel/offset argument to an
+          // unsigned long before the native call. `getChannelData('0')` and
+          // `getChannelData(0)` therefore name the same channel, and a negative
+          // offset WRAPS (`-1` -> 4294967295) rather than meaning "from the
+          // start" - verified against Chromium: both copy methods accept a
+          // negative start and copy zero samples, they do not throw. Unary plus
+          // keeps the native Symbol/BigInt TypeError.
+          function toUnsignedLong (value) {
+            return (+value) >>> 0;
+          }
+          function toIntegerOffset (value, fallback) {
+            if (value === undefined) return fallback;
+            const n = +value;
+            if (Number.isNaN(n)) return 0;
+            if (!isFinite(n)) return n > 0 ? Infinity : -Infinity;
+            return Math.trunc(n);
+          }
+          function relativeIndex (value, length, fallback) {
+            const n = toIntegerOffset(value, fallback);
+            if (n === -Infinity) return 0;
+            if (n < 0) return Math.max(length + n, 0);
+            return Math.min(n, length);
+          }
+          // BUG-21: `instanceof Float32Array` is realm-bound, so a destination
+          // view created by a same-origin iframe failed the check and the raw
+          // native copy ran. The %TypedArray% toStringTag getter performs the
+          // real brand check, which a cross-realm view passes.
+          const typedArrayProto = Object.getPrototypeOf(Float32Array.prototype);
+          const typedArrayTagDesc = Object.getOwnPropertyDescriptor(
+            typedArrayProto, Symbol.toStringTag);
+          const typedArrayTagGetter = typedArrayTagDesc && typedArrayTagDesc.get;
+          function isFloat32Array (value) {
+            try {
+              return !!typedArrayTagGetter && typedArrayTagGetter.call(value) === 'Float32Array';
+            } catch (_) {
+              return false;
+            }
+          }
+          function makeNativeMethod (name, impl, nativeLength) {
+            const fn = nativeShapedMember(name, impl, 'method');
+            try {
+              Object.defineProperty(fn, 'length', {
+                value: typeof nativeLength === 'number' ? nativeLength : fn.length,
+                configurable: true
+              });
+            } catch (_) { /* frozen function object: the shape is already native */ }
+            registerNative(null, name, fn);
+            return fn;
+          }
+          // IMP-01: every helper the `get` trap needs is hoisted to THIS scope,
+          // so a property read of the view allocates nothing. They used to be
+          // declared inside the trap, which re-created five closures on every
+          // read - per sample of a 1024..32768-element `getChannelData()`
+          // baseline pass, hundreds of thousands of allocations per visualiser
+          // frame, on the page's thread. The mutable per-view state (the live
+          // target and the cached snapshot) lives in one small `ctx` object the
+          // helpers close over; `target`/`writtenFlags`/`base` are read off it,
+          // exactly as the trap's own parameters read before.
+          const CHANNEL_WRITE_METHODS = ['set', 'fill', 'copyWithin', 'reverse', 'sort'];
+          const makeChannelHandler = function (writtenFlags, base, noiseTable) {
+            // `target` is only known inside the traps (the proxy target is the
+            // live array), so each trap records it here before it calls a
+            // hoisted helper - that one assignment is what buys the hoisting.
+            const ctx: any = { target: null, snapshot: null };
+            const noiseAt = function (idx) {
+              return audioTableNoise(noiseTable, idx);
+            };
+            // GAP-03: one definition of "what does sample i read as", shared by
+            // `get` and by `getOwnPropertyDescriptor`. Without the second reader
+            // the descriptor path fell through to the target and handed back the
+            // RAW sample: `Object.getOwnPropertyDescriptor(view, 7).value` (and
+            // `.getOwnPropertyDescriptors`, and `Reflect.getOwnPropertyDescriptor`)
+            // recovered the real buffer in one call while every `view[i]` read was
+            // noised. The same helper keeps the two paths from drifting.
+            const readSample = function (target, idx) {
+              const absolute = base + idx;
+              if (writtenFlags[absolute]) return target[idx];
+              // A native Float32Array read is a float32 value; returning the
+              // float64 sum made `v[0] === Math.fround(v[0])` false - BUG-22.
+              return Math.fround(target[idx] + noiseAt(absolute));
+            };
+            const readIndex = function (idx) {
+              return readSample(ctx.target, idx);
+            };
+            const readSnapshot = function () {
+              if (ctx.snapshot) return ctx.snapshot;
+              const target = ctx.target;
+              const out = new Float32Array(target.length);
+              for (let i = 0; i < out.length; i++) out[i] = readSample(target, i);
+              ctx.snapshot = out;
+              return out;
+            };
+            const markRange = function (start, end) {
+              const target = ctx.target;
+              const from = Math.max(0, Math.min(target.length,
+                typeof start === 'number' ? start : 0));
+              const to = Math.min(target.length, end === undefined
+                ? target.length : (typeof end === 'number' ? end : 0));
+              for (let i = from; i < to; i++) writtenFlags[base + i] = 1;
+              ctx.snapshot = null;
+            };
+            const markWritten = function (prop, args) {
+              const target = ctx.target;
+              if (prop === 'set') {
+                const src = args[0];
+                const offset = toIntegerOffset(args[1], 0);
+                const count = src && typeof src.length === 'number' ? src.length : 0;
+                markRange(offset, offset + count);
+              } else if (prop === 'fill') {
+                // BUG-21: negative fill bounds are relative to the end and are
+                // clamped into [0, length] - the old `| 0` turned -1 into -1
+                // and marked nothing, leaving filled samples raw.
+                const start = relativeIndex(args[1], target.length, 0);
+                const end = relativeIndex(args[2], target.length, target.length);
+                if (end > start) markRange(start, end);
+              }
+            };
+            const iteratorFor = function (entries) {
+              let i = 0;
+              const target = ctx.target;
+              const iterator = {
+                next: function () {
+                  if (i >= target.length) return { value: undefined, done: true };
+                  const index = i++;
+                  return {
+                    value: entries ? [index, readIndex(index)] : readIndex(index),
+                    done: false
+                  };
+                }
+              };
+              iterator[Symbol.iterator] = function () { return iterator; };
+              return iterator;
+            };
+            // BUG-22: every member the proxy hands out is hoisted once per
+            // view, named and arity-shaped like the native operation, and
+            // registered with the toString guard. A fresh anonymous closure per
+            // read made `view.forEach === view.forEach` false, named it
+            // `…Impl`, and printed the shim body.
+            const methodCache = new Map();
+            const nativeMethodFor = function (name, impl, nativeLength) {
+              let fn = methodCache.get(name);
+              if (!fn) {
+                fn = makeNativeMethod(name, impl, nativeLength);
+                methodCache.set(name, fn);
+              }
+              return fn;
+            };
+            const valuesIterator = makeNativeMethod(
+              'values', function () { return iteratorFor(false); }, 0);
+            const entriesIterator = makeNativeMethod(
+              'entries', function () { return iteratorFor(true); }, 0);
+            const keysIterator = makeNativeMethod(
+              'keys', function () { return ctx.target.keys(); }, 0);
+            const forEachImpl = makeNativeMethod(
+              'forEach', function (callback, thisArg) {
+                const target = ctx.target;
+                for (let i = 0; i < target.length; i++) {
+                  callback.call(thisArg, readIndex(i), i, handler.view || target);
+                }
+              }, 1);
+            const atImpl = makeNativeMethod(
+              'at', function (index) {
+                const target = ctx.target;
+                const i = index < 0 ? target.length + index : index;
+                return i < 0 || i >= target.length ? undefined : readIndex(i);
+              }, 1);
+            const sliceImpl = makeNativeMethod(
+              'slice', function (begin, end) {
+                return readSnapshot().slice(begin, end);
+              }, 2);
+            const subarrayImpl = makeNativeMethod(
+              'subarray', function (begin, end) {
+                const target = ctx.target;
+                const from = begin === undefined ? 0 : begin < 0
+                  ? Math.max(target.length + begin, 0) : Math.min(begin, target.length);
+                const to = end === undefined ? target.length : end < 0
+                  ? Math.max(target.length + end, 0) : Math.min(end, target.length);
+                const stop = Math.max(from, to);
+                // A native subarray shares memory, so writes through it must
+                // reach the buffer: wrap the live sub-view with the same
+                // write bitmap and an absolute noise offset.
+                const subHandler =
+                  makeChannelHandler(writtenFlags, base + from, noiseTable);
+                const subView = new Proxy(target.subarray(from, stop), subHandler);
+                subHandler.view = subView;
+                return subView;
+              }, 2);
+            const commitSnapshotRange = function (from, to) {
+              const target = ctx.target;
+              const snap = ctx.snapshot;
+              if (!snap || to <= from) return;
+              for (let i = from; i < to; i++) target[i] = snap[i];
+              markRange(from, to);
+            };
+            // BUG-21: reordering used to run on the RAW array and mark the whole
+            // channel "written", so sort()/reverse()/copyWithin() handed the page
+            // every untouched raw sample - even the no-op `copyWithin(0,0,0)`
+            // revealed all of them. Reorder the noised view and commit only the
+            // destination range.
+            const copyWithinImpl = makeNativeMethod(
+              'copyWithin', function (targetIndex, startIndex, endIndex) {
+                const target = ctx.target;
+                const snap = readSnapshot();
+                Float32Array.prototype.copyWithin.apply(snap, arguments);
+                const length = target.length;
+                const rel = function (value, fallback) {
+                  const n = toIntegerOffset(value, fallback);
+                  if (n === -Infinity) return 0;
+                  if (n < 0) return Math.max(length + n, 0);
+                  return Math.min(n, length);
+                };
+                const to = rel(targetIndex, 0);
+                const from = rel(startIndex, 0);
+                const end = rel(endIndex, length);
+                const count = Math.max(0, Math.min(end - from, length - to));
+                commitSnapshotRange(to, to + count);
+                return handler.view || target;
+              }, 2);
+            const reverseImpl = makeNativeMethod(
+              'reverse', function () {
+                const target = ctx.target;
+                const snap = readSnapshot();
+                Float32Array.prototype.reverse.apply(snap, arguments);
+                commitSnapshotRange(0, target.length);
+                return handler.view || target;
+              }, 0);
+            const sortImpl = makeNativeMethod(
+              'sort', function (_compareFn) {
+                const target = ctx.target;
+                const snap = readSnapshot();
+                Float32Array.prototype.sort.apply(snap, arguments);
+                commitSnapshotRange(0, target.length);
+                return handler.view || target;
+              }, 1);
+            const handler: any = {
+              getOwnPropertyDescriptor: function (target, prop) {
+                ctx.target = target;
+                // Canonical indices are the samples; `length`/`byteOffset`/
+                // `buffer` and the Symbol keys keep the native descriptor, so
+                // `Object.keys(view)` and `view.length` stay untouched.
+                if (typeof prop === 'string') {
+                  const idx = prop as any >>> 0;
+                  if (String(idx) === prop && idx < target.length) {
+                    return {
+                      value: readSample(target, idx),
+                      writable: true,
+                      enumerable: true,
+                      configurable: true
+                    };
+                  }
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+              },
+              get: function (target, prop) {
+                ctx.target = target;
+                if (typeof prop === 'string') {
+                  const idx = prop as any >>> 0;
+                  // Only canonical integer indices are samples; `length`,
+                  // `byteOffset`, `buffer` and the Symbol keys are not.
+                  if (String(idx) === prop && idx < target.length) return readIndex(idx);
+                }
+                // BUG-22: `constructor` is a function, so the old fallthrough
+                // wrapped it in a snapshot-bound shim; native returns the real
+                // constructor.
+                if (prop === 'constructor') return target.constructor;
+                if (prop === Symbol.iterator || prop === 'values') return valuesIterator;
+                // ORACLE-06: `new Float32Array(buf.getChannelData(0).buffer)`
+                // was the whole bypass - `.buffer` fell through to the RAW
+                // ArrayBuffer, so two lines recovered the exact real samples
+                // the per-index read had just noised. Hand back the noised
+                // snapshot's buffer instead: it is cached with the snapshot, so
+                // `view.buffer === view.buffer` (true natively) stays true, and
+                // every element of it is the same noised value `view[i]` reads.
+                if (prop === 'buffer') return readSnapshot().buffer;
+                // Keys are indices, never sample values: nothing to noise.
+                if (prop === 'keys') return keysIterator;
+                if (prop === 'entries') return entriesIterator;
+                if (prop === 'forEach') return forEachImpl;
+                if (prop === 'at') return atImpl;
+                if (prop === 'subarray') return subarrayImpl;
+                if (prop === 'slice') return sliceImpl;
+                const value = target[prop];
+                if (typeof value !== 'function') return value;
+                if (CHANNEL_WRITE_METHODS.indexOf(prop) !== -1) {
+                  if (prop === 'copyWithin') return copyWithinImpl;
+                  if (prop === 'reverse') return reverseImpl;
+                  if (prop === 'sort') return sortImpl;
+                  return nativeMethodFor(prop, function () {
+                    const result = value.apply(target, arguments);
+                    markWritten(prop, arguments);
+                    // The mutating methods return the array itself natively;
+                    // hand back the proxy so chaining keeps the noised view.
+                    return result === target ? (handler.view || target) : result;
+                  }, value.length);
+                }
+                // Everything else (map/filter/reduce/join/includes/indexOf/
+                // some/every/find/toLocaleString/...) reads element values, so it
+                // runs against the noised snapshot instead of the raw view.
+                return nativeMethodFor(prop, function () {
+                  return value.apply(readSnapshot(), arguments);
+                }, value.length);
+              },
+              set: function (target, prop, value) {
+                ctx.target = target;
+                if (typeof prop === 'string') {
+                  const idx = prop as any >>> 0;
+                  if (String(idx) === prop && idx < target.length) {
+                    writtenFlags[base + idx] = 1;
+                    ctx.snapshot = null;
+                  }
+                }
+                target[prop] = value;
+                return true;
+              },
+              // BUG-15: only get/getOwnPropertyDescriptor/set were defined, so a
+              // write through `Object.defineProperty(view, 7, {value: 5})` reached
+              // the Float32Array through the DEFAULT [[DefineOwnProperty]] trap
+              // without setting `writtenFlags`, and `view[7]` then read `5 + noise`
+              // - which broke this proxy's own contract ("a written index reads
+              // back exactly what was written") through a two-line probe.
+              // Deleting an index has the mirror problem: the sample is still
+              // marked written, so the deleted slot reads through the stale flag.
+              // Both are routed through the same `markRange` bookkeeping the set
+              // trap uses.
+              defineProperty: function (target, prop, descriptor) {
+                ctx.target = target;
+                const isIndex = typeof prop === 'string' && String((prop as any) >>> 0) === prop &&
+                  ((prop as any) >>> 0) < target.length;
+                const wroteValue = isIndex && !!descriptor &&
+                  Object.prototype.hasOwnProperty.call(descriptor, 'value');
+                const defined = Reflect.defineProperty(target, prop, descriptor);
+                // Only a define that actually WROTE a value marks the sample:
+                // `Object.defineProperty(view, 7, {writable: true})` on its own
+                // keeps the raw sample, and marking it would hand that sample
+                // back un-noised.
+                if (defined && wroteValue) markRange((prop as any) >>> 0, ((prop as any) >>> 0) + 1);
+                return defined;
+              },
+              deleteProperty: function (target, prop) {
+                ctx.target = target;
+                const isIndex = typeof prop === 'string' && String((prop as any) >>> 0) === prop &&
+                  ((prop as any) >>> 0) < target.length;
+                const deleted = Reflect.deleteProperty(target, prop);
+                // A typed-array element is NOT deletable, so this is normally
+                // `false` and nothing was removed: marking the range anyway would
+                // hand the page the RAW sample for an element that still exists.
+                // The bitmap is cleared only when the engine really dropped it.
+                if (deleted && isIndex) markRange((prop as any) >>> 0, ((prop as any) >>> 0) + 1);
+                return deleted;
+              }
+            };
+            return handler;
+          };
+          const channelViews = new WeakMap();
+          // The noised view for (buffer, channel) is built once and cached, so
+          // every path that hands samples out - getChannelData,
+          // copyFromChannel, .buffer - reads the SAME per-index noise instead
+          // of each one growing its own.
+          function channelViewFor (buffer, ch) {
+            const live = origGetChannelData.call(buffer, ch);
+            let perBuffer = channelViews.get(buffer);
+            if (!perBuffer) {
+              perBuffer = new Map();
+              channelViews.set(buffer, perBuffer);
+            }
+            const cached = perBuffer.get(ch);
+            // Identity is stable across calls (the proxy is cached), so the
+            // `x === x` native contract holds, and re-wrapping is skipped.
+            if (cached && cached.source === live) return cached.view;
+            const prefixState = fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:ch:' + ch + ':');
+            // IMP-37: the 256 noise points for this channel, derived once per
+            // view and shared with every subarray of it.
+            const noiseTable = audioNoiseTable(prefixState, audioNoiseStrength, '');
+            const channelHandler =
+              makeChannelHandler(new Uint8Array(live.length), 0, noiseTable);
+            const view = new Proxy(live, channelHandler);
+            channelHandler.view = view;
+            perBuffer.set(ch, { source: live, view: view });
+            return view;
+          }
+          // GAP-08: the IDL arity is measured, not guessed - `getChannelData` is
+          // 1, `copyFromChannel` / `copyToChannel` are 2 (`startInChannel` has a
+          // default, so it does not count). The old copies declared 3 and 2
+          // parameters respectively and swallowed calls the native rejects:
+          // `getChannelData()` returned channel 0 here and throws TypeError
+          // natively. Delegate the zero-argument call so the native error stands.
+          AudioBuffer.prototype.getChannelData = function(channel) {
+            bumpStat('audioCalls');
+            // BUG-28: forward the zero-argument call so the native TypeError
+            // stands instead of answering channel 0.
+            if (arguments.length === 0) return origGetChannelData.apply(this, arguments);
+            // BUG-21: coerce the channel key once (unsigned long), so "0" and 0
+            // share one cached proxy, one write bitmap and one noise stream.
+            return channelViewFor(this, toUnsignedLong(channel));
+          };
+
+          // ORACLE-06 (the other two bypasses): copyFromChannel() reads the
+          // RAW sample through the native method, and copyToChannel() writes
+          // through it, so a page could mix a noised read and an un-noised one
+          // on one buffer and recover the delta - which IS the noise. Both are
+          // routed through the same cached view now: copyFromChannel fills the
+          // caller's array from the noised read, and copyToChannel writes the
+          // live buffer through the view so the written range reads back
+          // exactly what was copied (native write-then-read behaviour, still
+          // visible through the parent view).
+          if (AudioBuffer.prototype.copyFromChannel) {
+            // GAP-08: arity 2, like the IDL. `startInChannel` is read from
+            // `arguments[2]` so the optional argument keeps working without
+            // widening the declared arity, and a destination that is not a
+            // Float32Array is handed to the native method - `copyFromChannel(
+            // {length: 1}, 0)` must throw TypeError, not quietly succeed.
+            AudioBuffer.prototype.copyFromChannel = function(destination, channelNumber) {
+              bumpStat('audioCalls');
+              if (arguments.length < 2 || !isFloat32Array(destination)) {
+                return origCopyFromChannel.apply(this, arguments);
+              }
+              const view = channelViewFor(this, toUnsignedLong(channelNumber));
+              // BUG-21: `startInChannel` is an unsigned long. A negative value
+              // wraps to a huge offset and copies zero samples (verified in
+              // Chromium); clamping it to 0 copied the WRONG samples, and a
+              // negative offset must not throw where native succeeds.
+              const start = arguments[2] === undefined ? 0 : toUnsignedLong(arguments[2]);
+              const count = Math.max(0, Math.min(destination.length, view.length - start));
+              for (let i = 0; i < count; i++) destination[i] = view[start + i];
+              return undefined;
+            };
+          }
+          if (AudioBuffer.prototype.copyToChannel && origCopyToChannel) {
+            // GAP-08: arity 2, and the optional start offset comes from
+            // `arguments[2]`.
+            AudioBuffer.prototype.copyToChannel = function(source, channelNumber) {
+              bumpStat('audioCalls');
+              if (arguments.length < 2 || !isFloat32Array(source)) {
+                return origCopyToChannel.apply(this, arguments);
+              }
+              const view = channelViewFor(this, toUnsignedLong(channelNumber));
+              // BUG-21: native bounds semantics. An offset past the end is a
+              // successful no-op (the old `view.set` threw RangeError), a
+              // negative offset wraps unsigned and also copies nothing, and a
+              // source longer than the remaining space copies only what fits.
+              const start = arguments[2] === undefined ? 0 : toUnsignedLong(arguments[2]);
+              if (start >= view.length) return undefined;
+              const count = Math.min(source.length, view.length - start);
+              if (count > 0) {
+                const slice = count === source.length ? source : source.subarray(0, count);
+                // `view.set` writes the live buffer and marks exactly the
+                // copied range written, so those samples read back un-noised
+                // while every untouched index stays noised.
+                view.set(slice, start);
+              }
+              return undefined;
+            };
+          }
+
+          // P2: getChannelData is not how real audio fingerprints are taken.
+          // AnalyserNode frequency data is, and it was unprotected. The API
+          // writes INTO the caller's array, so mutating in place here is the
+          // contract, not a leaked side effect.
+          const analyserProto = window.AnalyserNode && window.AnalyserNode.prototype;
+          if (analyserProto && analyserProto.getFloatFrequencyData) {
+            const origFloatFreq = analyserProto.getFloatFrequencyData;
+            const origByteFreq = analyserProto.getByteFrequencyData;
+            // IMP-37: both analyser arrays are noised from a 256-entry table
+            // derived once from the constant ':audio:float:' / ':audio:byte:'
+            // prefix, so a 32768-point FFT read no longer builds a string and
+            // folds it per sample. The value stays a pure function of
+            // (seed, index) - two reads of the same array agree.
+            const floatNoiseTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:float:'),
+              audioNoiseStrength, ':'
+            );
+            analyserProto.getFloatFrequencyData = function getFloatFrequencyData (array) {
+              bumpStat('audioCalls');
+              // BUG-28: forward verbatim so a zero-argument call throws like
+              // the native method (required Float32Array parameter).
+              origFloatFreq.apply(this, arguments);
+              if (array && typeof array.length === 'number') {
+                for (let i = 0; i < array.length; i++) {
+                  array[i] += audioTableNoise(floatNoiseTable, i);
+                }
+              }
+            };
+            // IMP-37: same table for the byte array; the step is rounded and
+            // clamped exactly as before, so only the noise source changed.
+            const byteNoiseTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:byte:'),
+              1.5, ':'
+            );
+            if (typeof origByteFreq === 'function') {
+              analyserProto.getByteFrequencyData = function getByteFrequencyData (array) {
+                bumpStat('audioCalls');
+                origByteFreq.apply(this, arguments);
+                if (array && typeof array.length === 'number') {
+                  for (let i = 0; i < array.length; i++) {
+                    const step = Math.round(audioTableNoise(byteNoiseTable, i));
+                    const next = array[i] + step;
+                    array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
+                  }
+                }
+              };
+            }
+            // FEAT-02: deterministic time-domain noise. The waveform the page
+            // reads is the same audio signal as the frequency path, so leaving
+            // it raw let a page recover the un-noised samples. Both tables use
+            // the same 256-point derivation and lowbias32 index as the channel
+            // and frequency paths; the ISOLATED mirror uses these exact keys.
+            const timeFloatTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:timefloat:'),
+              audioNoiseStrength, ':'
+            );
+            const timeByteTable = audioNoiseTable(
+              fnvUpdate(FNV_OFFSET, String(audioSeed) + ':audio:timebyte:'),
+              1.5, ':'
+            );
+            if (typeof analyserProto.getFloatTimeDomainData === 'function') {
+              const origFloatTime = analyserProto.getFloatTimeDomainData;
+              analyserProto.getFloatTimeDomainData = function getFloatTimeDomainData (array) {
+                bumpStat('audioCalls');
+                origFloatTime.apply(this, arguments);
+                if (array && typeof array.length === 'number') {
+                  for (let i = 0; i < array.length; i++) {
+                    const next = array[i] + audioTableNoise(timeFloatTable, i);
+                    array[i] = next < -1 ? -1 : (next > 1 ? 1 : next);
+                  }
+                }
+              };
+            }
+            if (typeof analyserProto.getByteTimeDomainData === 'function') {
+              const origByteTime = analyserProto.getByteTimeDomainData;
+              analyserProto.getByteTimeDomainData = function getByteTimeDomainData (array) {
+                bumpStat('audioCalls');
+                origByteTime.apply(this, arguments);
+                if (array && typeof array.length === 'number') {
+                  for (let i = 0; i < array.length; i++) {
+                    const step = Math.round(audioTableNoise(timeByteTable, i));
+                    const next = array[i] + step;
+                    array[i] = next < 0 ? 0 : (next > 255 ? 255 : next);
+                  }
+                }
+              };
+            }
+          }
+
+          log('[shapeshift][page][audio] Hooks installed');
+        }
+      } catch (e) {
+        failSurface('audio', e);
+      }
+    }
+

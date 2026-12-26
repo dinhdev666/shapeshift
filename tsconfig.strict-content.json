@@ -5,6 +5,10 @@
     "noImplicitThis": false,
     "strictBindCallApply": false
   },
-  "include": ["content/**/*.ts", "core/global-types.d.ts"],
+  "include": [
+    "content/**/*.ts",
+    "core/global-types.d.ts",
+    ".typecheck/page_world_injector.ts"
+  ],
   "exclude": ["dist/", "build/", "node_modules/"]
 }

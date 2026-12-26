@@ -1,0 +1,635 @@
+// page-world module: 19-media-geo
+    // ========================================================================
+    // MEDIA HOOKS (MAIN world) - deterministic per input (P1 2.2 / 2.3).
+    // ========================================================================
+    if (config.enableMediaProtection) {
+      try {
+        const roll = (label, input) =>
+          hashString(seed + ':' + label + ':' + String(input)) / 4294967296;
+
+        // ORACLE-18 (codec coherence): canPlayType() and
+        // MediaSource.isTypeSupported() rolled INDEPENDENT hashes
+        // (':canplay:' vs ':mstype:'), so `canPlayType(m) === 'probably'` and
+        // `isTypeSupported(m) === true` could disagree for the same string - a
+        // combination no real Chrome produces, and a one-call oracle. A real
+        // engine reports 'probably' exactly when MSE accepts the type, so one
+        // record per codec family now feeds both APIs: they can only contradict
+        // each other if the native answers did.
+        // IP-35: the family list is the shared one when the module is present,
+        // so this copy and content/hooks_media.js cannot drift. The literal is
+        // the fallback.
+        const CODEC_FAMILIES =
+          (ssSharedTables && ssSharedTables.codecFamilies) || ['av01', 'vp9', 'opus'];
+        const codecRecords = new Map();
+        // BUG-29: one canonical, call-order-independent decision per codec
+        // record. The old nativeCanPlay map was only populated by canPlayType,
+        // so isTypeSupported's answer depended on which API ran first.
+        function codecRecordFor (type) {
+          const text = String(type);
+          let family: string | null = null;
+          for (let i = 0; i < CODEC_FAMILIES.length; i++) {
+            if (text.indexOf(CODEC_FAMILIES[i]) !== -1) { family = CODEC_FAMILIES[i]; break; }
+          }
+          if (family === null) return null;
+          let record = codecRecords.get(family);
+          if (!record) {
+            const h = hashString(seed + ':codec:' + family);
+            record = { family: family, claimsSupport: h % 5 === 0 };
+            codecRecords.set(family, record);
+          }
+          return record;
+        }
+
+        if (HTMLMediaElement.prototype.canPlayType) {
+          const origCanPlayType = HTMLMediaElement.prototype.canPlayType;
+          HTMLMediaElement.prototype.canPlayType = function canPlayType (type) {
+            // P2 4.4: the ISOLATED canPlayType hook incremented mediaCodecReads,
+            // but the page only ever calls this MAIN-world copy, so the counter
+            // stayed at zero for a real read. Report it over the SS_STAT bridge.
+            bumpStat('mediaCodecReads');
+            // BUG-28: forward verbatim, so an omitted required argument throws
+            // the native TypeError instead of converting explicit undefined.
+            const result = origCanPlayType.apply(this, arguments);
+            const record = codecRecordFor(type);
+            // BUG-29: a claimed family is reported as playable whether the
+            // native element answered '' or 'maybe'; an existing 'probably' is
+            // never downgraded. This is the same rule MediaSource and
+            // MediaRecorder use, so the three APIs cannot contradict each other
+            // or depend on call order.
+            if (record && record.claimsSupport && (result === '' || result === 'maybe')) {
+              return 'probably';
+            }
+            return result;
+          };
+        }
+
+        if (window.MediaSource && MediaSource.isTypeSupported) {
+          const origIsTypeSupported = MediaSource.isTypeSupported;
+          MediaSource.isTypeSupported = function isTypeSupported (type) {
+            bumpStat('mediaCodecReads');
+            const result = origIsTypeSupported.apply(this, arguments);
+            const record = codecRecordFor(type);
+            // BUG-29: same canonical rule as canPlayType/MediaRecorder, with no
+            // dependence on whether canPlayType was called before.
+            if (result === false && record && record.claimsSupport) return true;
+            return result;
+          };
+        }
+
+        if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+          const origDecodingInfo = navigator.mediaCapabilities.decodingInfo;
+          // BUG-07: assigned on the instance before, so
+          // `Object.getOwnPropertyNames(navigator.mediaCapabilities)` held
+          // 'decodingInfo' where a real Chrome reports none. decodingInfo lives
+          // on MediaCapabilities.prototype; define it there, non-enumerable.
+          //
+          // GAP-48: `decodingInfo(MediaDecodingConfiguration)` takes one required
+          // argument, so a real Chrome reports `length === 1`; the shim declared
+          // none and read `arguments[0]`, reporting 0.
+          //
+          // BUG-31: JSON.stringify(configuration) rejected a valid config with
+          // a circular reference, a BigInt or a throwing getter, and the
+          // object-identity WeakMap made mutation flip worlds. The key is now a
+          // safe read of ONLY the known dictionary fields (never the extras),
+          // cached by its string value and identical in both worlds.
+          const safeKeyString = function (value) {
+            try { return value === undefined ? null : String(value); } catch (_) { return null; }
+          };
+          const safeKeyNumber = function (value) {
+            try {
+              if (value === undefined || value === null) return null;
+              const n = Number(value);
+              return isFinite(n) ? n : null;
+            } catch (_) { return null; }
+          };
+          const safeField = function (object, key) {
+            if (!object || typeof object !== 'object') return undefined;
+            try { return object[key]; } catch (_) { return undefined; }
+          };
+          const decodingKeyFor = function (configuration) {
+            try {
+              if (!configuration || typeof configuration !== 'object') {
+                return JSON.stringify({
+                  type: safeKeyString(configuration), video: null, audio: null
+                });
+              }
+              const videoRaw = safeField(configuration, 'video');
+              const audioRaw = safeField(configuration, 'audio');
+              const video = videoRaw && typeof videoRaw === 'object'
+                ? {
+                  contentType: safeKeyString(safeField(videoRaw, 'contentType')),
+                  width: safeKeyNumber(safeField(videoRaw, 'width')),
+                  height: safeKeyNumber(safeField(videoRaw, 'height')),
+                  bitrate: safeKeyNumber(safeField(videoRaw, 'bitrate')),
+                  framerate: safeKeyNumber(safeField(videoRaw, 'framerate'))
+                }
+                : null;
+              const audio = audioRaw && typeof audioRaw === 'object'
+                ? {
+                  contentType: safeKeyString(safeField(audioRaw, 'contentType')),
+                  channels: safeKeyNumber(safeField(audioRaw, 'channels')),
+                  bitrate: safeKeyNumber(safeField(audioRaw, 'bitrate')),
+                  samplerate: safeKeyNumber(safeField(audioRaw, 'samplerate'))
+                }
+                : null;
+              return JSON.stringify({
+                type: safeKeyString(safeField(configuration, 'type')),
+                video: video,
+                audio: audio
+              });
+            } catch (_) {
+              return 'decoding-info:fallback';
+            }
+          };
+          const powerRollCache = new Map();
+          const powerRollFor = (configuration) => {
+            const key = decodingKeyFor(configuration);
+            const held = powerRollCache.get(key);
+            if (held !== undefined) return held;
+            const out = roll('power', key);
+            if (powerRollCache.size >= 256) powerRollCache.clear();
+            powerRollCache.set(key, out);
+            return out;
+          };
+          if (!defineProtoMethod(navigator.mediaCapabilities, 'decodingInfo', function (configuration) {
+            // BUG-28: forward the argument list verbatim so the native
+            // required-argument TypeError is preserved.
+            return origDecodingInfo.apply(this, arguments).then((info) => {
+              if (info.powerEfficient !== undefined &&
+                  powerRollFor(configuration) < 0.1) {
+                // P0: never mutate the object the UA returned - it may be a
+                // cached/shared instance, so writing into it leaked the change
+                // to later callers. Copy first, then flip.
+                return Object.assign({}, info, { powerEfficient: !info.powerEfficient });
+              }
+              return info;
+            });
+          })) {
+            log('[shapeshift][page][media] MediaCapabilities.prototype is absent');
+          }
+        }
+
+        // Swap a private copy, keyed on (seed, kind), instead of mutating the
+        // native result in place.
+        function stableSwap (caps, label) {
+          if (!caps || !caps.codecs || caps.codecs.length < 2) return caps;
+          const codecs = caps.codecs.slice();
+          const r = roll(label, '');
+          const i = Math.floor(r * codecs.length);
+          const j = (i + 1 + Math.floor(r * 997) % (codecs.length - 1)) % codecs.length;
+          const tmp = codecs[i];
+          codecs[i] = codecs[j];
+          codecs[j] = tmp;
+          const copy = Object.assign({}, caps);
+          copy.codecs = codecs;
+          return copy;
+        }
+
+        if (window.RTCRtpSender && RTCRtpSender.getCapabilities) {
+          const orig = RTCRtpSender.getCapabilities;
+          RTCRtpSender.getCapabilities = function getCapabilities (_kind) {
+            // BUG-28: a required argument that was omitted must throw natively.
+            return stableSwap(orig.apply(this, arguments), 'rtp-sender');
+          };
+        }
+        if (window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities) {
+          const orig = RTCRtpReceiver.getCapabilities;
+          RTCRtpReceiver.getCapabilities = function getCapabilities (_kind) {
+            return stableSwap(orig.apply(this, arguments), 'rtp-receiver');
+          };
+        }
+
+        // P2: MediaRecorder.isTypeSupported was never owned by MAIN, so the
+        // page could read the real recorder codec list. Upgrade-only, exactly
+        // like MediaSource.isTypeSupported: never claim a working codec is
+        // missing, or recording breaks. ORACLE-18: it now reads the same
+        // per-codec record (`':codec:<family>'`) instead of an independent
+        // `':rectype:'` roll, so the three isTypeSupported-style answers a page
+        // can compare describe one machine.
+        if (window.MediaRecorder && window.MediaRecorder.isTypeSupported) {
+          const origRecorderSupported = window.MediaRecorder.isTypeSupported;
+          window.MediaRecorder.isTypeSupported = function isTypeSupported (type) {
+            bumpStat('mediaCodecReads');
+            const result = origRecorderSupported.apply(this, arguments);
+            const record = codecRecordFor(type);
+            // BUG-29: third API, same canonical record and rule as
+            // canPlayType/MediaSource.isTypeSupported.
+            if (result === false && record && record.claimsSupport) return true;
+            return result;
+          };
+        }
+
+        // P2 4.4: the EME probe was hooked only in the ISOLATED world, where the
+        // page cannot see it - the real navigator.requestMediaKeySystemAccess
+        // stayed readable and drmReads never moved for a page-initiated call.
+        // Behaviour is deliberately unchanged (rewriting DRM breaks playback);
+        // this only makes the read observable and counted.
+        if (navigator.requestMediaKeySystemAccess) {
+          const origRequestMediaKeySystemAccess = navigator.requestMediaKeySystemAccess;
+          const emeTarget = navProto || navigator;
+          Object.defineProperty(emeTarget, 'requestMediaKeySystemAccess', {
+            value: function (_keySystem, _supportedConfigurations) {
+              bumpStat('drmReads');
+              // BUG-28: both parameters are required; forward verbatim.
+              return origRequestMediaKeySystemAccess.apply(this, arguments);
+            },
+            writable: true,
+            enumerable: nativeEnumerable(emeTarget, 'requestMediaKeySystemAccess'),
+            configurable: true
+          });
+        }
+
+        log('[shapeshift][page][media] Hooks installed');
+      } catch (e) {
+        failSurface('media', e);
+      }
+    }
+
+    // ========================================================================
+    // GEOLOCATION HOOKS (MAIN world)
+    // ========================================================================
+    if (config.enableGeolocationProtection && navigator.geolocation) {
+      try {
+        // P0 1.1: this block used to be a no-op - both branches called straight
+        // through to the native method, so the "Geolocation fuzzing" toggle
+        // advertised a protection the page could never observe. Offset the
+        // reported fix deterministically per origin instead.
+        const geoNoise = (config.geolocation && typeof config.geolocation.noiseLevel === 'number')
+          ? config.geolocation.noiseLevel
+          : 0.001;
+        const origGetCurrentPosition = navigator.geolocation.getCurrentPosition;
+        const origWatchPosition = navigator.geolocation.watchPosition;
+
+        // One stable offset per (seed, coordinate) pair: two reads of the same
+        // real fix must not disagree, or the shim is trivially detectable.
+        function shift (lat, lon) {
+          const dLat = ((hashString(seed + ':geo:lat:' + lat) / 4294967296) - 0.5) * geoNoise;
+          const dLon = ((hashString(seed + ':geo:lon:' + lon) / 4294967296) - 0.5) * geoNoise;
+          return { latitude: lat + dLat, longitude: lon + dLon };
+        }
+
+        // Shadow the native getters on a copy that keeps the original prototype,
+        // so `coords instanceof GeolocationCoordinates` still holds.
+        //
+        // ORACLE-20: the copy inherited the native `toJSON`, which serializes
+        // through the INTERNAL slots of the object it is called on - and the
+        // copy has none - so it threw "Illegal invocation". Worse, on any
+        // engine where it does not throw it would serialize the REAL
+        // coordinates, because toJSON reads the slots rather than the shadowed
+        // getters. A page only has to `JSON.stringify(position)` once. Both
+        // copies therefore answer a toJSON that reports exactly the values the
+        // getters report.
+        //
+        // SHAPE-04: those values used to be installed as own (non-enumerable)
+        // accessors on the copy - eight own names on coords, three on a
+        // position, where Chrome reports `[]` for both because
+        // GeolocationCoordinates/GeolocationPosition keep every field (and
+        // toJSON) on their prototypes. Recording the values in a WeakMap and
+        // answering from the patched prototype keeps the native own-property
+        // lists empty while preserving `instanceof` and the JSON shape.
+        const coordsShadows = new WeakMap();
+        const positionShadows = new WeakMap();
+        // A page only needs one `JSON.stringify(position)`, so the prototype
+        // method has to answer through the same shadow map.
+        function installShadowedToJson (proto, shadows) {
+          if (!proto) return;
+          const nativeToJson = proto.toJSON;
+          if (typeof nativeToJson !== 'function') return;
+          try {
+            // GAP-05: `enumerable` is copied from the native descriptor
+            // instead of forced to false - a native `toJSON` is enumerable, and
+            // flipping that flag was a cheap "this realm is patched" signal.
+            const nativeDesc = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+            Object.defineProperty(proto, 'toJSON', {
+              value: function toJSON () {
+                const shadowed = shadows.get(this);
+                if (shadowed && typeof shadowed.toJSON === 'function') return shadowed.toJSON();
+                return nativeToJson.call(this);
+              },
+              writable: true,
+              enumerable: nativeDesc ? nativeDesc.enumerable : false,
+              configurable: true
+            });
+          } catch (_) { /* a frozen prototype keeps the inherited method */ }
+        }
+        const coordsInstalled = installShadowedGetters(window.GeolocationCoordinates &&
+          window.GeolocationCoordinates.prototype, COORDS_FIELDS, coordsShadows);
+        const positionInstalled = installShadowedGetters(window.GeolocationPosition &&
+          window.GeolocationPosition.prototype, POSITION_FIELDS, positionShadows);
+        installShadowedToJson(window.GeolocationCoordinates &&
+          window.GeolocationCoordinates.prototype, coordsShadows);
+        installShadowedToJson(window.GeolocationPosition &&
+          window.GeolocationPosition.prototype, positionShadows);
+
+        function fuzzPosition (position) {
+          if (!position || !position.coords) return position;
+          const real = position.coords;
+          const shifted = shift(real.latitude, real.longitude);
+          const coords = Object.create(Object.getPrototypeOf(real));
+          const coordsShadow = {
+            latitude: shifted.latitude,
+            longitude: shifted.longitude,
+            accuracy: real.accuracy,
+            altitude: real.altitude,
+            altitudeAccuracy: real.altitudeAccuracy,
+            heading: real.heading,
+            speed: real.speed,
+            // The native dictionary order, so the JSON keys match a real fix.
+            toJSON: () => ({
+              accuracy: real.accuracy,
+              altitude: real.altitude,
+              altitudeAccuracy: real.altitudeAccuracy,
+              heading: real.heading,
+              latitude: shifted.latitude,
+              longitude: shifted.longitude,
+              speed: real.speed
+            })
+          };
+          coordsShadows.set(coords, coordsShadow);
+          applyOwnFallback(coords, coordsShadow, coordsInstalled, COORDS_FIELDS);
+          const copy = Object.create(Object.getPrototypeOf(position));
+          const positionShadow = {
+            coords: coords,
+            timestamp: position.timestamp,
+            toJSON: () => ({ coords: coords.toJSON(), timestamp: position.timestamp })
+          };
+          positionShadows.set(copy, positionShadow);
+          applyOwnFallback(copy, positionShadow, positionInstalled, POSITION_FIELDS);
+          return copy;
+        }
+
+        // BUG-07: both entry points used to be assigned on the INSTANCE
+        // (`navigator.geolocation.getCurrentPosition = …`), which creates own
+        // ENUMERABLE properties, so `Object.getOwnPropertyNames(
+        // navigator.geolocation)` returned two names where a clean Chrome
+        // returns none. Route them through defineProtoMethod so they land on
+        // Geolocation.prototype, non-enumerable, exactly where the native
+        // methods live. The prototype is guarded explicitly: without a real
+        // Geolocation.prototype there is nothing safe to patch, and leaving the
+        // native method in place beats leaking an own property.
+        //
+        // BUG-15: the IDL declares `getCurrentPosition(success, optional error,
+        // optional options)`, so the native `length` is 1. A wrapper with three
+        // named parameters reports 3 - an arity tell, and a disagreement with
+        // the method it claims to be. Read the optional arguments from
+        // `arguments` and declare only the required one.
+        const geoProto = window.Geolocation && window.Geolocation.prototype;
+        if (geoProto) {
+          defineProtoMethod(navigator.geolocation, 'getCurrentPosition', function (success) {
+            const error = arguments[1];
+            const options = arguments[2];
+            // P2 (4.4): geolocationReads was declared in stats_tracker.js and
+            // summed by service-worker.js, but no hook ever incremented it, so
+            // the counter was permanently 0. Report the read from the MAIN world
+            // over the same SS_STAT channel the other MAIN hooks use.
+            bumpStat('geolocationReads');
+            if (typeof success !== 'function') {
+              return origGetCurrentPosition.call(this, success, error, options);
+            }
+            return origGetCurrentPosition.call(this, function (position) {
+              return success(fuzzPosition(position));
+            }, error, options);
+          });
+
+          if (typeof origWatchPosition === 'function') {
+            // watchPosition has the same IDL shape (and the same native
+            // `length` 1), so it follows the same declaration rule.
+            defineProtoMethod(navigator.geolocation, 'watchPosition', function (success) {
+              const error = arguments[1];
+              const options = arguments[2];
+              bumpStat('geolocationReads');
+              if (typeof success !== 'function') {
+                return origWatchPosition.call(this, success, error, options);
+              }
+              return origWatchPosition.call(this, function (position) {
+                return success(fuzzPosition(position));
+              }, error, options);
+            });
+          }
+        } else {
+          log('[shapeshift][page][geo] Geolocation.prototype is absent, surface left native');
+        }
+
+        log('[shapeshift][page][geo] Hooks installed, noise:', geoNoise);
+      } catch (e) {
+        failSurface('geo', e);
+      }
+    }
+
+    // ========================================================================
+    // DETECTION RESISTANCE (MAIN world) - only the surfaces the page can read.
+    // ========================================================================
+    if (config.enableDetectionResistance) {
+      try {
+        // P2 (chrome shape): `navigator.webdriver` and the `chrome.*` shadowing
+        // that used to live here were REMOVED, because both made the extension
+        // easier to detect rather than harder, and neither protected a value:
+        //
+        //  - `webdriver` is already false in a browser that is not driven by an
+        //    automation framework, so the replacement changed no value while
+        //    creating an own accessor whose getter is a JS closure. A bot check
+        //    reads the descriptor, not the boolean.
+        //  - `chrome.app`, `chrome.loadTimes` and `chrome.csi` are an object and
+        //    two functions in a stock desktop Chrome. Rewriting them to
+        //    `undefined` produced a `window.chrome` shape no real browser has -
+        //    the single oldest extension/bot tell there is - and made
+        //    `chrome.csi()` throw inside any page (or anti-bot script) that
+        //    called it. `chrome.runtime.id` and `chrome.extension.getURL` were
+        //    shadowed for the same reason, on top of `chrome.runtime` being
+        //    present at all, which no shadow can hide while the extension is
+        //    installed.
+        //
+        // The honest signal is the worker/permissions/storage consistency below,
+        // which changes real values instead of the shape of a native object.
+
+        // IMPROVEMENTS-M5: the `performance.getEntriesByType` wrapper that stood
+        // here was a pure pass-through - it returned
+        // `origGetEntriesByType.call(this, type)` unchanged, counted nothing and
+        // consulted no toggle beyond the enclosing block - so it protected no
+        // value while adding a replaced function identity that has to stay masked
+        // forever. The ISOLATED twin was deleted for exactly this reason (IMP-87);
+        // this copy is deleted for the same one.
+        // IMPROVEMENTS-M5: the `Atomics.wait` wrapper below is the second
+        // pass-through of the same shape (its timing jitter was removed in B4
+        // because `ssTimingUtils` does not exist in MAIN), so it goes too.
+
+        if (navigator.permissions && navigator.permissions.query) {
+          const origQuery = navigator.permissions.query;
+          defineProtoMethod(navigator.permissions, 'query', function (params) {
+            return origQuery.call(this, params).then((status) => {
+              if (params && params.name === 'notifications') {
+                // P1: reading `Notification.permission` in an unguarded branch
+                // threw ReferenceError wherever `Notification` is not defined
+                // (workers, some embedded contexts), which rejected the whole
+                // permissions.query() promise with no handler attached. Fall
+                // back to the native status when the API is absent.
+                const notifPermission = (typeof Notification !== 'undefined' && Notification)
+                  ? Notification.permission
+                  : status.state;
+                // IMP-18: the bound fallback is cached per name, so
+                // `status.addEventListener === status.addEventListener` holds
+                // again (a native PermissionStatus inherits one stable member
+                // per name) and the member prints as the native it stands in
+                // for instead of 'bound …'.
+                const statusBoundMembers = new Map();
+                return new Proxy(status, {
+                  get (t, prop) {
+                    // Round 6 (G): Notification.permission speaks
+                    // `default|denied|granted`, PermissionStatus.state speaks
+                    // `granted|denied|prompt`. Passing 'default' through handed
+                    // the page a value no Chrome returns on a first visit and
+                    // broke every `=== 'prompt'` branch.
+                    if (prop === 'state') {
+                      return notifPermission === 'default' ? 'prompt' : notifPermission;
+                    }
+                    const v = Reflect.get(t, prop, t);
+                    return stableBoundMember(t, prop, v, statusBoundMembers);
+                  }
+                });
+              }
+              return status;
+            });
+          });
+        }
+        // P0: storage.estimate and queryUsageAndQuota were ISOLATED-only, so
+        // the page could still read the restricted incognito quota. Normalize
+        // them here, keyed on (seed, input) so two reads agree.
+        //
+        // ORACLE-19: the two surfaces normalized from DIFFERENT derivations -
+        // estimate() rounded the quota up to 10-11 GB and added up to 100 MB of
+        // usage (`:quota:usage:`), while queryUsageAndQuota() floored it at
+        // exactly 1 GB and added up to 1 MB from a different key
+        // (`:quota:used:`). A page that read both got two different storage
+        // sizes and two different usage figures for one origin - a pair no real
+        // browser produces, and the magnitude gap alone named the extension.
+        // One helper and one key per field now answer both surfaces, so the two
+        // are always the same numbers.
+        const QUOTA_GB = 1024 * 1024 * 1024;
+        const QUOTA_USAGE_SPREAD = 100 * 1024 * 1024;
+        function normalizeQuota (granted) {
+          const real = (typeof granted === 'number' && isFinite(granted) && granted > 0) ? granted : 0;
+          // Never shave a quota the browser already granted generously: an
+          // inflated number is plausible, a shrunken one breaks storage-heavy
+          // apps. Both surfaces pass the same real value, so both answer the
+          // same figure.
+          if (real >= 10 * QUOTA_GB) return real;
+          return Math.max(real, 10 * QUOTA_GB + (hashString(seed + ':quota:granted') % QUOTA_GB));
+        }
+        function normalizeUsage (used, quota) {
+          const real = (typeof used === 'number' && isFinite(used) && used >= 0) ? used : 0;
+          let candidate = real + (hashString(seed + ':quota:usage') % QUOTA_USAGE_SPREAD);
+          // BUG-35: adding up to 100 MiB could push usage past a quota the
+          // browser left unmodified (>=10 GiB), so `usage > quota` was
+          // observable. Cap inside the granted headroom.
+          if (typeof quota === 'number' && isFinite(quota) && quota >= 0 && candidate > quota) {
+            candidate = quota;
+          }
+          return candidate;
+        }
+
+        if (navigator.storage && navigator.storage.estimate) {
+          const origEstimate = navigator.storage.estimate;
+          defineProtoMethod(navigator.storage, 'estimate', function () {
+            return origEstimate.call(this).then(function (estimate) {
+              const out = Object.assign({}, estimate);
+              const quota = normalizeQuota(out.quota);
+              out.quota = quota;
+              if (out.usage !== undefined) {
+                const usage = normalizeUsage(out.usage, quota);
+                out.usage = usage;
+                // BUG-35: usageDetails entries were passed through untouched,
+                // so summing them recovered the real usage and contradicted
+                // the perturbed total. Scale each numeric byte field by the
+                // same ratio and distribute rounding so the sum matches.
+                if (out.usageDetails && typeof out.usageDetails === 'object' &&
+                    !Array.isArray(out.usageDetails)) {
+                  const details = out.usageDetails;
+                  const keys: string[] = [];
+                  let realTotal = 0;
+                  for (const key in details) {
+                    if (!Object.prototype.hasOwnProperty.call(details, key)) continue;
+                    const value = details[key];
+                    if (typeof value === 'number' && isFinite(value) && value >= 0) {
+                      keys.push(key);
+                      realTotal += value;
+                    }
+                  }
+                  if (keys.length > 0) {
+                    const ratio = realTotal > 0 ? usage / realTotal : 0;
+                    const scaled: Record<string, any> = Object.assign({}, details);
+                    const remainders: Array<{ key: string; remainder: number }> = [];
+                    let summed = 0;
+                    for (let k = 0; k < keys.length; k++) {
+                      const key = keys[k];
+                      const exact = details[key] * ratio;
+                      const floor = Math.floor(exact);
+                      scaled[key] = floor;
+                      summed += floor;
+                      remainders.push({ key: key, remainder: exact - floor });
+                    }
+                    remainders.sort(function (a, b) {
+                      return b.remainder - a.remainder || (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0));
+                    });
+                    let remaining = usage - summed;
+                    for (let r = 0; r < remainders.length && remaining > 0; r++) {
+                      scaled[remainders[r].key] += 1;
+                      remaining--;
+                    }
+                    if (remaining > 0) scaled[keys[0]] += remaining;
+                    out.usageDetails = scaled;
+                  }
+                }
+              }
+              return out;
+            });
+          });
+        }
+
+        if (navigator.webkitTemporaryStorage &&
+            navigator.webkitTemporaryStorage.queryUsageAndQuota) {
+          const origQuota = navigator.webkitTemporaryStorage.queryUsageAndQuota;
+          // BUG-07: same own-enumerable-property leak as the sites above. The
+          // native method is on DeprecatedStorageQuota.prototype, so the shim
+          // goes there - non-enumerable - and never on
+          // navigator.webkitTemporaryStorage itself.
+          // IMPROVEMENTS-M4: the wrapper declared `success`, so
+          // `queryUsageAndQuota.length` was 1 where the IDL is
+          // `queryUsageAndQuota(optional successCallback, optional errorCallback)`
+          // - both optional, i.e. length 0. The second argument was already read
+          // off `arguments`, so only the declared arity was wrong; no parameter is
+          // declared now, exactly like `setLocalDescription` above.
+          if (!defineProtoMethod(navigator.webkitTemporaryStorage, 'queryUsageAndQuota', function () {
+            const success = arguments[0];
+            const error = arguments[1];
+            if (typeof success !== 'function') return origQuota.apply(this, arguments);
+            return origQuota.call(this, function (used, granted) {
+              // ORACLE-19: the same two helpers as estimate(), so the pair a
+              // page compares is identical instead of merely similar.
+              const quota = normalizeQuota(granted);
+              return success(normalizeUsage(used, quota), quota);
+            }, error);
+          })) {
+            log('[shapeshift][page][detection] DeprecatedStorageQuota.prototype is absent');
+          }
+        }
+
+        // GAP-05: `document.hidden` / `visibilityState` used to be re-defined
+        // here with the REAL values - a getter that called the native getter -
+        // and only the descriptor flags changed: `enumerable: false` where the
+        // native accessor is enumerable. Nothing was protected, and
+        // `Object.keys(Document.prototype)` losing exactly those two names names
+        // the extension in one expression. The values are untouched by design
+        // (rewriting them breaks every visibility-driven app), so the honest
+        // answer is not to redefine them at all.
+        // IMPROVEMENTS-M5: the `Atomics.wait` pass-through that stood here is
+        // deleted with the `getEntriesByType` one above - it forwarded every
+        // argument unchanged, so the only thing it added was a patched identity.
+        // The arity note that justified its parameter list (IMP-14: `length` 3,
+        // not 4) goes with it.
+
+        log('[shapeshift][page][detection] Hooks installed');
+      } catch (e) {
+        failSurface('detection', e);
+      }
+    }
+

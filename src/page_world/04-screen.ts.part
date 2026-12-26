@@ -1,0 +1,161 @@
+// page-world module: 04-screen
+    // ========================================================================
+    // SCREEN HOOKS
+    // ========================================================================
+    if (config.enableScreenProtection) {
+      try {
+        // FEAT-02: the weighted resolution table and the panel-scale derivation
+        // moved into the persona record (core/persona.js), so this world and the
+        // ISOLATED mirror read ONE screen family for an identity instead of
+        // sampling and rounding their own copies. `useRealDistribution: false`
+        // still means "keep the host's panel and nudge it", which is
+        // host-relative by definition and stays here.
+        const realWidth = window.screen.width;
+        const realHeight = window.screen.height;
+        const useRealDistribution = !config.screen || config.screen.useRealDistribution !== false;
+        const spoofed = useRealDistribution
+          ? { width: persona.screen.w, height: persona.screen.h }
+          : {
+            width: Math.max(800, realWidth + Math.floor(((hashString(seed + ':screen:widthOffset') / 4294967296) - 0.5) * 100)),
+            height: Math.max(600, realHeight + Math.floor(((hashString(seed + ':screen:heightOffset') / 4294967296) - 0.5) * 100))
+          };
+
+        // P1 2.10: the MAIN world is the only copy the page can read, so it must
+        // not contradict itself. The persona derives devicePixelRatio by scaling
+        // the real panel ratio by how far the spoofed width moved and snapping it
+        // to a quarter step, so screen.width / dpr still implies a CSS screen
+        // size close to the real one instead of clashing with window.innerWidth.
+        // The nudge path below moves the width by a different amount, so it
+        // recomputes the same way from the live ratio.
+        const widthScale = realWidth > 0 ? spoofed.width / realWidth : 1;
+        const spoofedPixelRatio = useRealDistribution
+          ? persona.screen.dpr
+          : Math.min(3, Math.max(1, Math.round((window.devicePixelRatio || 1) * widthScale * 4) / 4));
+        // IMP-05: publish the values the page will read so the matchMedia profile
+        // table answers color-gamut/dynamic-range and the device-width /
+        // resolution families from the same numbers instead of probing the
+        // (already spoofed) getters a second time.
+        ssSpoofedPixelRatio = spoofedPixelRatio;
+        ssSpoofedScreen = { width: spoofed.width, height: spoofed.height };
+
+        const colorDepths = [24, 24, 24, 30, 32];
+        // Round 6 (F): `hash % 5` and `floor(hash / 2^32 * 5)` (what
+        // hooks_screen.js uses) are different functions over the same key, so
+        // colorDepth disagreed between worlds almost always. Same formula now.
+        const spoofedColorDepth = colorDepths[
+          Math.floor((hashString(seed + ':screen:colorDepth') / 4294967296) * colorDepths.length)
+            % colorDepths.length];
+
+        // P1 2.10: availHeight is not height - 40 everywhere (macOS has no
+        // taskbar; Windows taskbars are not 40 px). Measure the real gap between
+        // the screen and its work area and scale that gap to the spoofed height.
+        const realAvailHeight = Number(window.screen.availHeight);
+        const realGap = Number.isFinite(realAvailHeight) && realAvailHeight > 0 && realAvailHeight <= realHeight
+          ? realHeight - realAvailHeight
+          : 0;
+        const availOffset = realGap > 0
+          ? Math.max(1, Math.round(realGap * (spoofed.height / (realHeight || spoofed.height))))
+          : 0;
+
+        log(`[shapeshift][page][screen] Real: ${realWidth}x${realHeight}, Spoofed: ${spoofed.width}x${spoofed.height}`);
+
+        function defineGetter(obj, prop, getter, setter?: any) {
+          try {
+            // P1: a patched accessor keeps the flags of the native accessor it
+            // replaces. GAP-58: this used to force `enumerable: false` with the
+            // comment "exactly like the native Screen/Window getters" - which is
+            // backwards: Screen.prototype's getters ARE enumerable
+            // (Object.keys(screen).length is 11 on a clean Chromium). The
+            // enumerable shadow it was afraid of is the honest answer; a
+            // non-enumerable one is the tell, because it removes names from
+            // Object.keys that a real browser reports.
+            // P2 4.4: this world is the only copy the page can read, so it is
+            // also the only place a screen read can be observed - report it
+            // over the same SS_STAT bridge the canvas and WebGL hooks use.
+            //
+            // B8: a patched accessor with no setter makes `window.x = v` throw
+            // in strict mode, where the native [Replaceable] property accepted
+            // the assignment silently. Pass a no-op setter for those.
+            const desc: PropertyDescriptor = {
+              // The installed accessor is created through nativeShapedMember so it
+              // carries no own `prototype`: `'prototype' in Object
+              // .getOwnPropertyDescriptor(Screen.prototype,'width').get` is one
+              // expression that separated this extension from a real browser.
+              get: nativeShapedMember(prop, function () {
+                bumpStat('screenReads');
+                return getter.call(this);
+              }, 'get'),
+              enumerable: nativeEnumerable(obj, prop),
+              configurable: true
+            };
+            if (typeof setter === 'function') desc.set = setter;
+            Object.defineProperty(obj, prop, desc);
+          } catch (e) {
+            log(`[shapeshift][page][screen] Failed to define ${prop}:`, (e as any).message);
+          }
+        }
+
+        // P2 5.3 (own-property leak): these getters used to be defined on the
+        // `window.screen` INSTANCE, so `Object.getOwnPropertyNames(screen)`
+        // returned ten names where a real Chrome returns none (every screen
+        // field is an accessor on Screen.prototype). One line revealed the
+        // extension even though the values themselves looked plausible. Define
+        // on the prototype, exactly like the MAIN-world navigator hooks and
+        // hooks_useragent.js do.
+        const screenProto = Object.getPrototypeOf(window.screen) || window.screen;
+        defineGetter(screenProto, 'width', () => spoofed.width);
+        defineGetter(screenProto, 'height', () => spoofed.height);
+        defineGetter(screenProto, 'availWidth', () => spoofed.width);
+        defineGetter(screenProto, 'availHeight', () => spoofed.height - availOffset);
+        defineGetter(screenProto, 'colorDepth', () => spoofedColorDepth);
+        defineGetter(screenProto, 'pixelDepth', () => spoofedColorDepth);
+        // devicePixelRatio IS an own accessor of the window object natively, so
+        // it stays on `window` itself. GAP-48: the native setter is
+        // `[Replaceable]`, so it declares one parameter and reports
+        // `length === 1`; a zero-parameter no-op reported 0, which is a
+        // one-expression arity tell beside the spoofed value it ignores.
+        //
+        // BUG-12: `[Replaceable]` is not "read-only". Natively
+        // `window.devicePixelRatio = 3` REPLACES the accessor with an own
+        // data property, and every later read answers 3. The no-op setter this
+        // used to declare left `window.devicePixelRatio = 3` reading the spoof
+        // again - false where a clean Chrome answers true - and it broke page
+        // code that stubs the value deliberately. Take the spoofer off `window`
+        // and install the same own-property replacement the spec's
+        // `[Replaceable]` attribute performs.
+        const replacedByPage = function (this: any, value: any) {
+          try {
+            Object.defineProperty(this, 'devicePixelRatio', {
+              value: value, writable: true, enumerable: true, configurable: true
+            });
+          } catch (_) { /* an engine that refuses leaves the spoof in place */ }
+        };
+        defineGetter(window, 'devicePixelRatio', () => spoofedPixelRatio, replacedByPage);
+        // P2: availLeft/availTop are separate high-entropy values that the
+        // previous build left fully real (and disagreeing with a spoofed
+        // availWidth). Derive them from the same seed so they stay consistent.
+        // Real desktop screens report 0; a non-zero availLeft/availTop is a
+        // multi-monitor tell, so pin both to 0 rather than inventing an offset
+        // that would disagree with availWidth.
+        defineGetter(screenProto, 'availLeft', () => 0);
+        defineGetter(screenProto, 'availTop', () => 0);
+        // (screen.orientation is re-asserted on its prototype below.)
+
+        // P2 7.3: screen.orientation was hooked only in the ISOLATED world, so
+        // the page read the untouched native object (owner/patch-state oracle).
+        // It is re-asserted here on ScreenOrientation.prototype - not on the
+        // instance - so Object.getOwnPropertyNames(screen.orientation) stays as
+        // empty as it is natively, and the REAL values are preserved because
+        // rewriting the angle breaks every orientation-driven app.
+        const orientation = window.screen && window.screen.orientation;
+        const OrientationCtor = window.ScreenOrientation;
+        if (orientation && OrientationCtor && OrientationCtor.prototype) {
+          neutralizeAccessors(OrientationCtor, SCREEN_ORIENTATION_FIELDS);
+        }
+
+        log('[shapeshift][page][screen] Hooks installed');
+      } catch (e) {
+        failSurface('screen', e);
+      }
+    }
+

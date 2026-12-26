@@ -1,0 +1,331 @@
+// page-world module: 00-core
+// Page-world injector - runs in MAIN world to hook actual page APIs
+// This script has NO access to chrome.* APIs but can modify page JavaScript
+(function () {
+  'use strict';
+
+  // P1 (determinism): every value the MAIN world hands the page is now derived
+  // from hashString(seed + ':surface:field'), not from a streaming PRNG. A
+  // stream advanced once per read, so two reads of the same property disagreed
+  // and the "noise" drifted without bound - a one-line oracle. The inlined
+  // Xoshiro128** copy that used to live here was the last consumer; with it
+  // gone the injector has no per-load mutable RNG state at all.
+
+  // FNV-1a hash, identical to core/hash.js. MAIN world does not load the core
+  // files, so the same derivation is inlined here to keep per-surface noise
+  // stable across reads and consistent with the ISOLATED hooks.
+  //
+  // P1 (hot loop): `fnvUpdate` is exported inside this IIFE for the same reason
+  // core/hash.js exports it - FNV-1a is a pure sequential fold, so a caller that
+  // repeats a constant prefix (canvas byte noise) can fold the prefix once and
+  // only fold the varying digits afterwards. That is byte-identical to hashing
+  // the full string from scratch, and it removes the per-byte string build that
+  // used to dominate a 1920x1080 getImageData() in the page's own thread.
+  const FNV_OFFSET = 0x811C9DC5;
+  const FNV_PRIME = 0x01000193;
+  function fnvUpdate(state, value) {
+    let h = state >>> 0;
+    const s = String(value);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, FNV_PRIME);
+      h >>>= 0;
+    }
+    return h >>> 0;
+  }
+  function hashString(str) {
+    return fnvUpdate(FNV_OFFSET, str);
+  }
+  function lowbias32 (value) {
+    let x = value | 0;
+    x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+    x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+    return (x ^ (x >>> 16)) >>> 0;
+  }
+
+  // IMP-40: regex literals hoisted to install scope. A literal written inside a
+  // function body is re-created on EVERY call - and inside a loop, on every
+  // iteration - so the handful below (the font shorthand, the CSS media
+  // queries, the plugin index keys) were compiled millions of times on a page
+  // that measures text or reads matchMedia in a frame loop. They are
+  // immutable, so one copy per document is the same regex with none of the
+  // allocation. None of them carries `g`, so none of them keeps `lastIndex`
+  // state between calls.
+  const FONT_SIZE_RE = /\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)\b/;
+  const FONT_LINE_HEIGHT_RE = /^\s*\/\s*[^\s,]+/;
+  const CSS_SPACE_RE = /\s+/g;
+  const CSS_NUMBER_RE = /-?\d+(?:\.\d+)?/;
+  const CSS_MIN_FEATURE_RE = /(^|-)min-/;
+  const CSS_MAX_FEATURE_RE = /(^|-)max-/;
+  const CSS_DPCM_RE = /dpcm\b/;
+  const CSS_DPI_RE = /dpi\b/;
+  const INDEX_KEY_RE = /^\d+$/;
+
+  // -------------------------------------------------------------------------
+  // Config sanitation (P0 1.6 / Security 3).
+  //
+  // The MAIN world cannot authenticate a window message: a genuine bootstrap
+  // post and a page script's post look identical (event.source is the window
+  // in both cases) and the page can read every field the injector receives.
+  // Two guards keep that from being exploitable:
+  //   1. a one-shot latch, so hooks install exactly once and a later forged
+  //      message can never re-install them or swap the seed; and
+  //   2. this whitelist, so even a forged *first* message can only choose from
+  //      known keys with clamped magnitudes instead of injecting arbitrary
+  //      properties into the hook installers.
+  // The seed is deliberately not treated as a secret: it is only an input to
+  // values the page can already read back through the hooked APIs.
+  // -------------------------------------------------------------------------
+  const CONFIG_BOUNDS = {
+    canvasNoiseStrength: [0, 10],
+    webglJitter: [0, 10],
+    audioNoiseStrength: [0, 1],
+    timingJitter: [0, 20],
+    kdfIterations: [1, 200000],
+    rotationIntervalHours: [0.5, 8760]
+  };
+  // P2 7.4 (persona profile): the only top-level STRING key in the config.
+  // `sanitizeConfig` used to copy booleans and bounded numbers only, so a
+  // `persona` value would never have reached the hooks even though the schema
+  // declared it. Whitelist the four known values here, exactly like
+  // WEBRTC_MODES does for the nested webrtc enum, so a forged message cannot
+  // inject an arbitrary string into the persona picker.
+  const PERSONA_MODES = ['auto', 'windows', 'mac', 'linux'];
+  const CONFIG_BOOLEAN_KEYS = [
+    // BUG-28: the retired per-surface flags (enableCanvasNoise,
+    // enableWebGLMasking, enableAudioNoise) are NOT listed here any more. The
+    // completeness check below refuses a payload that is missing ANY key in this
+    // list, and the schema stopped producing them - so listing them made every
+    // real handshake fail the completeness check and install nothing at all,
+    // while the unit fixtures (which synthesise every listed key) stayed green.
+    // core/config.js folds an explicit legacy value into its
+    // enable<X>Protection master before the payload is built, so the master is
+    // the one key that has to travel.
+    'debug', 'maskWebGLVendorStrings',
+    'shuffleWebGLExtensions', 'enableNavigatorFuzz',
+    'perOriginFingerprint', 'enableWebRTCProtection', 'enableMediaDeviceProtection',
+    'enableScreenProtection', 'enableFontProtection', 'enableTimezoneProtection',
+    'enableSensorProtection', 'enableTouchProtection', 'enableUserAgentProtection',
+    'enableMediaProtection', 'enableGeolocationProtection', 'enableDetectionResistance',
+    'enableWebGPUProtection', 'enableKeyboardProtection',
+    // FEAT-1: per-surface protection toggles for canvas, WebGL and audio.
+    'enableCanvasProtection', 'enableWebGlProtection', 'enableAudioProtection',
+    'useStrongKDF', 'useGaussianNoise', 'autoRotateFingerprint', 'rotateOnStartup',
+    'enableVisualViewportProtection', 'failClosedOnStorageError'
+  ];
+  // IMP-81: the OPT-IN top-level booleans. `sanitizeConfig` copies these only
+  // when the sender explicitly said `true`, and they are deliberately NOT in
+  // CONFIG_BOOLEAN_KEYS: the completeness loop above refuses a payload that is
+  // missing any key from THAT list, so a new required key would kill every hook
+  // on a realm whose config predates it. Absent means "off", which is the
+  // behaviour every existing install has.
+  //
+  // The list is still authoritative here, and `scripts/verify.ts` reads it: a
+  // `config.<key>` read has to be covered by CONFIG_BOOLEAN_KEYS, CONFIG_BOUNDS,
+  // PERSONA_MODES or this list, so an opt-in switch cannot be added and then
+  // silently dropped by sanitizeConfig. `blockServiceWorkers` is the first
+  // entry - before IMP-81 it was copied here and read by nothing, so the Options
+  // row promised a block the page never performed.
+  const CONFIG_OPT_IN_BOOLEAN_KEYS = [
+    'blockServiceWorkers'
+  ];
+  // P-6: this list has to stay authoritative here rather than travel with the
+  // handshake payload. The completeness loop below refuses a payload that is
+  // missing any listed key, which is what stops a page posting `{config:{}}`
+  // and winning the one-shot latch; a list the sender supplied would make that
+  // refusal vacuous. The price of keeping it is that a new schema boolean needs
+  // a line here, or a line in the exemption table in scripts/verify.ts with a
+  // reason - and that gate fails the build when it has neither. Before it, the
+  // failure was silent: an unlisted key was dropped by sanitizeConfig, the
+  // completeness loop then refused the payload, and the MAIN world installed
+  // NOTHING while HOOK_STATUS stayed clean.
+  // P1 2.14: the group loop used to copy every boolean/number key it found, so
+  // a forged `screen: { foo: 1e9 }` (or `geolocation: { noiseLevel: 1e9 }`)
+  // reached the hooks unclamped. Groups are now whitelisted per key exactly
+  // like the top-level scalars: booleans by name, numbers by name + bounds.
+  // P2 7.2: `webrtc.mode` is a string enum, not a boolean, so it needs its own
+  // whitelist. Only the three known values are copied, and the effective mode is
+  // then derived exactly like hooks_webrtc.js does - that shared derivation is
+  // what stops the two worlds from disagreeing about the SDP rewrite policy.
+  const WEBRTC_MODES = ['off', 'block-host-srflx', 'relay-only'];
+  // IP-35: the MAIN world cannot load core/shared-tables.js (the manifest
+  // injects this file alone), so the shared read is best-effort by design: the
+  // literals below are the fallback and the values are identical either way.
+  // hooks_webrtc.js reads the same two keys with the same fallback.
+  const ssSharedTables = globalThis.ssSharedTables;
+  const modes = (ssSharedTables && ssSharedTables.webrtcModes) || WEBRTC_MODES;
+  function effectiveWebrtcMode(group) {
+    const g = group || {};
+    if (modes.indexOf(g.mode) !== -1) return g.mode;
+    if (g.forceRelay === true) return 'relay-only';
+    if (g.blockIPLeak === false) return 'off';
+    return 'block-host-srflx';
+  }
+  const modeFor = (ssSharedTables && ssSharedTables.effectiveWebrtcMode) || effectiveWebrtcMode;
+  const CONFIG_GROUP_STRING_KEYS = {
+    webrtc: ['mode']
+  };
+  const CONFIG_GROUP_BOOLEAN_KEYS = {
+    navigator: ['fuzzHardwareConcurrency', 'fuzzDeviceMemory', 'shuffleLanguages'],
+    webrtc: ['blockIPLeak', 'forceRelay'],
+    mediaDevices: ['randomizeDeviceIds', 'spoofDeviceLabels'],
+    screen: ['useRealDistribution'],
+    sensors: ['hideGamepads'],
+    // FEAT-01: the font-family mask is opt-out (default on), so the key has to
+    // survive sanitizeConfig or the options toggle could never reach MAIN.
+    fonts: ['maskFontList'],
+    geolocation: []
+  };
+  const CONFIG_GROUP_BOUNDS = {
+    geolocation: { noiseLevel: [0, 1] }
+  };
+  const CONFIG_GROUP_KEYS = [
+    'navigator', 'webrtc', 'mediaDevices', 'screen', 'sensors', 'fonts', 'geolocation'
+  ];
+
+  function sanitizeConfig(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const out: Record<string, any> = {};
+    for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
+      const key = CONFIG_BOOLEAN_KEYS[i];
+      if (typeof raw[key] === 'boolean') out[key] = raw[key];
+    }
+    if (PERSONA_MODES.indexOf(raw.persona) !== -1) out.persona = raw.persona;
+    // IMP-81: `blockServiceWorkers` is an OPT-IN switch (see
+    // CONFIG_OPT_IN_BOOLEAN_KEYS), so it is read defensively and only when the
+    // sender explicitly said `true`. It is deliberately NOT in
+    // CONFIG_BOOLEAN_KEYS: the handshake refuses a payload that is missing any
+    // key from that list, so adding a new one would kill every hook on a realm
+    // whose config predates it. Absent means "off", which is the behaviour
+    // every existing install has.
+    for (let i = 0; i < CONFIG_OPT_IN_BOOLEAN_KEYS.length; i++) {
+      const optKey = CONFIG_OPT_IN_BOOLEAN_KEYS[i];
+      if (raw[optKey] === true) out[optKey] = true;
+    }
+    // BUG-47: own keys only. `for...in` also walked inherited enumerable
+    // properties, letting a polluted Object.prototype inject a key with
+    // undefined bounds and write NaN into the config.
+    const configBoundKeys = Object.keys(CONFIG_BOUNDS);
+    for (let b = 0; b < configBoundKeys.length; b++) {
+      const key = configBoundKeys[b];
+      const value = raw[key];
+      if (typeof value !== 'number' || !isFinite(value)) continue;
+      const bounds = CONFIG_BOUNDS[key];
+      out[key] = Math.min(bounds[1], Math.max(bounds[0], value));
+    }
+    for (let i = 0; i < CONFIG_GROUP_KEYS.length; i++) {
+      const group = CONFIG_GROUP_KEYS[i];
+      const value = raw[group];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const copy = {};
+      const strKeys = CONFIG_GROUP_STRING_KEYS[group] || [];
+      for (let s = 0; s < strKeys.length; s++) {
+        const sk = strKeys[s];
+        const sv = value[sk];
+        if (sk === 'mode') {
+          if (WEBRTC_MODES.indexOf(sv) !== -1) copy[sk] = sv;
+        } else if (typeof sv === 'string') {
+          copy[sk] = sv;
+        }
+      }
+      const boolKeys = CONFIG_GROUP_BOOLEAN_KEYS[group] || [];
+      for (let j = 0; j < boolKeys.length; j++) {
+        const gk = boolKeys[j];
+        if (typeof value[gk] === 'boolean') copy[gk] = value[gk];
+      }
+      const groupBounds = CONFIG_GROUP_BOUNDS[group] || {};
+      const groupBoundKeys = Object.keys(groupBounds);
+      for (let b = 0; b < groupBoundKeys.length; b++) {
+        const gk = groupBoundKeys[b];
+        const gv = value[gk];
+        if (typeof gv !== 'number' || !isFinite(gv)) continue;
+        const bounds = groupBounds[gk];
+        copy[gk] = Math.min(bounds[1], Math.max(bounds[0], gv));
+      }
+      out[group] = copy;
+    }
+    return out;
+  }
+
+  // BUG-16: a document with an opaque origin (`about:blank`, `srcdoc`, a
+  // sandboxed frame) reports `location.origin === 'null'`, while a message
+  // posted to itself arrives with the origin the document INHERITED. Comparing
+  // the two rejected every handshake in exactly the frames that need it, so the
+  // injector installed nothing there. The sender is still required to be this
+  // same window, so widening the accepted set to the inherited origin cannot
+  // admit a cross-window message - and a script already running in this frame
+  // can read every value the message carries anyway.
+  //
+  // IP-38: the accepted set is `location.origin` plus the SINGLE inherited
+  // origin (`ancestorOrigins[0]`), which is the one content/bootstrap.ts
+  // `resolveScope()` resolves - not the whole ancestor chain. That makes this
+  // ingress and the ISOLATED one in content/stats_tracker.js the same test, so
+  // MAIN stats are no longer dropped in exactly the frames the handshake
+  // widening exists for.
+  const acceptedOrigins = (function () {
+    const list = [location.origin];
+    try {
+      if (location.origin === 'null' || !location.origin) {
+        const inherited = location.ancestorOrigins;
+        if (inherited && inherited.length > 0) list.push(inherited[0]);
+      }
+    } catch (_) { /* no ancestorOrigins: keep the strict comparison */ }
+    return list;
+  })();
+
+  // GAP-59: the "already installed here" latch used to be an own property of
+  // `window` (`__ssRealm`), carrying the brand string 'shapeshift' and a
+  // 'shapeshift-realm-guard' marker in its value's source. That named the
+  // product to any page that listed `getOwnPropertyNames(window)` and told it
+  // the session was being spoofed - a far worse tell than the double install it
+  // prevented (BUG-17).
+  //
+  // The latch is closure state now. This file is a top-level IIFE that is
+  // re-evaluated once per realm, so one boolean is exactly as effective against
+  // a second SS_INIT_PAGE_HOOKS - the page-forged replay of GAP-01, the
+  // ISOLATED bootstrap's retry, and a duplicate delivery to this same copy -
+  // and it is unreachable from page script: there is no name to look up.
+  //
+  // What this cannot see is a SECOND copy of this file running in the same realm
+  // (BUG-17's declarative + `scripting` pair), because each copy owns its own
+  // closure and the only channel between them would be a page-visible global -
+  // which is what GAP-59 removes. BUG-16 already dedupes the injected path per
+  // document (`ss_inject_<documentId>`), so the duplicate-delivery case is
+  // prevented at the sender instead of announced to the page here.
+  let realmInstalled = false;
+  // BUG-14: content/worker_shim.js publishes ssBuildWorkerShim only long enough
+  // for this file to consume it. Every refusal/error exit after the private
+  // port was accepted, and the successful end of install, drops it here; the
+  // worker shim itself self-destructs on paused/failed frames where this file
+  // never runs. A forged pre-port window message deliberately does NOT call
+  // this - a page could otherwise delete the builder before the genuine
+  // handshake and strip worker spoofing.
+  function releaseWorkerShimBuilder () {
+    try { delete (globalThis as any).ssBuildWorkerShim; } catch (_) { /* non-configurable */ }
+  }
+
+  // GAP-26: the host's pre-patch navigator readings. Two capture points inside
+  // one install (the persona host hints and the navigator block) must agree even
+  // when the first attempt failed halfway and left a spoofed getter behind, so
+  // the base is captured once and reused - but it is captured HERE, in the
+  // closure, instead of on the realm object the page can name. Nothing else in
+  // the file may publish it.
+  let realNavBase: { cores: number; memory: number } | null = null;
+
+  // IMP-16: the ISOLATED world's private end of the bridge. It is created at
+  // document_start and transferred in the handshake, so from here on the config,
+  // the seed, the counters and the failure list travel on a port the page holds
+  // no end of. `null` until the handshake lands.
+  let ssPort: MessagePort | null = null;
+  // IMP-16: flipped only by a config that arrived ON the port and passed every
+  // check below. A page-forged window message can no longer reach this latch.
+  let ssInitialized = false;
+  // B01: remember whether the accepted provisional config enabled anything. A
+  // page-forged all-disabled config may not lock a later genuine config out.
+  let installAnyProtection = false;
+
+  // IMP-16: the ONE page-visible window message this realm still accepts is the
+  // handshake, and only because a port has to arrive somehow. It carries no
+  // config and no seed - just a protocol tag and the port - so a page `message`
+  // listener learns nothing about the extension from it beyond "a port arrived",
+  // which every site on the web sees. `port` is transferred, so the page cannot
