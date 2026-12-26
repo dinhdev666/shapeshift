@@ -4786,4 +4786,62 @@ export async function run (h) {
     assert('FEAT-03: an unknown notification id is ignored',
       toggle.openedOptions() === 1, String(toggle.openedOptions()));
   }
+
+  // =====================================================================
+  // F06 - per-tab protection health recorded from ISOLATED reports
+  // =====================================================================
+  h.section('F06: per-tab protection status');
+  {
+    const health = loadWorker({ local: {}, tabs: [{ id: 9, url: 'https://tab.example/page' }] });
+    await settle();
+    await health.send({
+      type: 'HOOK_STATUS', failed: 2, total: 10, origin: 'https://tab.example',
+      top: true, surfaces: ['canvas'], failedSurfaces: ['webgl', 'audio']
+    }, { tab: { id: 9, url: 'https://tab.example/page' } });
+    await settle();
+    const map = (health.session.store.ss_tab_health || {})['9'];
+    assert('F06: a failed ISOLATED hook report records that tab as not protected',
+      !!map && map.status === 'failed' && map.failed === 2 && map.total === 10 &&
+      map.origin === 'https://tab.example',
+      JSON.stringify(map));
+    const reply = await health.send({ type: 'GET_TAB_HEALTH' }, {});
+    assert('F06: extension pages can read the per-tab health record',
+      !!reply && reply.success === true && !!reply.tabs && reply.tabs['9'] &&
+      reply.tabs['9'].status === 'failed',
+      JSON.stringify(reply));
+
+    await health.send({
+      type: 'HOOK_STATUS', failed: 0, total: 10, origin: 'https://tab.example',
+      top: true, surfaces: ['canvas'], failedSurfaces: []
+    }, { tab: { id: 9, url: 'https://tab.example/page' } });
+    await settle();
+    const clean = (health.session.store.ss_tab_health || {})['9'];
+    assert('F06: a clean ISOLATED report marks the tab protected',
+      !!clean && clean.status === 'protected' && clean.failed === 0,
+      JSON.stringify(clean));
+
+    await health.send({
+      type: 'HOOK_STATUS', failed: 0, total: 10, origin: 'https://tab.example',
+      top: true, protocol: 1, surfaces: ['canvas'], failedSurfaces: []
+    }, { tab: { id: 9, url: 'https://tab.example/page' } });
+    await settle();
+    assert('F06: a page-derived report cannot overwrite the tab health',
+      (health.session.store.ss_tab_health || {})['9'].status === 'protected',
+      JSON.stringify((health.session.store.ss_tab_health || {})['9']));
+
+    await health.send({
+      type: 'SS_BOOTSTRAP_FAILED', reason: 'salt-scope-unresolved', origin: 'https://tab.example'
+    }, { tab: { id: 9, url: 'https://tab.example/page' } });
+    await settle();
+    const failedBootstrap = (health.session.store.ss_tab_health || {})['9'];
+    assert('F06: a bootstrap failure records a reason on that tab',
+      !!failedBootstrap && failedBootstrap.status === 'failed' &&
+      failedBootstrap.reason === 'salt-scope-unresolved',
+      JSON.stringify(failedBootstrap));
+
+    const webReply = await health.send({ type: 'GET_TAB_HEALTH' }, { tab: { id: 9, url: 'https://tab.example/page' } });
+    assert('F06: a web tab cannot read per-tab health records',
+      !!webReply && webReply.success === false,
+      JSON.stringify(webReply));
+  }
 }

@@ -1411,6 +1411,21 @@ async function renderDiagnostics() {
       }
     }
   } catch (_) { /* worker restarting: the rest of the card still renders */ }
+  // F06: list tabs whose last ISOLATED report was a failure, with the origin
+  // already reduced to a safe string by the worker.
+  try {
+    const healthReply = await chrome.runtime.sendMessage({ type: 'GET_TAB_HEALTH' });
+    if (!isPaneRenderCurrent('diagnosticsBody', renderToken)) return;
+    const tabHealth = healthReply && healthReply.success && healthReply.tabs &&
+      typeof healthReply.tabs === 'object' ? healthReply.tabs : {};
+    Object.keys(tabHealth).forEach(function (tabId) {
+      const row = tabHealth[tabId];
+      if (!row || row.status === 'protected') return;
+      const reason = row.reason ? ' (' + row.reason + ')' : '';
+      host.appendChild(diagnosticRow('Tab ' + tabId + ' protection',
+        (row.origin || 'unknown origin') + ' - not protected' + reason));
+    });
+  } catch (_) { /* worker restarting: the rest of the card still renders */ }
   host.appendChild(diagnosticRow('Last load', diagnosticLoadLabel(diagnostics)));
   if (diagnostics.lastFailureAt) {
     host.appendChild(diagnosticRow('Last failure', new Date(diagnostics.lastFailureAt).toLocaleString()));
