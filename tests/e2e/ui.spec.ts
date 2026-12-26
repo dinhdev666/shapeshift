@@ -1346,7 +1346,7 @@ test.describe('round 8 — keyboard, corrupt stores and honest imports', () => {
         { timeout: 10000 }
       )
       .toBe('ssDiagnostics');
-    expect(report && report.scope).toMatchObject({
+    expect((report as any) && (report as any).scope).toMatchObject({
       origin: null,
       protected: null,
     });

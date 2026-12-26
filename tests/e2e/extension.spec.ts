@@ -209,7 +209,7 @@ test.describe('ShapeShift extension behavior', () => {
           return 'threw';
         }
       };
-      const offenders = [];
+      const offenders: string[] = [];
       const scan = (label, obj) => {
         let target = obj;
         for (
@@ -263,7 +263,7 @@ test.describe('ShapeShift extension behavior', () => {
             w.terminate();
             return true;
           } catch (e) {
-            return String(e.message);
+            return String((e as Error).message);
           }
         })(),
         peerConnectionPrototype: typeof RTCPeerConnection.prototype,
@@ -465,7 +465,7 @@ test.describe('ShapeShift extension behavior', () => {
       canvas.width = 20;
       canvas.height = 20;
       const ctx = canvas.getContext('2d');
-      const metrics = ctx.measureText('ShapeShift');
+      const metrics = ctx!.measureText('ShapeShift');
       return {
         metricKeys: Object.getOwnPropertyNames(metrics),
         isTextMetrics: metrics instanceof TextMetrics,
@@ -599,10 +599,10 @@ test.describe('ShapeShift extension behavior', () => {
 
     await page.goto(`${parentOrigin}/index.html`);
     await waitForHooks(page);
-    await waitForHooks(childFrame());
+    await waitForHooks(childFrame()!);
 
     const parentBefore = await page.evaluate(installState);
-    const childBefore = await childFrame().evaluate(installState);
+    const childBefore = await childFrame()!.evaluate(installState);
     expect(childBefore.hooksReady, 'the cross-origin frame ran no hooks').toBe(
       true
     );
