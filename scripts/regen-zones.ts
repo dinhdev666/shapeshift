@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Regenerate `ZONE_SIGNATURES` in core/persona.ts from the running tz database,
-// and mirror both persona tables into content/page_world_injector.ts.
+// and mirror both persona tables into the page-world persona fragment.
 //
 // The table is committed ON PURPOSE: it is what makes the persona independent of
 // the tzdb a browser happens to ship, and it removes 156 Intl.DateTimeFormat
@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PERSONA = join(ROOT, 'core/persona.ts');
-const INJECTOR = join(ROOT, 'content/page_world_injector.ts');
+const INJECTOR = join(ROOT, 'src/page_world/02-persona.ts.part');
 const CHECK = process.argv.includes('--check');
 
 const source = readFileSync(PERSONA, 'utf8');
@@ -197,7 +197,7 @@ if (nextPersona !== source) {
 }
 if (nextInjector !== injector) {
   writeFileSync(INJECTOR, nextInjector);
-  console.log('Mirrored both persona tables into content/page_world_injector.ts');
+  console.log('Mirrored both persona tables into the page-world persona fragment');
 } else {
-  console.log('content/page_world_injector.ts already mirrors core/persona.ts');
+  console.log('page-world persona fragment already mirrors core/persona.ts');
 }

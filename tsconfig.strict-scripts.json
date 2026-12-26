@@ -17,7 +17,9 @@
     "scripts/lib/out-guard.ts",
     "scripts/lib/watch-queue.ts",
     "eslint.config.ts",
-    "playwright.config.ts"
+    "playwright.config.ts",
+    "scripts/assemble-injector.ts",
+    "scripts/lib/page-world-assembly.ts"
   ],
   "exclude": ["dist/", "build/", "node_modules/"]
 }

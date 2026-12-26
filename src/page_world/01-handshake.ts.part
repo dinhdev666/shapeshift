@@ -1,0 +1,939 @@
+// page-world module: 01-handshake
+  // keep the other end: the clone it would receive is neutered.
+  window.addEventListener('message', function(event) {
+    if (event.source !== window) return;
+    if (acceptedOrigins.indexOf(event.origin) === -1) return;
+    if (!event.data) return;
+    if (event.data.type !== 'SS_INIT_PAGE_HOOKS') return;
+    if (event.data.protocol !== 1) return;
+    if (ssInitialized && installAnyProtection) return; // Guard against a replay of the handshake
+    if (realmInstalled && installAnyProtection) return; // A completed install in this realm
+    // GAP-01's completeness check moves to the payload that arrives ON the port:
+    // the handshake itself has no config to validate, so a page-forged
+    // `{type:'SS_INIT_PAGE_HOOKS', protocol:1}` can no longer consume the latch
+    // and lock the genuine config out. A handshake with no port is simply
+    // ignored, and the latch stays clear.
+    if (!event.ports || !event.ports[0]) return;
+    ssPort = event.ports[0];
+    // ========================================================================
+    // FEAT-03 - the MAIN-world sample the ISOLATED self-test asks for.
+    //
+    // Every self-test digest used to be sampled in the ISOLATED realm, so a MAIN
+    // world that silently failed to install - or that ended up patched
+    // differently - looked exactly like a healthy one: `ss_diagnostics
+    // .failedSurfaces` covers a THROW, not a value divergence. The report now
+    // asks this world, over the private port, for the value a PAGE reads on the
+    // surfaces below, and prints a per-surface "page == self-test" verdict.
+    //
+    // The samplers mirror content/test_fingerprint.js field-for-field, in the
+    // same key order, because the comparison is a digest of the SAME
+    // serialisation on both sides: an added or reordered field must read as a
+    // mismatch, which is exactly the drift the check exists to catch.
+    // ========================================================================
+    const MAIN_SAMPLE_SURFACES = {
+      canvas: function () {
+        const canvas = document.createElement('canvas');
+        canvas.width = 32;
+        canvas.height = 32;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return 'noctx';
+        ctx.fillStyle = '#f60';
+        ctx.fillRect(0, 0, 32, 32);
+        ctx.fillStyle = '#069';
+        ctx.fillRect(2, 2, 29, 29);
+        ctx.fillStyle = '#fff';
+        ctx.fillText('ss', 4, 16);
+        return canvas.toDataURL();
+      },
+      webgl: function () {
+        const canvas = document.createElement('canvas');
+        const gl: any = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        if (!gl) return 'no-webgl';
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        return {
+          vendor: gl.getParameter(gl.VENDOR),
+          renderer: gl.getParameter(gl.RENDERER),
+          unmaskedVendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+          unmaskedRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null
+        };
+      },
+      navigator: function () {
+        return {
+          hardwareConcurrency: navigator.hardwareConcurrency,
+          deviceMemory: navigator.deviceMemory,
+          languages: Array.isArray(navigator.languages)
+            ? navigator.languages.slice() : navigator.languages,
+          platform: navigator.platform,
+          userAgent: navigator.userAgent,
+          maxTouchPoints: navigator.maxTouchPoints
+        };
+      },
+      // FEAT-01: deterministic samples for the surfaces the self-test now
+      // requests. The shapes and key order mirror content/test_fingerprint.js
+      // field-for-field because the verdict is a digest of the same JSON.
+      audio: function () {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return 'no-audio';
+        const ctx = new AC();
+        const buffer = ctx.createBuffer(1, 16, 44100);
+        const channel = buffer.getChannelData(0);
+        const sample = Array.from(channel.slice(0, 5));
+        if (typeof ctx.close === 'function') ctx.close();
+        return sample;
+      },
+      fonts: function () {
+        const fonts = document && document.fonts;
+        if (!fonts) return 'no-fonts';
+        let checkArial: boolean | null = null;
+        try { checkArial = fonts.check('16px Arial'); } catch (_) { checkArial = null; }
+        let measureArial: number | null = null;
+        try {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas && canvas.getContext('2d');
+          if (ctx) {
+            ctx.font = '16px Arial';
+            const metrics = ctx.measureText('ShapeShift');
+            measureArial = metrics && typeof metrics.width === 'number' ? metrics.width : null;
+          }
+        } catch (_) { measureArial = null; }
+        return {
+          size: typeof fonts.size === 'number' ? fonts.size : null,
+          checkArial: checkArial,
+          measureArial: measureArial
+        };
+      },
+      media: function () {
+        const hasMediaSource = typeof MediaSource !== 'undefined';
+        let mp4: boolean | null = null;
+        let webm: boolean | null = null;
+        if (hasMediaSource) {
+          try { mp4 = MediaSource.isTypeSupported('video/mp4'); } catch (_) { mp4 = null; }
+          try { webm = MediaSource.isTypeSupported('video/webm'); } catch (_) { webm = null; }
+        }
+        return { hasMediaSource: hasMediaSource, mp4: mp4, webm: webm };
+      },
+      screen: function () {
+        const s: any = window.screen;
+        return {
+          width: s.width, height: s.height, availWidth: s.availWidth,
+          availHeight: s.availHeight, availLeft: s.availLeft, availTop: s.availTop,
+          colorDepth: s.colorDepth, pixelDepth: s.pixelDepth
+        };
+      },
+      timezone: function () {
+        const ro: any = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
+          ? Intl.DateTimeFormat().resolvedOptions() : {};
+        return { timeZone: ro.timeZone, locale: ro.locale };
+      },
+      useragent: function () {
+        return {
+          userAgent: navigator.userAgent,
+          appVersion: navigator.appVersion,
+          platform: navigator.platform,
+          languages: Array.isArray(navigator.languages)
+            ? navigator.languages.slice() : navigator.languages
+        };
+      },
+      // F04: additional page-visible samplers so Diagnostics can compare the
+      // advertised surfaces instead of silently skipping them.
+      webrtc: function () {
+        return {
+          hasRTCPeerConnection: typeof RTCPeerConnection !== 'undefined' || typeof (window as any).webkitRTCPeerConnection !== 'undefined',
+          hasGetUserMedia: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+        };
+      },
+      touch: function () {
+        return { maxTouchPoints: navigator.maxTouchPoints, ontouchstart: typeof (window as any).ontouchstart !== 'undefined' };
+      },
+      sensors: function () {
+        const nav: any = navigator;
+        const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+        return {
+          onLine: navigator.onLine,
+          effectiveType: conn ? conn.effectiveType : null,
+          deviceMemory: nav.deviceMemory,
+          hardwareConcurrency: navigator.hardwareConcurrency
+        };
+      },
+      detection: function () {
+        return {
+          hidden: document.hidden,
+          visibilityState: document.visibilityState,
+          hasStorageEstimate: !!(navigator.storage && navigator.storage.estimate)
+        };
+      },
+      geolocation: function () {
+        return { hasGeolocation: !!navigator.geolocation };
+      }
+    };
+    function answerMainSample (request) {
+      if (!request || !Array.isArray(request.surfaces)) return;
+      const samples = {};
+      for (let i = 0; i < request.surfaces.length; i++) {
+        const id = String(request.surfaces[i]);
+        // BUG-47: own-property lookup only. A plain `SURFACES[id]` resolved
+        // Object.prototype names (`toString`, `constructor`, ...) and called
+        // them as samplers instead of skipping an unknown id.
+        if (!Object.prototype.hasOwnProperty.call(MAIN_SAMPLE_SURFACES, id)) continue;
+        const sampler = MAIN_SAMPLE_SURFACES[id];
+        if (typeof sampler !== 'function') continue;
+        try {
+          samples[id] = sampler();
+        } catch (_) {
+          // The same `<id>-error` sentinel the ISOLATED sampler answers with, so
+          // a surface that throws on BOTH sides compares equal rather than
+          // reporting a divergence that is really one shared failure.
+          samples[id] = id + '-error';
+        }
+      }
+      try {
+        ssPort!.postMessage({
+          type: 'SS_MAIN_SAMPLE_RESULT',
+          protocol: 1,
+          requestId: request.requestId,
+          samples: samples
+        });
+      } catch (_) { /* a closed port: the report times out and says unavailable */ }
+    }
+
+    ssPort.onmessage = function(portEvent) {
+      const data = portEvent.data;
+      // FEAT-03: the ISOLATED self-test asks THIS world for the value a PAGE
+      // actually reads. The request travels on the same private port the
+      // counters do - the page holds no end of it - and is answered only after
+      // a completed install, so a frame that never installed answers nothing
+      // and the report marks the surface unavailable instead of guessing.
+      if (data && data.type === 'SS_MAIN_SAMPLE' && data.protocol === 1) {
+        if (realmInstalled) answerMainSample(data);
+        return;
+      }
+      if (!data || data.type !== 'SS_CONFIG') return;
+      if (data.protocol !== 1) return;
+
+      // Validate BEFORE flipping the one-shot guard: a malformed first message
+      // used to latch ssInitialized, so the genuine bootstrap message that
+      // followed was ignored and no MAIN-world hook ever installed.
+      const config = sanitizeConfig(data.config);
+      const seed = data.seed;
+      if (!config || typeof seed !== 'number' || !isFinite(seed)) {
+        releaseWorkerShimBuilder();
+        return;
+      }
+    // GAP-01: `sanitizeConfig({})` answers `{}` - every loop inside it skips an
+    // absent key - and `{}` is truthy, so a page could self-post
+    // `{type:'SS_INIT_PAGE_HOOKS', protocol:1, config:{}, seed:1}` and consume
+    // the one-shot latch. Nothing installed (every surface is gated on a
+    // boolean), `HOOK_STATUS` stayed at "0 failed", and the genuine bootstrap
+    // message - which arrived only after the PBKDF2 salt derivation - was then
+    // dropped at the latch above. A complete payload carries every top-level
+    // boolean the real config has, so require all of them: an empty or partial
+    // object is refused WITHOUT latching and the real handshake still lands.
+    // IMP-16: this payload now arrives on the transferred port, so the page
+    // cannot reach it at all - the completeness check stays because it is what
+    // keeps a TRUNCATED or corrupt config from installing a half-spoofed realm,
+    // and it keeps the failing direction loud: a refused payload installs
+    // nothing and leaves the latches clear.
+    for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
+      if (typeof config[CONFIG_BOOLEAN_KEYS[i]] !== 'boolean') {
+        releaseWorkerShimBuilder();
+        return;
+      }
+    }
+
+    let anyProtection = false;
+    for (let i = 0; i < CONFIG_BOOLEAN_KEYS.length; i++) {
+      const key = CONFIG_BOOLEAN_KEYS[i];
+      if (key.indexOf('enable') === 0 && config[key] === true) { anyProtection = true; break; }
+    }
+    // B01: an all-disabled payload cannot latch a working install; a genuine
+    // config that enables protection is allowed to replace a provisional one.
+    if (ssInitialized && (installAnyProtection || !anyProtection)) return;
+    ssInitialized = true;
+    installAnyProtection = anyProtection;
+    realmInstalled = true;
+
+    // SHAPE-10: nothing wrapped the install preamble (the persona table, the
+    // zone loop, createPersona) - only the individual surfaces had a try. One
+    // RangeError from a zone name left the latch above `true`, installed NONE of
+    // the ~20 surfaces, and threw out of the listener: the page kept the real
+    // fingerprint while the popup reported the site as protected, and the
+    // opaque-frame retry could never recover because the latch had already
+    // fired. One outer try, and on failure the latches are cleared so a
+    // re-posted handshake (the retry path) can install after all.
+    //
+    // IMP-06: "cleared on failure" is only safe while NOTHING has been
+    // installed. Once the first surface has run, a retry wraps canvas, audio,
+    // WebGL, Date and Intl a second time on top of "originals" that are already
+    // ours (IP-33 moved the guard into `defineProtoMethod`, the funnel the
+    // prototype-method sites share, so it is no longer consulted at only three
+    // patch sites), and the
+    // page reads values no single install produces. So the latches are cleared
+    // only when the throw landed in the preamble; after the first surface the
+    // failure is permanent for this realm.
+
+    let surfacesStarted = false;
+    try {
+
+    // No streaming PRNG in MAIN world: every noise value is keyed on
+    // (seed, surface, field) via hashString, so two reads of the same
+    // surface agree and there is no per-load stream state to snapshot.
+
+    const debug = config.debug || false;
+    const log = debug ? console.log.bind(console) : () => {};
+
+    // B4: patch bookkeeping for THIS world. core/stealth.js only runs in the
+    // ISOLATED world, so `globalThis.ssStealth` is always undefined here - three
+    // hooks were guarded on it and were therefore dead code in MAIN. A local
+    // WeakSet keyed on the function being replaced is all the re-entry guard
+    // these patches need, and it can never be observed by the page.
+    const mainWorldPatches = new WeakSet();
+
+    // PROP-06: the Function.prototype.toString registry's state lives HERE, not
+    // in the guard at the bottom of the file, because the surfaces that have to
+    // register a hoisted member (the two matchMedia proxies, the keyboard layout
+    // map) install long before the guard exists. The policy is still the guard's:
+    // `nativeFns` is the closed set of functions that answer `[native code]`, and
+    // `nativeLabels` carries the name V8 would print for them.
+    const nativeFns = new WeakSet();
+    const nativeLabels = new WeakMap();
+    // P2 (native shape): the (object, key) pairs whose installed function is one
+    // of ours. `registerNative` / `registerAccessors` already know them because
+    // the toString mask needs the same set, so the shape pass at the end of the
+    // install and the mask cover exactly the same members by construction - a
+    // surface cannot be masked and left constructible, or vice versa.
+    const nativeShapedTargets: Array<{ obj: any; key: any; ctor?: boolean }> = [];
+    // A wrapper that is MEANT to be constructed (`Worker`, `SharedWorker`,
+    // RTCPeerConnection, the Intl constructors) must keep its `prototype`: the
+    // shape pass that strips the own `prototype` off every other replacement
+    // would otherwise turn `new Worker(url)` into "is not a constructor". Those
+    // registrations go through this variant, so the exemption is stated where
+    // the intent is known instead of being inferred from the function.
+    const registerNativeConstructor = (obj, key) => registerNative(obj, key, undefined, true);
+    const registerNative = (obj, key, fnOverride?: any, isConstructor?: boolean) => {
+      try {
+        // `fnOverride` registers a function that is not reachable as `obj[key]`
+        // - the proxy surfaces hand out a hoisted closure, so there is no stable
+        // object to read it back from.
+        const fn = typeof fnOverride === 'function' ? fnOverride : (obj && obj[key]);
+        if (typeof fn !== 'function') return;
+        nativeFns.add(fn);
+        // Round 6 (C): the key was discarded, so the toString guard fell back
+        // to `this.name`, which is '' for a function installed through a
+        // member expression (`proto.method = function () {}`) - the page saw
+        // `function () { [native code] }` where native prints
+        // `function getGamepads() { [native code] }`. Keep the label and set
+        // `.name` so both agree. Symbol keys have no printable name.
+        //
+        // R3-05: a symbol key must still reach `nativeShapedTargets` below -
+        // that pass is the only thing that strips an own `prototype`, and
+        // returning here left `navigator.plugins[Symbol.iterator]`,
+        // `navigator.mimeTypes[Symbol.iterator]` and
+        // `document.fonts[Symbol.iterator]` constructible with an own
+        // `prototype`: `Object.getOwnPropertyNames(it)` answered
+        // ['length','name','prototype'] and `new it()` succeeded where the
+        // native iterator has neither.
+        if (typeof key === 'string') {
+          nativeLabels.set(fn, key);
+          Object.defineProperty(fn, 'name', { value: key, configurable: true });
+        }
+        // Only a member readable at `obj[key]` can be re-shaped in place. A
+        // hoisted closure handed out by a proxy has no property to replace, and
+        // the proxy's own descriptors keep the native shape anyway.
+        if (obj && typeof fnOverride !== 'function') {
+          nativeShapedTargets.push({ obj: obj, key: key, ctor: isConstructor === true });
+        }
+      } catch (_) { /* ignore */ }
+    };
+    // IMP-18 / BUG-11 / BUG-13 / IP-24 / GAP-62: a proxy member that is not one
+    // of the named shims is answered by the target's own operation, bound to the
+    // target and MEMOISED per name. A fresh `.bind(target)` per read made
+    // `x.m === x.m` false and named the result `bound …`, where a native object
+    // inherits one stable operation per name; registering the binding is what
+    // makes `.name` and `String(fn)` the member's own instead of `bound …`.
+    //
+    // The caller reads `value` with the receiver its own trap already used,
+    // because `target[prop]` and `Reflect.get(target, prop, target)` are not
+    // interchangeable for an inherited accessor: the read has to happen exactly
+    // the way it did before this helper existed, including how many times.
+    const stableBoundMember = (target, prop, value, cache) => {
+      if (typeof value !== 'function') return value;
+      let bound = cache.get(prop);
+      if (!bound) {
+        bound = value.bind(target);
+        cache.set(prop, bound);
+        registerNative(null, prop, bound);
+      }
+      return bound;
+    };
+    // Register every patched accessor on a prototype, preserving the `get `/`set `
+    // prefix and the real property name so toString() matches native output.
+    //
+    // BUG-05: this used to set the toString LABEL only, leaving the getter's
+    // own `.name` as `''` while V8 names every native accessor `get userAgent`
+    // / `set onicecandidate`. That made one loop a universal detector:
+    //   for (const k of Object.getOwnPropertyNames(Navigator.prototype))
+    //     if (Object.getOwnPropertyDescriptor(Navigator.prototype, k).get?.name === '')
+    //       return 'hooked';
+    // which fired on ~20 accessors across navigator, Screen, GPUAdapter,
+    // VisualViewport, performance.memory, connection, document.hidden and
+    // ScreenOrientation. Set `.name` here exactly like registerNative does for
+    // methods, inside the same guard so a frozen native function cannot throw.
+    const registerAccessors = (obj, keys) => {
+      if (!obj) return;
+      for (const key of keys) {
+        try {
+          const desc = Object.getOwnPropertyDescriptor(obj, key);
+          if (!desc) continue;
+          if (typeof desc.get === 'function') {
+            nativeFns.add(desc.get);
+            nativeLabels.set(desc.get, 'get ' + key);
+            Object.defineProperty(desc.get, 'name', {
+              value: 'get ' + key, configurable: true
+            });
+            nativeShapedTargets.push({ obj: obj, key: key });
+          }
+          if (typeof desc.set === 'function') {
+            nativeFns.add(desc.set);
+            nativeLabels.set(desc.set, 'set ' + key);
+            Object.defineProperty(desc.set, 'name', {
+              value: 'set ' + key, configurable: true
+            });
+            nativeShapedTargets.push({ obj: obj, key: key });
+          }
+        } catch (_) { /* ignore */ }
+      }
+    };
+
+    // PROP-02: the prototype the WebRTC block patches, kept here so the guard can
+    // register the two listener shims it installed. Null on a realm
+    // where that block did not run, in which case the natives stay unregistered
+    // and unlabelled - which is correct, because they are the real ones.
+    let ssEventTargetShims: any = null;
+
+    // P2 (statistics §7.1): the ISOLATED hooks already increment
+    // ssStatsTracker, but every hook that lives in this file was invisible to
+    // the counters - the page could read a canvas, a WebGL parameter or an
+    // AudioBuffer a million times and the popup still reported zero. Report
+    // each MAIN-world read back over the private port the handshake installed
+    // (IMP-16); stats_tracker.js picks these up and folds them into the
+    // existing counters, so both worlds contribute to one number.
+    // The category name is validated on the receiving side, and the message
+    // carries no page data - only a fixed label - so nothing about the page
+    // leaks through it.
+    //
+    // IMP-16: this used to be `window.postMessage({type:'SS_STAT'})`, which is
+    // the page's OWN window: one `message` listener anywhere in the page read
+    // every count, and `HOOK_STATUS` even named the surfaces that failed. The
+    // traffic now leaves on `ssPort`, a transferred `MessagePort` whose other
+    // end is a closure variable in the ISOLATED world. A page holds no end of
+    // it, so there is nothing for a listener to see - and a page that forges a
+    // window message can no longer inject counts at all.
+    //
+    // P2 BUG-5: every read used to postMessage immediately, so a fingerprinting
+    // library reading getImageData in a tight loop forced one post + one event
+    // dispatch per read. Accumulate counts in a Map and flush on a 500 ms timer
+    // (plus pagehide/beforeunload), cutting the message rate by orders of
+    // magnitude while keeping the counters real-time enough for the popup.
+    const statBuffer = new Map();
+    let statFlushTimer: any = null;
+    const STAT_FLUSH_MS = 500;
+
+    function flushStatBuffer() {
+      if (statFlushTimer) {
+        clearTimeout(statFlushTimer);
+        statFlushTimer = null;
+      }
+      if (statBuffer.size === 0) return;
+      const counts = {};
+      statBuffer.forEach(function (value, key) {
+        counts[key] = value;
+      });
+      try {
+        ssPort!.postMessage({
+          type: 'SS_STAT',
+          protocol: 1,
+          counts: counts
+        });
+        // IP-27: the buffer is cleared only AFTER the port accepted the batch.
+        // Clearing first threw the whole batch away when the post failed (a port
+        // already closed by a teardown, a receiver that had gone away), so the
+        // reads were counted by every hook and reported by none - the popup then
+        // showed a canvas surface with zero reads.
+        statBuffer.clear();
+      } catch (_) {
+        // IP-27: keep the batch and try again on the next tick. A permanently
+        // dead port costs one timer per 500 ms until the document goes away,
+        // which is strictly better than silently losing every count.
+        if (!statFlushTimer) {
+          statFlushTimer = setTimeout(flushStatBuffer, STAT_FLUSH_MS);
+        }
+      }
+    }
+
+    function bumpStat(category) {
+      statBuffer.set(category, (statBuffer.get(category) || 0) + 1);
+      if (!statFlushTimer) {
+        statFlushTimer = setTimeout(flushStatBuffer, STAT_FLUSH_MS);
+      }
+    }
+
+    // GAP-89: a surface whose installer threw used to be logged only, and the
+    // popup still reported the site as protected - the one failure direction
+    // the ISOLATED world already reports through HOOK_STATUS. Track which
+    // surfaces failed here and post the list over the same private port
+    // (stats_tracker.js folds the counts; the failure list is a separate
+    // message type so it cannot be confused with a read count). A frozen
+    // prototype (e.g. `Object.defineProperty(Navigator.prototype, …, {
+    // configurable: false })` from a prior extension) makes every `define*`
+    // call in that surface throw, so the surface installs nothing and the page
+    // keeps its real fingerprint while the toolbar says otherwise.
+    // GAP-89: `failSurface` posts a `total`, so the number of surfaces this realm
+    // can install has to exist as a value. It is DERIVED from the label list
+    // below rather than typed as a literal: a count kept in a comment is exactly
+    // the kind of number that silently stops being true, and `scripts/test.ts`
+    // asserts every `failSurface(...)` label in this file appears here.
+    const MAIN_SURFACES = [
+      'canvas', 'screen', 'navigator', 'timezone', 'intl', 'webgl', 'webgpu', 'audio',
+      'fonts', 'webrtc', 'mediaDevices', 'sensors', 'touch', 'ua', 'speech', 'kbd',
+      'viewport', 'css', 'media', 'geo', 'detection', 'stealth',
+      // IMP-81: the opt-in service-worker block. It is a surface of its own so a
+      // realm where `ServiceWorkerContainer.prototype` could not be patched
+      // names the failure instead of counting it.
+      'serviceWorker'
+    ];
+    const SURFACE_COUNT = MAIN_SURFACES.length;
+    const surfaceFailures: string[] = [];
+    function failSurface(label, error) {
+      if (surfaceFailures.indexOf(label) === -1) surfaceFailures.push(label);
+      log('[shapeshift][page][' + label + '] Failed:', error);
+      try {
+        ssPort!.postMessage({
+          type: 'HOOK_STATUS',
+          protocol: 1,
+          failed: surfaceFailures.length,
+          total: SURFACE_COUNT,
+          origin: location.origin,
+          top: window === window.top,
+          surfaces: surfaceFailures.slice(),
+          failedSurfaces: surfaceFailures.slice()
+        });
+      } catch (_) { /* never break a hook over a diagnostic */ }
+    }
+
+    // Round 6 (D): every patch below used to be an assignment on the *instance*
+    // (`navigator.getGamepads = function () {}`, `performance.getEntriesByType =
+    // ...`). A member-expression assignment creates an own **enumerable**
+    // property, and a real Chromium reports `[]` for
+    // `Object.getOwnPropertyNames(navigator)`, `.connection`,
+    // `.mediaDevices`, `.permissions`, `.storage` and `performance` - so a
+    // single `Object.getOwnPropertyNames(navigator).length === 0` check detected
+    // the extension. Define the patch on the object's prototype, non-enumerable,
+    // keeping the native own-property lists empty.
+    // GAP-58: a replaced property must keep the descriptor flags it was
+    // replaced FROM. Every helper below used to hard-code `enumerable: false`,
+    // and native prototype properties are ENUMERABLE (measured in Chromium:
+    // Object.keys(Navigator.prototype) 83 clean / 69 with the extension,
+    // Screen.prototype 11 / 3, VisualViewport.prototype 10 / 3,
+    // RTCPeerConnection.prototype 45 / 42). So the shadow was not only visible,
+    // it hid the names it shadowed from Object.keys and for-in - a one-loop
+    // "this realm is patched" detector that also broke real page code.
+    //
+    // The rule: inherit the flag from the descriptor being replaced, and stay
+    // non-enumerable ONLY when there is no descriptor - a genuinely new shim on
+    // a prototype must not start appearing in the page's key lists.
+    function nativeEnumerable(obj, key) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        return desc ? desc.enumerable : false;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // IMP-81: the failure a page gets from a refused service-worker
+    // registration. Chromium answers a document whose permissions policy denies
+    // service workers with a `SecurityError` `DOMException` in that exact
+    // wording, so a blocked call is indistinguishable from the policy denial it
+    // stands in for. `DOMException` is always present in a browser realm; the
+    // fallback keeps a stripped realm (a test host, an embedded webview) from
+    // turning the refusal into a `ReferenceError` instead.
+    const SERVICE_WORKER_DENIED = 'Access to the service worker is denied by the document\'s permissions policy.';
+    function serviceWorkerPolicyError () {
+      try {
+        return new globalThis.DOMException(SERVICE_WORKER_DENIED, 'SecurityError');
+      } catch (_) {
+        const error = new Error(SERVICE_WORKER_DENIED);
+        try { error.name = 'SecurityError'; } catch (_) { /* frozen: the message still names it */ }
+        return error;
+      }
+    }
+
+    // Field-name tables shared by a patch site and the registration tail at the
+    // bottom of this install: the tail re-registers the same members with the
+    // toString guard, and each list used to be written out twice. The element
+    // order is the IDL order and is page-visible through the prototype's key
+    // lists, so both readers now share ONE array.
+    const MEDIA_DEVICE_FIELDS = ['deviceId', 'groupId', 'kind', 'label'];
+    const COORDS_FIELDS = [
+      'latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed'
+    ];
+    const POSITION_FIELDS = ['coords', 'timestamp'];
+    const VISUAL_VIEWPORT_FIELDS = [
+      'width', 'height', 'offsetLeft', 'offsetTop', 'pageLeft', 'pageTop', 'scale'
+    ];
+    const SCREEN_ORIENTATION_FIELDS = ['type', 'angle'];
+
+    // P2 7.3 / IMP-1: re-assert a native accessor so the member prints the shape
+    // a clean realm prints (a named getter with the native source text) while
+    // every value it answers stays the REAL one - rewriting the value breaks
+    // every layout-driven app that reads it. `enumerable` is read off the very
+    // descriptor being replaced and `configurable` is true, so the flags a page
+    // can count do not move. A member whose descriptor carries no getter, or that
+    // the prototype does not have at all, is left exactly as the engine has it.
+    function neutralizeAccessors (ctor, fields) {
+      for (const prop of fields) {
+        const desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop) as PropertyDescriptor & { get: () => any };
+        if (!desc || typeof desc.get !== 'function') continue;
+        Object.defineProperty(ctor.prototype, prop, {
+          get: function () { return desc.get.call(this); },
+          enumerable: desc.enumerable,
+          configurable: true
+        });
+      }
+    }
+
+    // SHAPE-04: the masked fields of a copied prototype object are answered by
+    // accessors installed on the REAL prototype, so the copies carry no own
+    // property at all - the native shape. `shadows` maps a copy to its masked
+    // values; the returned map names the keys whose accessor actually landed, so
+    // a key the engine refused can fall back to an own accessor on the copy
+    // (applyOwnFallback below) - an unobservable field would be worse than the
+    // leak this fixed. `enumerable` is copied from the live descriptor and
+    // `configurable` is true, so the replaced member keeps the flags a page can
+    // count.
+    function installShadowedGetters (proto, fields, shadows) {
+      const installed = {};
+      if (!proto) return installed;
+      for (let i = 0; i < fields.length; i++) {
+        const key = fields[i];
+        const nativeDesc = Object.getOwnPropertyDescriptor(proto, key);
+        if (!nativeDesc || typeof nativeDesc.get !== 'function') continue;
+        try {
+          Object.defineProperty(proto, key, {
+            get: function () {
+              const shadowed = shadows.get(this);
+              if (shadowed && Object.prototype.hasOwnProperty.call(shadowed, key)) {
+                return shadowed[key];
+              }
+              // Anything we did not produce (a live track's own info object, a
+              // real fix object, a future native path) keeps its real value.
+              return nativeDesc!.get!.call(this);
+            },
+            enumerable: nativeDesc.enumerable,
+            configurable: true
+          });
+          installed[key] = true;
+        } catch (_) { /* leave the native getter in place */ }
+      }
+      return installed;
+    }
+    // Last-resort path: when the prototype could not be patched (or the realm has
+    // no such interface, as in a stub environment), keep the shadow observable
+    // as an own accessor on the copy. This is the pre-SHAPE-04 behaviour and is
+    // only reached when the native shape is unavailable anyway.
+    function applyOwnFallback (target, shadowed, installed, fields) {
+      for (let i = 0; i < fields.length; i++) {
+        const key = fields[i];
+        if (installed[key]) continue;
+        try {
+          Object.defineProperty(target, key, {
+            get: () => shadowed[key],
+            enumerable: nativeEnumerable(target, key), configurable: true
+          });
+        } catch (_) { /* ignore */ }
+      }
+    }
+
+    // GAP-60: assigning `Wrapped.prototype = Orig.prototype` is how a wrapper
+    // keeps `instanceof`, the member lookup and the prototype identity of the
+    // native it replaces - but it also re-points `constructor` at the ORIGINAL,
+    // so `Worker.prototype.constructor === Worker` and
+    // `new Worker(...).constructor === Worker` (both true on a clean realm)
+    // became false, and `pc.constructor.name` named the native while
+    // `pc instanceof RTCPeerConnection` stayed true. Re-point it on the shared
+    // prototype with the flags a native `constructor` carries: non-enumerable,
+    // writable and configurable. Several wrappers can share one prototype (the
+    // Intl constructors do not, but two paths can wrap the same interface);
+    // last writer wins, and every writer points at a wrapper, which is what the
+    // page is meant to observe.
+    function pointConstructorAt(proto, ctor) {
+      if (!proto || typeof ctor !== 'function') return false;
+      try {
+        Object.defineProperty(proto, 'constructor', {
+          value: ctor, writable: true, enumerable: false, configurable: true
+        });
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // IMPROVEMENTS-M3: a native WebIDL constructor's own `prototype` is
+    // `{writable: false, enumerable: false, configurable: false}`, while a
+    // `function`'s is `{writable: true, ...}`. Round 5 recorded that the flag
+    // "cannot be redefined" - only the VALUE and `configurable` are fixed by a
+    // non-configurable descriptor; `writable` may still be flipped from true to
+    // false. Leaving it true kept a one-line tell
+    // (`Object.getOwnPropertyDescriptor(Worker, 'prototype').writable`) on every
+    // replaced constructor.
+    function sealWrapperPrototype(Wrapped, proto) {
+      if (typeof Wrapped !== 'function' || !proto) return false;
+      try {
+        Object.defineProperty(Wrapped, 'prototype', {
+          value: proto, writable: false, enumerable: false, configurable: false
+        });
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function defineProtoMethod(target, key, impl) {
+      if (!target) return false;
+      try {
+        const proto = Object.getPrototypeOf(target);
+        if (!proto || proto === Object.prototype) return false;
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        // IP-33: the re-entry guard is applied HERE - the one funnel the ~20
+        // `defineProtoMethod` patch sites share - instead of at each site, where
+        // only three of them consulted `mainWorldPatches`. A member this realm
+        // already replaced is already in the set, so a second pass over the same
+        // prototype is a no-op instead of a wrapper over our own wrapper (two
+        // counters per call and one more layer per pass). The raw
+        // `proto.x = …` assignments elsewhere in this file still bypass it; they
+        // are guarded by the per-realm latch at the top of the install.
+        if (desc && desc.value && mainWorldPatches.has(desc.value)) return true;
+        const shaped = nativeShapedMember(key, impl, 'method');
+        Object.defineProperty(proto, key, {
+          value: shaped,
+          writable: desc ? desc.writable !== false : true,
+          enumerable: desc ? desc.enumerable : false,
+          configurable: true
+        });
+        mainWorldPatches.add(shaped);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // P2 (native shape): a native WebIDL operation or accessor is NOT a
+    // constructor. `Object.prototype.hasOwnProperty.call(fn, 'prototype')` is
+    // false, `Object.getOwnPropertyNames(fn)` is exactly ['length','name'], and
+    // `new fn()` throws "is not a constructor". Every replacement this file used
+    // to install was a `function` expression, so one loop over any patched
+    // prototype answered 'hooked' without reading a single spoofed value:
+    //   for (const k of Object.getOwnPropertyNames(Navigator.prototype)) {
+    //     const d = Object.getOwnPropertyDescriptor(Navigator.prototype, k);
+    //     const f = d.value || d.get;
+    //     if (f && Object.prototype.hasOwnProperty.call(f, 'prototype')) return k;
+    //   }
+    // `delete fn.prototype` cannot close it: the own `prototype` of a function
+    // expression is non-configurable. Only a function created from method
+    // shorthand (or accessor shorthand) has no `prototype` at all and is not
+    // constructible, so every replacement is created here instead of at the call
+    // site. The wrapper costs one extra call frame per invocation - measured
+    // against the shipped pixel-noise budget in scripts/bench.ts, which times
+    // the noise loop rather than this frame - and buys the removal of a
+    // product-independent extension detector.
+    //
+    // `.name` and `.length` are configurable on a function object, so the wrapper
+    // reports exactly what the member it replaces reports: V8 names a native
+    // accessor `get width` and declares the IDL arity on the operation.
+    function nativeShapedMember(key, impl, kind) {
+      const isAccessor = kind === 'get' || kind === 'set';
+      const holder = kind === 'set'
+        ? { set [key](value) { impl.call(this, value); } }
+        : (kind === 'get'
+          ? { get [key]() { return impl.call(this); } }
+          : { [key]() { return impl.apply(this, arguments); } });
+      const fn = isAccessor
+        ? Object.getOwnPropertyDescriptor(holder, key)![kind]
+        : holder[key];
+      // R3-05: `'' + Symbol.iterator` throws, and the shorthand form would name
+      // a symbol-keyed member `[Symbol.iterator]` where V8 names the native one
+      // `values` (the method a PluginArray / MimeTypeArray / FontFaceSet
+      // iterator really is). Keep the string path unchanged and reuse the
+      // implementation's own name for a symbol key.
+      let label = '';
+      try {
+        label = typeof key === 'string' ? key : (typeof impl.name === 'string' ? impl.name : '');
+      } catch (_) { label = ''; }
+      try {
+        Object.defineProperty(fn, 'name', {
+          value: (isAccessor ? kind + ' ' : '') + label, configurable: true
+        });
+      } catch (_) { /* frozen function object: the shape is the fix that matters */ }
+      if (!isAccessor) {
+        try {
+          Object.defineProperty(fn, 'length', {
+            value: typeof impl.length === 'number' ? impl.length : 0, configurable: true
+          });
+        } catch (_) { /* ignore */ }
+      }
+      return fn;
+    }
+
+    function hasOwnPrototype(fn) {
+      try {
+        return typeof fn === 'function' && Object.prototype.hasOwnProperty.call(fn, 'prototype');
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // The registration list names the object a page reads a member FROM, not
+    // always the object that OWNS the descriptor: `document.fonts.check` is
+    // registered against the instance while the patch lives on
+    // `FontFaceSet.prototype` (the instance owns nothing, which is the point).
+    // A property read resolves through the chain, so the shape pass has to as
+    // well, or the one member registered that way keeps its own `prototype`.
+    function descriptorInChain(obj, key) {
+      let target = obj;
+      for (let depth = 0; target && depth < 6; depth++, target = Object.getPrototypeOf(target)) {
+        const desc = Object.getOwnPropertyDescriptor(target, key);
+        if (desc) return { holder: target, desc: desc };
+      }
+      return null;
+    }
+
+    // A replacement that is MEANT to be constructed - the Worker, SharedWorker
+    // and RTCPeerConnection wrappers and the Intl constructor wrappers - must
+    // keep its `prototype`, or `new Worker(url)` throws "is not a constructor"
+    // and the page breaks outright. IMPROVEMENTS-M1: none of them inherits the
+    // native's static side any more, because re-pointing [[Prototype]] at the
+    // native constructor is itself a detector (`Object.getPrototypeOf(Worker)`
+    // is `Function.prototype` in a clean realm); the statics they own are copied
+    // on as own properties instead.
+    //
+    // IMPROVEMENTS-L7: the name list used to be the second half of this test.
+    // It is not needed: every name in it is registered through
+    // `registerNativeConstructor`, whose entries carry `ctor: true` and are
+    // skipped by the shape pass before this function is consulted. The other
+    // half - "its [[Prototype]] is not `Function.prototype`" - went dead with the
+    // `setPrototypeOf` removal in round 5, so it could only ever answer for a
+    // wrapper some future surface forgot to register. Keep the registry as the
+    // one mechanism and say so.
+    const CONSTRUCTOR_NAMES = ['Worker', 'SharedWorker', 'RTCPeerConnection', 'DateTimeFormat', 'NumberFormat'];
+    function isDeliberateConstructor(_fn, key) {
+      try {
+        return CONSTRUCTOR_NAMES.indexOf(key) !== -1;
+      } catch (_) {
+        return true;
+      }
+    }
+
+    // P2 (native shape): repair the shape of every member the registry knows
+    // about. A `function` expression carries a non-configurable own `prototype`,
+    // so the shape cannot be edited in place - the installed function has to be
+    // REPLACED by one created from method/accessor shorthand. Running it here,
+    // from the registry the two registration helpers already keep for the
+    // toString mask, is what makes the coverage complete: a surface added later
+    // is re-shaped whether or not its installer went through a helper, and the
+    // mask and the shape can never disagree about which members are ours.
+    //
+    // It runs BEFORE the guard is installed so the replacements it creates are
+    // labelled for the guard like any other patched native. A member the pass
+    // cannot reach (a proxy's hoisted closure has no property to replace) keeps
+    // the native descriptor the proxy reports, which is the shape a page reads.
+    function reshapeRegisteredMembers() {
+      // The engine's own answer for "is this function native". The guard below
+      // has NOT been installed yet when this pass runs, so a replacement still
+      // prints its source here while a real native prints `[native code]`. That
+      // makes this the one reliable way to tell a member whose wrapper failed to
+      // install (so the registration points at the untouched native) from one of
+      // ours - and re-shaping a native would break the platform outright:
+      // `Intl.Collator` stopped being a constructor when a registration whose
+      // wrapper had bailed out was flattened, and `new Intl.Collator()` is a
+      // normal page operation.
+      const rawToString = Function.prototype.toString;
+      const isEngineNative = (fn) => {
+        try {
+          return /\[native code\]/.test(rawToString.call(fn));
+        } catch (_) {
+          return true;
+        }
+      };
+      let reshaped = 0;
+      let remaining = 0;
+      for (let i = 0; i < nativeShapedTargets.length; i++) {
+        const target = nativeShapedTargets[i];
+        try {
+          const found = descriptorInChain(target.obj, target.key);
+          if (!found) continue;
+          const holder = found.holder;
+          const desc = found.desc;
+          const reshapeGet = typeof desc.get === 'function' && hasOwnPrototype(desc.get) && !isEngineNative(desc.get);
+          const reshapeSet = typeof desc.set === 'function' && hasOwnPrototype(desc.set) && !isEngineNative(desc.set);
+          const reshapeValue = typeof desc.value === 'function' && hasOwnPrototype(desc.value);
+          if (reshapeGet || reshapeSet) {
+            const next = {
+              get: reshapeGet ? nativeShapedMember(target.key, desc.get, 'get') : desc.get,
+              set: reshapeSet ? nativeShapedMember(target.key, desc.set, 'set') : desc.set,
+              enumerable: desc.enumerable,
+              configurable: desc.configurable !== false
+            };
+            if (!next.set) delete next.set;
+            Object.defineProperty(holder, target.key, next);
+            // R3-05: a symbol key has no printable name - `'get ' + Symbol()`
+            // throws - and the closures installed for one are already named the
+            // way V8 names the native (an iterator method is `values`), so the
+            // toString guard's no-label fallback prints the right text.
+            const printable = typeof target.key === 'string';
+            if (reshapeGet) { nativeFns.add(next.get); if (printable) nativeLabels.set(next.get, 'get ' + target.key); }
+            if (reshapeSet) { nativeFns.add(next.set); if (printable) nativeLabels.set(next.set, 'set ' + target.key); }
+            reshaped++;
+          } else if (reshapeValue) {
+            if (isEngineNative(desc.value)) continue;
+            if (target.ctor === true || isDeliberateConstructor(desc.value, String(target.key))) continue;
+            const shaped = nativeShapedMember(target.key, desc.value, 'method');
+            Object.defineProperty(holder, target.key, {
+              value: shaped,
+              writable: desc.writable !== false,
+              enumerable: desc.enumerable,
+              configurable: desc.configurable !== false
+            });
+            nativeFns.add(shaped);
+            // R3-05: same symbol rule as the accessor branch above.
+            if (typeof target.key === 'string') nativeLabels.set(shaped, target.key);
+            reshaped++;
+          } else if (typeof desc.value === 'function' || typeof desc.get === 'function') {
+            // Already shaped, or a member this pass cannot repair.
+            if (hasOwnPrototype(desc.value) || hasOwnPrototype(desc.get)) remaining++;
+          }
+        } catch (_) {
+          remaining++;
+        }
+      }
+      if (config && config.debug && (reshaped > 0 || remaining > 0)) {
+        console.log('[shapeshift][page][shape] reshaped ' + reshaped + ', still constructible ' + remaining);
+      }
+    }
+
+    window.addEventListener('pagehide', function () {
+      flushStatBuffer();
+    });
+    window.addEventListener('beforeunload', function () {
+      flushStatBuffer();
+    });
+
+    log('[shapeshift][page] Initializing page-world hooks with config:', config);
+
+    // P2 7.2 (coherent persona): every surface used to pick its persona
+    // independently, so one origin could advertise a MacIntel platform, an
+    // "ANGLE (Apple, Apple M1 ...)" renderer and a Win32-shaped client hint at
+    // the same time - a combination no real machine produces, which is itself a
+    // stronger fingerprint than any single real value. One ':persona' pick now
+    // selects the OS family, and every surface filters its candidate list by it
+    // so the bundle is coherent while each surface keeps its own ':gpu'/':ua'
+    // stream. hooks_webgl.js computes the identical pick from the identical key.

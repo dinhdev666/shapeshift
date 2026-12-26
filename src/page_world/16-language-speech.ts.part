@@ -1,0 +1,106 @@
+// page-world module: 16-language-speech
+    // ========================================================================
+    // LANGUAGE ACCESSORS (MAIN world) - BUG-09.
+    //
+    // BUG-04 defined `navigator.language`/`languages` inside the UA block, so
+    // the legal config `{shuffleLanguages: true, enableUserAgentProtection:
+    // false}` (UA protection ships OFF and the Options row invites turning the
+    // language persona on alone) left `Intl.DateTimeFormat().resolvedOptions()
+    // .locale`, the Date `toLocale*` default and the worker realm reporting the
+    // persona locale while `navigator.language`/`languages` stayed the host's.
+    // The page's own two reads contradicted each other - the ORACLE-04 class
+    // this block's comments were written for - and the existing test was a
+    // source-proximity regex, so it passed with the block nested.
+    //
+    // The gate is `languageSpoofEnabled`, the ONE predicate the Intl bundle and
+    // the worker persona already consult. UA protection is deliberately NOT
+    // part of it: adding it back would re-break the page/worker agreement
+    // (BUG-08) by spoofing nothing while the worker still carries a locale.
+    // The flag's original home was the UA block, because `navigator.language`
+    // was derived from the Accept-Language request header - which a content
+    // script still cannot change.
+    // ========================================================================
+    if (languageSpoofEnabled) {
+      Object.defineProperty(navProto, 'language', {
+        get: () => { bumpStat('navigatorReads'); return spoofedLocale; },
+        enumerable: nativeEnumerable(navProto, 'language'), configurable: true
+      });
+      Object.defineProperty(navProto, 'languages', {
+        // R3-06: one frozen instance, exactly like the native accessor.
+        get: () => { bumpStat('navigatorReads'); return frozenLanguages; },
+        enumerable: nativeEnumerable(navProto, 'languages'), configurable: true
+      });
+      // Published for the worker shim, which must repeat the SAME list: a
+      // worker realm that answers the host locale next to the page's spoofed
+      // one is a one-round-trip oracle (the ssNavCores pattern).
+      ssNavLanguages = frozenLanguages;
+    }
+
+    // ========================================================================
+    // SPEECH SYNTHESIS HOOKS (MAIN world) - IMP-03.
+    //
+    // `speechSynthesis.getVoices()` was completely unpatched, and it is one of
+    // the cheapest OS oracles there is: the installed voice names name the
+    // platform outright (Windows ships `Microsoft David`, macOS ships
+    // `Samantha`/`Alex`, Linux ships `Google …`/`eSpeak`), and the list length
+    // plus locale mix is itself a fingerprint. A spoofed Win32 platform beside a
+    // list of `Samantha` voices is a contradiction no real machine produces.
+    //
+    // The shim filters the REAL list down to the names the spoofed persona's
+    // platform ships. It never fabricates a voice: a page that speaks through
+    // getVoices()[i] still gets a voice this machine can actually render, and
+    // when nothing matches (a minimal Linux box, a stripped container) the
+    // unfiltered list is returned rather than an empty one - an empty list would
+    // break every speech-driven page instead of protecting it.
+    //
+    // The result is deterministic: the list is rotated by
+    // hashString(seed + ':voices') so the same identity always sees the same
+    // order, and the read is counted against fontReads - voice enumeration is the
+    // same "which fonts/voices are installed" surface.
+    // ========================================================================
+    if (config.enableUserAgentProtection && window.SpeechSynthesis &&
+        window.SpeechSynthesis.prototype && window.speechSynthesis &&
+        typeof window.speechSynthesis.getVoices === 'function') {
+      try {
+        // Voice-name prefixes by persona OS. Prefixes, not fixed lists: the exact
+        // installed set differs per machine and a fixed list would be a new
+        // fingerprint of its own.
+        const VOICE_PREFIXES = {
+          windows: ['Microsoft'],
+          mac: ['Samantha', 'Alex', 'Fred', 'Daniel', 'Karen'],
+          linux: ['Google', 'eSpeak']
+        };
+        const wantedPrefixes = VOICE_PREFIXES[personaOs] || [];
+        const speechSynthesis = window.speechSynthesis;
+        const origGetVoices = window.SpeechSynthesis.prototype.getVoices;
+        // One stable pick per (seed, real list) pair: the native list can arrive
+        // asynchronously (voiceschanged), so it is rotated on each call but always
+        // around the same deterministic offset.
+        defineProtoMethod(speechSynthesis, 'getVoices', function () {
+          bumpStat('fontReads');
+          const voices = origGetVoices.call(this);
+          if (!voices || !voices.length) return voices;
+          let filtered: any[] | null = null;
+          if (wantedPrefixes.length) {
+            filtered = [];
+            for (let i = 0; i < voices.length; i++) {
+              const name = String(voices[i] && voices[i].name || '');
+              for (let p = 0; p < wantedPrefixes.length; p++) {
+                if (name.indexOf(wantedPrefixes[p]) !== -1) { filtered.push(voices[i]); break; }
+              }
+            }
+            // Fall back to the real list instead of an empty one: a page that
+            // requests speech must still get a voice it can use.
+            if (!filtered.length) filtered = null;
+          }
+          const list = filtered || Array.prototype.slice.call(voices);
+          const offset = hashString(seed + ':voices') % list.length;
+          if (offset === 0) return list;
+          return list.slice(offset).concat(list.slice(0, offset));
+        });
+        log('[shapeshift][page][speech] Voices filtered for:', personaOs);
+      } catch (e) {
+        failSurface('speech', e);
+      }
+    }
+

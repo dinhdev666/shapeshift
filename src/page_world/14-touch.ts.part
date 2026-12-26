@@ -1,0 +1,131 @@
+// page-world module: 14-touch
+    // ========================================================================
+    // TOUCH HOOKS (MAIN world)
+    // ========================================================================
+    if (config.enableTouchProtection) {
+      try {
+        // ORACLE-08/ORACLE-09: touch capability follows the persona OS, not a
+        // second ':touch' draw. The old table could give a Windows/Linux persona
+        // `maxTouchPoints: 5` while its UA platform, its (pointer: fine) answer
+        // and every other surface described a mouse-only desktop - and a Mac
+        // persona 10. A desktop persona now has no touch surface at all, which
+        // is also what `hints.get('mobile')` and `maxTouchPoints` agree on.
+        // IP-23: the cap is READ from the persona record, exactly as
+        // content/hooks_touch.ts reads it, instead of being re-derived here from
+        // (mobile, os). Both worlds therefore answer the same number by
+        // construction; the old MAIN formula also disagreed with the ISOLATED
+        // one for a Windows touch persona (10 here, 5 there). The formula stays
+        // as a fallback for a record that carries no `maxTouchPoints`.
+        const spoofedTouch = typeof persona.maxTouchPoints === 'number'
+          ? persona.maxTouchPoints
+          : (persona.mobile ? (persona.os === 'windows' ? 10 : 5) : 0);
+
+        Object.defineProperty(navProto, 'maxTouchPoints', {
+          get: () => { bumpStat('touchReads'); return spoofedTouch; },
+          enumerable: nativeEnumerable(navProto, 'maxTouchPoints'), configurable: true
+        });
+
+        const shouldHaveTouch = spoofedTouch > 0;
+        // IMP-31: the descriptors this surface takes away, kept so the "touch"
+        // branch can put them back. Reversibility is the AGENTS.md §3 rule 5
+        // contract: a patch that deletes a native accessor and keeps no copy of
+        // it can never be undone, and a second install (or a persona that does
+        // have touch) then runs against a realm the first one already broke.
+        const hiddenTouchHandlers: Array<{ holder: any; key: string; desc: PropertyDescriptor }> = [];
+        if (shouldHaveTouch) {
+          restoreTouchHandlers();
+          if (!('ontouchstart' in window)) {
+            try { window.ontouchstart = null; } catch (_) { /* ignore */ }
+          }
+        } else {
+          // BUG-09: `ontouchstart` is an accessor on the WindowEventHandlers
+          // mixin, not an own property of `window`, so `delete window.ontouchstart`
+          // returns TRUE (there is nothing own to delete) and changes nothing:
+          // `'ontouchstart' in window` stayed true and the page still detected a
+          // touch device on a persona that has none.
+          //
+          // SHAPE-07: shadowing an own getter on `window` only changed the
+          // VALUE - `'ontouchstart' in window` still answered true, which is the
+          // check detectors actually use. A real non-touch Chromium answers
+          // FALSE for `in` (verified), so the accessor has to be deleted from
+          // the object that owns it.
+          //
+          // IMP-31: the own-property fallback that used to run when the delete
+          // was refused is GONE. It added an accessor to `window` that no native
+          // realm has - `Object.getOwnPropertyDescriptor(window,
+          // 'ontouchstart')` answered a descriptor where a clean realm answers
+          // `undefined` - so the "best effort" branch was a louder tell than the
+          // inherited accessor it was covering for. An engine that refuses the
+          // delete keeps the native member, which is what the page would see
+          // without the extension.
+          hideTouchHandler(window);
+          hideTouchHandler(document);
+        }
+
+        // Find the object that owns the `ontouchstart` accessor and delete it
+        // there; an inherited property cannot be removed from the receiver. The
+        // descriptor is captured BEFORE the delete so the operation is
+        // reversible, and it is captured with its own flags, so putting it back
+        // restores the native member exactly rather than an approximation.
+        function hideTouchHandler (target) {
+          if (!target || !('ontouchstart' in target)) return;
+          let holder = target;
+          let desc = Object.getOwnPropertyDescriptor(holder, 'ontouchstart');
+          while (!desc) {
+            holder = Object.getPrototypeOf(holder);
+            if (!holder) break;
+            desc = Object.getOwnPropertyDescriptor(holder, 'ontouchstart');
+          }
+          if (!holder || !desc) return;
+          try {
+            delete holder.ontouchstart;
+          } catch (_) { /* non-configurable: the native member stays */ }
+          // Only a removal has to be undone. A refused delete left the realm
+          // exactly as it was, and recording it would re-define a member the
+          // engine had just refused to touch.
+          if (!('ontouchstart' in target)) {
+            hiddenTouchHandlers.push({ holder: holder, key: 'ontouchstart', desc: desc });
+          }
+        }
+
+        // The "touch" branch: put every accessor this surface removed back
+        // where it came from, with the descriptor it was captured from.
+        function restoreTouchHandlers () {
+          for (let i = 0; i < hiddenTouchHandlers.length; i++) {
+            const saved = hiddenTouchHandlers[i];
+            try {
+              Object.defineProperty(saved.holder, saved.key, saved.desc);
+            } catch (_) { /* a holder frozen since the delete: nothing to do */ }
+          }
+          hiddenTouchHandlers.length = 0;
+        }
+
+        const origMatchMedia = window.matchMedia;
+        window.matchMedia = function matchMedia (query) {
+          const result = origMatchMedia.call(this, query);
+          // BUG-23: answer each feature, not a substring of the whole query, so
+          // a comma-OR list and `not (...)` evaluate correctly. A query this
+          // wrapper does not model (including a mixed family) returns null and
+          // is forwarded to the platform unchanged.
+          const touchFeature = function (condition) {
+            const text = String(condition).toLowerCase().replace(CSS_SPACE_RE, '');
+            if (text === 'pointer:coarse') return shouldHaveTouch;
+            if (text === 'pointer:fine') return !shouldHaveTouch;
+            if (text === 'any-pointer:coarse') return shouldHaveTouch;
+            if (text === 'any-pointer:fine') return !shouldHaveTouch;
+            if (text === 'hover:none') return shouldHaveTouch;
+            if (text === 'hover:hover') return !shouldHaveTouch;
+            if (text === 'any-hover:none') return shouldHaveTouch;
+            if (text === 'any-hover:hover') return !shouldHaveTouch;
+            return null;
+          };
+          const answer = evaluateMediaQuery(query, touchFeature);
+          if (answer === null) return result;
+          return makeSpoofedMediaQueryList(result, () => answer);
+        };
+        log('[shapeshift][page][touch] Hooks installed');
+      } catch (e) {
+        failSurface('touch', e);
+      }
+    }
+
