@@ -394,10 +394,9 @@
    * end: posting on the returned port would hand the config back to this world.
    * The message queues until the transferred end has a listener, which is what
    * lets the handshake follow this call and still be heard.
-   * @param {unknown} payload - The `SS_CONFIG` message for the MAIN world.
    * @returns {MessagePort|null} The MAIN world's end of the bridge.
    */
-  function openMainBridge (payload) {
+  function openMainBridge () {
     if (typeof MessageChannel === 'undefined') return null;
     if (mainPort) {
       try { mainPort.onmessage = null; mainPort.close(); } catch (_) { /* already detached */ }
@@ -407,7 +406,8 @@
     mainPort.onmessage = (event) => {
       foldMainMessage(event.data);
     };
-    mainPort.postMessage(payload);
+    // B01: config and seed are delivered by the worker through scripting
+    // executeScript, never over this page-interceptable port.
     return channel.port2;
   }
 

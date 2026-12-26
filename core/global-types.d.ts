@@ -123,7 +123,7 @@ declare global {
     // IMP-16: hands the ISOLATED bootstrap the near end of a fresh
     // MessageChannel; the far end is transferred to the MAIN world, so the
     // config and the seed never cross the page's own message channel.
-    openMainBridge: (payload: unknown) => MessagePort | null;
+    openMainBridge: () => MessagePort | null;
   };
   // BUG-15: ISOLATED self-test asks the MAIN world for the page-visible value
   // of a few surfaces on the private port. Published by content/content_main.js.
@@ -186,6 +186,7 @@ declare global {
     glCommonExtensions: string[];
   };
   var ssStatCategories: Array<{ id: string; field: string }>;
+  var ssSignMainConfig: (payload: { config?: Record<string, unknown>; seed?: unknown }) => string;
   var ssSumStats: (stats: Record<string, number>) => number;
   // GAP-38: the options object is `{ pin?, host? }`. There is no `index` - that
   // name came from an older derivation that picked a record by ordinal, and a

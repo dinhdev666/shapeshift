@@ -11,7 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
 import { runSuites } from './lib/suites.ts';
-import { completeConfig, makePortPair } from './lib/handshake-fixture.ts';
+import { completeConfig, makePortPair, mainConfigProof } from './lib/handshake-fixture.ts';
 import { loadCore as loadCoreFrom } from './lib/load-core.ts';
 import { stripLineComments } from './lib/source-scan.ts';
 import { assemblePageWorldInjector, PAGE_WORLD_ORDER } from './lib/page-world-assembly.ts';
@@ -1300,11 +1300,13 @@ function driveHandshake () {
     const event = { source: inj.innerGlobal, origin: inj.sandbox.location.origin, data, ports };
     inj.listeners.forEach((fn) => fn(event));
   };
-  // One full handshake: the window message with the port, then SS_CONFIG on it.
+  // One full handshake: the window message transfers only the stats port; config
+  // arrives through the worker's authenticated receiver (B01).
   const send = (config: any, seed: any, handshake?: any) => {
     const pair = makePortPair();
     dispatch(handshake || { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 }, [pair.remote]);
-    pair.local.postMessage({ type: 'SS_CONFIG', protocol: 1, config, seed });
+    const payload = { protocol: 1, config, seed };
+    inj.innerGlobal.ssDeliverPageHooks(payload, mainConfigProof(payload));
     return pair;
   };
   return { inj, initLogs, dispatch, send };

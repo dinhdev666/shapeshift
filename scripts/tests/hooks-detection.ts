@@ -25,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 
-import { completeConfig } from '../lib/handshake-fixture.ts';
+import { completeConfig, mainConfigProof } from '../lib/handshake-fixture.ts';
 // IMP-16: the config now crosses a transferred MessagePort, so the realm models
 // one. The pair is shared with the mainworld suite so both drive the same
 // handshake.
@@ -874,12 +874,13 @@ function installInjector (root, config?, seed?) {
       data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 }
     };
     if (typeof sandbox.__onmessage === 'function') sandbox.__onmessage(event);
-    pair.local.postMessage({
-      type: 'SS_CONFIG',
+    const payload = {
       protocol: 1,
       config: config || CONFIG,
       seed: seed === undefined ? SEED : seed
-    });
+    };
+    const deliver = (innerGlobal as any).ssDeliverPageHooks;
+    if (typeof deliver === 'function') deliver(payload, mainConfigProof(payload));
   };
   return { sandbox, dispatch };
 }

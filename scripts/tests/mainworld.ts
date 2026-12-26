@@ -20,7 +20,8 @@
 //     prose explaining a removal cannot satisfy its own assertion.
 import { createContext, runInContext } from 'node:vm';
 import {
-  completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS, makePortPair
+  completeConfig, INJECTOR_BOOLEAN_KEYS as BOOLEAN_KEYS, makePortPair,
+  mainConfigProof
 } from '../lib/handshake-fixture.ts';
 import { loadHookSupport } from '../lib/hook-support.ts';
 import { loadInjectorRealm } from '../lib/injector-realm.ts';
@@ -1260,13 +1261,15 @@ function installInjector (root, config?, origin?, tweaks?, seed?) {
       ports: [pair.remote]
     };
     if (typeof sandbox.__onmessage === 'function') sandbox.__onmessage(event);
-    // The config follows on the port, as content/bootstrap.js sends it.
-    pair.local.postMessage({
-      type: 'SS_CONFIG',
+    // B01: config is delivered by the worker with a keyed proof, not over the
+    // page-observable port.
+    const payload = {
       protocol: 1,
       config: payloadConfig || config || CONFIG,
       seed: seed === undefined ? SEED : seed
-    });
+    };
+    const deliver = (innerGlobal as any).ssDeliverPageHooks;
+    if (typeof deliver === 'function') deliver(payload, mainConfigProof(payload));
   };
   return {
     sandbox,
@@ -2632,6 +2635,53 @@ export async function run (h) {
     h.assert('IMP-16: the genuine handshake still lands after a forged one',
       forged.logs.indexOf('[shapeshift][page] All hooks installed successfully') !== -1,
       'the forged message consumed the latch: ' + JSON.stringify(forged.logs.slice(-3)));
+  }
+
+  // =========================================================================
+  // B01: the page can steal the transferred port and call the exposed MAIN
+  // receiver, but cannot produce the keyed SHA-256 proof. A forged port config
+  // or receiver call leaves the install latch free for the genuine delivery.
+  // =========================================================================
+  {
+    const realm = installInjector(h.ROOT);
+    const pair = makePortPair();
+    realm.sandbox.__onmessage({
+      source: realm.innerGlobal,
+      origin: realm.sandbox.location.origin,
+      data: { type: 'SS_INIT_PAGE_HOOKS', protocol: 1 },
+      ports: [pair.remote]
+    });
+    pair.local.postMessage({
+      type: 'SS_CONFIG',
+      protocol: 1,
+      config: completeConfig({ debug: true }),
+      seed: SEED
+    });
+    const payload = {
+      protocol: 1,
+      config: completeConfig({ debug: true }),
+      seed: SEED
+    };
+    const refused = realm.innerGlobal.ssDeliverPageHooks(payload, '0'.repeat(64));
+    h.assert('B01: forged port config and a forged receiver proof cannot latch the install',
+      refused && refused.accepted === false && refused.reason === 'proof' &&
+      realm.logs.indexOf('[shapeshift][page] All hooks installed successfully') === -1 &&
+      realm.logs.filter((line) => line.indexOf('Initializing page-world hooks') !== -1).length === 0,
+      'forged delivery was accepted: ' + JSON.stringify(refused));
+    realm.dispatch();
+    h.assert('B01: the genuine signed delivery still installs after forgery',
+      realm.logs.indexOf('[shapeshift][page] All hooks installed successfully') !== -1,
+      'forged receiver call consumed the latch: ' + JSON.stringify(realm.logs.slice(-3)));
+    // Reordered keys inside a nested config object must not invalidate the
+    // proof: Chromium's message/executeScript transport is free to reorder them.
+    const nestedRealm = installInjector(h.ROOT);
+    const nestedConfig = completeConfig({ debug: true, nestedProof: { b: 2, a: 1 } as any });
+    const ordered = Object.assign({}, nestedConfig, { nestedProof: { a: 1, b: 2 } });
+    const nestedPayload = { protocol: 1, config: ordered as any, seed: SEED };
+    const nestedResult = nestedRealm.innerGlobal.ssDeliverPageHooks(nestedPayload, mainConfigProof(nestedPayload));
+    h.assert('B01: nested key order does not change the config proof', nestedResult.accepted === true,
+      JSON.stringify(nestedResult));
+
   }
 
   // =========================================================================
@@ -5484,12 +5534,15 @@ export async function run (h) {
     // guards stay where they are: the first also short-circuits on a missing
     // MessageChannel, the retry does not.
     const bootstrapCode = stripJsComments(h.read('content/bootstrap.js'));
-    h.assert('the SS_CONFIG payload is built once and sent by both bridge sites',
-      count(bootstrapCode, "type: 'SS_CONFIG'") === 1 &&
-      count(bootstrapCode, 'openMainBridge(buildConfigMessage())') === 2 &&
-      count(bootstrapCode, 'typeof MessageChannel') === 1,
-      'configLiteral=' + count(bootstrapCode, "type: 'SS_CONFIG'") +
-        ' bridgeCalls=' + count(bootstrapCode, 'openMainBridge(buildConfigMessage())'));
+    const trustSrc = h.read('core/trust.js');
+    h.assert('the signed config payload is built once and delivered through the worker',
+      count(bootstrapCode, 'globalThis.ssSignMainConfig(trustedPayload)') === 1 &&
+      count(bootstrapCode, 'openMainBridge()') === 2 &&
+      count(bootstrapCode, "type: 'SS_DELIVER_MAIN_CONFIG'") === 1 &&
+      !bootstrapCode.includes("type: 'SS_CONFIG'") &&
+      trustSrc.includes('ss-main-config-v1:'),
+      'signCalls=' + count(bootstrapCode, 'ssSignMainConfig(trustedPayload)') +
+        ' bridgeCalls=' + count(bootstrapCode, 'openMainBridge()'));
     // This suite: the realm toString probe (define non-enumerably, read inside
     // the realm, delete in a `finally`) used to exist as five copies - three
     // named helpers and two inline blocks - spelled with `w`, `gw` or `realm`.

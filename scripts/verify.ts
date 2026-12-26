@@ -1708,15 +1708,14 @@ injectorCode.includes("event.data.protocol !== 1") && bootstrapSrc.includes('pro
   ? ok('init payload is protocol-tagged on both sides')
   : fail('init payload is protocol-tagged on both sides', 'protocol tag missing or mismatched');
 
-// The latch must be flipped AFTER sanitizeConfig() and the seed check, else a
-// malformed first message locks out the genuine one (P0 1.6).
-// IMP-16: the payload arrives on the transferred port, so the sanitize call
-// reads `data.config` rather than `event.data.config`.
+// B01: the latch must flip AFTER the proof check and config validation, so a
+// malformed or page-forged delivery cannot lock out the genuine one.
 const latchAt = injectorCode.indexOf('ssInitialized = true;');
-const sanitizeAt = injectorCode.indexOf('sanitizeConfig(data.config)');
-latchAt > sanitizeAt && sanitizeAt !== -1
-  ? ok('the one-shot latch flips only after the payload validates')
-  : fail('the one-shot latch flips only after the payload validates', 'ssInitialized is set before validation');
+const sanitizeAt = injectorCode.indexOf('sanitizeConfig(payload.config)');
+const proofAt = injectorCode.indexOf('proof !== mainConfigProof(payload)');
+latchAt > sanitizeAt && sanitizeAt !== -1 && proofAt !== -1 && latchAt > proofAt
+  ? ok('the one-shot latch flips only after proof and payload validation')
+  : fail('the one-shot latch flips only after proof and payload validation', 'ssInitialized is set before validation');
 
 injectorCode.includes('function sanitizeConfig') && injectorCode.includes('CONFIG_GROUP_BOUNDS')
   ? ok('the init payload is whitelisted, not merged')
