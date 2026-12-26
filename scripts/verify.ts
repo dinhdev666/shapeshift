@@ -22,6 +22,7 @@ import { stripJsComments, stripLineComments } from './lib/source-scan.ts';
 import { callArgs, forEachAliasPair } from './lib/source-scan.ts';
 import { RUNTIME_DIRS } from './lib/emit.ts';
 import { buildInputs, staleBuildFiles } from './lib/staleness.ts';
+import { globalWrites, nonEnumerableGlobals, validatesBeforeLatch } from './lib/ast-contracts.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const LINT = process.argv.includes('--lint');
@@ -1710,10 +1711,11 @@ injectorCode.includes("event.data.protocol !== 1") && bootstrapSrc.includes('pro
 
 // B01: the latch must flip AFTER the proof check and config validation, so a
 // malformed or page-forged delivery cannot lock out the genuine one.
-const latchAt = injectorCode.indexOf('ssInitialized = true;');
-const sanitizeAt = injectorCode.indexOf('sanitizeConfig(payload.config)');
-const proofAt = injectorCode.indexOf('proof !== mainConfigProof(payload)');
-latchAt > sanitizeAt && sanitizeAt !== -1 && proofAt !== -1 && latchAt > proofAt
+// I04: structural ordering check on the receiver AST rather than substring
+// offsets, so local renames and comment edits cannot break or fool the gate.
+const latchSafe = validatesBeforeLatch(injectorSrc, 'acceptTrustedMainConfig',
+  'ssInitialized', ['sanitizeConfig', 'mainConfigProof']);
+latchSafe
   ? ok('the one-shot latch flips only after proof and payload validation')
   : fail('the one-shot latch flips only after proof and payload validation', 'ssInitialized is set before validation');
 
@@ -1929,16 +1931,14 @@ if (existsSync(join(ROOT, 'core/global-types.d.ts'))) {
   while ((dm = declRe.exec(typesCode)) !== null) {
     if (declared.indexOf(dm[1]) === -1) declared.push(dm[1]);
   }
-  const assigned = [];
-  // The sources are `.ts` now; the published names are the same identifiers.
+  const assigned: string[] = [];
+  // I04: ask the TypeScript AST which globals core/ publishes instead of
+  // matching one source spelling. This accepts assignment and defineProperty.
   readdirSync(join(ROOT, 'core')).forEach((entry) => {
     if (!entry.endsWith('.ts') || entry.endsWith('.d.ts')) return;
-    const code = dropComments(text(join(ROOT, 'core', entry)));
-    const re = /globalThis\.(ss[A-Za-z0-9]*)\s*=/g;
-    let am;
-    while ((am = re.exec(code)) !== null) {
-      if (assigned.indexOf(am[1]) === -1) assigned.push(am[1]);
-    }
+    globalWrites(text(join(ROOT, 'core', entry)), entry).forEach((name) => {
+      if (name.indexOf('ss') === 0 && assigned.indexOf(name) === -1) assigned.push(name);
+    });
   });
   // The globals the ISOLATED world and the MAIN world publish but that live
   // outside core/, so core/ has nothing to assign them from.
@@ -2667,18 +2667,27 @@ legacyHits.length === 0 ? ok('no legacy fp* identifiers') : fail('no legacy fp* 
 // core/stealth.js was a partial enumeration that drifted silently - each helper
 // added after it was written stayed enumerable. Derive the names the runtime
 // actually assigns and require each to be concealed.
-const ASSIGN_RE = /globalThis\.(ss[A-Za-z0-9_]*)\s*=/g;
-const assigned = new Set();
+// I04: use the AST walker so formatting, quoted property names and
+// Object.defineProperty sites are understood without brittle text searches.
+const assigned = new Set<string>();
 jsFiles.forEach((file) => {
   if (file.endsWith('stealth.js')) return;
-  const src = text(file);
-  let m;
-  while ((m = ASSIGN_RE.exec(src)) !== null) assigned.add(m[1]);
+  globalWrites(text(file), file).forEach((name) => {
+    if (name.indexOf('ss') === 0) assigned.add(name);
+  });
 });
 const stealthSrc = text(rt('core/stealth.js'));
+// I04: the AST also recognises objects that call defineProperty(globalThis,
+// name, { enumerable: false }) directly. These are concealed at their source
+// site even when the central stealth list does not repeat the name.
+const inlineConcealed = new Set<string>();
+jsFiles.forEach((file) => {
+  nonEnumerableGlobals(text(file), file).forEach((name) => inlineConcealed.add(name));
+});
 const leaked = [];
 assigned.forEach((name) => {
   if (stealthSrc.indexOf("'" + name + "'") !== -1) return;
+  if (inlineConcealed.has(name)) return;
   const at = Math.max(stealthSrc.indexOf('globalThis, "' + name + '"'), stealthSrc.indexOf("globalThis, '" + name + "'"));
   if (at !== -1 && stealthSrc.slice(at, at + 400).indexOf('enumerable: false') !== -1) return;
   leaked.push(name);
