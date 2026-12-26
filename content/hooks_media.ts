@@ -62,7 +62,7 @@
     const codecRecords = new Map();
     function codecRecordFor (type) {
       const text = typeof type === 'string' ? type : String(type);
-      let family = null;
+      let family: string | null = null;
       for (let i = 0; i < CODEC_FAMILIES.length; i++) {
         if (text.indexOf(CODEC_FAMILIES[i]) !== -1) { family = CODEC_FAMILIES[i]; break; }
       }
@@ -70,7 +70,7 @@
       let record = codecRecords.get(family);
       if (!record) {
         const h = hashString ? hashString(seed + ':codec:' + family) : 0;
-        record = { family: family, claimsSupport: hashString ? h % 5 === 0 : false };
+        record = { family: family, claimsSupport: typeof hashString === 'function' ? h % 5 === 0 : false };
         codecRecords.set(family, record);
       }
       return record;

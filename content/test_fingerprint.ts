@@ -353,10 +353,10 @@
   async function testFingerprintReport (samples?: Record<string, unknown>) {
     const overrides = samples || {};
     const parts: Record<string, string> = {};
-    const warnings = [];
+    const warnings: string[] = [];
     // IMP-85: the ids whose sample came from a MAIN-world-patched surface, so the
     // reader can tell an ISOLATED digest part from a page-world one.
-    const mainWorldOnly = [];
+    const mainWorldOnly: string[] = [];
     // The collected samples stay LOCAL: the argument is the caller's override map
     // and must not be written through.
     const collected: Record<string, unknown> = {};

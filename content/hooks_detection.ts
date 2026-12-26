@@ -54,7 +54,7 @@
     // still sum to exactly the reported total. Mirrors the MAIN-world rule.
     function scaleUsageDetails (details, usage) {
       const scaled = Object.assign({}, details);
-      const keys = [];
+      const keys: string[] = [];
       let realTotal = 0;
       for (const key in details) {
         if (!Object.prototype.hasOwnProperty.call(details, key)) continue;
@@ -66,7 +66,7 @@
       }
       if (keys.length === 0) return scaled;
       const ratio = realTotal > 0 ? usage / realTotal : 0;
-      const remainders = [];
+      const remainders: Array<{ key: string; remainder: number }> = [];
       let summed = 0;
       for (let k = 0; k < keys.length; k++) {
         const key = keys[k];
@@ -199,9 +199,9 @@
             if (out.usage !== undefined) {
               const normalizedUsage = normalizeUsage(out.usage, normalizedQuota);
               out.usage = normalizedUsage;
-              if (out.usageDetails && typeof out.usageDetails === 'object' &&
-                  !Array.isArray(out.usageDetails)) {
-                out.usageDetails = scaleUsageDetails(out.usageDetails, normalizedUsage);
+              if ((out as any).usageDetails && typeof (out as any).usageDetails === 'object' &&
+                  !Array.isArray((out as any).usageDetails)) {
+                (out as any).usageDetails = scaleUsageDetails((out as any).usageDetails, normalizedUsage);
               }
             }
 

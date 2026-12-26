@@ -81,7 +81,7 @@
       // Not supported (older Chrome) or blocked: fall through to the walk.
     }
 
-    const ancestors = [];
+    const ancestors: Window[] = [];
     try { if (window.parent && window.parent !== window) ancestors.push(window.parent); } catch (_) { }
     try { if (window.top && window.top !== window && window.top !== window.parent) ancestors.push(window.top); } catch (_) { }
     for (let i = 0; i < ancestors.length; i++) {
@@ -304,8 +304,8 @@
     // different answer is possible (the referrer can be gone, the parent
     // detached), and then the diagnostic named an origin the seed was never
     // derived from, which is the one field a reader uses to reproduce the bug.
-    let resolvedScope = null;
-    let originOverrides = null;
+    let resolvedScope: string | null = null;
+    let originOverrides: { persona: string | null; noiseOverrides: Record<string, any> | null } | null = null;
     try {
       const getSalt = globalThis.ssGetSalt;
       const loadConfig = globalThis.ssLoadConfig;
@@ -347,7 +347,7 @@
       // IMP-01: one resolved scope for this frame, used for the salt, the seed,
       // the pause check and the MAIN-world handshake, so the ISOLATED and MAIN
       // worlds cannot end up on two different origins inside the same frame.
-      const scope = resolveScope();
+      const scope = resolveScope() as string;
       resolvedScope = scope;
 
       // GAP-92: `<all_urls>` matches `file://` documents, which used to run the
@@ -356,7 +356,7 @@
       // document has no origin to salt and no user-facing protection to offer,
       // so stop before deriving - and write NO diagnostic, because a clean
       // badge is the honest signal for a surface that never ran.
-      let docOrigin = null;
+      let docOrigin: string | null = null;
       try { docOrigin = typeof location !== 'undefined' ? location.origin : null; } catch (_) { docOrigin = null; }
       if (docOrigin && docOrigin !== 'null' && !/^https?:\/\//.test(docOrigin)) {
         if (config.debug) console.log('[shapeshift][bootstrap] Non-http(s) document; skipping derivation');
@@ -626,7 +626,7 @@
       const uniformNoise = (scale = 1) => (noisePrng() - 0.5) * scale;
 
       // Gaussian/Normal noise distribution (Box-Muller transform)
-      let spareGaussian = null;
+      let spareGaussian: number | null = null;
       const gaussianNoise = (mean = 0, stddev = 1) => {
         if (spareGaussian !== null) {
           const value = spareGaussian;

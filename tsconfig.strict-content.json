@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitThis": false,
+    "strictBindCallApply": false
+  },
+  "include": ["content/**/*.ts", "core/global-types.d.ts"],
+  "exclude": ["dist/", "build/", "node_modules/"]
+}
