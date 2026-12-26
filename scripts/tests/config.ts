@@ -1444,7 +1444,6 @@ export async function run (h) {
         }
       };
       const box: any = {
-        ssBumpSeedEpoch: () => { box.__bumps = (box.__bumps || 0) + 1; },
         crypto: {
           getRandomValues: (arr) => {
             randomCalls += 1;
@@ -1505,8 +1504,8 @@ export async function run (h) {
     globalChange.listeners[0]({ ss_salt: { oldValue: validSalt, newValue: nextGlobal } }, 'local');
     const after = await globalChange.box.ssGetSalt('https://a.test');
     const fresh = await makeSaltRealm({ store: { ss_salt: nextGlobal } }).box.ssGetSalt('https://a.test');
-    h.assert('BUG-13: a global salt change evicts cached derived scoped salts',
-      before !== after && after === fresh && (globalChange.box.__bumps || 0) >= 1,
-      JSON.stringify({ before, after, fresh, bumps: globalChange.box.__bumps }));
+  h.assert('BUG-13: a global salt change evicts cached derived scoped salts',
+      before !== after && after === fresh,
+      JSON.stringify({ before, after, fresh }));
   }
 }

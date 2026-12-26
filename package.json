@@ -42,6 +42,7 @@
     "prepare": "node --import tsx scripts/install-hooks.ts",
     "lint:eslint": "pnpm run compile && eslint .",
     "lint:prettier": "prettier --check .",
+    "lint:docs": "node --import tsx scripts/check-doc-links.ts",
     "lint:commits": "node --import tsx scripts/commit-msg.ts --all",
     "format": "prettier --write .",
     "dev": "node --import tsx scripts/watch.ts",

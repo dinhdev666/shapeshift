@@ -50,12 +50,17 @@
    * @returns {number} Unsigned 32-bit hash of the length-prefixed tuple.
    */
   function mixString (...parts: unknown[]): number {
-    let out = '';
+    // I07: fold each length-prefixed part straight into the running FNV state.
+    // This produces the byte-identical result of hashing the concatenation,
+    // without allocating a growing intermediate string on every KDF round.
+    let state = FNV_OFFSET;
     for (const part of parts) {
       const s = String(part);
-      out += s.length + ':' + s + '|';
+      state = fnvUpdate(state, s.length + ':');
+      state = fnvUpdate(state, s);
+      state = fnvUpdate(state, '|');
     }
-    return hashString(out);
+    return state >>> 0;
   }
 
   // A config typo used to reach the derivation loop verbatim: a negative,
@@ -179,18 +184,6 @@
     return deriveSeed(baseSalt, origin);
   }
 
-  // P2 7.1 (seed epoch): a config or salt change used to leave every already
-  // installed hook on a seed derived from the OLD inputs. A monotonic epoch is
-  // the obvious observation point for "the derivation inputs moved".
-  //
-  // The epoch is a SIGNAL only: core/config.js and core/salts.js bump it, and a
-  // page picks its new identity up on the next navigation (bootstrap re-derives
-  // the seed per document), not on an already-installed hook. Nothing reads the
-  // counter itself, so only the bump is published - wiring the re-derive is a
-  // hook-level change; until then, treat rotation as needing a reload.
-  let seedEpoch: number = 1;
-  function bumpSeedEpoch (): number { seedEpoch += 1; return seedEpoch; }
-
   // Async KDF entry point. The call sites await it, so it stays a promise - but
   // it resolves to EXACTLY deriveStrongSeed's value for every tuple.
   //
@@ -216,7 +209,6 @@
   globalThis.ssDeriveStrongSeedAsync = deriveStrongSeedAsync;
   globalThis.ssDeriveSurfaceSeedAsync = deriveSurfaceSeedAsync;
 
-  globalThis.ssBumpSeedEpoch = bumpSeedEpoch;
   globalThis.ssHashString = hashString;
   globalThis.ssMixString = mixString;
   globalThis.ssClampIterations = clampIterations;

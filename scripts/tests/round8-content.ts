@@ -417,7 +417,12 @@ export async function run (h: SuiteHost) {
       navigator: { hardwareConcurrency: 8, deviceMemory: 8, languages: ['en-US'], platform: 'p', userAgent: 'ua', maxTouchPoints: 0 },
       audio: [0.1, 0.2, 0.3, 0.4, 0.5],
       fonts: { size: 3, checkArial: true, measureArial: 42 },
-      media: { hasMediaSource: true, mp4: true, webm: false }
+      media: { hasMediaSource: true, mp4: true, webm: false },
+      webrtc: { hasRTCPeerConnection: true, hasGetUserMedia: true },
+      sensors: { onLine: true, effectiveType: '4g', deviceMemory: 8, hardwareConcurrency: 8 },
+      touch: { maxTouchPoints: 0, ontouchstart: false },
+      detection: { hidden: false, visibilityState: 'visible', hasStorageEstimate: true },
+      geolocation: { hasGeolocation: true }
     };
     top.sandbox.__pinned = pinned;
     const requests: string[][] = [];
@@ -435,7 +440,7 @@ export async function run (h: SuiteHost) {
     inVm(top.sandbox, h.read('content/test_fingerprint.js'), 'test_fingerprint.js');
     const report = await inVm<Promise<any>>(top.sandbox,
       'globalThis.ssTestFingerprintReport(globalThis.__pinned)');
-    const ids = ['canvas', 'webgl', 'screen', 'timezone', 'useragent', 'navigator', 'audio', 'fonts', 'media'];
+    const ids = ['canvas', 'webgl', 'screen', 'timezone', 'useragent', 'navigator', 'audio', 'fonts', 'media', 'webrtc', 'sensors', 'touch', 'detection', 'geolocation'];
     h.assert('BUG-15: the late-injected self-test resolves the stable request and gets verdicts',
       requests.length === 1 && JSON.stringify(requests[0]) === JSON.stringify(ids) &&
       ids.every((id) => report.mainWorld[id] === 'match'),

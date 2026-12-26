@@ -1373,13 +1373,6 @@
         configRevision(changes.ssConfig.newValue) === adoptedRevision;
       suppressSyncMirror = false;
       adoptedRevision = null;
-      // P2 7.1 (seed epoch): the epoch is the single observer of "the
-      // derivation inputs moved". It was defined in core/hash.js but never
-      // bumped anywhere, so a hook that recorded the epoch it derived under
-      // would have waited forever. A config edit changes which surfaces are on
-      // and with what magnitude, so it must advance the epoch before the new
-      // config is published.
-      if (typeof globalThis.ssBumpSeedEpoch === 'function') globalThis.ssBumpSeedEpoch();
       // Every frame still reloads its live config (that is the P2 fix), but only
       // the mirror below is gated - see ownsSyncMirror.
       globalThis.ssLoadConfig().catch(() => {});
