@@ -131,11 +131,11 @@ function roundRectSdf (px, py, hw, hh, r) {
   return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - r;
 }
 
-// Rotate the sample into the frame's local axes, then measure the square.
-function frameSdf (px, py, half, r) {
-  const a = (-MARK.square.rotation * Math.PI) / 180;
-  const dx = px - MARK.size;
-  const dy = py - MARK.size;
+// Rotate the sample into a pane's local axes, then measure the rounded square.
+function paneSdf (px, py, cx, cy, half, r, rotation) {
+  const a = (-rotation * Math.PI) / 180;
+  const dx = px - cx;
+  const dy = py - cy;
   const lx = dx * Math.cos(a) - dy * Math.sin(a);
   const ly = dx * Math.sin(a) + dy * Math.cos(a);
   return roundRectSdf(lx, ly, half, half, r);
@@ -152,12 +152,13 @@ function drawIcon (size) {
   const tileR = size * MARK.tileRadiusRatio;
   const half = size / 2;
 
-  const s = MARK.square;
-  const outerHalf = s.half + MARK.stroke / 2;
-  const innerHalf = s.half - MARK.stroke / 2;
-  const outerR = s.radius + MARK.stroke / 2;
-  const innerR = Math.max(s.radius - MARK.stroke / 2, 0.2);
-  const prism = MARK.prism;
+  const pane = MARK.pane;
+  const outerHalf = pane.half + MARK.stroke / 2;
+  const innerHalf = pane.half - MARK.stroke / 2;
+  const outerR = pane.radius + MARK.stroke / 2;
+  const innerR = Math.max(pane.radius - MARK.stroke / 2, 0.2);
+  const backC = MARK.size - pane.offset;
+  const frontC = MARK.size + pane.offset;
   const coreR = MARK.core.r;
 
   // The SVG gradient runs corner to corner across (4,4)-(28,28).
@@ -174,38 +175,42 @@ function drawIcon (size) {
 
       // Base: --bg-0 lifted along the diagonal so the tile never reads flat.
       const t = (x + y) / (2 * size);
-      let r = mix(0x07, 0x0D, t);
-      let g = mix(0x0A, 0x12, t);
+      let r = mix(0x07, 0x0d, t);
+      let g = mix(0x0a, 0x12, t);
       let b = mix(0x17, 0x24, t);
 
       const ux = (x + 0.5) / unit;
       const uy = (y + 0.5) / unit;
       const ramp = (ux + uy - 8) / rampSpan;
+      const [ar, ag, ab] = aurora(ramp);
+      const blend = (layerAlpha) => {
+        const k = Math.max(0, Math.min(1, layerAlpha));
+        r = mix(r, ar, k);
+        g = mix(g, ag, k);
+        b = mix(b, ab, k);
+      };
 
-      // Frame = outer rounded square minus the inner one, matching the SVG
-      // stroke centred on the path.
-      const ring = Math.max(0,
-        coverage(frameSdf(ux, uy, outerHalf, outerR) * unit) -
-        coverage(frameSdf(ux, uy, innerHalf, innerR) * unit));
-      const prismFill = coverage(frameSdf(ux, uy, prism.half, prism.radius) * unit);
+      // Back pane: faint glass fill plus a crisp outline, matching the SVG.
+      const backFill = coverage(paneSdf(ux, uy, backC, backC, pane.half, pane.radius, pane.rotation) * unit);
+      const backRing = Math.max(0,
+        coverage(paneSdf(ux, uy, backC, backC, outerHalf, outerR, pane.rotation) * unit) -
+        coverage(paneSdf(ux, uy, backC, backC, innerHalf, innerR, pane.rotation) * unit));
+      if (backFill > 0) blend(backFill * MARK.backFill);
+      if (backRing > 0) blend(backRing);
+
+      // Front pane: solid frosted glass over the back pane.
+      const frontFill = coverage(paneSdf(ux, uy, frontC, frontC, pane.half, pane.radius, pane.rotation) * unit);
+      if (frontFill > 0) blend(frontFill * MARK.frontFill);
+
+      // Bright core at the overlap.
       const core = coverage((Math.hypot(ux - MARK.size, uy - MARK.size) - coreR) * unit);
-      const glyph = Math.max(ring, prismFill * 0.82, core);
+      if (core > 0) blend(core * 0.96);
 
-      if (glyph > 0) {
-        const [ar, ag, ab] = aurora(ramp);
-        r = mix(r, ar, glyph);
-        g = mix(g, ag, glyph);
-        b = mix(b, ab, glyph);
-      } else if (size >= 48) {
+      if (backFill + backRing + frontFill + core < 0.001 && size >= 48) {
         // Faint aurora bloom behind the mark. Skipped on the toolbar sizes,
         // where it only muddies the 16 px silhouette.
         const bloom = Math.max(0, 1 - Math.hypot(ux - MARK.size, uy - MARK.size) / 15) ** 2 * 0.16;
-        if (bloom > 0) {
-          const [ar, ag, ab] = aurora(ramp);
-          r = mix(r, ar, bloom);
-          g = mix(g, ag, bloom);
-          b = mix(b, ab, bloom);
-        }
+        if (bloom > 0) blend(bloom);
       }
 
       rgba[i] = Math.round(r);

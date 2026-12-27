@@ -3549,10 +3549,13 @@ section('brand unification');
 const brand = await import('./lib/brand-spec.ts');
 const parts = brand.markParts();
 const geometry = [
-  parts.transform,
+  parts.backTransform,
+  parts.frontTransform,
   parts.rect,
   parts.circle,
-  `stroke-width="${brand.MARK.stroke}"`
+  `stroke-width="${brand.MARK.stroke}"`,
+  `fill-opacity="${brand.MARK.backFill}"`,
+  `fill-opacity="${brand.MARK.frontFill}"`
 ];
 const surfaces = [
   ['popup/popup.html', 'ssMarkPopup', 'ssRingPopup'],
@@ -3625,7 +3628,7 @@ if (stopSignature(firstStops) !== stopSignature(secondStops)) {
   if (!text(join(ROOT, rel)).includes(`url(#${id})`)) brandFails.push(rel + ' url(#' + id + ')');
 });
 // Retired concepts, palettes and geometry must not come back.
-const retired = ['#46e3d0', '#7c8cff', 'x="5.2"', 'width="21.6"', 'x="12.6"', 'x="4.4"', 'x="13.4"', 'rx="7"', 'rx="3.6"'];
+const retired = ['#46e3d0', '#7c8cff', 'x="5.2"', 'width="21.6"', 'x="12.6"', 'x="4.4"', 'x="13.4"', 'rx="7"', 'rx="3.6"', 'x="6.6"', 'width="18.8"', 'x="11.6"', 'width="8.8"'];
 ['popup/popup.html', 'options/options.html'].forEach((rel) => {
   const html = text(join(ROOT, rel));
   retired.forEach((needle) => { if (html.includes(needle)) brandFails.push(rel + ' retired ' + needle); });

@@ -43,7 +43,7 @@ declare global {
   var ssThemeResolve: (preference?: 'system' | 'light' | 'dark') => 'light' | 'dark';
   var ssThemeApply: (preference?: 'system' | 'light' | 'dark') => 'light' | 'dark';
   var ssThemeSet: (preference: string) => void;
-  var ssThemeInit: (select?: HTMLSelectElement | null) => void;
+  var ssThemeInit: (control?: Element | null) => void;
 }
 
 export {};
