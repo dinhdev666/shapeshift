@@ -11,10 +11,10 @@
   <div class="aurora" aria-hidden="true"><span class="blob b1"></span><span class="blob b2"></span><span class="blob b3"></span></div>
 
   <div class="app">
-    <aside class="sidebar">
-      <div class="side-brand">
+    <header class="commandbar">
+      <div class="brand">
         <span class="mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="23" height="23" fill="none">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
             <defs>
               <linearGradient id="ssMarkOptions" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
                 <stop offset="0" stop-color="var(--ring-teal)"/>
@@ -27,16 +27,12 @@
                 <stop offset="1" stop-color="var(--ring-violet)"/>
               </linearGradient>
             </defs>
-            <g transform="rotate(45 16 16)">
-              <rect x="6.6" y="6.6" width="18.8" height="18.8" rx="5.4" stroke="url(#ssMarkOptions)" stroke-width="1.8"/>
-            </g>
-            <g transform="rotate(45 16 16)">
-              <rect x="11.6" y="11.6" width="8.8" height="8.8" rx="2.2" fill="url(#ssMarkOptions)" fill-opacity=".82"/>
-            </g>
-            <circle cx="16" cy="16" r="1.7" fill="url(#ssMarkOptions)"/>
+            <g transform="translate(12.8 12.8) rotate(45)"><rect x="-7" y="-7" width="14" height="14" rx="4" fill="url(#ssMarkOptions)" fill-opacity="0.26" stroke="url(#ssMarkOptions)" stroke-width="1.7"/></g>
+            <g transform="translate(19.2 19.2) rotate(45)"><rect x="-7" y="-7" width="14" height="14" rx="4" fill="url(#ssMarkOptions)" fill-opacity="0.78"/></g>
+            <circle cx="16" cy="16" r="1.9" fill="url(#ssMarkOptions)"/>
           </svg>
         </span>
-        <div><strong>ShapeShift</strong><span>control room</span></div>
+        <div class="brand-text"><strong>ShapeShift</strong><span>Command deck</span></div>
       </div>
 
       <nav class="nav" id="nav" role="tablist" aria-label="Settings sections">
@@ -49,28 +45,32 @@
         <button type="button" class="nav-item" id="tab-about" data-panel="about" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1"><span class="nav-dot"></span>About</button>
       </nav>
 
-      <div class="side-foot">
-        <select id="themeSelect" class="theme-select" aria-label="Color theme" title="Color theme">
-          <option value="system">System theme</option>
-          <option value="light">Light theme</option>
-          <option value="dark">Dark theme</option>
-        </select>
-        <span id="sideStatus" role="status" aria-live="polite">All changes saved</span>
+      <div class="topbar-actions">
+        <div class="theme-seg" id="themeSeg" role="group" aria-label="Color theme">
+          <button class="theme-seg-btn" data-theme-set="system" type="button" aria-pressed="true" title="System theme">
+            <svg class="theme-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.4"/><path d="M12 3.6a8.4 8.4 0 0 1 0 16.8Z" fill="currentColor" stroke="none"/></svg><span>Auto</span>
+          </button>
+          <button class="theme-seg-btn" data-theme-set="light" type="button" aria-pressed="false" title="Light theme">
+            <svg class="theme-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.4v2.2M12 19.4v2.2M21.6 12h-2.2M4.6 12H2.4M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6M18.8 18.8l-1.6-1.6M6.8 6.8 5.2 5.2"/></svg><span>Light</span>
+          </button>
+          <button class="theme-seg-btn" data-theme-set="dark" type="button" aria-pressed="false" title="Dark theme">
+            <svg class="theme-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20 14.6A8.6 8.6 0 1 1 9.4 4a7 7 0 0 0 10.6 10.6Z"/></svg><span>Dark</span>
+          </button>
+        </div>
+        <button class="btn ghost" id="resetAllBtn" type="button">Reset all</button>
+        <button class="btn ghost" id="discardBtn" type="button" disabled>Discard changes</button>
+        <button class="btn primary" id="saveBtn" type="button">Save changes</button>
       </div>
-    </aside>
+    </header>
 
     <main class="main">
-      <header class="topbar">
-        <div role="status" aria-live="polite">
+      <div class="page-head">
+        <div class="page-title" role="status" aria-live="polite">
           <h1 id="panelTitle">Overview</h1>
           <p id="panelSub">Control how ShapeShift reshapes your fingerprint.</p>
         </div>
-        <div class="topbar-actions">
-          <button class="btn ghost" id="resetAllBtn" type="button">Reset all</button>
-          <button class="btn ghost" id="discardBtn" type="button" disabled>Discard changes</button>
-          <button class="btn primary" id="saveBtn" type="button">Save changes</button>
-        </div>
-      </header>
+        <span class="save-status" id="sideStatus" role="status" aria-live="polite">All changes saved</span>
+      </div>
 
       <section class="panel active" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
         <div class="hero-card">

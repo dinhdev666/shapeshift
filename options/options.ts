@@ -3147,7 +3147,12 @@ function installSettingsFilter(): void {
   input.placeholder = 'Filter settings';
   input.setAttribute('aria-label', 'Filter settings');
   wrap.appendChild(input);
-  nav.parentElement.insertBefore(wrap, nav.nextSibling);
+  // The filter belongs with the page title, not inside the pill bar or the
+  // save actions: the shell gives every pane one search field above its content.
+  const host = document.querySelector('.page-head');
+  const status = document.getElementById('sideStatus');
+  if (host) host.insertBefore(wrap, status);
+  else nav.parentElement.insertBefore(wrap, nav.nextSibling);
   input.type = 'text';
   input.addEventListener('input', function () { applySettingsFilter(input.value); });
 }
@@ -3655,7 +3660,7 @@ function applyExternalConfig(newValue) {
 // --- live config end ---
 
 async function main() {
-  ssThemeInit(document.getElementById('themeSelect') as HTMLSelectElement | null);
+  ssThemeInit(document.getElementById('themeSeg'));
   // IP-55: the ring's dash length is published by core/config-schema.js
   // (`ssRingCircumference`), so the stylesheet no longer keeps its own copy of
   // the number. The CSS declaration stays as the pre-core fallback; this

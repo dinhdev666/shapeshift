@@ -675,7 +675,7 @@ async function loadRotation (): Promise<void> {
 }
 
 async function main (): Promise<void> {
-  ssThemeInit(document.getElementById('themeSelect') as HTMLSelectElement | null);
+  ssThemeInit(document.getElementById('themeToggle'));
   // IP-55: the ring's dash length is published by core/config-schema.js
   // (`ssRingCircumference`), so the stylesheet no longer keeps its own copy of
   // the number. The CSS declaration stays as the pre-core fallback; this
