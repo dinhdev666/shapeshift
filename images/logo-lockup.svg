@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 468 128" width="468" height="128" fill="none" role="img" aria-labelledby="ssLockupTitle">
+  <title id="ssLockupTitle">ShapeShift</title>
+  <defs>
+    <linearGradient id="ssLockupMark" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset=".52" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="ssLockupTile" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#101a33"/>
+      <stop offset="1" stop-color="#070b16"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="29" fill="url(#ssLockupTile)" stroke="#60a5fa" stroke-opacity=".28"/>
+  <g transform="translate(24 24) scale(2.5)">
+    <g transform="rotate(45 16 16)"><rect x="6.6" y="6.6" width="18.8" height="18.8" rx="5.2" stroke="url(#ssLockupMark)" stroke-width="1.8"/></g>
+    <g transform="rotate(45 16 16)"><rect x="11.6" y="11.6" width="8.8" height="8.8" rx="2.2" fill="url(#ssLockupMark)" fill-opacity=".82"/></g>
+    <circle cx="16" cy="16" r="1.7" fill="url(#ssLockupMark)"/>
+  </g>
+  <text x="142" y="70" font-family="Inter, Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="42" font-weight="680" letter-spacing="-1.2" fill="#f2f6ff">ShapeShift</text>
+  <text x="144" y="97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="560" letter-spacing="3.2" fill="#8fa0c4">FINGERPRINT PRISM</text>
+</svg>

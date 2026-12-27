@@ -129,6 +129,7 @@ function drawIcon (size) {
   const innerHalf = s.half - MARK.stroke / 2;
   const outerR = s.radius + MARK.stroke / 2;
   const innerR = Math.max(s.radius - MARK.stroke / 2, 0.2);
+  const prism = MARK.prism;
   const coreR = MARK.core.r;
 
   // The SVG gradient runs corner to corner across (4,4)-(28,28).
@@ -158,8 +159,9 @@ function drawIcon (size) {
       const ring = Math.max(0,
         coverage(frameSdf(ux, uy, outerHalf, outerR) * unit) -
         coverage(frameSdf(ux, uy, innerHalf, innerR) * unit));
+      const prismFill = coverage(frameSdf(ux, uy, prism.half, prism.radius) * unit);
       const core = coverage((Math.hypot(ux - MARK.size, uy - MARK.size) - coreR) * unit);
-      const glyph = Math.max(ring, core);
+      const glyph = Math.max(ring, prismFill * 0.82, core);
 
       if (glyph > 0) {
         const [ar, ag, ab] = aurora(ramp);

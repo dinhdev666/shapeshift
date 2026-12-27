@@ -3655,6 +3655,7 @@ function applyExternalConfig(newValue) {
 // --- live config end ---
 
 async function main() {
+  ssThemeInit(document.getElementById('themeSelect') as HTMLSelectElement | null);
   // IP-55: the ring's dash length is published by core/config-schema.js
   // (`ssRingCircumference`), so the stylesheet no longer keeps its own copy of
   // the number. The CSS declaration stays as the pre-core fallback; this
