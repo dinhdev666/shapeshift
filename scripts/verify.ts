@@ -3549,91 +3549,43 @@ section('brand unification');
 const brand = await import('./lib/brand-spec.ts');
 const parts = brand.markParts();
 const geometry = [
-  parts.backTransform,
-  parts.frontTransform,
-  parts.rect,
-  `stroke-width="${brand.MARK.stroke}"`,
-  `fill-opacity="${brand.MARK.backFill}"`,
-  `fill-opacity="${brand.MARK.frontFill}"`
+  parts.tile,
+  parts.glyph,
+  parts.stroke,
+  `fill="${brand.MARK.tile.color}"`,
+  `stroke="${brand.MARK.glyph.color}"`
 ];
-const surfaces = [
-  ['popup/popup.html', 'ssMarkPopup', 'ssRingPopup'],
-  ['options/options.html', 'ssMarkOptions', 'ssRingOptions']
-];
-// IP-55: a stop may be written as the literal spec hex OR as a `var(--ring-*)`
-// token, so the aurora ramp moves with the palette instead of carrying a hex
-// inside a markup attribute. The token is resolved through the page's OWN
-// stylesheet, so what is compared is the colour the page actually paints - and
-// the RAW form is compared too, because "unified" means both headers spell the
-// stop the same way, not merely that they happen to resolve to the same hex.
-const cssVars = (rel) => {
-  const vars = new Map();
-  (text(join(ROOT, rel)).match(/^\s*--[a-z0-9-]+\s*:\s*[^;]+;/gm) || []).forEach((line) => {
-    const m = /^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/.exec(line);
-    if (m && !vars.has(m[1])) vars.set(m[1], m[2].trim());
-  });
-  return vars;
-};
-const resolveStop = (raw, vars, depth) => {
-  const value = String(raw).trim();
-  const ref = /^var\(\s*(--[a-z0-9-]+)\s*\)$/.exec(value);
-  if (!ref) return value;
-  if (depth > 8 || !vars.has(ref[1])) return value;
-  return resolveStop(vars.get(ref[1]), vars, depth + 1);
-};
-// offset -> Map(raw stop-color -> resolved colour), across every gradient in the page.
-const pageStops = (rel, vars) => {
-  const stops = new Map();
-  (text(join(ROOT, rel)).match(/offset="[^"]*" stop-color="[^"]*"/g) || []).forEach((tag) => {
-    const m = /^offset="([^"]*)" stop-color="([^"]*)"/.exec(tag);
-    if (!stops.has(m[1])) stops.set(m[1], new Map());
-    stops.get(m[1]).set(m[2], resolveStop(m[2], vars, 0));
-  });
-  return stops;
-};
-const stopSignature = (stops) => brand.AURORA
-  .map((stop) => stop.offset + '=' + [...(stops.get(stop.offset) || new Map())].join('|'))
-  .join(' ');
+const surfaces = ['popup/popup.html', 'options/options.html'];
+// The mark is a flat cobalt tile with a single white S. Both pages must carry
+// the exact canonical geometry and no gradient definitions or neon palette.
+const retiredBrand = ['linearGradient', 'url(#ssMark', 'url(#ssRing', '#5eead4', '#60a5fa', '#a78bfa', '--ring-teal', '--ring-indigo', '--ring-violet'];
 const brandFails = [];
-const brandStops = new Map();
-surfaces.forEach(([rel, markId, ringId]) => {
+surfaces.forEach((rel) => {
   const html = text(join(ROOT, rel));
   geometry.forEach((frag) => { if (!html.includes(frag)) brandFails.push(rel + ' geometry ' + frag); });
-  const vars = cssVars(rel.replace(/\.html$/, '.css'));
-  const stops = pageStops(rel, vars);
-  brandStops.set(rel, stops);
-  brand.AURORA.forEach((stop) => {
-    const forms = stops.get(stop.offset);
-    const resolved = forms ? [...forms.values()] : [];
-    if (!forms || forms.size !== 1 || resolved[0] !== stop.color) {
-      brandFails.push(rel + ' stop ' + stop.offset + ' ' + stop.color +
-        ' (page declares ' + (forms ? [...forms.keys()].join('|') : 'nothing') + ')');
-    }
-  });
-  [markId, ringId].forEach((id) => {
-    if (!html.includes(`id="${id}"`)) brandFails.push(rel + ' gradient ' + id);
-  });
+  retiredBrand.forEach((needle) => { if (html.includes(needle)) brandFails.push(rel + ' retired ' + needle); });
 });
-// Unified means spelled the same way on both pages: a literal hex on one page and
-// a token on the other is the drift this gate exists to catch, even when both
-// resolve to the same colour today.
-const [firstStops, secondStops] = surfaces.map(([rel]) => brandStops.get(rel));
-if (stopSignature(firstStops) !== stopSignature(secondStops)) {
-  brandFails.push('popup/options spell the aurora stops differently: ' +
-    stopSignature(firstStops) + ' vs ' + stopSignature(secondStops));
-}
-// The CSS must reference the ring gradients the HTML defines.
-[['popup/popup.css', 'ssRingPopup'], ['options/options.css', 'ssRingOptions']].forEach(([rel, id]) => {
-  if (!text(join(ROOT, rel)).includes(`url(#${id})`)) brandFails.push(rel + ' url(#' + id + ')');
+// Both stylesheets paint the progress ring with the solid accent token, never a
+// gradient reference, and share the same token vocabulary.
+['popup/popup.css', 'options/options.css'].forEach((rel) => {
+  const css = text(join(ROOT, rel));
+  if (!/\.ring-progress\s*\{[^}]*stroke:\s*var\(--accent\)/.test(css)) brandFails.push(rel + ' ring is not painted from --accent');
+  retiredBrand.forEach((needle) => { if (css.includes(needle)) brandFails.push(rel + ' retired ' + needle); });
 });
+// The generated masters come from the same spec; a hand-edited asset drifts.
+const logoMaster = text(join(ROOT, 'images', 'logo.svg'));
+const expectedLogo = brand.markSvg({ id: 'ssLogo', size: 128 });
+if (!logoMaster.includes(expectedLogo)) brandFails.push('images/logo.svg does not match the canonical mark');
+const lockupMaster = existsSync(join(ROOT, 'images', 'logo-lockup.svg')) ? text(join(ROOT, 'images', 'logo-lockup.svg')) : '';
+if (!lockupMaster.includes(parts.glyph) || !lockupMaster.includes(brand.MARK.tile.color)) brandFails.push('images/logo-lockup.svg does not carry the canonical mark');
 // Retired concepts, palettes and geometry must not come back.
 const retired = ['#46e3d0', '#7c8cff', 'x="5.2"', 'width="21.6"', 'x="12.6"', 'x="4.4"', 'x="13.4"', 'rx="7"', 'rx="3.6"', 'x="6.6"', 'width="18.8"', 'x="11.6"', 'width="8.8"', 'rotate(45)', 'translate(12.8 12.8)', 'translate(19.2 19.2)'];
-['popup/popup.html', 'options/options.html'].forEach((rel) => {
+surfaces.forEach((rel) => {
   const html = text(join(ROOT, rel));
   retired.forEach((needle) => { if (html.includes(needle)) brandFails.push(rel + ' retired ' + needle); });
 });
 brandFails.length === 0
-  ? ok('popup/options/rings share the canonical mark and aurora')
+  ? ok('popup/options share the canonical flat monogram and accent ring')
   : fail('brand mark is unified', brandFails.slice(0, 8).join(', '));
 existsSync(join(ROOT, 'images', 'logo.svg')) ? ok('logo master present') : fail('logo master present');
 // generate-icons.ts writes a 256px store/readme master that manifest.json does

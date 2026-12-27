@@ -1,22 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 468 128" width="468" height="128" fill="none" role="img" aria-labelledby="ssLockupTitle">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 128" width="448" height="128" fill="none" role="img" aria-labelledby="ssLockupTitle">
   <title id="ssLockupTitle">ShapeShift</title>
-  <defs>
-    <linearGradient id="ssLockupMark" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#5eead4"/>
-      <stop offset=".52" stop-color="#60a5fa"/>
-      <stop offset="1" stop-color="#a78bfa"/>
-    </linearGradient>
-    <linearGradient id="ssLockupTile" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#101a33"/>
-      <stop offset="1" stop-color="#070b16"/>
-    </linearGradient>
-  </defs>
-  <rect x="12" y="12" width="104" height="104" rx="29" fill="url(#ssLockupTile)" stroke="#60a5fa" stroke-opacity=".28"/>
-  <g transform="translate(24 24) scale(2.5)">
-    <g transform="translate(11 11)"><rect x="-7.5" y="-7.5" width="15" height="15" rx="4.6" fill="url(#ssLockupMark)" fill-opacity=".16" stroke="url(#ssLockupMark)" stroke-width="2"/></g>
-    <g transform="translate(21 21)"><rect x="-7.5" y="-7.5" width="15" height="15" rx="4.6" fill="url(#ssLockupMark)" fill-opacity=".92" stroke="url(#ssLockupMark)" stroke-width="2"/></g>
+  <g transform="translate(12 12) scale(3.25)">
+    <rect x="0" y="0" width="32" height="32" rx="9" fill="#1d4ed8"/>
+    <path d="M21.6 8.4H13.8a3.9 3.9 0 0 0 0 7.8h4.4a3.9 3.9 0 0 1 0 7.8h-7.8" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <text x="142" y="70" font-family="Inter, Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="42" font-weight="680" letter-spacing="-1.2" fill="#f2f6ff">ShapeShift</text>
-  <text x="144" y="97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="560" letter-spacing="3.2" fill="#8fa0c4">FINGERPRINT SHAPING</text>
+  <text x="140" y="70" font-family="Inter, Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="42" font-weight="700" letter-spacing="-1.2" fill="#0f172a">ShapeShift</text>
+  <text x="142" y="97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="2.4" fill="#475569">FINGERPRINT SHAPING</text>
 </svg>

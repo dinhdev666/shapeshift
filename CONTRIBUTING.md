@@ -119,7 +119,7 @@ _locales/en/                  Message catalog the manifest resolves __MSG_*__ ag
 
 ### UI
 
-The UI is opinionated: deep-space glass, aurora accents, Inter for text, JetBrains Mono for numerics.
+The UI is opinionated: Graphite & Cobalt enterprise glass, a solid cobalt accent (no neon gradients), Inter for text, JetBrains Mono for numerics.
 
 - Reuse the CSS variables in `options/options.css` and `popup/popup.css`. Do not hard-code new hex colors unless you also add a variable.
 - Interactive elements need `:hover`, `:active`, and `:focus-visible` states.

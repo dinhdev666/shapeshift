@@ -2,11 +2,11 @@
 
 <p><img src="images/logo.svg" alt="ShapeShift logo" width="88" height="88"></p>
 
-<img src="screenshot.png" alt="ShapeShift" width="480" height="556">
+<img src="screenshot.png" alt="ShapeShift" width="380" height="600">
 
 **ShapeShift** gives every website a different, stable device fingerprint. It is a Manifest V3 Chromium extension that applies deterministic, per-origin noise to the APIs fingerprinters read. The [Protected surfaces](#protected-surfaces) table below is the list: a surface a page reaches through a `content/hooks_<surface>.ts` installer is covered there, and the surfaces a page reads directly from a native object are patched in the MAIN world as well.
 
-Built from the ground up with a premium control-room interface: deep-space glass, aurora accents, and a live surface readout.
+Built from the ground up with a premium control-room interface: Graphite &amp; Cobalt enterprise glass, a responsive sidebar, and a live surface readout.
 
 - Repository: `git@github.com:dinhdev666/shapeshift.git`
 - Author: **Phạm Văn Định**
