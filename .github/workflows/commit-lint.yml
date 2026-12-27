@@ -157,6 +157,7 @@ jobs:
         env:
           ARGS: ${{ steps.range.outputs.args }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           # The validator is TypeScript, so it runs through tsx (the same
           # `node --import tsx` form package.json uses). The base-branch copy is
@@ -192,8 +193,14 @@ jobs:
           # letting the validator fall back to its own default range.
           read -r -a args <<< "$ARGS" || true
           case "$VALIDATOR" in
-            *.ts) node --import tsx "$VALIDATOR" "${args[@]}" ;;
-            *) node "$VALIDATOR" "${args[@]}" ;;
+            *.ts)
+              node --import tsx "$VALIDATOR" "${args[@]}"
+              node --import tsx "$VALIDATOR" --message "$PR_TITLE"
+              ;;
+            *)
+              node "$VALIDATOR" "${args[@]}"
+              node "$VALIDATOR" --message "$PR_TITLE"
+              ;;
           esac
 
       # The same check for a push, a manual run and everything else, using the

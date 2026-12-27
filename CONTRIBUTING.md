@@ -314,7 +314,9 @@ One scope per commit, from the section 5.3 table: a list such as
 that table into the history.
 
 `.github/workflows/commit-lint.yml` runs the same check in CI over every commit
-a push or a pull request adds. What fails is what the sections above forbid:
+a push or a pull request adds. On a pull request it also validates the pull
+request title, because a squash merge uses that title as the commit subject.
+What fails is what the sections above forbid:
 an unknown or missing type, a scope outside the section 5.3 table or a list of
 them, an uppercase or over-long subject, a trailing period (in any script's
 punctuation), a body that starts on the second line, and a
