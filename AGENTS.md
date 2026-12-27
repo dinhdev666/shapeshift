@@ -94,7 +94,7 @@ never commit them.
 
 ## 5. UI conventions
 
-The UI is intentionally opinionated: deep-space glass, aurora accents, Inter for text and JetBrains Mono for numerics.
+The UI is intentionally opinionated: Graphite & Cobalt enterprise glass (quiet translucent sheets, solid cobalt accent, no neon gradients), Inter for text and JetBrains Mono for numerics.
 
 - Reuse the CSS variables in `options/options.css` and `popup/popup.css` (`--bg-0`, `--surface`, `--stroke`, `--accent`, `--text-dim`, ...). Do not hard-code new hex colors unless you also add a variable.
 - Accent gradient = `linear-gradient(120deg, var(--accent), var(--accent-2))`.

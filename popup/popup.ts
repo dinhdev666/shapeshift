@@ -694,7 +694,11 @@ async function main (): Promise<void> {
   // GAP-33: only an http(s) origin can be protected, so the hero, the switch and
   // the per-site reset all render from that fact instead of from `!!origin`.
   const protectable = !!origin;
-  if ($('currentSite')) $('currentSite').textContent = host;
+  if ($('currentSite')) {
+    $('currentSite').textContent = host;
+    // Long hostnames are ellipsized; keep the full name reachable with hover.
+    $('currentSite').title = host;
+  }
 
   const data = await storageGet(['ssConfig', 'ss_site_settings']);
   // GAP-81: storageGet() records a failed read in lastStorageError and resolves

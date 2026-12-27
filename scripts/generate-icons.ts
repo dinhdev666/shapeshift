@@ -11,7 +11,7 @@
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MARK, AURORA, markSvg } from './lib/brand-spec.ts';
+import { MARK, markParts, markSvg, glyphPolyline } from './lib/brand-spec.ts';
 import { crc32 } from './lib/crc32.ts';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -92,38 +92,6 @@ function encodePng (size, rgba) {
 
 // --- artwork ----------------------------------------------------------------
 
-function mix (a, b, t) {
-  return a + (b - a) * t;
-}
-
-function hexToRgb (hex) {
-  return [
-    parseInt(hex.slice(1, 3), 16),
-    parseInt(hex.slice(3, 5), 16),
-    parseInt(hex.slice(5, 7), 16)
-  ];
-}
-
-// Same stops, same order, same ramp as the SVG gradient.
-const RAMP = AURORA.map((stop) => ({ at: Number(stop.offset), rgb: hexToRgb(stop.color) }));
-
-function aurora (t) {
-  const v = Math.max(0, Math.min(1, t));
-  for (let i = 1; i < RAMP.length; i++) {
-    const a = RAMP[i - 1];
-    const b = RAMP[i];
-    if (v <= b.at || i === RAMP.length - 1) {
-      const k = b.at === a.at ? 0 : (v - a.at) / (b.at - a.at);
-      return [
-        mix(a.rgb[0], b.rgb[0], k),
-        mix(a.rgb[1], b.rgb[1], k),
-        mix(a.rgb[2], b.rgb[2], k)
-      ];
-    }
-  }
-  return RAMP[RAMP.length - 1].rgb;
-}
-
 // Signed distance to a rounded rectangle centred on the origin.
 function roundRectSdf (px, py, hw, hh, r) {
   const dx = Math.abs(px) - (hw - r);
@@ -131,81 +99,54 @@ function roundRectSdf (px, py, hw, hh, r) {
   return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - r;
 }
 
-// Coverage of a shape from its signed distance (1 px antialiasing band).
 function coverage (sdf) {
   return Math.max(0, Math.min(1, 0.5 - sdf));
+}
+
+function distanceToSegment (px, py, ax, ay, bx, by) {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy || 1;
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / len2));
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+function hex (value) {
+  const clean = value.replace('#', '');
+  return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
 }
 
 function drawIcon (size) {
   const rgba = Buffer.alloc(size * size * 4);
   const unit = size / MARK.viewBox;
-  const tileR = size * MARK.tileRadiusRatio;
   const half = size / 2;
-
-  const pane = MARK.pane;
-  const outerHalf = pane.half + MARK.stroke / 2;
-  const innerHalf = pane.half - MARK.stroke / 2;
-  const outerR = pane.radius + MARK.stroke / 2;
-  const innerR = Math.max(pane.radius - MARK.stroke / 2, 0.2);
-  const backC = MARK.size - pane.offset;
-  const frontC = MARK.size + pane.offset;
-
-  // The SVG gradient runs corner to corner across (4,4)-(28,28).
-  const rampSpan = 48;
+  const tileR = (MARK.tile.radius / MARK.viewBox) * size;
+  const [tr, tg, tb] = hex(MARK.tile.color);
+  const [gr, gg, gb] = hex(MARK.glyph.color);
+  const strokeHalf = (MARK.glyph.stroke / 2) * unit;
+  const polyline = glyphPolyline();
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i = (y * size + x) * 4;
-
-      // Obsidian rounded tile, antialiased.
-      const tile = roundRectSdf(x + 0.5 - half, y + 0.5 - half, half, half, tileR);
+      const px = x + 0.5;
+      const py = y + 0.5;
+      const tile = roundRectSdf(px - half, py - half, half, half, tileR);
       const alpha = coverage(tile);
       if (alpha <= 0) continue;
 
-      // Base: --bg-0 lifted along the diagonal so the tile never reads flat.
-      const t = (x + y) / (2 * size);
-      let r = mix(0x07, 0x0d, t);
-      let g = mix(0x0a, 0x12, t);
-      let b = mix(0x17, 0x24, t);
-
-      const ux = (x + 0.5) / unit;
-      const uy = (y + 0.5) / unit;
-      const ramp = (ux + uy - 8) / rampSpan;
-      const [ar, ag, ab] = aurora(ramp);
-      const blend = (layerAlpha) => {
-        const k = Math.max(0, Math.min(1, layerAlpha));
-        r = mix(r, ar, k);
-        g = mix(g, ag, k);
-        b = mix(b, ab, k);
-      };
-
-      const sdf = (cx) => roundRectSdf(ux - cx, uy - cx, pane.half, pane.half, pane.radius) * unit;
-      const ring = (cx) => Math.max(0,
-        coverage(roundRectSdf(ux - cx, uy - cx, outerHalf, outerHalf, outerR) * unit) -
-        coverage(roundRectSdf(ux - cx, uy - cx, innerHalf, innerHalf, innerR) * unit));
-
-      // Back pane: faint glass fill plus a crisp outline, matching the SVG.
-      const backFill = coverage(sdf(backC));
-      const backRing = ring(backC);
-      if (backFill > 0) blend(backFill * MARK.backFill);
-      if (backRing > 0) blend(backRing);
-
-      // Front pane: solid frosted glass with its own outline over the back pane.
-      const frontFill = coverage(sdf(frontC));
-      const frontRing = ring(frontC);
-      if (frontFill > 0) blend(frontFill * MARK.frontFill);
-      if (frontRing > 0) blend(frontRing);
-
-      if (backFill + backRing + frontFill + frontRing < 0.001 && size >= 48) {
-        // Faint aurora bloom behind the mark. Skipped on the toolbar sizes,
-        // where it only muddies the 16 px silhouette.
-        const bloom = Math.max(0, 1 - Math.hypot(ux - MARK.size, uy - MARK.size) / 15) ** 2 * 0.16;
-        if (bloom > 0) blend(bloom);
+      // Distance from the pixel to the stroked S centreline.
+      const ux = px / unit;
+      const uy = py / unit;
+      let dist = Infinity;
+      for (let k = 0; k < polyline.length - 1; k++) {
+        const d = distanceToSegment(ux, uy, polyline[k][0], polyline[k][1], polyline[k + 1][0], polyline[k + 1][1]);
+        if (d < dist) dist = d;
       }
-
-      rgba[i] = Math.round(r);
-      rgba[i + 1] = Math.round(g);
-      rgba[i + 2] = Math.round(b);
+      const glyph = coverage(dist * unit - strokeHalf);
+      rgba[i] = Math.round(tr + (gr - tr) * glyph);
+      rgba[i + 1] = Math.round(tg + (gg - tg) * glyph);
+      rgba[i + 2] = Math.round(tb + (gb - tb) * glyph);
       rgba[i + 3] = Math.round(alpha * 255);
     }
   }
@@ -225,4 +166,22 @@ const [logoName, logoSize] = LOGO;
 const logoFile = join(OUT_DIR, logoName);
 writeFileSync(logoFile, `<?xml version="1.0" encoding="UTF-8"?>\n${markSvg({ id: 'ssLogo', size: logoSize })}\n`);
 console.log(`wrote ${logoFile}`);
-console.log(`Generated ${OUTPUTS.length} icons + ${logoName} in images/`);
+
+// Horizontal lockup for documentation and store listings. It is built from the
+// same MARK constants so the monogram, tile radius and glyph stroke cannot
+// drift from the toolbar icon.
+const lockupFile = join(OUT_DIR, 'logo-lockup.svg');
+const lockup = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 128" width="448" height="128" fill="none" role="img" aria-labelledby="ssLockupTitle">
+  <title id="ssLockupTitle">ShapeShift</title>
+  <g transform="translate(12 12) scale(3.25)">
+    <rect ${markParts().tile} fill="${MARK.tile.color}"/>
+    <path ${markParts().glyph} stroke="${MARK.glyph.color}" ${markParts().stroke} stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="140" y="70" font-family="Inter, Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif" font-size="42" font-weight="700" letter-spacing="-1.2" fill="#0f172a">ShapeShift</text>
+  <text x="142" y="97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="2.4" fill="#475569">FINGERPRINT SHAPING</text>
+</svg>
+`;
+writeFileSync(lockupFile, lockup);
+console.log(`wrote ${lockupFile}`);
+console.log(`Generated ${OUTPUTS.length} icons + ${logoName} + logo-lockup.svg in images/`);

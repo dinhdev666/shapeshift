@@ -1534,22 +1534,18 @@ export async function run (h) {
     popupJs.indexOf('await loadDiagnostics();') !== -1,
     'a failed read still lets the popup state a number it never read');
 
-  // IP-55: the aurora stops and the ring length were the two values a markup
-  // attribute or a stylesheet kept outside the token layer.
-  const ringStops = /stop-color="var\(--ring-(teal|indigo|violet)\)"/g;
-  h.assert('IP-55 both gradients take their stops from the ring tokens',
-    (popupHtml.match(ringStops) || []).length === 6 &&
-    (optionsHtml.match(ringStops) || []).length === 6 &&
-    popupHtml.indexOf('stop-color="#') === -1 && optionsHtml.indexOf('stop-color="#') === -1,
-    'a palette change still has to be made twice');
-  h.assert('IP-55 both stylesheets declare the ring tokens',
-    popupCss.indexOf('--ring-teal: var(--teal);') !== -1 &&
-    popupCss.indexOf('--ring-indigo: var(--indigo);') !== -1 &&
-    popupCss.indexOf('--ring-violet: var(--violet);') !== -1 &&
-    optionsCss.indexOf('--ring-teal: var(--teal);') !== -1 &&
-    optionsCss.indexOf('--ring-indigo: var(--indigo);') !== -1 &&
-    optionsCss.indexOf('--ring-violet: var(--violet);') !== -1,
-    'the stops name a token no stylesheet defines');
+  // IP-55: the flat monogram and the ring length are the two values a markup
+  // attribute or a stylesheet could keep outside the shared token layer.
+  const flatMark = /fill="#1d4ed8"[^>]*\/><path d="M21\.6 8\.4H13\.8a3\.9 3\.9 0 0 0 0 7\.8h4\.4a3\.9 3\.9 0 0 1 0 7\.8h-7\.8" stroke="#ffffff" stroke-width="3\.6"/;
+  h.assert('IP-55 both pages paint the same flat monogram without gradients',
+    flatMark.test(popupHtml) && flatMark.test(optionsHtml) &&
+    popupHtml.indexOf('linearGradient') === -1 && optionsHtml.indexOf('linearGradient') === -1,
+    'the enterprise monogram still drifts between pages or uses a gradient');
+  h.assert('IP-55 both stylesheets paint the ring with the solid accent token',
+    /\.ring-progress\s*\{[^}]*stroke:\s*var\(--accent\)/.test(popupCss) &&
+    /\.ring-progress\s*\{[^}]*stroke:\s*var\(--accent\)/.test(optionsCss) &&
+    popupCss.indexOf('url(#ssRing') === -1 && optionsCss.indexOf('url(#ssRing') === -1,
+    'the ring still reads a gradient or paints its own colour');
   h.assert('IP-55 the ring circumference comes from the engine, not the sheet',
     popupJs.indexOf("setProperty('--ring-circumference', String(globalThis.ssRingCircumference))") !== -1 &&
     optionsJs.indexOf("setProperty('--ring-circumference', String(globalThis.ssRingCircumference))") !== -1 &&

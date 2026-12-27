@@ -2842,8 +2842,9 @@ async function renderSites() {
     // FEAT-1: a pause that expires on its own. Pausing indefinitely is right for
     // a site the user distrusts, but the common case is "let me look at this one
     // page with my real fingerprint" - and that user then forgets to resume.
+    let timedBtn: HTMLButtonElement | null = null;
     if (!paused) {
-      const timedBtn = document.createElement('button');
+      timedBtn = document.createElement('button');
       timedBtn.className = 'btn ghost';
       timedBtn.type = 'button';
       timedBtn.textContent = 'Pause 1h';
@@ -2870,7 +2871,6 @@ async function renderSites() {
           refreshStats();
         });
       });
-      item.appendChild(timedBtn);
     }
     // FEAT-04: per-origin persona pinning. The engine already reads
     // ss_site_settings[origin].persona (content/bootstrap.js), so this select is
@@ -2909,10 +2909,16 @@ async function renderSites() {
         renderOverrides();
       });
     });
+    // UI audit: controls live in one action group so narrow screens can stack
+    // them under the origin instead of squeezing the text to zero width.
+    const actions = document.createElement('div');
+    actions.className = 'site-actions';
+    actions.appendChild(persona);
+    if (timedBtn) actions.appendChild(timedBtn);
+    actions.appendChild(btn);
+    actions.appendChild(rotBtn);
     item.appendChild(text);
-    item.appendChild(persona);
-    item.appendChild(btn);
-    item.appendChild(rotBtn);
+    item.appendChild(actions);
     host.appendChild(item);
   });
   // PROP-26 + PROP-27: filter the rows that were just created, then hand focus
@@ -3122,8 +3128,11 @@ async function renderOverrides() {
         renderOverrides();
       });
     });
+    const actions = document.createElement('div');
+    actions.className = 'site-actions';
+    actions.appendChild(btn);
     item.appendChild(text);
-    item.appendChild(btn);
+    item.appendChild(actions);
     host.appendChild(item);
   });
   // PROP-26 + PROP-27: filter the new rows, then hand focus back to the control
@@ -3150,8 +3159,7 @@ function installSettingsFilter(): void {
   // The filter belongs with the page title, not inside the pill bar or the
   // save actions: the shell gives every pane one search field above its content.
   const host = document.querySelector('.page-head');
-  const status = document.getElementById('sideStatus');
-  if (host) host.insertBefore(wrap, status);
+  if (host) host.appendChild(wrap);
   else nav.parentElement.insertBefore(wrap, nav.nextSibling);
   input.type = 'text';
   input.addEventListener('input', function () { applySettingsFilter(input.value); });
@@ -3524,7 +3532,6 @@ function updateDirtyStatus() {
       ? 'All changes saved'
       : 'Unsaved changes (' + pending.length + ')'
         + (externalChangePending ? ' - settings changed elsewhere' : '');
-    status.classList.toggle('dirty', pending.length > 0);
   }
   // FEAT-04: "Discard changes" is only offered while there is something to
   // discard. A disabled control that could never act reads as broken.
@@ -3542,7 +3549,6 @@ function reportReadFailure(action) {
   const status = $('sideStatus');
   if (status) {
     status.textContent = 'Settings unavailable';
-    status.classList.add('dirty');
   }
   const saveBtn = $('saveBtn');
   if (saveBtn) {
@@ -3659,8 +3665,43 @@ function applyExternalConfig(newValue) {
 }
 // --- live config end ---
 
+// Narrow viewports keep the sidebar as a slide-over drawer. The button is only
+// visible below the drawer breakpoint; on desktop the sidebar is always present.
+function installSidebarToggle(): void {
+  const toggle = $('navToggle');
+  const sidebar = $('sidebar');
+  const scrim = $('navScrim');
+  const close = $('navClose');
+  if (!toggle || !sidebar) return;
+  const setOpen = function (open: boolean): void {
+    sidebar.classList.toggle('open', open);
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (scrim) scrim.hidden = !open;
+    document.body.classList.toggle('nav-open', open);
+  };
+  toggle.addEventListener('click', function () { setOpen(!sidebar.classList.contains('open')); });
+  if (scrim) scrim.addEventListener('click', function () { setOpen(false); });
+  if (close) close.addEventListener('click', function () { setOpen(false); });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && sidebar.classList.contains('open')) setOpen(false);
+  });
+  sidebar.querySelectorAll('.nav-item').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (window.matchMedia('(max-width: 900px)').matches) setOpen(false);
+    });
+  });
+  // The drawer only exists at <=900px. If it was open when the window grows,
+  // clear the open state so widening and narrowing again does not pop it back
+  // up (or leave the body locked) without the user asking for it.
+  const mobileQuery = window.matchMedia('(max-width: 900px)');
+  mobileQuery.addEventListener('change', function (event) {
+    if (!event.matches) setOpen(false);
+  });
+}
+
 async function main() {
   ssThemeInit(document.getElementById('themeSeg'));
+  installSidebarToggle();
   // IP-55: the ring's dash length is published by core/config-schema.js
   // (`ssRingCircumference`), so the stylesheet no longer keeps its own copy of
   // the number. The CSS declaration stays as the pre-core fallback; this

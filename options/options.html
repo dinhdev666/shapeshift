@@ -8,55 +8,56 @@
   <script src="../ui/theme.js"></script>
 </head>
 <body>
-  <div class="aurora" aria-hidden="true"><span class="blob b1"></span><span class="blob b2"></span><span class="blob b3"></span></div>
-  <svg class="ss-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs><linearGradient id="ssRingOptions" x1="8" y1="8" x2="88" y2="88" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="var(--ring-teal)"/><stop offset=".52" stop-color="var(--ring-indigo)"/><stop offset="1" stop-color="var(--ring-violet)"/></linearGradient></defs></svg>
-
   <div class="app">
-    <header class="commandbar">
-      <div class="brand">
-        <span class="mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
-            <defs>
-              <linearGradient id="ssMarkOptions" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="var(--ring-teal)"/>
-                <stop offset=".52" stop-color="var(--ring-indigo)"/>
-                <stop offset="1" stop-color="var(--ring-violet)"/>
-              </linearGradient>
-            </defs>
-            <g transform="translate(11 11)"><rect x="-7.5" y="-7.5" width="15" height="15" rx="4.6" fill="url(#ssMarkOptions)" fill-opacity="0.16" stroke="url(#ssMarkOptions)" stroke-width="2"/></g>
-            <g transform="translate(21 21)"><rect x="-7.5" y="-7.5" width="15" height="15" rx="4.6" fill="url(#ssMarkOptions)" fill-opacity="0.92" stroke="url(#ssMarkOptions)" stroke-width="2"/></g>
-          </svg>
-        </span>
-        <div class="brand-text"><strong>ShapeShift</strong><span>Fingerprint shaping</span></div>
+    <div class="scrim" id="navScrim" hidden></div>
+    <aside class="sidebar" id="sidebar" aria-label="Settings navigation">
+      <div class="side-head">
+        <div class="brand">
+          <span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" width="26" height="26" fill="none"><rect x="0" y="0" width="32" height="32" rx="9" fill="#1d4ed8"/><path d="M21.6 8.4H13.8a3.9 3.9 0 0 0 0 7.8h4.4a3.9 3.9 0 0 1 0 7.8h-7.8" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <div class="brand-text"><strong>ShapeShift</strong><span>Fingerprint shaping</span></div>
+        </div>
+        <button class="icon-btn nav-close" id="navClose" type="button" aria-label="Close navigation">
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
       </div>
 
       <nav class="nav" id="nav" role="tablist" aria-label="Settings sections">
-        <button type="button" class="nav-item active" id="tab-overview" data-panel="overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0">Overview</button>
-        <button type="button" class="nav-item" id="tab-surfaces" data-panel="surfaces" role="tab" aria-selected="false" aria-controls="panel-surfaces" tabindex="-1">Surfaces</button>
-        <button type="button" class="nav-item" id="tab-network" data-panel="network" role="tab" aria-selected="false" aria-controls="panel-network" tabindex="-1">Network &amp; media</button>
-        <button type="button" class="nav-item" id="tab-identity" data-panel="identity" role="tab" aria-selected="false" aria-controls="panel-identity" tabindex="-1">Identity</button>
-        <button type="button" class="nav-item" id="tab-sites" data-panel="sites" role="tab" aria-selected="false" aria-controls="panel-sites" tabindex="-1">Sites</button>
-        <button type="button" class="nav-item" id="tab-advanced" data-panel="advanced" role="tab" aria-selected="false" aria-controls="panel-advanced" tabindex="-1">Advanced</button>
-        <button type="button" class="nav-item" id="tab-about" data-panel="about" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1">About</button>
+        <button type="button" title="Overview" class="nav-item active" id="tab-overview" data-panel="overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg></span><span class="nav-label">Overview</span></button>
+        <button type="button" title="Surfaces" class="nav-item" id="tab-surfaces" data-panel="surfaces" role="tab" aria-selected="false" aria-controls="panel-surfaces" tabindex="-1"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3.5 8.5 4.5L12 12.5 3.5 8 12 3.5Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16 8.5 4.5 8.5-4.5"/></svg></span><span class="nav-label">Surfaces</span></button>
+        <button type="button" title="Network &amp; media" class="nav-item" id="tab-network" data-panel="network" role="tab" aria-selected="false" aria-controls="panel-network" tabindex="-1"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c4.5 4.7 4.5 12.3 0 17-4.5-4.7-4.5-12.3 0-17Z"/></svg></span><span class="nav-label">Network &amp; media</span></button>
+        <button type="button" title="Identity" class="nav-item" id="tab-identity" data-panel="identity" role="tab" aria-selected="false" aria-controls="panel-identity" tabindex="-1"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2 4.8 6v5.4c0 4.3 2.9 7.6 7.2 9.4 4.3-1.8 7.2-5.1 7.2-9.4V6L12 3.2Z"/><path d="M9.2 12.2l2 2 3.6-4"/></svg></span><span class="nav-label">Identity</span></button>
+        <button type="button" title="Sites" class="nav-item" id="tab-sites" data-panel="sites" role="tab" aria-selected="false" aria-controls="panel-sites" tabindex="-1"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 9.5h17M8 14h8"/></svg></span><span class="nav-label">Sites</span></button>
+        <button type="button" title="Advanced" class="nav-item" id="tab-advanced" data-panel="advanced" role="tab" aria-selected="false" aria-controls="panel-advanced" tabindex="-1"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></span><span class="nav-label">Advanced</span></button>
+        <button type="button" title="About" class="nav-item" id="tab-about" data-panel="about" role="tab" aria-selected="false" aria-controls="panel-about" tabindex="-1"><span class="nav-ico"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6h.01"/></svg></span><span class="nav-label">About</span></button>
       </nav>
 
-      <div class="topbar-actions">
+      <div class="side-foot">
         <div class="theme-seg" id="themeSeg" role="group" aria-label="Color theme">
-          <button class="theme-seg-btn" data-theme-set="system" type="button" aria-pressed="true" title="System theme">
+          <button class="theme-seg-btn" data-theme-set="system" type="button" aria-pressed="true" title="System theme" aria-label="Auto theme">
             <svg class="theme-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.4"/><path d="M12 3.6a8.4 8.4 0 0 1 0 16.8Z" fill="currentColor" stroke="none"/></svg><span>Auto</span>
           </button>
-          <button class="theme-seg-btn" data-theme-set="light" type="button" aria-pressed="false" title="Light theme">
+          <button class="theme-seg-btn" data-theme-set="light" type="button" aria-pressed="false" title="Light theme" aria-label="Light theme">
             <svg class="theme-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.4v2.2M12 19.4v2.2M21.6 12h-2.2M4.6 12H2.4M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6M18.8 18.8l-1.6-1.6M6.8 6.8 5.2 5.2"/></svg><span>Light</span>
           </button>
-          <button class="theme-seg-btn" data-theme-set="dark" type="button" aria-pressed="false" title="Dark theme">
+          <button class="theme-seg-btn" data-theme-set="dark" type="button" aria-pressed="false" title="Dark theme" aria-label="Dark theme">
             <svg class="theme-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20 14.6A8.6 8.6 0 1 1 9.4 4a7 7 0 0 0 10.6 10.6Z"/></svg><span>Dark</span>
           </button>
         </div>
-        <button class="btn ghost" id="resetAllBtn" type="button">Reset all</button>
-        <button class="btn ghost" id="discardBtn" type="button" disabled>Discard changes</button>
-        <button class="btn primary" id="saveBtn" type="button">Save changes</button>
       </div>
-    </header>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="navToggle" type="button" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div class="topbar-actions">
+          <button class="btn ghost" id="resetAllBtn" type="button">Reset all</button>
+          <button class="btn ghost" id="discardBtn" type="button" disabled>Discard changes</button>
+          <button class="btn primary" id="saveBtn" type="button">Save changes</button>
+        </div>
+        <span class="sr-only" id="sideStatus" role="status" aria-live="polite">All changes saved</span>
+      </header>
 
     <main class="main">
       <div class="page-head">
@@ -64,7 +65,6 @@
           <h1 id="panelTitle">Overview</h1>
           <p id="panelSub">Control how ShapeShift reshapes your fingerprint.</p>
         </div>
-        <span class="save-status" id="sideStatus" role="status" aria-live="polite">All changes saved</span>
       </div>
 
       <section class="panel active" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
@@ -241,6 +241,7 @@
         </div>
       </section>
     </main>
+    </div>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
