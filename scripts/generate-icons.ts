@@ -4,8 +4,10 @@
 // The canonical mark lives in scripts/lib/brand-spec.ts. This script rasterises
 // that exact geometry and writes the SVG master from the same string, so the
 // toolbar icon, the popup, the control room and the README cannot drift apart.
-// PNG bytes come from node:zlib alone - no image dependency, nothing fetched.
-import { deflateSync } from 'node:zlib';
+// PNG bytes are encoded in this file with stored deflate blocks - no image
+// dependency, nothing fetched, and identical bytes on every Node version (the
+// compressed form of node:zlib changed between Node 22 and Node 24, so the
+// regenerate-and-diff CI step failed on one runner only).
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +39,32 @@ function chunk (type, data) {
   return Buffer.concat([len, typeBuf, data, crc]);
 }
 
+// zlib stream of stored (uncompressed) deflate blocks: version-independent.
+function zlibStored (data) {
+  const parts = [Buffer.from([0x78, 0x01])];
+  let offset = 0;
+  do {
+    const len = Math.min(65535, data.length - offset);
+    const final = offset + len >= data.length ? 1 : 0;
+    const header = Buffer.alloc(5);
+    header[0] = final;
+    header.writeUInt16LE(len, 1);
+    header.writeUInt16LE(~len & 0xffff, 3);
+    parts.push(header, data.subarray(offset, offset + len));
+    offset += len;
+  } while (offset < data.length);
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < data.length; i++) {
+    a = (a + data[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  const adler = Buffer.alloc(4);
+  adler.writeUInt32BE(((b << 16) | a) >>> 0, 0);
+  parts.push(adler);
+  return Buffer.concat(parts);
+}
+
 function encodePng (size, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0);
@@ -57,7 +85,7 @@ function encodePng (size, rgba) {
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
     chunk('IHDR', ihdr),
-    chunk('IDAT', deflateSync(raw, { level: 9 })),
+    chunk('IDAT', zlibStored(raw)),
     chunk('IEND', Buffer.alloc(0))
   ]);
 }
@@ -129,6 +157,7 @@ function drawIcon (size) {
   const innerHalf = s.half - MARK.stroke / 2;
   const outerR = s.radius + MARK.stroke / 2;
   const innerR = Math.max(s.radius - MARK.stroke / 2, 0.2);
+  const prism = MARK.prism;
   const coreR = MARK.core.r;
 
   // The SVG gradient runs corner to corner across (4,4)-(28,28).
@@ -158,8 +187,9 @@ function drawIcon (size) {
       const ring = Math.max(0,
         coverage(frameSdf(ux, uy, outerHalf, outerR) * unit) -
         coverage(frameSdf(ux, uy, innerHalf, innerR) * unit));
+      const prismFill = coverage(frameSdf(ux, uy, prism.half, prism.radius) * unit);
       const core = coverage((Math.hypot(ux - MARK.size, uy - MARK.size) - coreR) * unit);
-      const glyph = Math.max(ring, core);
+      const glyph = Math.max(ring, prismFill * 0.82, core);
 
       if (glyph > 0) {
         const [ar, ag, ab] = aurora(ramp);

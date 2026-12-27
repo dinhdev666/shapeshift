@@ -213,6 +213,8 @@ export default [
         reloadTab: 'readonly',
         applyLocalRotationState: 'readonly',
         reloadTabsBounded: 'readonly',
+        // ui/theme.js: the shared system/light/dark preference.
+        ssThemeInit: 'readonly',
       },
     },
   },

@@ -38,6 +38,12 @@ declare global {
   // ui/rotation.js: shared dead-worker fallback and bounded tab reloading.
   var applyLocalRotationState: () => Promise<void>;
   var reloadTabsBounded: (tabs: Array<Record<string, any>>, limit?: number) => Promise<number>;
+  // ui/theme.js: the shared system/light/dark preference.
+  var ssThemePreference: () => 'system' | 'light' | 'dark';
+  var ssThemeResolve: (preference?: 'system' | 'light' | 'dark') => 'light' | 'dark';
+  var ssThemeApply: (preference?: 'system' | 'light' | 'dark') => 'light' | 'dark';
+  var ssThemeSet: (preference: string) => void;
+  var ssThemeInit: (select?: HTMLSelectElement | null) => void;
 }
 
 export {};

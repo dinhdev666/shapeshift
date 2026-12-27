@@ -1,109 +1,119 @@
 /* ShapeShift — popup surface
-   Design language: obsidian glass, teal→indigo→violet aurora, tight typography.
-   Layout contract: the popup is 380 wide and never taller than 600 (Chrome clips
-   the action popup at that height), and it does not scroll. Every state the
-   shipped code can paint - both optional strips (auto rotation, hook
-   diagnostics) at once, on the tallest hero the popup still owns (the
-   "Could not read your settings" copy setHeroUnavailable() is the only writer
-   of) - fits inside that 600 with room to spare; the measured worst case is
-   566px. POPUP-07's 24px retry button only grows the hook diagnostics panel, and
-   the worst-case state does not render that panel; the pause pill rides the
-   short hero (556px with both strips).
-   Getting there took three rounds: overflowing the shell traded a clipped tail
-   for a scrollbar (627px on a chrome:// tab with auto rotation, 712px with the
-   diagnostics panel as well), then squeezing every block fit but left the
-   surface chips at 20px. The budget now comes from structure rather than
-   density: the hero and the origin row are one card, the footer row is gone, the
-   stat strip is gone, and the 9-row surface matrix spends the room on a 30px
-   chip with a 4px gap.
-   `.shell` keeps `overflow-y: auto` as a defensive fallback for a host whose
-   font metrics are far off - no shipped state reaches it, which is what
-   tests/e2e/ui.spec.ts asserts for the tallest states. */
+   Liquid-glass system: frosted layers over a slow aurora field, one accent ramp,
+   tight typography. Layout contract: 380 wide, never taller than 600, no scroll
+   for any shipped state. `.shell` keeps overflow-y:auto only as a host fallback. */
 
 :root {
-  --bg-0: #04060d;
-  --bg-1: #080c17;
-  --surface: rgba(255, 255, 255, 0.045);
-  --surface-strong: rgba(255, 255, 255, 0.08);
-  --stroke: rgba(255, 255, 255, 0.075);
-  --stroke-strong: rgba(255, 255, 255, 0.14);
-  --text: #f2f5ff;
-  --text-dim: #9ba6c4;
-  /* UI-10: #69738f measured 4.11:1 here, under the 4.5:1 AA floor for the 9.5-10.5px
-     labels it paints. #8b95b0 is 6.6:1 and still reads as secondary text. */
+  color-scheme: dark;
+  --bg-0: #05070f;
+  --bg-1: #0a1020;
+  --surface: rgba(255, 255, 255, 0.055);
+  --surface-strong: rgba(255, 255, 255, 0.10);
+  --stroke: rgba(255, 255, 255, 0.10);
+  --stroke-strong: rgba(255, 255, 255, 0.18);
+  --text: #f3f6ff;
+  --text-dim: #a7b3d1;
   --text-faint: #8b95b0;
   --teal: #5eead4;
-  --indigo: #818cf8;
-  --violet: #c084fc;
-  /* IP-55: the aurora gradient's stops read these instead of carrying their own
-     hex inside a markup attribute, so the ring and the brand mark move with the
-     palette. */
+  --indigo: #60a5fa;
+  --violet: #a78bfa;
   --ring-teal: var(--teal);
   --ring-indigo: var(--indigo);
   --ring-violet: var(--violet);
-  --accent: #818cf8;
+  --accent: #7dd3fc;
   --accent-2: #22d3ee;
   --ok: #34d399;
   --danger: #fb7185;
-  --radius-lg: 15px;
-  --radius-md: 11px;
-  --radius-sm: 8px;
-  /* POPUP-05: one gutter for every card in the popup. The cards used to inset
-     their content 10-11px horizontally and 2-6px vertically, so the surface
-     chips read as if they had been pushed in from the sides: the gap to the
-     left/right edge was more than twice the gap to the top and bottom. The
-     inset is the same on all four sides of every card now, and the gap between
-     a card head and the content under it uses the same value. The chips' own
-     padding (POPUP-06) is a separate, smaller number - this one is the card
-     gutter, that one is inside the chip. */
-  --card-pad: 8px;
-  --shadow: 0 18px 40px -30px rgba(2, 4, 12, 0.98);
-  --edge: linear-gradient(120deg, var(--teal), var(--indigo) 52%, var(--violet));
-  /* UI-15 / IMP-96: --accent-grad and --danger-grad were declared here "so the two
-     surfaces cannot drift" while no rule on this page read either. They are used
-     now (the checked switch track and the paused status dot), so the two surfaces
-     share one value instead of two copies that can drift. */
-  --accent-grad: linear-gradient(120deg, var(--accent), var(--accent-2));
   --danger-2: #f97316;
+  --radius-lg: 18px;
+  --radius-md: 14px;
+  --radius-sm: 10px;
+  --card-pad: 8px;
+  --shadow: 0 22px 48px -30px rgba(1, 4, 12, 0.9);
+  --edge: linear-gradient(120deg, var(--teal), var(--indigo) 52%, var(--violet));
+  --accent-grad: linear-gradient(120deg, var(--accent), var(--accent-2));
   --danger-grad: linear-gradient(120deg, var(--danger), var(--danger-2));
-  /* POPUP-06: --stat-grad and the --sky stop it read went with the popup's stat
-     strip. The Options page still owns that gradient (and its own --sky) for the
-     About tiles, so the value lives on there. */
-  --thumb: #ccd4ea;
-  /* Hard-coded hex promoted out of the rules below (AGENTS.md section 5: a colour
-     that is not a variable yet becomes one, so a palette change is still one
-     edit). Values are unchanged - this is a pure refactor, not a recolour. The
-     names match options.css so a colour the two surfaces share cannot drift
-     (#111a33 vs #121a33 is the one deliberate difference: two different page
-     washes). */
-  --backdrop-glow: #111a33;
-  --score-ink: #dfe6ff;
-  --pill-ok-ink: #c8f7e6;
-  --thumb-on: #fff;
-  /* POPUP-02: --link-hover belonged to the footer's Repository link. The footer
-     is gone, so the popup has no text link left to paint with it. */
-  --ring-off: #3c4560;
+  --thumb: #d4ddf2;
+  --thumb-on: #ffffff;
+  --backdrop-glow: #12204a;
+  --score-ink: #e6edff;
+  --pill-ok-ink: #c7f9ea;
   --pill-off-ink: #ffd9de;
-  --glyph: #bfc7ff;
-  --module-glyph: #bcc5ff;
-  --badge-ink: #dbe4ff;
-  /* The backdrop mask fades to full black; that is a mask operand, not a theme
-     colour, so it is not themeable. */
+  --ring-off: #3d4865;
+  --glyph: #a5c8ff;
+  --module-glyph: #9cc4ff;
+  --badge-ink: #d7e6ff;
   --mask-opaque: #000;
+  --glass-a: rgba(255, 255, 255, 0.075);
+  --glass-b: rgba(255, 255, 255, 0.025);
+  --glass-c: rgba(255, 255, 255, 0.038);
+  --line-soft: rgba(255, 255, 255, 0.07);
+  --track: rgba(255, 255, 255, 0.10);
+  --chip-bg: rgba(255, 255, 255, 0.032);
+  --accent-tint: rgba(125, 211, 252, 0.13);
+  --accent-line: rgba(125, 211, 252, 0.24);
+  --ok-bg: rgba(52, 211, 153, 0.12);
+  --ok-line: rgba(52, 211, 153, 0.28);
+  --danger-bg: rgba(251, 113, 133, 0.12);
+  --danger-line: rgba(251, 113, 133, 0.30);
+  --hero-grad: linear-gradient(155deg, rgba(125, 211, 252, 0.17), rgba(167, 139, 250, 0.09) 46%, rgba(10, 16, 32, 0.58) 100%);
+  --toast-bg: rgba(8, 13, 26, 0.94);
+  --grid-line: rgba(255, 255, 255, 0.03);
   --font: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
-  /* P7: centralized ring circumference - shared with options.css and the JS
-     that sets stroke-dashoffset. Changing the ring radius only requires
-     updating this one variable. */
   --ring-circumference: 251.3;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-0: #e8eef9;
+  --bg-1: #f7f9fe;
+  --surface: rgba(255, 255, 255, 0.56);
+  --surface-strong: rgba(255, 255, 255, 0.82);
+  --stroke: rgba(15, 23, 42, 0.09);
+  --stroke-strong: rgba(15, 23, 42, 0.17);
+  --text: #0b1224;
+  --text-dim: #3c4a63;
+  --text-faint: #58657c;
+  --teal: #0f766e;
+  --indigo: #2563eb;
+  --violet: #6d28d9;
+  --accent: #1d4ed8;
+  --accent-2: #0e7490;
+  --ok: #047857;
+  --danger: #be123c;
+  --danger-2: #c2410c;
+  --shadow: 0 22px 46px -30px rgba(30, 50, 90, 0.45);
+  --thumb: #ffffff;
+  --thumb-on: #ffffff;
+  --backdrop-glow: #c7d9ff;
+  --score-ink: #0b1730;
+  --pill-ok-ink: #065f46;
+  --pill-off-ink: #9f1239;
+  --ring-off: #aeb9cd;
+  --glyph: #1e40af;
+  --module-glyph: #1d4ed8;
+  --badge-ink: #1e3a8a;
+  --glass-a: rgba(255, 255, 255, 0.78);
+  --glass-b: rgba(255, 255, 255, 0.38);
+  --glass-c: rgba(255, 255, 255, 0.58);
+  --line-soft: rgba(15, 23, 42, 0.07);
+  --track: rgba(15, 23, 42, 0.09);
+  --chip-bg: rgba(255, 255, 255, 0.34);
+  --accent-tint: rgba(37, 99, 235, 0.10);
+  --accent-line: rgba(37, 99, 235, 0.20);
+  --ok-bg: rgba(4, 120, 87, 0.10);
+  --ok-line: rgba(4, 120, 87, 0.24);
+  --danger-bg: rgba(190, 18, 60, 0.09);
+  --danger-line: rgba(190, 18, 60, 0.24);
+  --hero-grad: linear-gradient(155deg, rgba(255, 255, 255, 0.86), rgba(219, 234, 254, 0.62) 50%, rgba(255, 255, 255, 0.52) 100%);
+  --toast-bg: rgba(255, 255, 255, 0.94);
+  --grid-line: rgba(15, 23, 42, 0.035);
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
-/* Hidden 0x0 SVG defs still generates a line box above .shell; keep it out of flow. */
 .ss-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
-
-
 
 html, body { width: 380px; }
 
@@ -113,7 +123,9 @@ body {
   font-size: 12.5px;
   line-height: 1.42;
   color: var(--text);
-  background: radial-gradient(120% 70% at 50% -18%, var(--backdrop-glow) 0%, var(--bg-1) 46%, var(--bg-0) 100%);
+  background:
+    radial-gradient(70% 46% at 14% -6%, var(--accent-tint) 0%, transparent 70%),
+    radial-gradient(120% 70% at 50% -18%, var(--backdrop-glow) 0%, var(--bg-1) 46%, var(--bg-0) 100%);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   overflow: hidden;
@@ -122,46 +134,34 @@ body {
 /* ---------- backdrop ---------- */
 .backdrop { position: fixed; inset: 0; pointer-events: none; z-index: 0; overflow: hidden; }
 .beam {
-  position: absolute; left: -30%; top: -190px; width: 160%; height: 330px;
+  position: absolute; left: -30%; top: -210px; width: 170%; height: 390px;
   background:
-    conic-gradient(from 200deg at 30% 40%, rgba(94, 234, 212, 0.22), transparent 42%),
-    radial-gradient(45% 60% at 22% 42%, rgba(129, 140, 248, 0.34), transparent 72%),
-    radial-gradient(42% 58% at 76% 16%, rgba(192, 132, 252, 0.24), transparent 74%);
-  filter: blur(10px);
+    radial-gradient(38% 52% at 22% 48%, var(--accent-line), transparent 72%),
+    radial-gradient(36% 50% at 74% 22%, rgba(167, 139, 250, 0.26), transparent 74%),
+    radial-gradient(30% 44% at 52% 8%, rgba(94, 234, 212, 0.18), transparent 72%);
+  filter: blur(34px) saturate(120%);
 }
 .grain {
-  position: absolute; inset: 0; opacity: 0.5;
+  position: absolute; inset: 0; opacity: 0.6;
   background-image:
-    linear-gradient(rgba(255, 255, 255, 0.032) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.032) 1px, transparent 1px);
-  background-size: 24px 24px;
-  -webkit-mask-image: radial-gradient(118% 66% at 50% 0%, var(--mask-opaque) 0%, transparent 70%);
-  mask-image: radial-gradient(118% 66% at 50% 0%, var(--mask-opaque) 0%, transparent 70%);
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 26px 26px;
+  -webkit-mask-image: radial-gradient(118% 66% at 50% 0%, var(--mask-opaque) 0%, transparent 72%);
+  mask-image: radial-gradient(118% 66% at 50% 0%, var(--mask-opaque) 0%, transparent 72%);
 }
 
 .shell {
   position: relative; z-index: 1;
   display: flex; flex-direction: column; gap: 4px;
   padding: 9px 11px 7px;
-  /* GAP-35: the shell is the fallback scroll container. `body { overflow: hidden }`
-     removes Chrome's own scrollbar, so if a host's font metrics ever push the
-     content past 600 the shell must scroll instead of clipping the tail. */
   max-height: 600px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--stroke-strong) transparent;
 }
-/* The shell is a flex column, so its items default to `flex-shrink: 1`: as soon
-   as the optional strips pushed the content past `max-height`, the browser
-   squashed the cards instead of scrolling - the hero collapsed to its own
-   padding (~26px) and, because `.hero` clips (`overflow: hidden`), the three
-   lines of the "cannot be protected" copy were cut off flush against the top
-   and bottom edges of the card. The cards keep their natural height now and the
-   overflow scrolls, which is the container's job (GAP-35). */
 .shell > * { flex: 0 0 auto; }
-
-/* Same tokens, no new colours: a 6px track painted from --stroke-strong. */
 .shell::-webkit-scrollbar { width: 6px; }
 .shell::-webkit-scrollbar-track { background: transparent; }
 .shell::-webkit-scrollbar-thumb { background: var(--stroke-strong); border-radius: 3px; }
@@ -169,20 +169,33 @@ body {
 
 /* ---------- top bar ---------- */
 .topbar { display: flex; align-items: center; justify-content: space-between; }
-.topbar-actions { display: flex; align-items: center; gap: 6px; }
+.topbar-actions { display: flex; align-items: center; gap: 5px; }
 .brand { display: flex; align-items: center; gap: 9px; }
 .brand-mark {
-  display: grid; place-items: center; width: 29px; height: 29px; border-radius: 9px;
-  background: linear-gradient(150deg, rgba(94, 234, 212, 0.14), rgba(192, 132, 252, 0.16)), rgba(8, 12, 23, 0.94);
+  display: grid; place-items: center; width: 31px; height: 31px; border-radius: 10px;
+  background: linear-gradient(150deg, rgba(94, 234, 212, 0.16), rgba(167, 139, 250, 0.18)), rgba(8, 12, 23, 0.9);
   border: 1px solid var(--stroke-strong);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 9px 20px -15px rgba(129, 140, 248, 0.95);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -8px 14px -10px rgba(125, 211, 252, 0.5), 0 10px 22px -14px rgba(96, 165, 250, 0.9);
 }
-.brand-text { display: flex; flex-direction: column; line-height: 1.1; }
-.brand-text strong { font-size: 14px; font-weight: 640; letter-spacing: -0.2px; }
-.brand-version { font-size: 9.5px; color: var(--text-faint); font-family: var(--mono); letter-spacing: 0.5px; }
+:root[data-theme="light"] .brand-mark {
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.94), rgba(219, 234, 254, 0.85));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 10px 20px -14px rgba(37, 99, 235, 0.6);
+}
+.brand-text { display: flex; flex-direction: column; line-height: 1.12; }
+.brand-text strong { font-size: 14px; font-weight: 660; letter-spacing: -0.25px; }
+.brand-version { font-size: 9px; color: var(--text-faint); font-family: var(--mono); letter-spacing: 0.5px; }
+
+.theme-select {
+  height: 29px; padding: 0 6px; border-radius: 10px;
+  border: 1px solid var(--stroke); background: var(--surface); color: var(--text-dim);
+  font-family: var(--font); font-size: 10.5px; font-weight: 560; cursor: pointer;
+  transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+}
+.theme-select:hover { color: var(--text); background: var(--surface-strong); border-color: var(--stroke-strong); }
+.theme-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .icon-btn {
-  display: grid; place-items: center; width: 29px; height: 29px; border-radius: 9px;
+  display: grid; place-items: center; width: 29px; height: 29px; border-radius: 10px;
   color: var(--text-dim); background: var(--surface); border: 1px solid var(--stroke);
   cursor: pointer;
   transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
@@ -193,33 +206,26 @@ body {
 .icon-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
 
 /* ---------- hero (status card, origin row) ---------- */
-/* POPUP-02: the status card and the "Current origin" row were two panels that
-   repeated a border and a gap to say one thing about one page. They are one card
-   now - the copy block on top, a hairline, then the origin row carrying the
-   globe, the host, this site's switch and its reset. Merging them is most of what
-   pays for the roomier surface chips below, and it means the unprotectable state
-   reads as one statement instead of two. */
 .hero {
   display: flex; flex-direction: column;
   padding: var(--card-pad);
   border-radius: var(--radius-lg); border: 1px solid var(--stroke);
-  background: linear-gradient(150deg, rgba(129, 140, 248, 0.15), rgba(8, 12, 23, 0.66) 58%);
-  box-shadow: var(--shadow);
+  background: var(--hero-grad);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  backdrop-filter: blur(24px) saturate(150%);
+  box-shadow: var(--shadow), inset 0 1px 0 var(--glass-c);
 }
 .hero-top { display: flex; align-items: center; gap: 13px; }
-/* POPUP-03: `display: flex` above beats the UA sheet's `[hidden] { display: none }`,
-   so the hidden status block needs its own rule - and the origin row loses the
-   hairline it was separated from when there is nothing above it. */
 .hero-top[hidden] { display: none; }
 .hero-top[hidden] + .hero-origin { margin-top: 0; padding-top: 0; border-top: 0; }
 .hero-ring { position: relative; display: grid; place-items: center; flex-shrink: 0; }
 .hero-ring svg { transform: rotate(-90deg); }
-.ring-track { fill: none; stroke: rgba(255, 255, 255, 0.08); stroke-width: 7; }
+.ring-track { fill: none; stroke: var(--track); stroke-width: 7; }
 .ring-progress {
   fill: none; stroke: url(#ssRingPopup); stroke-width: 7; stroke-linecap: round;
   stroke-dasharray: var(--ring-circumference); stroke-dashoffset: 0;
   transition: stroke-dashoffset 0.8s cubic-bezier(0.22, 0.8, 0.24, 1), stroke 0.3s ease;
-  filter: drop-shadow(0 0 6px rgba(129, 140, 248, 0.55));
+  filter: drop-shadow(0 0 7px rgba(96, 165, 250, 0.55));
 }
 .hero.off .ring-progress { stroke: var(--ring-off); filter: none; }
 .hero-score {
@@ -229,171 +235,123 @@ body {
 .hero-copy { min-width: 0; flex: 1; }
 .status-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 7px;
-  border-radius: 999px; font-size: 10px; font-weight: 560; letter-spacing: 0.15px;
-  color: var(--pill-ok-ink); background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.28);
+  border-radius: 999px; font-size: 10px; font-weight: 580; letter-spacing: 0.15px;
+  color: var(--pill-ok-ink); background: var(--ok-bg); border: 1px solid var(--ok-line);
 }
-.status-pill.off { color: var(--pill-off-ink); background: rgba(251, 113, 133, 0.11); border-color: rgba(251, 113, 133, 0.28); }
-.dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.15); animation: breathe 2.6s ease-in-out infinite; }
-.status-pill.off .dot { background: var(--danger-grad); box-shadow: 0 0 0 3px rgba(251, 113, 133, 0.14); animation: none; }
+.status-pill.off { color: var(--pill-off-ink); background: var(--danger-bg); border-color: var(--danger-line); }
+.dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); animation: breathe 2.6s ease-in-out infinite; }
+.status-pill.off .dot { background: var(--danger-grad); box-shadow: 0 0 0 3px var(--danger-bg); animation: none; }
 @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
-.hero-copy h1 { margin-top: 2px; font-size: 13.5px; font-weight: 620; letter-spacing: -0.15px; }
-/* The unprotectable hero is three lines of copy, the tallest text block in the
-   popup: 1.34 rather than the body's 1.42 keeps it to three lines. */
+.hero-copy h1 { margin-top: 2px; font-size: 13.5px; font-weight: 630; letter-spacing: -0.18px; }
 .hero-copy p { margin-top: 1px; font-size: 10.5px; line-height: 1.3; color: var(--text-dim); }
 
-/* ---------- origin row (inside the hero card) ---------- */
 .hero-origin {
   display: flex; align-items: center; gap: 8px;
-  margin-top: var(--card-pad); padding-top: var(--card-pad); border-top: 1px solid var(--stroke);
+  margin-top: var(--card-pad); padding-top: var(--card-pad); border-top: 1px solid var(--line-soft);
 }
 .hero-origin-label { flex-shrink: 0; }
 .site-glyph {
-  display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; flex-shrink: 0;
-  color: var(--glyph); background: rgba(129, 140, 248, 0.12); border: 1px solid rgba(129, 140, 248, 0.2);
+  display: grid; place-items: center; width: 22px; height: 22px; border-radius: 8px; flex-shrink: 0;
+  color: var(--glyph); background: var(--accent-tint); border: 1px solid var(--accent-line);
 }
 .site-host { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hero-origin .switch, .hero-origin .icon-btn { flex-shrink: 0; }
-/* The per-site reset is secondary to the switch beside it, and at 29px it set
-   the origin row's height on its own. */
-.hero-origin .icon-btn { width: 26px; height: 26px; border-radius: 8px; }
+.hero-origin .icon-btn { width: 26px; height: 26px; border-radius: 9px; }
 
 /* ---------- panels ---------- */
-/* POPUP-05: the panel owns the gutter (--card-pad), the head and the matrix
-   carry none of their own: the content is inset the same amount on all four
-   sides as the head above it, and the head-to-content gap uses that value too. */
 .panel {
   padding: var(--card-pad);
   border-radius: var(--radius-md); border: 1px solid var(--stroke);
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.016));
-  box-shadow: var(--shadow);
+  background: linear-gradient(155deg, var(--glass-a), var(--glass-b));
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  backdrop-filter: blur(20px) saturate(140%);
+  box-shadow: var(--shadow), inset 0 1px 0 var(--glass-c);
 }
-/* POPUP-06: the hero card carried a 1px aurora strip along its top edge and was
-   the only card that had one, so it read as the selected card. Every card gets
-   it now - the panels (Surfaces, Hook diagnostics) and the auto-rotation strip
-   included - from one rule, so a new card cannot be born without the edge.
-   `overflow: hidden` is what keeps the 1px line inside the rounded corners; it
-   is set here rather than per card for the same reason. */
 .hero, .panel, .rotation { position: relative; overflow: hidden; }
 .hero::after, .panel::after, .rotation::after {
   content: ""; position: absolute; inset: 0 0 auto 0; height: 1px;
-  background: var(--edge); opacity: 0.7;
+  background: var(--edge); opacity: 0.75;
 }
 .panel-head { display: flex; align-items: center; gap: 6px; justify-content: space-between; padding: 0; }
-.panel-head h2 { font-size: 10px; font-weight: 620; letter-spacing: 0.75px; text-transform: uppercase; color: var(--text-dim); }
-/* POPUP-07: the counter keeps its place at the right edge whether or not the
-   pause badge is in the head, so the surfaces count does not jump sideways the
-   moment the site is paused. The auto margin absorbs the free space, which
-   leaves the head's own gap between the heading and the badge. */
+.panel-head h2 { font-size: 10px; font-weight: 640; letter-spacing: 0.8px; text-transform: uppercase; color: var(--text-dim); }
 .panel-head .counter { margin-left: auto; }
-/* POPUP-07: the pause badge is the same pill the hero uses for a status it cannot
-   back up, minus the dot (there is no live state to breathe here). The 9px side
-   padding the dot variant needs is not, so the label sits centred.
-   `.status-pill` sets `display: inline-flex`, which beats the UA sheet's
-   `[hidden] { display: none }`: without this rule the pill painted on EVERY
-   site, not just a paused one - the same trap `.hero-top[hidden]` documents. */
 .status-pill[hidden] { display: none; }
 #pausedBadge { flex-shrink: 0; padding: 2px 9px; }
 .counter { font-size: 10px; font-family: var(--mono); color: var(--text-faint); }
-.micro { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--text-faint); font-weight: 560; }
+.micro { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--text-faint); font-weight: 580; }
 
 /* ---------- switch ---------- */
 .switch { position: relative; flex-shrink: 0; cursor: pointer; }
 .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
 .switch-track {
   display: block; width: 38px; height: 22px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.09); border: 1px solid var(--stroke-strong);
+  background: var(--track); border: 1px solid var(--stroke-strong);
   transition: background 0.24s ease, border-color 0.24s ease;
 }
 .switch-thumb {
   display: block; width: 14px; height: 14px; margin: 3px; border-radius: 50%; background: var(--thumb);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
   transition: transform 0.24s cubic-bezier(0.3, 0.8, 0.3, 1), background 0.24s ease;
 }
-/* IMP-07: the switch had no hover or press feedback and no focus ring on the
-   track beyond the checked state, so keyboard users could not tell where focus
-   was and mouse users got no affordance. The input itself is visually hidden,
-   so every state is painted on the track. */
 .switch:hover .switch-track { border-color: var(--accent); }
 .switch:active .switch-thumb { transform: scale(0.9); }
 .switch input:checked:active + .switch-track .switch-thumb { transform: translateX(16px) scale(0.9); }
 .switch input:checked + .switch-track { background: var(--accent-grad); border-color: transparent; }
 .switch input:checked + .switch-track .switch-thumb { transform: translateX(16px); background: var(--thumb-on); }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* Round 6 (IMP-25): a disabled switch (chrome:// page, or a config read that
-   failed) painted exactly like a live "off" one and still lit up in accent on
-   hover, then refused the click without a word - a disabled input fires no
-   `change`, so not even the refusal toast appeared. Dim it and drop the hover
-   affordance so the control looks as inert as it is. */
 .switch:has(input:disabled) { cursor: not-allowed; }
 .switch:has(input:disabled) .switch-track { opacity: 0.45; border-color: var(--stroke); }
 .switch:has(input:disabled):active .switch-thumb { transform: none; }
 .switch:has(input:disabled) input:focus-visible + .switch-track { outline-color: var(--text-faint); }
 
 /* ---------- surface matrix ---------- */
-/* The matrix is 9 rows tall, so it owns most of the popup's vertical budget. It
-   went 27px -> 20px -> 24px -> 26px -> 30px: the squeeze that first fit the popup
-   read as a table, and each later structural saving (the merged hero/origin card,
-   the removed footer, the status block an unprotectable page no longer paints,
-   and the stat strip POPUP-06 dropped) paid for a taller chip. */
-/* POPUP-04: the head box ended exactly where the first chip row began, so the
-   SURFACES label all but touched the chips. The panel's gutter separates them
-   now, and the matrix adds none of its own so the chips share the panel's
-   left/right/bottom inset instead of a wider one. */
 .matrix { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-top: var(--card-pad); padding: 0; }
-/* POPUP-06: the chip inset its content 9px from the sides and 2px from the top and
-   bottom, so a chip read as a wide box with a hairline above and below its glyph.
-   The padding is one value on all four sides now; the 20px glyph and that padding
-   set the 30px height, so the min-height it used to need is gone. */
 .module {
   display: flex; align-items: center; gap: 8px; padding: 4px;
-  border-radius: var(--radius-sm); border: 1px solid var(--stroke); background: rgba(255, 255, 255, 0.026);
+  border-radius: var(--radius-sm); border: 1px solid var(--line-soft); background: var(--chip-bg);
   transition: border-color 0.16s ease, background 0.16s ease;
 }
-.module:hover { border-color: var(--stroke-strong); background: rgba(255, 255, 255, 0.05); }
-/* UI-09: 0.42 put the 10.5px module names under AA (and made the new On/Off label
-   unreadable), so "off" is a colour treatment now, not a fade. */
+.module:hover { border-color: var(--stroke-strong); background: var(--surface-strong); }
 .module.off { opacity: 0.82; }
 .module.off .module-name { color: var(--text-dim); }
-.module-glyph { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 7px; flex-shrink: 0; color: var(--module-glyph); background: rgba(129, 140, 248, 0.12); }
-.module.off .module-glyph { color: var(--text-faint); background: rgba(255, 255, 255, 0.05); }
-.module-name { font-size: 11.5px; font-weight: 540; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* UI-09: this was a 5px dot, so the chip's only state cue was colour. The dot is
-   kept (it is the visual shorthand) and the word beside it is the accessible one. */
+.module-glyph { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 7px; flex-shrink: 0; color: var(--module-glyph); background: var(--accent-tint); }
+.module.off .module-glyph { color: var(--text-faint); background: var(--chip-bg); }
+.module-name { font-size: 11.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .module-state {
   margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
-  font-size: 10.5px; font-weight: 600; letter-spacing: 0.3px; color: var(--ok);
+  font-size: 10.5px; font-weight: 620; letter-spacing: 0.25px; color: var(--ok);
 }
 .module-state::before {
   content: ""; width: 5px; height: 5px; border-radius: 50%;
-  background: currentColor; box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.12);
+  background: currentColor; box-shadow: 0 0 0 3px var(--ok-bg);
 }
 .module.off .module-state { color: var(--text-faint); }
 .module.off .module-state::before { background: currentColor; box-shadow: none; }
-/* POPUP-07: a paused origin installs no hook, so no chip may keep the green
-   "live" dot the active state paints. The per-surface On/Off label stays - it
-   still describes the shipped setting - and the head badge says why nothing here
-   is running. Colour alone does it: an opacity fade would put the 10.5px chip
-   labels back under AA. */
 .matrix.paused .module-state { color: var(--text-faint); }
 .matrix.paused .module-state::before { box-shadow: none; }
 
 /* ---------- rotation ---------- */
-.rotation { display: flex; align-items: center; gap: 9px; padding: var(--card-pad); border-radius: var(--radius-md); border: 1px solid var(--stroke); background: var(--surface); }
+.rotation {
+  display: flex; align-items: center; gap: 9px; padding: var(--card-pad);
+  border-radius: var(--radius-md); border: 1px solid var(--stroke);
+  background: linear-gradient(155deg, var(--glass-a), var(--glass-b));
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--shadow);
+}
 .rotation[hidden] { display: none; }
-.badge { font-size: 9.5px; font-weight: 600; padding: 1px 7px; border-radius: 999px; color: var(--badge-ink); background: rgba(129, 140, 248, 0.14); border: 1px solid rgba(129, 140, 248, 0.26); white-space: nowrap; }
+.badge { font-size: 9.5px; font-weight: 620; padding: 1px 7px; border-radius: 999px; color: var(--badge-ink); background: var(--accent-tint); border: 1px solid var(--accent-line); white-space: nowrap; }
 .rotation strong { font-size: 10.5px; font-family: var(--mono); color: var(--text); font-weight: 600; flex-shrink: 0; }
-.progress-track { display: block; flex: 1; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.progress-track { display: block; flex: 1; height: 4px; border-radius: 999px; background: var(--track); overflow: hidden; }
 .progress-fill { display: block; height: 100%; width: 0%; border-radius: 999px; background: var(--edge); transition: width 0.6s cubic-bezier(0.22, 0.8, 0.24, 1); }
 
 /* ---------- toast ---------- */
-/* POPUP-02: the popup footer ("Local only - nothing leaves the browser" /
-   Repository) is gone: it cost a row of the 600px budget to repeat a claim the
-   Options page states in full, in its Overview pane. */
 .toast {
   position: fixed; left: 50%; bottom: 11px; transform: translate(-50%, 16px);
-  max-width: 300px; padding: 8px 13px; border-radius: 11px; font-size: 11px;
-  color: var(--text); background: rgba(8, 12, 23, 0.97); border: 1px solid var(--stroke-strong);
-  box-shadow: 0 18px 36px -22px rgba(0, 0, 0, 0.95); opacity: 0; pointer-events: none;
+  max-width: 300px; padding: 8px 13px; border-radius: 12px; font-size: 11px;
+  color: var(--text); background: var(--toast-bg); border: 1px solid var(--stroke-strong);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+  box-shadow: 0 18px 36px -22px rgba(0, 0, 0, 0.7); opacity: 0; pointer-events: none;
   transition: opacity 0.24s ease, transform 0.24s ease; z-index: 40;
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
@@ -402,22 +360,11 @@ body {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-/* IMP-6: hook diagnostics panel */
-/* The shell's own 4px gap already separates the cards, so the top margin above
-   the rule is 2px rather than 4px. The retry control is a 24px icon button: it
-   is the panel's only actionable control, so it holds the WCAG 2.5.8 24px
-   target instead of the 20px this rule carried (and the 22px its comment
-   claimed); the head is 4px taller than the 20px version and the popup has the
-   room. The panel's own --card-pad gutter is the whole inset now - the head and
-   the row no longer add one of their own. */
+/* hook diagnostics panel */
 .diagnostics-panel { margin-top: 2px; border-top: 1px solid var(--stroke); }
 .diagnostics-panel .panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--card-pad); }
-.diagnostics-panel .icon-btn { width: 24px; height: 24px; border-radius: 7px; }
+.diagnostics-panel .icon-btn { width: 24px; height: 24px; border-radius: 8px; }
 .diagnostics-panel h2 { font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }
-/* POPUP-04: the row is inset like the head above it and keeps the card's bottom
-   edge off the text; it read as if the copy had spilled out of the card. */
 .diagnostics-row { display: flex; align-items: center; gap: 8px; padding: 0; }
 .diagnostics-row .micro { color: var(--text-dim); font-size: 10px; }
-/* POPUP-06: the class was `stat-value` and took its weight and colour from the
-   stat strip's rule after the tiles went; it carries its own numbers now. */
 .diagnostics-row .diag-value { color: var(--danger); font-family: var(--mono); font-size: 11px; font-weight: 600; }

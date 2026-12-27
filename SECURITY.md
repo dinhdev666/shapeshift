@@ -79,6 +79,7 @@ ships off, and only `ssConfig` travels):
 | `ss_tab_gen_<tabId>` | session | The generation each tab was loaded under (staleness guard) |
 | `ss_tab_health` | session | Per-tab protection state from isolated hook/bootstrap reports: sanitized origin, failed/total counts, failure reason and timestamp |
 | `ss_inject_<documentId>` | session | Short-lived marker that stops one opaque-origin document being injected twice |
+| `ss_theme` | extension-page localStorage | Local-only UI colour-theme preference (`system`, `light`, `dark`); never leaves this browser profile |
 
 Only `ss_diagnostics`, the per-tab generation stamps and the injection marker use
 `chrome.storage.session`, because all three describe the current browser session
