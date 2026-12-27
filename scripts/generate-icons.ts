@@ -131,16 +131,6 @@ function roundRectSdf (px, py, hw, hh, r) {
   return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - r;
 }
 
-// Rotate the sample into a pane's local axes, then measure the rounded square.
-function paneSdf (px, py, cx, cy, half, r, rotation) {
-  const a = (-rotation * Math.PI) / 180;
-  const dx = px - cx;
-  const dy = py - cy;
-  const lx = dx * Math.cos(a) - dy * Math.sin(a);
-  const ly = dx * Math.sin(a) + dy * Math.cos(a);
-  return roundRectSdf(lx, ly, half, half, r);
-}
-
 // Coverage of a shape from its signed distance (1 px antialiasing band).
 function coverage (sdf) {
   return Math.max(0, Math.min(1, 0.5 - sdf));
@@ -159,7 +149,6 @@ function drawIcon (size) {
   const innerR = Math.max(pane.radius - MARK.stroke / 2, 0.2);
   const backC = MARK.size - pane.offset;
   const frontC = MARK.size + pane.offset;
-  const coreR = MARK.core.r;
 
   // The SVG gradient runs corner to corner across (4,4)-(28,28).
   const rampSpan = 48;
@@ -190,23 +179,24 @@ function drawIcon (size) {
         b = mix(b, ab, k);
       };
 
+      const sdf = (cx) => roundRectSdf(ux - cx, uy - cx, pane.half, pane.half, pane.radius) * unit;
+      const ring = (cx) => Math.max(0,
+        coverage(roundRectSdf(ux - cx, uy - cx, outerHalf, outerHalf, outerR) * unit) -
+        coverage(roundRectSdf(ux - cx, uy - cx, innerHalf, innerHalf, innerR) * unit));
+
       // Back pane: faint glass fill plus a crisp outline, matching the SVG.
-      const backFill = coverage(paneSdf(ux, uy, backC, backC, pane.half, pane.radius, pane.rotation) * unit);
-      const backRing = Math.max(0,
-        coverage(paneSdf(ux, uy, backC, backC, outerHalf, outerR, pane.rotation) * unit) -
-        coverage(paneSdf(ux, uy, backC, backC, innerHalf, innerR, pane.rotation) * unit));
+      const backFill = coverage(sdf(backC));
+      const backRing = ring(backC);
       if (backFill > 0) blend(backFill * MARK.backFill);
       if (backRing > 0) blend(backRing);
 
-      // Front pane: solid frosted glass over the back pane.
-      const frontFill = coverage(paneSdf(ux, uy, frontC, frontC, pane.half, pane.radius, pane.rotation) * unit);
+      // Front pane: solid frosted glass with its own outline over the back pane.
+      const frontFill = coverage(sdf(frontC));
+      const frontRing = ring(frontC);
       if (frontFill > 0) blend(frontFill * MARK.frontFill);
+      if (frontRing > 0) blend(frontRing);
 
-      // Bright core at the overlap.
-      const core = coverage((Math.hypot(ux - MARK.size, uy - MARK.size) - coreR) * unit);
-      if (core > 0) blend(core * 0.96);
-
-      if (backFill + backRing + frontFill + core < 0.001 && size >= 48) {
+      if (backFill + backRing + frontFill + frontRing < 0.001 && size >= 48) {
         // Faint aurora bloom behind the mark. Skipped on the toolbar sizes,
         // where it only muddies the 16 px silhouette.
         const bloom = Math.max(0, 1 - Math.hypot(ux - MARK.size, uy - MARK.size) / 15) ** 2 * 0.16;

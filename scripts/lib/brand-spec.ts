@@ -1,15 +1,12 @@
 // ShapeShift - the single source of truth for the brand mark.
 //
-// The mark is an offset prism: two rounded glass panes rotated 45 degrees and
-// displaced along the diagonal. The upper-left pane is an open frame with a
-// faint fill, the lower-right pane is a solid frosted fill, and a bright core
-// sits where they overlap. It reads as one diamond shifting into the next along
-// a diagonal - the "shift" - and as two layers of glass, which is the product's
-// visual language. Simple enough that the 16 px toolbar icon keeps a clean
-// silhouette.
+// The mark is two rounded panes displaced along the diagonal: a thin gradient
+// outline behind and a filled glass pane in front. It is the literal gesture
+// of the product - one shape shifted off the last - and it stays legible at
+// 16 px where the earlier rotated construction collapsed into a diamond.
 //
-//   pane   rounded square rotated 45 degrees, centred on the diagonal
-//   core   solid circle at the overlap
+//   pane   upright rounded square, 15 units on a side
+//   offset 5 units along both axes between the back and front centres
 //   aurora teal -> cyan-blue -> violet, the ramp that paints --edge, the rings
 //          and the switch tracks
 //
@@ -21,11 +18,10 @@ const round = (value) => String(Number(value.toFixed(3)));
 export const MARK = Object.freeze({
   viewBox: 32,
   size: 16, // centre of the design space
-  pane: Object.freeze({ half: 7, radius: 4, rotation: 45, offset: 3.2 }),
-  core: Object.freeze({ r: 1.9 }),
-  stroke: 1.7,
-  backFill: 0.26,
-  frontFill: 0.78,
+  pane: Object.freeze({ half: 7.5, radius: 4.6, offset: 5 }),
+  stroke: 2,
+  backFill: 0.16,
+  frontFill: 0.92,
   // Corner radius of the obsidian tile as a fraction of its edge.
   tileRadiusRatio: 0.32
 });
@@ -50,10 +46,9 @@ export function markParts () {
   const half = pane.half;
   const edge = pane.half * 2;
   return {
-    backTransform: `translate(${round(back)} ${round(back)}) rotate(${pane.rotation})`,
-    frontTransform: `translate(${round(front)} ${round(front)}) rotate(${pane.rotation})`,
-    rect: `x="${round(-half)}" y="${round(-half)}" width="${round(edge)}" height="${round(edge)}" rx="${round(pane.radius)}"`,
-    circle: `cx="${MARK.size}" cy="${MARK.size}" r="${round(MARK.core.r)}"`
+    backTransform: `translate(${round(back)} ${round(back)})`,
+    frontTransform: `translate(${round(front)} ${round(front)})`,
+    rect: `x="${round(-half)}" y="${round(-half)}" width="${round(edge)}" height="${round(edge)}" rx="${round(pane.radius)}"`
   };
 }
 
@@ -71,8 +66,7 @@ export function markSvg ({ id, size }) {
     `<rect ${parts.rect} fill="url(#${id})" fill-opacity="${MARK.backFill}" stroke="url(#${id})" stroke-width="${round(MARK.stroke)}"/>` +
     '</g>' +
     `<g transform="${parts.frontTransform}">` +
-    `<rect ${parts.rect} fill="url(#${id})" fill-opacity="${MARK.frontFill}"/>` +
+    `<rect ${parts.rect} fill="url(#${id})" fill-opacity="${MARK.frontFill}" stroke="url(#${id})" stroke-width="${round(MARK.stroke)}"/>` +
     '</g>' +
-    `<circle ${parts.circle} fill="url(#${id})"/>` +
     '</svg>';
 }
